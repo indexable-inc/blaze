@@ -103,7 +103,9 @@ pub use glb::{
     Encoding, Field, GlbError, GlbOpts, MaterialField, MeshSlot, NormalBits, glb, glb_planted, glb_textured,
     glb_textured_planted,
 };
-pub use glb_read::{GlbReadError, GlbReadOpts, LoadedGlb, LoadedImage, LoadedLod, LoadedMaterial, LoadedPart, read_glb};
+pub use glb_read::{
+    GlbReadError, GlbReadOpts, LoadedGlb, LoadedImage, LoadedLod, LoadedMaterial, LoadedPart, read_glb,
+};
 pub use json::JsonFault;
 pub use obj::{
     LoadedObj, ObjError, ObjOpts, ObjPart, ObjReadError, ObjReadOpts, ObjUnit, obj, obj_verified, read_obj,
@@ -126,9 +128,7 @@ pub use stl_read::{
 };
 pub use summary::{SummaryError, SummaryOpts, summary, summary_planted};
 pub use svg::{DEFAULT_FILL, DEFAULT_STROKE, SectionGrid, SvgError, SvgOpts, svg, svg_planted};
-pub use threemf::{
-    ThreeMfCompression, ThreeMfError, ThreeMfOpts, ThreeMfPart, ThreeMfUnit, threemf, threemf_mesh,
-};
+pub use threemf::{ThreeMfCompression, ThreeMfError, ThreeMfOpts, ThreeMfPart, ThreeMfUnit, threemf, threemf_mesh};
 
 /// The caps of every writer here (D165: a field each, the shipped values one constant).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

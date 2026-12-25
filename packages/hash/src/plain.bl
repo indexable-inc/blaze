@@ -329,9 +329,7 @@ mod tests {
     use blaze_sim::{Config, Tape};
 
     use super::{KeyHash, PLAIN_MUL, PLAIN_XOR, PlainKey, folded_multiply, hash_plain, mix};
-    use crate::{
-        BuildKeyHasher, FixedHasher, FixedState, HashMap, HashSet, SipKey, hash_map::Entry,
-    };
+    use crate::{BuildKeyHasher, FixedHasher, FixedState, HashMap, HashSet, SipKey, hash_map::Entry};
     use core::hash::{BuildHasher, Hasher};
 
     /// The specialization takes effect: a `HashMap<u32>`'s hasher hashes a key, and a probe,
@@ -470,14 +468,30 @@ mod tests {
         {
             let mut v = blaze_own::Vec::new_in(alloc);
             v.extend_from_slice(bytes);
-            assert_eq!(KeyHash::<blaze_own::Vec<u8, _>>::hash_key(&FixedState, &v), KeyHash::<[u8]>::hash_key(&FixedState, bytes));
+            assert_eq!(
+                KeyHash::<blaze_own::Vec<u8, _>>::hash_key(&FixedState, &v),
+                KeyHash::<[u8]>::hash_key(&FixedState, bytes)
+            );
             vec_map.insert(v, bounded::<u32>(idx));
-            assert_eq!(vec_map.get(bytes), Some(&bounded::<u32>(idx)), "Vec<u8> slice probe must hit for len {}", bytes.len());
+            assert_eq!(
+                vec_map.get(bytes),
+                Some(&bounded::<u32>(idx)),
+                "Vec<u8> slice probe must hit for len {}",
+                bytes.len()
+            );
 
             let b = blaze_own::Box::from_slice_in(bytes, alloc);
-            assert_eq!(KeyHash::<blaze_own::Box<[u8], _>>::hash_key(&FixedState, &b), KeyHash::<[u8]>::hash_key(&FixedState, bytes));
+            assert_eq!(
+                KeyHash::<blaze_own::Box<[u8], _>>::hash_key(&FixedState, &b),
+                KeyHash::<[u8]>::hash_key(&FixedState, bytes)
+            );
             box_map.insert(b, bounded::<u32>(idx));
-            assert_eq!(box_map.get(bytes), Some(&bounded::<u32>(idx)), "Box<[u8]> slice probe must hit for len {}", bytes.len());
+            assert_eq!(
+                box_map.get(bytes),
+                Some(&bounded::<u32>(idx)),
+                "Box<[u8]> slice probe must hit for len {}",
+                bytes.len()
+            );
         }
     }
 

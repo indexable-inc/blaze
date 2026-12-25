@@ -92,22 +92,41 @@ impl Show for Why {
             }
             Why::Level { byte } => _ = out.str("the level byte is 0x").hex_fixed(byte, 2).str(", not 1 to 9"),
             Why::LevelOver { level, most } => {
-                out.str("the stream's level is ").int(level).str(" (").int(u32::from(level) * 400).str(" KB maximum block storage), past the most allowed, ").int(most);
+                out.str("the stream's level is ")
+                    .int(level)
+                    .str(" (")
+                    .int(u32::from(level) * 400)
+                    .str(" KB maximum block storage), past the most allowed, ")
+                    .int(most);
             }
             Why::BlockMagic { got } => {
-                out.str("0x").hex_fixed(got, 12).str(" is neither a block's magic (0x314159265359) nor the stream's end (0x177245385090)");
+                out.str("0x")
+                    .hex_fixed(got, 12)
+                    .str(" is neither a block's magic (0x314159265359) nor the stream's end (0x177245385090)");
             }
-            Why::Randomised => _ = out.str("the block is randomised, which only bzip2 0.9.0 and earlier wrote; refused"),
+            Why::Randomised => {
+                _ = out.str("the block is randomised, which only bzip2 0.9.0 and earlier wrote; refused")
+            }
             Why::NoSymbols => _ = out.str("the block's symbol map uses no byte"),
-            Why::Tables { tables } => _ = out.str("the block says it has ").int(tables).str(" Huffman tables, not 2 to 6"),
+            Why::Tables { tables } => {
+                _ = out.str("the block says it has ").int(tables).str(" Huffman tables, not 2 to 6")
+            }
             Why::NoSelectors => _ = out.str("the block says it has no selectors"),
             Why::Selector { selector, tables } => {
                 out.str("selector ").int(selector).str(" names a table at or past the block's ").int(tables);
             }
             Why::CodeLength { table, symbol, length } => {
-                out.str("table ").int(table).str("'s code length for symbol ").int(symbol).str(" reaches ").int(length).str(", not 1 to 20");
+                out.str("table ")
+                    .int(table)
+                    .str("'s code length for symbol ")
+                    .int(symbol)
+                    .str(" reaches ")
+                    .int(length)
+                    .str(", not 1 to 20");
             }
-            Why::Oversubscribed { table } => _ = out.str("table ").int(table).str("'s lengths give more codes than fit"),
+            Why::Oversubscribed { table } => {
+                _ = out.str("table ").int(table).str("'s lengths give more codes than fit")
+            }
             Why::BadCode { table } => _ = out.str("bits that are no code of table ").int(table),
             Why::SelectorsShort { group, selectors } => {
                 out.str("symbol group ").int(group).str(" has no selector (the block has ").int(selectors).str(")");

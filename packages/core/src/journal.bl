@@ -110,8 +110,7 @@ impl Names {
             self.bytes.push(b'/');
         }
         self.bytes.extend_from_slice(rest.as_bytes());
-        let ok = core::str::from_utf8(self.bytes.get(start..).unwrap_or_default())
-            .is_ok_and(FileName::is_valid);
+        let ok = core::str::from_utf8(self.bytes.get(start..).unwrap_or_default()).is_ok_and(FileName::is_valid);
         if ok {
             self.bytes.push(0);
             self.record_start(start);
@@ -223,14 +222,8 @@ impl Stamp {
 
     /// Of a name the system would not say anything of (no permission, an I/O error): moved
     /// from any stamp a file had, so the asker looks at it and meets the error itself.
-    pub const UNKNOWN: Stamp = Stamp {
-        ino: u64::MAX,
-        size: u64::MAX,
-        mtime_ns: u64::MAX,
-        ctime_ns: u64::MAX,
-        dev: u64::MAX,
-        mode: u32::MAX,
-    };
+    pub const UNKNOWN: Stamp =
+        Stamp { ino: u64::MAX, size: u64::MAX, mtime_ns: u64::MAX, ctime_ns: u64::MAX, dev: u64::MAX, mode: u32::MAX };
 
     pub fn is_unknown(&self) -> bool {
         *self == Stamp::UNKNOWN
@@ -266,9 +259,7 @@ impl Stamp {
     }
 
     /// Little-endian, `BYTES` long, as an image keeps it.
-    pub fn encode(&self, out: &mut cap::Vec<u8>) -> Result<(), AllocFailure>
-    using alloc: Alloc<'_>
-    {
+    pub fn encode(&self, out: &mut cap::Vec<u8>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         out.try_reserve(Self::BYTES)?;
         out.try_extend_from_slice(&self.ino.to_le_bytes())?;
         out.try_extend_from_slice(&self.size.to_le_bytes())?;
@@ -359,11 +350,7 @@ impl Cursor {
         Some(match *bytes.first()? {
             0 => Cursor::None,
             1 => Cursor::FsEvents { event: first, volume: word(bytes, 9)? },
-            2 => Cursor::Usn {
-                volume: first,
-                journal: second,
-                next: i64::from_le_bytes(word(bytes, 17)?),
-            },
+            2 => Cursor::Usn { volume: first, journal: second, next: i64::from_le_bytes(word(bytes, 17)?) },
             3 => Cursor::Sim { journal: first, next: second },
             _ => return None,
         })
@@ -467,7 +454,9 @@ pub(crate) fn first_on_linux(since: &Cursor) -> crate::Done {
 #[cfg(target_os = "linux")]
 pub(crate) fn root_not_journaled(driver: &'static str) -> crate::Done {
     // alloc: an error path.
-    crate::Done::Failed(crate::IoError(format!("a journal of the driver's root: the {driver} driver journals named directories only")))
+    crate::Done::Failed(crate::IoError(format!(
+        "a journal of the driver's root: the {driver} driver journals named directories only"
+    )))
 }
 
 /// A watch's batch as a journal's on a system with no journal (Linux): changes it dropped
@@ -539,8 +528,7 @@ mod tests {
 
     #[test]
     fn stamps_and_cursors_round_trip() {
-        let stamp =
-            Stamp { ino: 7, size: 1 << 40, mtime_ns: 3, ctime_ns: u64::MAX, dev: 0x5155, mode: 0o100755 };
+        let stamp = Stamp { ino: 7, size: 1 << 40, mtime_ns: 3, ctime_ns: u64::MAX, dev: 0x5155, mode: 0o100755 };
         use blaze_own::{DropWith, testing::heap};
         let alloc = heap().alloc();
         let mut bytes = cap::Vec::<u8>::new();

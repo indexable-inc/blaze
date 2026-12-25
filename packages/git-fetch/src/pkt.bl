@@ -145,21 +145,23 @@ pub(crate) fn append<B: Allocator>(
 
 /// Append band 1 of a complete response, dropping progress and refusing remote errors.
 pub fn sideband<B: Allocator>(lines: &mut Lines<'_>, most: u64, out: &mut Vec<u8, B>) -> Result<(), PktWhy> {
-    append(out, |out| loop {
-        match lines.expect_line()? {
-            Pkt::Flush if lines.offset() == lines.bytes.len() => return Ok(()),
-            Pkt::Flush | Pkt::End | Pkt::Delim => return Err(PktWhy::Unexpected),
-            Pkt::Data([]) => return Err(PktWhy::Unexpected),
-            Pkt::Data([1, rest @ ..]) => {
-                let size = out.len().checked_add(rest.len()).ok_or(PktWhy::Length)?;
-                if size.widen_to::<u64>() > most {
-                    return Err(PktWhy::Length);
+    append(out, |out| {
+        loop {
+            match lines.expect_line()? {
+                Pkt::Flush if lines.offset() == lines.bytes.len() => return Ok(()),
+                Pkt::Flush | Pkt::End | Pkt::Delim => return Err(PktWhy::Unexpected),
+                Pkt::Data([]) => return Err(PktWhy::Unexpected),
+                Pkt::Data([1, rest @ ..]) => {
+                    let size = out.len().checked_add(rest.len()).ok_or(PktWhy::Length)?;
+                    if size.widen_to::<u64>() > most {
+                        return Err(PktWhy::Length);
+                    }
+                    out.try_extend_from_slice(rest).map_err(PktWhy::Alloc)?;
                 }
-                out.try_extend_from_slice(rest).map_err(PktWhy::Alloc)?;
+                Pkt::Data([2, ..]) => {}
+                Pkt::Data([3, ..]) => return Err(PktWhy::Remote),
+                Pkt::Data([band, ..]) => return Err(PktWhy::Band { band: *band }),
             }
-            Pkt::Data([2, ..]) => {}
-            Pkt::Data([3, ..]) => return Err(PktWhy::Remote),
-            Pkt::Data([band, ..]) => return Err(PktWhy::Band { band: *band }),
         }
     })
 }

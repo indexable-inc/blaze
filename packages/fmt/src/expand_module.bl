@@ -49,28 +49,22 @@ pub(crate) fn default_submod_path(
     };
 
     let default_path_str = format!("{relative_prefix}{}.{extension}", ident.name);
-    let secondary_path_str =
-        format!("{relative_prefix}{}{}mod.{extension}", ident.name, path::MAIN_SEPARATOR);
+    let secondary_path_str = format!("{relative_prefix}{}{}mod.{extension}", ident.name, path::MAIN_SEPARATOR);
     let default_path = dir_path.join(&default_path_str);
     let secondary_path = dir_path.join(&secondary_path_str);
     // Only a confirmed absence permits retrying in the parent directory.
-    let exists = |file: &Path| {
-        file.try_exists().map_err(|error| ModError::Resolve { file: file.to_owned(), error })
-    };
+    let exists = |file: &Path| file.try_exists().map_err(|error| ModError::Resolve { file: file.to_owned(), error });
     let default_exists = exists(&default_path)?;
     let secondary_exists = exists(&secondary_path)?;
 
     match (default_exists, secondary_exists) {
         (true, false) => Ok(ModulePathSuccess {
             file_path: default_path,
-            dir_ownership: DirOwnership::Owned {
-                relative: Some(ident),
-            },
+            dir_ownership: DirOwnership::Owned { relative: Some(ident) },
         }),
-        (false, true) => Ok(ModulePathSuccess {
-            file_path: secondary_path,
-            dir_ownership: DirOwnership::Owned { relative: None },
-        }),
+        (false, true) => {
+            Ok(ModulePathSuccess { file_path: secondary_path, dir_ownership: DirOwnership::Owned { relative: None } })
+        }
         (false, false) => Err(ModError::FileNotFound(default_path, secondary_path)),
         (true, true) => Err(ModError::MultipleCandidates(default_path, secondary_path)),
     }

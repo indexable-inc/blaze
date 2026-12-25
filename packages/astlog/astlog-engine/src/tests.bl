@@ -3,18 +3,16 @@
 
 use std::borrow::{Cow, ToOwned};
 use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::string::{String, ToString};
 use std::vec::Vec;
 use std::{format, vec};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
 
 use blaze_sim::{Config, Tape};
 
 use crate::eval::{Facts, Row, Value};
-use crate::program::{
-    Language, Needs, Parsed, Program, Segment, TemplateSyntax, parse_template, terms,
-};
+use crate::program::{Language, Needs, Parsed, Program, Segment, TemplateSyntax, parse_template, terms};
 use crate::{Error, Sexpr};
 
 #[track_caller]
@@ -63,11 +61,7 @@ impl Language for Graph {
         matches!(name, "edge" | "succ")
     }
 
-    fn parse_atom(
-        head: &str,
-        args: &[Sexpr],
-        _line: usize,
-    ) -> Result<Option<Parsed<GraphAtom>>, Error<GraphError>> {
+    fn parse_atom(head: &str, args: &[Sexpr], _line: usize) -> Result<Option<Parsed<GraphAtom>>, Error<GraphError>> {
         let (value, needs) = match head {
             "edge" => (GraphAtom::Edge, Needs::Nothing),
             "succ" => (GraphAtom::Succ, Needs::All(&[0])),
@@ -76,11 +70,7 @@ impl Language for Graph {
         Ok(Some(Parsed { value, args: terms(args)?, needs }))
     }
 
-    fn parse_action(
-        _head: &str,
-        _args: &[Sexpr],
-        _line: usize,
-    ) -> Result<Option<Parsed<()>>, Error<GraphError>> {
+    fn parse_action(_head: &str, _args: &[Sexpr], _line: usize) -> Result<Option<Parsed<()>>, Error<GraphError>> {
         Ok(None)
     }
 }
@@ -137,11 +127,7 @@ type Sets = BTreeMap<String, BTreeSet<Row<u32>>>;
 
 fn semi_naive(program: &Program<Graph>, edges: &Edges) -> Result<Sets, Error<GraphError>> {
     let (db, _) = crate::run(program, edges)?;
-    Ok(db
-        .relations
-        .into_iter()
-        .map(|(name, relation)| (name, relation.rows().iter().cloned().collect()))
-        .collect())
+    Ok(db.relations.into_iter().map(|(name, relation)| (name, relation.rows().iter().cloned().collect())).collect())
 }
 
 fn rows(sets: &Sets, name: &str) -> Vec<Vec<String>> {
@@ -227,8 +213,7 @@ fn semi_naive_derives_what_naive_derives() {
         };
         let edges = Edges(edges);
         let fast = semi_naive(&program, &edges).unwrap_or_else(|error| panic!("{error}\n{text}"));
-        let reference = crate::naive::fixpoint(&program, &edges)
-            .unwrap_or_else(|error| panic!("{error}\n{text}"));
+        let reference = crate::naive::fixpoint(&program, &edges).unwrap_or_else(|error| panic!("{error}\n{text}"));
         assert_eq!(fast, reference, "{text}");
     });
 }
@@ -240,10 +225,7 @@ fn transitive_closure_reaches_every_path() -> Result<(), Error<GraphError>> {
          (rule (path a c) (path a b) (path b c))",
     )?;
     let sets = semi_naive(&program, &Edges(vec![(1, 2), (2, 3), (3, 4)]))?;
-    assert_eq!(
-        rows(&sets, "path"),
-        [["1", "2"], ["1", "3"], ["1", "4"], ["2", "3"], ["2", "4"], ["3", "4"]]
-    );
+    assert_eq!(rows(&sets, "path"), [["1", "2"], ["1", "3"], ["1", "4"], ["2", "3"], ["2", "4"], ["3", "4"]]);
     Ok(())
 }
 
@@ -266,9 +248,7 @@ fn negation_reads_the_final_lower_stratum() -> Result<(), Error<GraphError>> {
 
 #[test]
 fn a_negated_source_atom_filters_bound_rows() -> Result<(), Error<GraphError>> {
-    let program = Program::<Graph>::parse(
-        "(rule (one-way a b) (edge a b) (not (edge b a)))",
-    )?;
+    let program = Program::<Graph>::parse("(rule (one-way a b) (edge a b) (not (edge b a)))")?;
     let sets = semi_naive(&program, &Edges(vec![(1, 2), (2, 1), (2, 3)]))?;
     assert_eq!(rows(&sets, "one-way"), [["2", "3"]]);
     Ok(())
@@ -426,9 +406,8 @@ fn a_source_atom_asked_the_same_inputs_twice_is_called_once() -> Result<(), Erro
 }
 
 #[test]
-fn dollar_templates_splice_and_escape()-> Result<(), Error<GraphError>> {
-    let template =
-        parse_template::<GraphError>(TemplateSyntax::Dollar, "$a + ${b}c $$ $$$args", 1)?;
+fn dollar_templates_splice_and_escape() -> Result<(), Error<GraphError>> {
+    let template = parse_template::<GraphError>(TemplateSyntax::Dollar, "$a + ${b}c $$ $$$args", 1)?;
     assert_eq!(
         template.segments,
         [
@@ -446,14 +425,10 @@ fn dollar_templates_splice_and_escape()-> Result<(), Error<GraphError>> {
 
 #[test]
 fn a_regex_that_does_not_compile_or_is_past_the_size_cap_is_refused_at_load() {
-    let parsed = Program::<Graph>::parse(
-        "(rule (r a) (edge a b))\n(rule (m a) (edge a b) (text-match a \"(unclosed\"))",
-    );
+    let parsed =
+        Program::<Graph>::parse("(rule (r a) (edge a b))\n(rule (m a) (edge a b) (text-match a \"(unclosed\"))");
     let unclosed = must_err(parsed, "an unclosed group is refused when the file is read, before any fact");
-    assert!(
-        matches!(unclosed, Error::Regex { line: 2, ref name, .. } if name == "text-match"),
-        "{unclosed}"
-    );
+    assert!(matches!(unclosed, Error::Regex { line: 2, ref name, .. } if name == "text-match"), "{unclosed}");
     // The matcher's own default takes this pattern (20,004 instructions); the cap is what
     // refuses it, and a pattern under the cap is taken.
     let rules = |pattern: &str| format!("(rule (m a) (edge a b) (text-match a \"{}\"))", pattern.replace('\\', "\\\\"));
@@ -466,9 +441,7 @@ fn a_regex_that_does_not_compile_or_is_past_the_size_cap_is_refused_at_load() {
 
 #[test]
 fn text_capture_binds_each_group_and_holds_only_on_a_match() -> Result<(), Error<GraphError>> {
-    let program = Program::<Graph>::parse(
-        "(rule (digit a d) (edge a b) (text-capture a \"^1(\\\\d)?$\" d))",
-    )?;
+    let program = Program::<Graph>::parse("(rule (digit a d) (edge a b) (text-capture a \"^1(\\\\d)?$\" d))")?;
     let sets = semi_naive(&program, &Edges(vec![(1, 2), (12, 3), (5, 6), (123, 7)]))?;
     // `1` matches with the group unused (empty text); `12` binds `2`; `5` and `123` do not match.
     assert_eq!(rows(&sets, "digit"), [["1", ""], ["12", "2"]]);
@@ -482,10 +455,7 @@ fn text_capture_with_a_variable_count_other_than_its_groups_is_refused_at_load()
     );
     let error = must_err(parsed, "one group, two variables");
     let message = error.to_string();
-    assert!(
-        message.starts_with("rules:2: ") && message.contains("1 capture groups, but 2 variables"),
-        "{message}"
-    );
+    assert!(message.starts_with("rules:2: ") && message.contains("1 capture groups, but 2 variables"), "{message}");
 }
 
 #[test]
@@ -510,10 +480,7 @@ fn a_text_replace_dollar_that_names_no_group_is_refused_at_load() {
     };
     // The `regex` crate reads `$1_new` as a group named `1_new` and writes empty text for it.
     let glued = must_some(refused("$1_new"), "`$1_new` is no group");
-    assert!(
-        glued.starts_with("rules:2: ") && glued.contains("`$1_new`") && glued.contains("write `${1}`"),
-        "{glued}"
-    );
+    assert!(glued.starts_with("rules:2: ") && glued.contains("`$1_new`") && glued.contains("write `${1}`"), "{glued}");
     let missing = must_some(refused("$2"), "one group only");
     assert!(missing.contains("`$2` names no group") && missing.contains("1 groups"), "{missing}");
     let stray = must_some(refused("cost $ 5"), "a lone `$`");
@@ -546,11 +513,8 @@ fn case_splits_identifier_words_and_writes_each_style() {
 }
 
 #[test]
-fn case_is_a_builtin_with_a_literal_style_and_refuses_text_that_is_no_identifier()
--> Result<(), Error<GraphError>> {
-    let program = Program::<Graph>::parse(
-        "(rule (r y) (edge a b) (case \"HTTPServer\" \"snake\" y))",
-    )?;
+fn case_is_a_builtin_with_a_literal_style_and_refuses_text_that_is_no_identifier() -> Result<(), Error<GraphError>> {
+    let program = Program::<Graph>::parse("(rule (r y) (edge a b) (case \"HTTPServer\" \"snake\" y))")?;
     let sets = semi_naive(&program, &Edges(vec![(1, 2)]))?;
     assert_eq!(rows(&sets, "r"), [["http_server"]]);
     let parsed = Program::<Graph>::parse("(rule (r y) (edge a b) (case \"x\" \"Title\" y))");
@@ -616,10 +580,7 @@ fn a_run_past_its_row_cap_stops_naming_the_relation_and_the_rule() -> Result<(),
     let (db, _) = run(20)?;
     assert_eq!(db.relations["path"].rows().len(), 10);
     let error = must_some(run(10).err(), "10 rows hold the edges and the first 6 paths only");
-    assert!(
-        matches!(error, Error::TooManyRows { ref relation, line: 2, cap: 10 } if relation == "path"),
-        "{error}"
-    );
+    assert!(matches!(error, Error::TooManyRows { ref relation, line: 2, cap: 10 } if relation == "path"), "{error}");
     let error = must_some(run(3).err(), "the 4 `edge` answers alone are past 3");
     assert!(matches!(error, Error::TooManySourceRows { line: 1, cap: 3 }), "{error}");
     Ok(())
@@ -650,26 +611,15 @@ fn round_limit_requires_a_complete_no_growth_pass() -> Result<(), Error<GraphErr
          (rule (p a) (p a))",
     )?;
     let edges = Edges(vec![(1, 2)]);
-    let run = |cap| {
-        crate::Evaluator::new(&program, &edges, crate::Limits::DEFAULT)?.fixpoint_with_rounds(cap)
-    };
-    assert!(matches!(
-        run(1),
-        Err(Error::Limit { line: 1, resource: "fixpoint rounds", cap: 1 })
-    ));
+    let run = |cap| crate::Evaluator::new(&program, &edges, crate::Limits::DEFAULT)?.fixpoint_with_rounds(cap);
+    assert!(matches!(run(1), Err(Error::Limit { line: 1, resource: "fixpoint rounds", cap: 1 })));
     run(2)
 }
 
 #[test]
 fn negative_and_count_self_dependencies_are_rejected() {
-    for text in [
-        "(rule (p a) (edge a b) (not (p a)))",
-        "(rule (p a) (edge a b) (count n (p a)))",
-    ] {
-        assert!(matches!(
-            Program::<Graph>::parse(text),
-            Err(Error::UnstratifiableProgram { line: 1, .. })
-        ));
+    for text in ["(rule (p a) (edge a b) (not (p a)))", "(rule (p a) (edge a b) (count n (p a)))"] {
+        assert!(matches!(Program::<Graph>::parse(text), Err(Error::UnstratifiableProgram { line: 1, .. })));
     }
 }
 
@@ -678,18 +628,13 @@ fn empty_rows_still_spend_fuel_at_the_exact_boundary() -> Result<(), Error<Graph
     let budget = crate::Budget::<GraphError>::with_cap(32);
     budget.charge(1, 0)?;
     budget.charge(2, 0)?;
-    assert!(matches!(
-        budget.charge(3, 0),
-        Err(Error::Limit { line: 3, cap: 32, .. })
-    ));
+    assert!(matches!(budget.charge(3, 0), Err(Error::Limit { line: 3, cap: 32, .. })));
     Ok(())
 }
 
 #[test]
 fn rejected_cross_product_spends_work_even_without_derived_rows() -> Result<(), Error<GraphError>> {
-    let program = Program::<Graph>::parse(
-        "(rule (empty a) (edge a b) (edge c d) (lt 1 0))",
-    )?;
+    let program = Program::<Graph>::parse("(rule (empty a) (edge a b) (edge c d) (lt 1 0))")?;
     let edges = Edges(vec![(1, 2); 32]);
     let mut evaluator = crate::Evaluator::new(&program, &edges, crate::Limits::DEFAULT)?;
     evaluator.budget = crate::Budget::with_cap(32 * 1024);
@@ -738,10 +683,7 @@ fn malformed_forms_report_the_offending_line_and_context() {
         ("; π\n )", "unexpected"),
     ] {
         let error = must_err(Program::<Graph>::parse(src), "malformed rules");
-        assert!(
-            matches!(&error, Error::Dsl { line: 2, message } if message.contains(context)),
-            "{src:?}: {error}"
-        );
+        assert!(matches!(&error, Error::Dsl { line: 2, message } if message.contains(context)), "{src:?}: {error}");
     }
     let wrong = Program::<Graph>::parse("(rule (r))\n(rule (s) (r π))");
     assert!(matches!(

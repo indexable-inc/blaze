@@ -241,30 +241,18 @@ impl From<AllocFailure> for RouterError {
 impl fmt::Display for RouterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            RouterError::MissingLeadingSlash => {
-                f.write_str("router: route pattern must start with `/`")
+            RouterError::MissingLeadingSlash => f.write_str("router: route pattern must start with `/`"),
+            RouterError::EmptyParamName => f.write_str("router: parameter segment `:` requires a non-empty name"),
+            RouterError::EmptyWildcardName => f.write_str("router: wildcard segment `*` requires a non-empty name"),
+            RouterError::WildcardNotTrailing => f.write_str("router: `*wildcard` segment must be the final segment"),
+            RouterError::ConflictingParamName => {
+                f.write_str("router: conflicting `:param` name at the same route tree level")
             }
-            RouterError::EmptyParamName => {
-                f.write_str("router: parameter segment `:` requires a non-empty name")
+            RouterError::ConflictingWildcardName => {
+                f.write_str("router: conflicting `*wildcard` name at the same route tree level")
             }
-            RouterError::EmptyWildcardName => {
-                f.write_str("router: wildcard segment `*` requires a non-empty name")
-            }
-            RouterError::WildcardNotTrailing => {
-                f.write_str("router: `*wildcard` segment must be the final segment")
-            }
-            RouterError::ConflictingParamName => f.write_str(
-                "router: conflicting `:param` name at the same route tree level",
-            ),
-            RouterError::ConflictingWildcardName => f.write_str(
-                "router: conflicting `*wildcard` name at the same route tree level",
-            ),
-            RouterError::DuplicateRoute => {
-                f.write_str("router: duplicate route for the same HTTP method and pattern")
-            }
-            RouterError::EmptyMethodSet => {
-                f.write_str("router: cannot register a route with an empty MethodSet")
-            }
+            RouterError::DuplicateRoute => f.write_str("router: duplicate route for the same HTTP method and pattern"),
+            RouterError::EmptyMethodSet => f.write_str("router: cannot register a route with an empty MethodSet"),
             RouterError::Alloc(err) => write!(f, "router: allocation failed ({err})"),
         }
     }
@@ -275,29 +263,24 @@ impl core::error::Error for RouterError {}
 /// Outcome of resolving an HTTP method and request target against a [`Router`].
 pub enum RouteOutcome<'r, 'p, T, A: Allocator> {
     /// The request matched a registered route for the requested method.
-    Matched {
-        handler: &'r T,
-        params: Vec<(&'r str, &'p str), A>,
-    },
+    Matched { handler: &'r T, params: Vec<(&'r str, &'p str), A> },
     /// The path matched a registered route, but only for other HTTP methods.
     MethodNotAllowed { allowed: MethodSet },
     /// No registered route matched the request path.
     NotFound,
 }
 
-impl<'r1, 'p1, 'r2, 'p2, T: PartialEq, A: Allocator, B: Allocator>
-    PartialEq<RouteOutcome<'r2, 'p2, T, B>> for RouteOutcome<'r1, 'p1, T, A>
+impl<'r1, 'p1, 'r2, 'p2, T: PartialEq, A: Allocator, B: Allocator> PartialEq<RouteOutcome<'r2, 'p2, T, B>>
+    for RouteOutcome<'r1, 'p1, T, A>
 {
     fn eq(&self, other: &RouteOutcome<'r2, 'p2, T, B>) -> bool {
         match (self, other) {
-            (
-                RouteOutcome::Matched { handler: h1, params: p1 },
-                RouteOutcome::Matched { handler: h2, params: p2 },
-            ) => h1 == h2 && p1.as_slice() == p2.as_slice(),
-            (
-                RouteOutcome::MethodNotAllowed { allowed: a1 },
-                RouteOutcome::MethodNotAllowed { allowed: a2 },
-            ) => a1 == a2,
+            (RouteOutcome::Matched { handler: h1, params: p1 }, RouteOutcome::Matched { handler: h2, params: p2 }) => {
+                h1 == h2 && p1.as_slice() == p2.as_slice()
+            }
+            (RouteOutcome::MethodNotAllowed { allowed: a1 }, RouteOutcome::MethodNotAllowed { allowed: a2 }) => {
+                a1 == a2
+            }
             (RouteOutcome::NotFound, RouteOutcome::NotFound) => true,
             (RouteOutcome::Matched { .. }, RouteOutcome::MethodNotAllowed { .. })
             | (RouteOutcome::Matched { .. }, RouteOutcome::NotFound)
@@ -314,15 +297,12 @@ impl<T: Eq, A: Allocator> Eq for RouteOutcome<'_, '_, T, A> {}
 impl<T: fmt::Debug, A: Allocator> fmt::Debug for RouteOutcome<'_, '_, T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RouteOutcome::Matched { handler, params } => f
-                .debug_struct("Matched")
-                .field("handler", handler)
-                .field("params", &params.as_slice())
-                .finish(),
-            RouteOutcome::MethodNotAllowed { allowed } => f
-                .debug_struct("MethodNotAllowed")
-                .field("allowed", allowed)
-                .finish(),
+            RouteOutcome::Matched { handler, params } => {
+                f.debug_struct("Matched").field("handler", handler).field("params", &params.as_slice()).finish()
+            }
+            RouteOutcome::MethodNotAllowed { allowed } => {
+                f.debug_struct("MethodNotAllowed").field("allowed", allowed).finish()
+            }
             RouteOutcome::NotFound => f.write_str("NotFound"),
         }
     }
@@ -420,21 +400,11 @@ impl<T, A: Allocator + Copy> Router<T, A> {
     #[inline]
     #[must_use]
     pub fn new_in(alloc: A) -> Self {
-        Self {
-            nodes: Vec::new_in(alloc),
-            handlers: Vec::new_in(alloc),
-            route_count: 0,
-            alloc,
-        }
+        Self { nodes: Vec::new_in(alloc), handlers: Vec::new_in(alloc), route_count: 0, alloc }
     }
 
     /// Register `handler` for a single HTTP `method` and `pattern`.
-    pub fn insert(
-        &mut self,
-        method: Method,
-        pattern: &str,
-        handler: T,
-    ) -> Result<(), RouterError> {
+    pub fn insert(&mut self, method: Method, pattern: &str, handler: T) -> Result<(), RouterError> {
         self.insert_methods(MethodSet::single(method), pattern, handler)
     }
 
@@ -444,12 +414,7 @@ impl<T, A: Allocator + Copy> Router<T, A> {
     }
 
     /// Register a single `handler` for every method in `methods` on `pattern`.
-    pub fn insert_methods(
-        &mut self,
-        methods: MethodSet,
-        pattern: &str,
-        handler: T,
-    ) -> Result<(), RouterError> {
+    pub fn insert_methods(&mut self, methods: MethodSet, pattern: &str, handler: T) -> Result<(), RouterError> {
         if methods.is_empty() {
             return Err(RouterError::EmptyMethodSet);
         }
@@ -471,11 +436,7 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                 };
                 match seg {
                     PatternSeg::Static(lit) => {
-                        match node
-                            .statics
-                            .as_slice()
-                            .binary_search_by(|e| e.segment.as_str().cmp(lit))
-                        {
+                        match node.statics.as_slice().binary_search_by(|e| e.segment.as_str().cmp(lit)) {
                             Ok(pos) => {
                                 if let Some(edge) = node.statics.get(pos) {
                                     cur_idx = edge.child;
@@ -528,9 +489,7 @@ impl<T, A: Allocator + Copy> Router<T, A> {
 
         // Phase 3: Ensure root node exists, walk/create path, and bind handler.
         if self.nodes.is_empty() {
-            self.nodes
-                .try_push(Node::new_in(self.alloc))
-                .map_err(|r| RouterError::Alloc(r.why))?;
+            self.nodes.try_push(Node::new_in(self.alloc)).map_err(|r| RouterError::Alloc(r.why))?;
         }
 
         let mut cur_idx = 0usize;
@@ -538,10 +497,7 @@ impl<T, A: Allocator + Copy> Router<T, A> {
             match seg {
                 PatternSeg::Static(lit) => {
                     let lookup = match self.nodes.get(cur_idx) {
-                        Some(node) => node
-                            .statics
-                            .as_slice()
-                            .binary_search_by(|e| e.segment.as_str().cmp(lit)),
+                        Some(node) => node.statics.as_slice().binary_search_by(|e| e.segment.as_str().cmp(lit)),
                         None => return Err(RouterError::MissingLeadingSlash),
                     };
                     match lookup {
@@ -555,15 +511,12 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                         Err(insert_pos) => {
                             let seg_owned = String::try_from_str_in(lit, self.alloc)?;
                             let new_idx = self.nodes.len();
-                            self.nodes
-                                .try_push(Node::new_in(self.alloc))
-                                .map_err(|r| RouterError::Alloc(r.why))?;
+                            self.nodes.try_push(Node::new_in(self.alloc)).map_err(|r| RouterError::Alloc(r.why))?;
                             if let Some(node) = self.nodes.get_mut(cur_idx) {
                                 node.statics
                                     .try_push(StaticEdge { segment: seg_owned, child: new_idx })
                                     .map_err(|r| RouterError::Alloc(r.why))?;
-                                if let Some(tail) = node.statics.as_mut_slice().get_mut(insert_pos..)
-                                {
+                                if let Some(tail) = node.statics.as_mut_slice().get_mut(insert_pos..) {
                                     tail.rotate_right(1);
                                 }
                             }
@@ -586,9 +539,7 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                         None => {
                             let name_owned = String::try_from_str_in(name, self.alloc)?;
                             let new_idx = self.nodes.len();
-                            self.nodes
-                                .try_push(Node::new_in(self.alloc))
-                                .map_err(|r| RouterError::Alloc(r.why))?;
+                            self.nodes.try_push(Node::new_in(self.alloc)).map_err(|r| RouterError::Alloc(r.why))?;
                             if let Some(node) = self.nodes.get_mut(cur_idx) {
                                 node.param = Some(ParamEdge { name: name_owned, child: new_idx });
                             }
@@ -611,12 +562,9 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                         None => {
                             let name_owned = String::try_from_str_in(name, self.alloc)?;
                             let new_idx = self.nodes.len();
-                            self.nodes
-                                .try_push(Node::new_in(self.alloc))
-                                .map_err(|r| RouterError::Alloc(r.why))?;
+                            self.nodes.try_push(Node::new_in(self.alloc)).map_err(|r| RouterError::Alloc(r.why))?;
                             if let Some(node) = self.nodes.get_mut(cur_idx) {
-                                node.wildcard =
-                                    Some(WildcardEdge { name: name_owned, child: new_idx });
+                                node.wildcard = Some(WildcardEdge { name: name_owned, child: new_idx });
                             }
                             cur_idx = new_idx;
                         }
@@ -626,9 +574,7 @@ impl<T, A: Allocator + Copy> Router<T, A> {
         }
 
         let handler_idx = self.handlers.len();
-        self.handlers
-            .try_push(handler)
-            .map_err(|r| RouterError::Alloc(r.why))?;
+        self.handlers.try_push(handler).map_err(|r| RouterError::Alloc(r.why))?;
 
         let mut added = 0usize;
         if let Some(node) = self.nodes.get_mut(cur_idx) {
@@ -672,24 +618,16 @@ impl<T, A: Allocator + Copy> Router<T, A> {
             return Ok(RouteOutcome::NotFound);
         };
 
-        let initial_tail = if trimmed.is_empty() {
-            PathTail::End
-        } else {
-            PathTail::More(trimmed)
-        };
+        let initial_tail = if trimmed.is_empty() { PathTail::End } else { PathTail::More(trimmed) };
 
         let erased = Erased::new(alloc);
         let scratch = erased.handle();
         let mut stack = LinearGuard::new(cap::Vec::<SearchFrame<'p>>::new(), move |v| v.drop_with(scratch));
         let mut params: Vec<(&'r str, &'p str), A> = Vec::new_in(alloc);
         with alloc = scratch {
-            stack.try_push(SearchFrame {
-                node_idx: 0,
-                tail: initial_tail,
-                params_len: 0,
-                stage: BranchStage::First,
-            })
-        }.map_err(|r| r.why)?;
+            stack.try_push(SearchFrame { node_idx: 0, tail: initial_tail, params_len: 0, stage: BranchStage::First })
+        }
+        .map_err(|r| r.why)?;
 
         loop {
             let Some(&frame) = stack.last() else {
@@ -718,9 +656,7 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                         if let Some(wc_node) = self.nodes.get(wc.child) {
                             if !wc_node.methods.is_empty() {
                                 if wc_node.methods.contains(method) {
-                                    params
-                                        .try_push((wc.name.as_str(), ""))
-                                        .map_err(|r| r.why)?;
+                                    params.try_push((wc.name.as_str(), "")).map_err(|r| r.why)?;
                                 }
                                 return Ok(finish_node(wc_node, &self.handlers, method, params));
                             }
@@ -734,26 +670,17 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                     let (seg, next_tail) = split_next_segment(rest);
 
                     let action = match (frame.stage, plant_swap_static_param) {
-                        (BranchStage::First, false) | (BranchStage::Second, true) => {
-                            BranchAction::Static
-                        }
-                        (BranchStage::Second, false) | (BranchStage::First, true) => {
-                            BranchAction::Param
-                        }
-                        (BranchStage::Third, false) | (BranchStage::Third, true) => {
-                            BranchAction::Wildcard
-                        }
-                        (BranchStage::Done, false) | (BranchStage::Done, true) => {
-                            BranchAction::Skip
-                        }
+                        (BranchStage::First, false) | (BranchStage::Second, true) => BranchAction::Static,
+                        (BranchStage::Second, false) | (BranchStage::First, true) => BranchAction::Param,
+                        (BranchStage::Third, false) | (BranchStage::Third, true) => BranchAction::Wildcard,
+                        (BranchStage::Done, false) | (BranchStage::Done, true) => BranchAction::Skip,
                     };
 
                     match action {
                         BranchAction::Static => {
-                            if let Ok(edge_pos) = node
-                                .statics
-                                .as_slice()
-                                .binary_search_by(|e| e.segment.as_str().cmp(seg)) {
+                            if let Ok(edge_pos) =
+                                node.statics.as_slice().binary_search_by(|e| e.segment.as_str().cmp(seg))
+                            {
                                 if let Some(edge) = node.statics.get(edge_pos) {
                                     with alloc = scratch {
                                         stack.try_push(SearchFrame {
@@ -762,16 +689,15 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                                             params_len: params.len(),
                                             stage: BranchStage::First,
                                         })
-                                    }.map_err(|r| r.why)?;
+                                    }
+                                    .map_err(|r| r.why)?;
                                 }
                             }
                         }
                         BranchAction::Param => {
                             if !seg.is_empty() {
                                 if let Some(ref p_edge) = node.param {
-                                    params
-                                        .try_push((p_edge.name.as_str(), seg))
-                                        .map_err(|r| r.why)?;
+                                    params.try_push((p_edge.name.as_str(), seg)).map_err(|r| r.why)?;
                                     with alloc = scratch {
                                         stack.try_push(SearchFrame {
                                             node_idx: p_edge.child,
@@ -779,7 +705,8 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                                             params_len: params.len(),
                                             stage: BranchStage::First,
                                         })
-                                    }.map_err(|r| r.why)?;
+                                    }
+                                    .map_err(|r| r.why)?;
                                 }
                             }
                         }
@@ -788,9 +715,7 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                                 if let Some(wc_node) = self.nodes.get(wc_edge.child) {
                                     if !wc_node.methods.is_empty() {
                                         if wc_node.methods.contains(method) {
-                                            params
-                                                .try_push((wc_edge.name.as_str(), rest))
-                                                .map_err(|r| r.why)?;
+                                            params.try_push((wc_edge.name.as_str(), rest)).map_err(|r| r.why)?;
                                         }
                                         return Ok(finish_node(wc_node, &self.handlers, method, params));
                                     }
@@ -895,10 +820,8 @@ fn split_next_segment(rest: &str) -> (&str, PathTail<'_>) {
     }
 }
 
-fn parse_pattern<'a>(
-    pattern: &'a str,
-    out: &mut cap::Vec<PatternSeg<'a>>,
-) -> Result<(), RouterError> using alloc: Alloc<'_> {
+fn parse_pattern<'a>(pattern: &'a str, out: &mut cap::Vec<PatternSeg<'a>>) -> Result<(), RouterError>
+using alloc: Alloc<'_> {
     let Some(rest) = pattern.strip_prefix('/') else {
         return Err(RouterError::MissingLeadingSlash);
     };
@@ -915,18 +838,15 @@ fn parse_pattern<'a>(
             if name.is_empty() {
                 return Err(RouterError::EmptyParamName);
             }
-            out.try_push(PatternSeg::Param(name))
-                .map_err(|r| RouterError::Alloc(r.why))?;
+            out.try_push(PatternSeg::Param(name)).map_err(|r| RouterError::Alloc(r.why))?;
         } else if let Some(name) = raw.strip_prefix('*') {
             if name.is_empty() {
                 return Err(RouterError::EmptyWildcardName);
             }
             saw_wildcard = true;
-            out.try_push(PatternSeg::Wildcard(name))
-                .map_err(|r| RouterError::Alloc(r.why))?;
+            out.try_push(PatternSeg::Wildcard(name)).map_err(|r| RouterError::Alloc(r.why))?;
         } else {
-            out.try_push(PatternSeg::Static(raw))
-                .map_err(|r| RouterError::Alloc(r.why))?;
+            out.try_push(PatternSeg::Static(raw)).map_err(|r| RouterError::Alloc(r.why))?;
         }
     }
     Ok(())
@@ -980,10 +900,7 @@ mod tests {
         assert_eq!(router.insert(Method::Get, "/", "root"), Ok(()));
         assert_eq!(router.insert(Method::Get, "/users/profile", "static_profile"), Ok(()));
         assert_eq!(router.insert(Method::Get, "/users/:id", "user_by_id"), Ok(()));
-        assert_eq!(
-            router.insert(Method::Get, "/users/:id/posts/:post_id", "user_post"),
-            Ok(())
-        );
+        assert_eq!(router.insert(Method::Get, "/users/:id/posts/:post_id", "user_post"), Ok(()));
         assert_eq!(router.insert(Method::Get, "/files/*path", "files_wc"), Ok(()));
         assert_eq!(router.route_count(), 5);
 
@@ -1118,50 +1035,23 @@ mod tests {
 
         let mut router = Router::new_in(alloc);
         assert_eq!(router.insert(Method::Get, "", 1usize), Err(RouterError::MissingLeadingSlash));
-        assert_eq!(
-            router.insert(Method::Get, "users", 1usize),
-            Err(RouterError::MissingLeadingSlash)
-        );
-        assert_eq!(
-            router.insert(Method::Get, "/users/:", 1usize),
-            Err(RouterError::EmptyParamName)
-        );
-        assert_eq!(
-            router.insert(Method::Get, "/users/:/posts", 1usize),
-            Err(RouterError::EmptyParamName)
-        );
-        assert_eq!(
-            router.insert(Method::Get, "/files/*", 1usize),
-            Err(RouterError::EmptyWildcardName)
-        );
-        assert_eq!(
-            router.insert(Method::Get, "/files/*path/more", 1usize),
-            Err(RouterError::WildcardNotTrailing)
-        );
-        assert_eq!(
-            router.insert_methods(MethodSet::EMPTY, "/ok", 1usize),
-            Err(RouterError::EmptyMethodSet)
-        );
+        assert_eq!(router.insert(Method::Get, "users", 1usize), Err(RouterError::MissingLeadingSlash));
+        assert_eq!(router.insert(Method::Get, "/users/:", 1usize), Err(RouterError::EmptyParamName));
+        assert_eq!(router.insert(Method::Get, "/users/:/posts", 1usize), Err(RouterError::EmptyParamName));
+        assert_eq!(router.insert(Method::Get, "/files/*", 1usize), Err(RouterError::EmptyWildcardName));
+        assert_eq!(router.insert(Method::Get, "/files/*path/more", 1usize), Err(RouterError::WildcardNotTrailing));
+        assert_eq!(router.insert_methods(MethodSet::EMPTY, "/ok", 1usize), Err(RouterError::EmptyMethodSet));
 
         assert_eq!(router.insert(Method::Get, "/users/:id/posts", 10usize), Ok(()));
-        assert_eq!(
-            router.insert(Method::Get, "/users/:id/posts", 11usize),
-            Err(RouterError::DuplicateRoute)
-        );
+        assert_eq!(router.insert(Method::Get, "/users/:id/posts", 11usize), Err(RouterError::DuplicateRoute));
         assert_eq!(
             router.insert(Method::Post, "/users/:user_id/settings", 12usize),
             Err(RouterError::ConflictingParamName)
         );
-        assert_eq!(
-            router.insert_any("/users/:id/posts", 13usize),
-            Err(RouterError::DuplicateRoute)
-        );
+        assert_eq!(router.insert_any("/users/:id/posts", 13usize), Err(RouterError::DuplicateRoute));
 
         assert_eq!(router.insert(Method::Get, "/files/*a", 20usize), Ok(()));
-        assert_eq!(
-            router.insert(Method::Post, "/files/*b", 21usize),
-            Err(RouterError::ConflictingWildcardName)
-        );
+        assert_eq!(router.insert(Method::Post, "/files/*b", 21usize), Err(RouterError::ConflictingWildcardName));
         assert_eq!(router.route_count(), 2);
     }
 
@@ -1223,11 +1113,7 @@ mod tests {
 
         let mut rank: OwnVec<MatchRankSeg, A> = OwnVec::new_in(alloc);
         let mut params: OwnVec<(&'r str, &'p str), A> = OwnVec::new_in(alloc);
-        let mut tail = if trimmed.is_empty() {
-            super::PathTail::End
-        } else {
-            super::PathTail::More(trimmed)
-        };
+        let mut tail = if trimmed.is_empty() { super::PathTail::End } else { super::PathTail::More(trimmed) };
 
         for &pseg in pat_segs.as_slice() {
             match pseg {
@@ -1297,11 +1183,7 @@ mod tests {
                 Ordering::Greater => {
                     best_rank = Some(rank);
                     best_allowed = MethodSet::single(route.method);
-                    best_match = if route.method == method {
-                        Some((&route.handler, params))
-                    } else {
-                        None
-                    };
+                    best_match = if route.method == method { Some((&route.handler, params)) } else { None };
                 }
                 Ordering::Equal => {
                     best_allowed.insert(route.method);
@@ -1408,11 +1290,8 @@ mod tests {
             let path = draw_path(tape, alloc);
             let actual = router
                 .resolve_planted(method, path.as_str(), alloc, plant_swap_static_param)
-                .map_err(|e| {
-                    Broke::Oracle(format_in!(alloc, "resolve alloc failed: {e}").as_str().into())
-                })?;
-            let expected =
-                linear_oracle_resolve(oracle_routes.as_slice(), method, path.as_str(), alloc);
+                .map_err(|e| Broke::Oracle(format_in!(alloc, "resolve alloc failed: {e}").as_str().into()))?;
+            let expected = linear_oracle_resolve(oracle_routes.as_slice(), method, path.as_str(), alloc);
             if actual != expected {
                 return Err(Broke::Oracle(
                     format_in!(
@@ -1432,9 +1311,7 @@ mod tests {
     #[test]
     fn property_router_matches_linear_oracle() {
         let h = heap();
-        blaze_sim::check(Config::cases(256), |tape| {
-            check_router_against_oracle(tape, false, h.alloc())
-        });
+        blaze_sim::check(Config::cases(256), |tape| check_router_against_oracle(tape, false, h.alloc()));
     }
 
     #[test]

@@ -1,19 +1,13 @@
 //! Collection of assorted algorithms for syntax trees.
 
-use crate::{
-    AstNode, Direction, NodeOrToken, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange,
-    TextSize,
-};
+use crate::{AstNode, Direction, NodeOrToken, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize};
 
 /// Returns ancestors of the node at the offset, sorted by length. This should
 /// do the right thing at an edge, e.g. when searching for expressions at `{
 /// $0foo }` we will get the name reference instead of the whole block, which
 /// we would get if we just did `find_token_at_offset(...).flat_map(|t|
 /// t.parent().ancestors())`.
-pub fn ancestors_at_offset(
-    node: &SyntaxNode,
-    offset: TextSize,
-) -> impl Iterator<Item = SyntaxNode> {
+pub fn ancestors_at_offset(node: &SyntaxNode, offset: TextSize) -> impl Iterator<Item = SyntaxNode> {
     let mut tokens = if node.text_range().contains_inclusive(offset) {
         node.token_at_offset(offset)
     } else {
@@ -27,9 +21,7 @@ pub fn ancestors_at_offset(
             (None, None) => return None,
             (None, Some(_)) => &mut right,
             (Some(_), None) => &mut left,
-            (Some(l), Some(r)) => {
-                if r.text_range().len() < l.text_range().len() { &mut right } else { &mut left }
-            }
+            (Some(l), Some(r)) => if r.text_range().len() < l.text_range().len() { &mut right } else { &mut left },
         };
         let next = head.take()?;
         *head = next.parent();
@@ -80,11 +72,7 @@ pub fn skip_whitespace_token(token: SyntaxToken, direction: Direction) -> Option
     skip_tokens(token, direction, |kind| kind == SyntaxKind::WHITESPACE)
 }
 
-fn skip_tokens(
-    mut token: SyntaxToken,
-    direction: Direction,
-    skip: impl Fn(SyntaxKind) -> bool,
-) -> Option<SyntaxToken> {
+fn skip_tokens(mut token: SyntaxToken, direction: Direction, skip: impl Fn(SyntaxKind) -> bool) -> Option<SyntaxToken> {
     while skip(token.kind()) {
         token = match direction {
             Direction::Next => token.next_token()?,

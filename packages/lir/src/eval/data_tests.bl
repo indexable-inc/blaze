@@ -265,8 +265,10 @@ fn an_offset_function_pointer_cannot_be_assumed_nonnull() {
     b.ret(&[test]);
     let f = must_ok_msg(b.finish_checked(), "pointer comparison builds");
     let prog = Prog::new(vec![(r, Target::Func(G1))]);
-    assert!(matches!(run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap),
-        Err(EvalError::Unsupported { op: crate::Op::Icmp, .. })));
+    assert!(matches!(
+        run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap),
+        Err(EvalError::Unsupported { op: crate::Op::Icmp, .. })
+    ));
 }
 
 #[test]
@@ -296,7 +298,10 @@ fn an_indirect_call_requires_matching_pointer_width_and_abi_extension() {
         if bits == 32 {
             assert!(matches!(run, Err(EvalError::Unsupported { op: crate::Op::CallIndirect, .. })));
         } else {
-            assert_eq!(must_ok_msg(run, "runs"), undefined(result, "a call through a function pointer of another signature"));
+            assert_eq!(
+                must_ok_msg(run, "runs"),
+                undefined(result, "a call through a function pointer of another signature")
+            );
         }
     }
 }

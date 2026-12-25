@@ -4,22 +4,15 @@
 pub type Problem { Missing | Taken | Funds | Overflow | Cycle }
 
 #[derive(Clone, Copy, Debug)]
-pub type Question {
-    Interval(usize, usize) |
-    Equal(u16) |
-    Callers(usize)
-}
+pub type Question { Interval(usize, usize) | Equal(u16) | Callers(usize) }
 
 #[derive(Clone, Copy, Debug)]
-pub type Table(
-    rows: [Option<u16>; 8],
-    pub calls: [Option<usize>; 8],
-    pub bank: bool,
-    total: u32,
-)
+pub type Table(rows: [Option<u16>; 8], pub calls: [Option<usize>; 8], pub bank: bool, total: u32)
 
 impl Table {
-    pub fn rows(self) -> &[Option<u16>; 8] { &self.rows }
+    pub fn rows(self) -> &[Option<u16>; 8] {
+        &self.rows
+    }
 
     pub fn new(rows: [Option<u16>; 8]) -> Self {
         let total = rows.iter().flatten().map(|v| u32::from(*v)).sum();
@@ -36,7 +29,9 @@ impl crate::State for Table {
     type Query = Question;
     type Answer = [Option<u16>; 8];
 
-    fn get(self, move key: usize) -> Option<u16> { self.rows.get(key).copied().flatten() }
+    fn get(self, move key: usize) -> Option<u16> {
+        self.rows.get(key).copied().flatten()
+    }
 
     fn put(mut self, move key: usize, move value: Option<u16>) -> Result<(), Problem> {
         let row = self.rows.get_mut(key).ok_or(Problem::Missing)?;
@@ -46,7 +41,9 @@ impl crate::State for Table {
     }
 
     fn always(self, move before: Self, move _key: usize) -> Result<(), Problem> {
-        if self.bank && self.total != before.total { return Err(Problem::Funds); }
+        if self.bank && self.total != before.total {
+            return Err(Problem::Funds);
+        }
         Ok(())
     }
 
@@ -58,15 +55,17 @@ impl crate::State for Table {
                 Question::Equal(value) => *row == Some(value),
                 Question::Callers(id) => self.calls[key] == Some(id),
             };
-            if keep { answer[key] = *row; }
+            if keep {
+                answer[key] = *row;
+            }
         }
         answer
     }
 }
 
-pub type Work<'a> = crate::Tx<'a,Table>;
+pub type Work<'a> = crate::Tx<'a, Table>;
 pub type Failure = crate::Error<Table>;
-pub type Slot<'a> = Option<crate::Record<'a,Table>>;
+pub type Slot<'a> = Option<crate::Record<'a, Table>>;
 pub type Input = (usize, usize, u16);
 
 /// Set bank on the initial table. Each debit and credit updates the
@@ -84,7 +83,9 @@ pub fn transfer(tx: &mut Work<'_>, move (from, to, amount): Input) -> Result<(),
 /// An absent owner means the task is available. Concurrent claimants
 /// rerun and learn that somebody has already taken it.
 pub fn take(tx: &mut Work<'_>, move (task, _, agent): Input) -> Result<(), Failure> {
-    if tx.get(task)?.is_some() { return Err(Failure::Rejected(Problem::Taken)); }
+    if tx.get(task)?.is_some() {
+        return Err(Failure::Rejected(Problem::Taken));
+    }
     tx.put(task, Some(agent))
 }
 
@@ -95,7 +96,9 @@ pub fn move_function(tx: &mut Work<'_>, move (id, _, package): Input) -> Result<
     tx.put(id, Some(package))?;
     let callers = tx.query(Question::Callers(id))?;
     for (key, target) in callers.iter().enumerate() {
-        if target.is_some() { tx.put(key, Some(package))?; }
+        if target.is_some() {
+            tx.put(key, Some(package))?;
+        }
     }
     Ok(())
 }

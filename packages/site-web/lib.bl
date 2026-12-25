@@ -33,10 +33,14 @@ fn guide_routes_are_unique_and_cover_links_between_guides() {
         for link in source.split("](").skip(1) {
             let Some((target, _)) = link.split_once(')') else { continue };
             let path = target.split_once('#').map_or(target, |(path, _)| path);
-            if path.contains('/') { continue; }
+            if path.contains('/') {
+                continue;
+            }
             if let Some(name) = path.strip_suffix(".md") {
-                assert!(GUIDES.iter().any(|g| g.1.strip_prefix('/') == Some(name)),
-                    "{file} links to {path}, missing from the guide registry");
+                assert!(
+                    GUIDES.iter().any(|g| g.1.strip_prefix('/') == Some(name)),
+                    "{file} links to {path}, missing from the guide registry"
+                );
             }
         }
     }

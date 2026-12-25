@@ -1,28 +1,25 @@
 //! Unit tests, zero-stored-allocator layout proofs, leak-checked `Counting::assert_empty()`
 //! runs, and `blaze-sim` property tests for `front::aro`.
 
-
 use core::mem::size_of;
 
 use blaze_ids::ContentId;
-use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::cap::{CompactString, CompactVec};
+use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 use blaze_sim::{Broke, Config, Tape, check};
 
 use super::ast::{Ast, AstError, BinaryOp, BuiltinTyKind, MOST_DEPTH, NodeId, NodeKind, UnaryOp};
-use super::lex::{
-    Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, parse_char_literal, parse_int_literal,
-};
+use super::lex::{Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, parse_char_literal, parse_int_literal};
 use super::pp::{
-    FIXED_DATE, FIXED_TIME, FIXED_TIMESTAMP, Interner, MacroTable, PackEvent, PpError, PpInput,
-    PpToken, Preprocessor, Sym,
+    FIXED_DATE, FIXED_TIME, FIXED_TIMESTAMP, Interner, MacroTable, PackEvent, PpError, PpInput, PpToken, Preprocessor,
+    Sym,
 };
 use super::source::{SourceMap, Span};
 use super::{AroFrontEnd, FrontParseError, ParseError};
 use crate::{
-    CAbi, CDialect, CSafetyMode, CTarget, Define, DefineValue, Endian, FileNo, FrontEffect, FrontState,
-    HeaderId, Place, RelPath, Request, Root, Scalar, SearchList, must_err, must_ok, must_some,
+    CAbi, CDialect, CSafetyMode, CTarget, Define, DefineValue, Endian, FileNo, FrontEffect, FrontState, HeaderId,
+    Place, RelPath, Request, Root, Scalar, SearchList, must_err, must_ok, must_some,
 };
 
 fn arm64_macos_target() -> CTarget<'static> {
@@ -106,10 +103,7 @@ fn render_tokens(pp: &Preprocessor) -> CompactString using alloc: Alloc<'_> {
     out
 }
 
-fn push_u64_decimal(
-    out: &mut CompactString,
-    move mut v: u64,
-) using alloc: Alloc<'_> {
+fn push_u64_decimal(out: &mut CompactString, move mut v: u64) using alloc: Alloc<'_> {
     if v == 0 {
         out.push('0');
         return;
@@ -125,11 +119,8 @@ fn push_u64_decimal(
     out.push_str(s);
 }
 
-fn make_request<'r>(
-    headers: &[&'r str],
-    includes: &[&'r str],
-    defines: &[Define<'r>],
-) -> Request<'r> using alloc: Alloc<'r> {
+fn make_request<'r>(headers: &[&'r str], includes: &[&'r str], defines: &[Define<'r>]) -> Request<'r>
+using alloc: Alloc<'r> {
     let mut request = Request::new("test_mod", alloc);
     for &header in headers {
         request.headers.push(must_ok(RelPath::new(header), "valid relpath"));
@@ -191,10 +182,7 @@ fn phase_1_2_line_splicing_and_item_relative_spans() {
         let mut sm = SourceMap::new();
         // UTF-8 BOM (3 bytes) + CRLF + backslash-space-CRLF splice inside identifier.
         let raw = b"\xEF\xBB\xBFint a;\r\nfo\\  \r\no = 1;\rbar";
-        let id = must_ok(
-            sm.add_file(Root::Package, must_ok(RelPath::new("dir/splice.h"), "path"), raw),
-            "add file",
-        );
+        let id = must_ok(sm.add_file(Root::Package, must_ok(RelPath::new("dir/splice.h"), "path"), raw), "add file");
         let sf = must_some(sm.get(id), "exists");
         assert_eq!(sf.content_digest(), crate::model::content_digest(raw));
         assert_eq!(sf.spliced_bytes(), b"int a;\nfoo = 1;\nbar");
@@ -332,18 +320,18 @@ fn pcre2_suffix_token_pasting_and_rescan() {
 int pcre2_compile(void);
 int PCRE2_JOIN(pcre2_compile_, PCRE2_CODE_UNIT_WIDTH)(void);
 "#;
-        must_ok(pp.preprocess_buffer(
-            arm64_macos_target(),
-            CDialect::Gnu11,
-            Lang::C,
-            must_ok(RelPath::new("pcre2.h"), "path"),
-            src,
-        ), "preprocess");
-        let text = render_tokens(&pp);
-        assert_eq!(
-            text.as_str(),
-            "int pcre2_compile_8 ( void ) ; int pcre2_compile_PCRE2_CODE_UNIT_WIDTH ( void ) ;"
+        must_ok(
+            pp.preprocess_buffer(
+                arm64_macos_target(),
+                CDialect::Gnu11,
+                Lang::C,
+                must_ok(RelPath::new("pcre2.h"), "path"),
+                src,
+            ),
+            "preprocess",
         );
+        let text = render_tokens(&pp);
+        assert_eq!(text.as_str(), "int pcre2_compile_8 ( void ) ; int pcre2_compile_PCRE2_CODE_UNIT_WIDTH ( void ) ;");
         text.drop_with(alloc);
         pp.drop_with(alloc);
     }
@@ -367,13 +355,16 @@ fn blue_paint_direct_mutual_and_deferred_recursion() {
 #define HI() 77
 SELF FN(9) A DEFER(HI)() EXPAND(DEFER(HI)())
 "#;
-        must_ok(pp.preprocess_buffer(
-            arm64_macos_target(),
-            CDialect::Gnu11,
-            Lang::C,
-            must_ok(RelPath::new("rec.h"), "path"),
-            src,
-        ), "preprocess");
+        must_ok(
+            pp.preprocess_buffer(
+                arm64_macos_target(),
+                CDialect::Gnu11,
+                Lang::C,
+                must_ok(RelPath::new("rec.h"), "path"),
+                src,
+            ),
+            "preprocess",
+        );
         let text = render_tokens(&pp);
         // `SELF` -> SELF, `FN(9)` -> FN ( 9 ), `A` -> A + 2 + 1, `DEFER(HI)()` -> HI ( ), `EXPAND(DEFER(HI)())` -> 77
         assert_eq!(text.as_str(), "SELF FN ( 9 ) A + 2 + 1 HI ( ) 77");
@@ -405,13 +396,16 @@ LOG("c", NOTHING)
 GLOG("d")
 GLOG("e", 9)
 "#;
-        must_ok(pp.preprocess_buffer(
-            arm64_macos_target(),
-            CDialect::Gnu23,
-            Lang::C,
-            must_ok(RelPath::new("va.h"), "path"),
-            src,
-        ), "preprocess");
+        must_ok(
+            pp.preprocess_buffer(
+                arm64_macos_target(),
+                CDialect::Gnu23,
+                Lang::C,
+                must_ok(RelPath::new("va.h"), "path"),
+                src,
+            ),
+            "preprocess",
+        );
         let text = render_tokens(&pp);
         assert_eq!(
             text.as_str(),
@@ -442,10 +436,16 @@ fn macro_parameters_and_stringification_are_validated_at_definition() {
                 pp.drop_with(alloc);
             }
             let mut pp = Preprocessor::new();
-            must_ok(pp.preprocess_buffer(
-                arm64_macos_target(), dialect, Lang::C, path,
-                b"#define HASH #\n#define STR(...) #__VA_ARGS__\nHASH STR(word)\n",
-            ), "object hash and variadic stringification");
+            must_ok(
+                pp.preprocess_buffer(
+                    arm64_macos_target(),
+                    dialect,
+                    Lang::C,
+                    path,
+                    b"#define HASH #\n#define STR(...) #__VA_ARGS__\nHASH STR(word)\n",
+                ),
+                "object hash and variadic stringification",
+            );
             let text = render_tokens(&pp);
             assert_eq!(text.as_str(), "# \"word\"");
             text.drop_with(alloc);
@@ -453,7 +453,10 @@ fn macro_parameters_and_stringification_are_validated_at_definition() {
 
             let mut pp = Preprocessor::new();
             let result = pp.preprocess_buffer(
-                arm64_macos_target(), dialect, Lang::C, path,
+                arm64_macos_target(),
+                dialect,
+                Lang::C,
+                path,
                 b"#define STR(args...) #args\nSTR(word)\n",
             );
             match dialect {
@@ -482,14 +485,15 @@ fn variadic_omission_and_comma_elision_follow_the_dialect() {
         for dialect in CDialect::ALL {
             let mut pp = Preprocessor::new();
             let result = pp.preprocess_buffer(
-                arm64_macos_target(), dialect, Lang::C, path,
+                arm64_macos_target(),
+                dialect,
+                Lang::C,
+                path,
                 b"#define F(x, ...) x , ## __VA_ARGS__\nF(one)\n",
             );
             match dialect {
                 CDialect::C11 | CDialect::C17 => {
-                    assert!(matches!(result, Err(PpError::MacroArgCountMismatch {
-                        expected: 2, got: 1, ..
-                    })));
+                    assert!(matches!(result, Err(PpError::MacroArgCountMismatch { expected: 2, got: 1, .. })));
                 }
                 CDialect::C23 | CDialect::Gnu11 | CDialect::Gnu17 | CDialect::Gnu23 => {
                     must_ok(result, "omitted variadic tail");
@@ -501,10 +505,16 @@ fn variadic_omission_and_comma_elision_follow_the_dialect() {
             pp.drop_with(alloc);
 
             let mut pp = Preprocessor::new();
-            must_ok(pp.preprocess_buffer(
-                arm64_macos_target(), dialect, Lang::C, path,
-                b"#define F(x, ...) x , ## __VA_ARGS__\nF(two,)\n",
-            ), "explicit empty variadic tail");
+            must_ok(
+                pp.preprocess_buffer(
+                    arm64_macos_target(),
+                    dialect,
+                    Lang::C,
+                    path,
+                    b"#define F(x, ...) x , ## __VA_ARGS__\nF(two,)\n",
+                ),
+                "explicit empty variadic tail",
+            );
             let text = render_tokens(&pp);
             assert_eq!(text.as_str(), "two ,");
             text.drop_with(alloc);
@@ -529,10 +539,16 @@ fn object_rescan_limits_hide_set_growth() {
         }
         src.push_str("M0\n");
         let mut pp = Preprocessor::new();
-        let err = must_err(pp.preprocess_buffer(
-            arm64_macos_target(), CDialect::C11, Lang::C,
-            must_ok(RelPath::new("rescan.h"), "path"), src.as_str().as_bytes(),
-        ), "bounded hide sets");
+        let err = must_err(
+            pp.preprocess_buffer(
+                arm64_macos_target(),
+                CDialect::C11,
+                Lang::C,
+                must_ok(RelPath::new("rescan.h"), "path"),
+                src.as_str().as_bytes(),
+            ),
+            "bounded hide sets",
+        );
         assert!(matches!(err, PpError::ExpansionLimitExceeded { .. }));
         pp.drop_with(alloc);
         src.drop_with(alloc);
@@ -555,10 +571,16 @@ fn nested_macro_prescan_stops_at_depth_limit() {
             src.push(')');
         }
         let mut pp = Preprocessor::new();
-        let err = must_err(pp.preprocess_buffer(
-            arm64_macos_target(), CDialect::C11, Lang::C,
-            must_ok(RelPath::new("depth.h"), "path"), src.as_str().as_bytes(),
-        ), "bounded macro argument prescan");
+        let err = must_err(
+            pp.preprocess_buffer(
+                arm64_macos_target(),
+                CDialect::C11,
+                Lang::C,
+                must_ok(RelPath::new("depth.h"), "path"),
+                src.as_str().as_bytes(),
+            ),
+            "bounded macro argument prescan",
+        );
         assert!(matches!(err, PpError::ExpansionLimitExceeded { .. }));
         pp.drop_with(alloc);
         src.drop_with(alloc);
@@ -579,9 +601,10 @@ fn empty_variadic_arguments_and_nested_elif_are_bounded() {
         }
         src.push_str(")\n");
         let mut pp = Preprocessor::new();
-        let err = must_err(pp.preprocess_buffer(
-            arm64_macos_target(), CDialect::C11, Lang::C, path, src.as_str().as_bytes(),
-        ), "4097 arguments, even though none will be substituted");
+        let err = must_err(
+            pp.preprocess_buffer(arm64_macos_target(), CDialect::C11, Lang::C, path, src.as_str().as_bytes()),
+            "4097 arguments, even though none will be substituted",
+        );
         assert!(matches!(err, PpError::ExpansionLimitExceeded { .. }));
         pp.drop_with(alloc);
         src.drop_with(alloc);
@@ -597,9 +620,10 @@ fn empty_variadic_arguments_and_nested_elif_are_bounded() {
         }
         src.push_str("\n#endif\n");
         let mut pp = Preprocessor::new();
-        let err = must_err(pp.preprocess_buffer(
-            arm64_macos_target(), CDialect::C11, Lang::C, path, src.as_str().as_bytes(),
-        ), "nested elif");
+        let err = must_err(
+            pp.preprocess_buffer(arm64_macos_target(), CDialect::C11, Lang::C, path, src.as_str().as_bytes()),
+            "nested elif",
+        );
         assert!(matches!(err, PpError::ExprDepthExceeded { .. }));
         pp.drop_with(alloc);
         src.drop_with(alloc);
@@ -648,13 +672,16 @@ ELIFDEF_OK
   #endif
 #endif
 "#;
-        must_ok(pp.preprocess_buffer(
-            arm64_macos_target(),
-            CDialect::Gnu23,
-            Lang::C,
-            must_ok(RelPath::new("cond.h"), "path"),
-            src,
-        ), "preprocess");
+        must_ok(
+            pp.preprocess_buffer(
+                arm64_macos_target(),
+                CDialect::Gnu23,
+                Lang::C,
+                must_ok(RelPath::new("cond.h"), "path"),
+                src,
+            ),
+            "preprocess",
+        );
         let text = render_tokens(&pp);
         assert_eq!(
             text.as_str(),
@@ -686,18 +713,27 @@ fn if_invalid_operations_are_diagnosed_only_when_evaluated() {
             &b"#if (0, 1)\n#endif\n"[..],
         ] {
             let mut pp = Preprocessor::new();
-            let err = must_err(pp.preprocess_buffer(
-                arm64_macos_target(), CDialect::C11, Lang::C,
-                must_ok(RelPath::new("overflow.h"), "path"), source,
-            ), "invalid integer expression");
+            let err = must_err(
+                pp.preprocess_buffer(
+                    arm64_macos_target(),
+                    CDialect::C11,
+                    Lang::C,
+                    must_ok(RelPath::new("overflow.h"), "path"),
+                    source,
+                ),
+                "invalid integer expression",
+            );
             assert!(matches!(err, PpError::InvalidExpr { .. }));
             pp.drop_with(alloc);
         }
         let mut pp = Preprocessor::new();
-        must_ok(pp.preprocess_buffer(
-            arm64_macos_target(), CDialect::C11, Lang::C,
-            must_ok(RelPath::new("skip.h"), "path"),
-            br#"
+        must_ok(
+            pp.preprocess_buffer(
+                arm64_macos_target(),
+                CDialect::C11,
+                Lang::C,
+                must_ok(RelPath::new("skip.h"), "path"),
+                br#"
 #if (1 || (9223372036854775807 + 1)) && !(0 && (1 >> -1)) && (1 || (0, 1))
 SKIP
 #endif
@@ -708,7 +744,9 @@ TYPE
 WRAP
 #endif
 "#,
-        ), "conditional evaluation");
+            ),
+            "conditional evaluation",
+        );
         let text = render_tokens(&pp);
         assert_eq!(text.as_str(), "SKIP TYPE WRAP");
         text.drop_with(alloc);
@@ -738,10 +776,16 @@ fn active_directives_cannot_silently_discard_input() {
             &b"#if 0\n#elifndef A B\n#endif\n"[..],
         ] {
             let mut pp = Preprocessor::new();
-            let error = must_err(pp.preprocess_buffer(
-                arm64_macos_target(), CDialect::C23, Lang::C,
-                must_ok(RelPath::new("directive.h"), "path"), source,
-            ), "malformed or unsupported directive");
+            let error = must_err(
+                pp.preprocess_buffer(
+                    arm64_macos_target(),
+                    CDialect::C23,
+                    Lang::C,
+                    must_ok(RelPath::new("directive.h"), "path"),
+                    source,
+                ),
+                "malformed or unsupported directive",
+            );
             assert!(matches!(error, PpError::MalformedDirective { .. }));
             pp.drop_with(alloc);
         }
@@ -776,7 +820,6 @@ fn error_warning_line_and_computed_include_directives() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
-
         // 1. `#error` produces typed `PpError::ErrorDirective`.
         let mut pp_err = Preprocessor::new();
         let err = must_err(
@@ -824,27 +867,17 @@ __LINE__ __FILE__
         // 3. Computed `#include MACRO` + `#undef` invalidating include guard memoization!
         let req = make_request(&["root.h"], &["inc"], &[]);
         let vfs: &[(Root, &str, &[u8])] = &[
-            (
-                Root::Package,
-                "root.h",
-                b"#define HDR <dyn.h>\n#include HDR\n#include HDR\n#undef DYN_H\n#include HDR\n",
-            ),
-            (
-                Root::Package,
-                "inc/dyn.h",
-                b"#ifndef DYN_H\n#define DYN_H\nDYN_TOK\n#endif\n",
-            ),
+            (Root::Package, "root.h", b"#define HDR <dyn.h>\n#include HDR\n#include HDR\n#undef DYN_H\n#include HDR\n"),
+            (Root::Package, "inc/dyn.h", b"#ifndef DYN_H\n#define DYN_H\nDYN_TOK\n#endif\n"),
         ];
         let mut pp = Preprocessor::new();
         let mut st = must_ok(
-            pp.step(
-                PpInput::Begin {
-                    request: &req,
-                    target: arm64_macos_target(),
-                    dialect: CDialect::Gnu11,
-                    lang: Lang::C,
-                },
-            ),
+            pp.step(PpInput::Begin {
+                request: &req,
+                target: arm64_macos_target(),
+                dialect: CDialect::Gnu11,
+                lang: Lang::C,
+            }),
             "begin",
         );
         let mut fno = 0u32;
@@ -854,10 +887,7 @@ __LINE__ __FILE__
             if pending.name().as_str() == "dyn.h" {
                 dyn_reads += 1;
             }
-            let mut cand = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
+            let mut cand = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
             let mut found = None;
             for k in 0..pending.len() {
                 let d = must_some(pending.dir(k), "dir");
@@ -867,9 +897,7 @@ __LINE__ __FILE__
                     cand.push('/');
                 }
                 cand.push_str(pending.name().as_str());
-                if let Some(&(r, _, bytes)) =
-                    vfs.iter().find(|&&(vr, vp, _)| vr == d.root && vp == cand.as_str())
-                {
+                if let Some(&(r, _, bytes)) = vfs.iter().find(|&&(vr, vp, _)| vr == d.root && vp == cand.as_str()) {
                     found = Some((r, bytes));
                     break;
                 }
@@ -914,13 +942,16 @@ e
 #pragma pack(pop)
 f
 "#;
-        must_ok(pp.preprocess_buffer(
-            arm64_macos_target(),
-            CDialect::Gnu11,
-            Lang::C,
-            must_ok(RelPath::new("pack.h"), "path"),
-            src,
-        ), "preprocess");
+        must_ok(
+            pp.preprocess_buffer(
+                arm64_macos_target(),
+                CDialect::Gnu11,
+                Lang::C,
+                must_ok(RelPath::new("pack.h"), "path"),
+                src,
+            ),
+            "preprocess",
+        );
         assert_eq!(pp.current_pack(), None);
         assert_eq!(
             pp.pack_events(),
@@ -948,10 +979,16 @@ fn include_paths_reject_drive_prefixes_after_normalization() {
             &b"#if __has_include(\"./D:/outside.h\")\n#endif\n"[..],
         ] {
             let mut pp = Preprocessor::new();
-            let error = must_err(pp.preprocess_buffer(
-                arm64_macos_target(), CDialect::C11, Lang::C,
-                must_ok(RelPath::new("header.h"), "path"), source,
-            ), "drive prefix");
+            let error = must_err(
+                pp.preprocess_buffer(
+                    arm64_macos_target(),
+                    CDialect::C11,
+                    Lang::C,
+                    must_ok(RelPath::new("header.h"), "path"),
+                    source,
+                ),
+                "drive prefix",
+            );
             assert!(matches!(error, PpError::Path(crate::PlaceError::Absolute)));
             pp.drop_with(alloc);
         }
@@ -971,12 +1008,15 @@ fn include_guard_must_cover_pragmas_and_inactive_trailing_conditionals() {
         ] {
             let req = make_request(&["root.h"], &["inc"], &[]);
             let mut pp = Preprocessor::new();
-            let mut state = must_ok(pp.step(PpInput::Begin {
-                request: &req,
-                target: arm64_macos_target(),
-                dialect: CDialect::Gnu11,
-                lang: Lang::C,
-            }), "begin");
+            let mut state = must_ok(
+                pp.step(PpInput::Begin {
+                    request: &req,
+                    target: arm64_macos_target(),
+                    dialect: CDialect::Gnu11,
+                    lang: Lang::C,
+                }),
+                "begin",
+            );
             let root = &b"#include <h.h>\n#pragma pack(4)\n#define AGAIN\n#include <h.h>\n"[..];
             for (file, path, text) in [(0, "root.h", root), (1, "inc/h.h", header), (2, "inc/h.h", header)] {
                 assert_eq!(state, FrontState::Reading);
@@ -998,15 +1038,8 @@ fn sans_io_includes_search_order_pragma_once_guards_and_has_include() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
-        let defines = [Define {
-            name: "USER_DEF",
-            value: Some(DefineValue { negative: false, text: "99" }),
-        }];
-        let req = make_request(
-            &["pkg/root.h"],
-            &["inc1", "inc2"],
-            &defines,
-        );
+        let defines = [Define { name: "USER_DEF", value: Some(DefineValue { negative: false, text: "99" }) }];
+        let req = make_request(&["pkg/root.h"], &["inc1", "inc2"], &defines);
 
         // In-memory virtual filesystem: `(Root, path, contents)`.
         let vfs: &[(Root, &str, &[u8])] = &[
@@ -1053,14 +1086,12 @@ USER_DEF
 
         let mut pp = Preprocessor::new();
         let mut state = must_ok(
-            pp.step(
-                PpInput::Begin {
-                    request: &req,
-                    target: arm64_macos_target(),
-                    dialect: CDialect::Gnu11,
-                    lang: Lang::C,
-                },
-            ),
+            pp.step(PpInput::Begin {
+                request: &req,
+                target: arm64_macos_target(),
+                dialect: CDialect::Gnu11,
+                lang: Lang::C,
+            }),
             "begin",
         );
 
@@ -1072,10 +1103,8 @@ USER_DEF
         while state == FrontState::Reading {
             // Verify `next_front_effect` constructs a real `crate::FrontEffect::Read`.
             let mut search_list = SearchList::new(alloc);
-            let effect = must_ok(
-                must_some(pp.next_front_effect(&mut search_list), "reading must yield effect"),
-                "valid effect",
-            );
+            let effect =
+                must_ok(must_some(pp.next_front_effect(&mut search_list), "reading must yield effect"), "valid effect");
             let FrontEffect::Read { name, search } = effect;
             reads_issued += 1;
             assert!(reads_issued <= 12, "repeated include probe");
@@ -1087,10 +1116,7 @@ USER_DEF
             }
 
             // Probe search dirs in exact order, matching `crate::import::Import`.
-            let mut candidate = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
+            let mut candidate = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
             let mut found = None;
             for k in 0..search.len() {
                 let dir = must_some(search.get(k), "in range");
@@ -1112,10 +1138,7 @@ USER_DEF
 
             state = match found {
                 Some((root, bytes)) => {
-                    let place = Place {
-                        root,
-                        path: must_ok(RelPath::new(candidate.as_str()), "valid"),
-                    };
+                    let place = Place { root, path: must_ok(RelPath::new(candidate.as_str()), "valid") };
                     let fno = FileNo(file_no);
                     file_no += 1;
                     let res = pp.step(PpInput::File { file: fno, place, text: bytes });
@@ -1133,10 +1156,7 @@ USER_DEF
         assert!(reads_issued >= 6);
 
         let text = render_tokens(&pp);
-        assert_eq!(
-            text.as_str(),
-            "FROM_LOCAL FROM_GUARDED 1 LAYER1 LAYER2 LAYER_SHELF HAS_INC_OK 99"
-        );
+        assert_eq!(text.as_str(), "FROM_LOCAL FROM_GUARDED 1 LAYER1 LAYER2 LAYER_SHELF HAS_INC_OK 99");
         text.drop_with(alloc);
         pp.drop_with(alloc);
     }
@@ -1336,46 +1356,55 @@ int sum(const int a[], int n) {
         assert_eq!(int.flags, BuiltinTyKind::Int.code() | (super::ast::DeclFlags::CONST << 8));
 
         let mut seen = [
-            (NodeKind::StmtFor, false), (NodeKind::StmtIf, false), (NodeKind::StmtWhile, false),
-            (NodeKind::StmtDoWhile, false), (NodeKind::StmtReturn, false), (NodeKind::StmtContinue, false),
-            (NodeKind::StmtBreak, false), (NodeKind::StmtEmpty, false), (NodeKind::ExprIndex, false),
+            (NodeKind::StmtFor, false),
+            (NodeKind::StmtIf, false),
+            (NodeKind::StmtWhile, false),
+            (NodeKind::StmtDoWhile, false),
+            (NodeKind::StmtReturn, false),
+            (NodeKind::StmtContinue, false),
+            (NodeKind::StmtBreak, false),
+            (NodeKind::StmtEmpty, false),
+            (NodeKind::ExprIndex, false),
         ];
         let mut saw_offsets = false;
         let mut saw_add_assign = false;
-        must_ok(ast.walk_preorder(root, |row, _| {
-            for (kind, visited) in &mut seen {
-                *visited |= *kind == row.kind;
-            }
-            if row.kind == NodeKind::VarDecl {
-                let decl = must_some(ast.var_decl(row.id), "variable");
-                if interner.get_bytes(decl.name) == b"offsets" {
-                    let array = must_some(ast.get(decl.ty), "array type");
-                    assert_eq!(array.kind, NodeKind::TyArray);
-                    assert_eq!(ast.int_lit_value(NodeId(array.rhs)), Some((4, false)));
-                    let list = ast.list(must_some(ast.node_range(decl.init), "initializer list"));
-                    assert_eq!(list.len(), 4);
-                    assert_eq!(ast.int_lit_value(list[3]), Some((4, false)));
-                    saw_offsets = true;
+        must_ok(
+            ast.walk_preorder(root, |row, _| {
+                for (kind, visited) in &mut seen {
+                    *visited |= *kind == row.kind;
                 }
-            }
-            if row.kind == NodeKind::StmtFor {
-                let parts = must_some(ast.for_stmt(row.id), "for parts");
-                let init = must_some(ast.var_decl(parts.init), "loop initializer");
-                assert_eq!(interner.get_bytes(init.name), b"i");
-                assert_eq!(ast.int_lit_value(init.init), Some((0, false)));
-                assert_eq!(must_some(ast.get(parts.cond), "condition").flags, BinaryOp::Lt.code());
-                assert_eq!(must_some(ast.get(parts.step), "step").flags, UnaryOp::PreInc.code());
-                assert_eq!(must_some(ast.get(parts.body), "body").kind, NodeKind::StmtCompound);
-            }
-            if row.kind == NodeKind::StmtIf {
-                let arms = must_some(ast.if_arms(row.id), "if arms");
-                assert_eq!(must_some(ast.get(arms.then_stmt), "then arm").kind, NodeKind::StmtContinue);
-                assert_eq!(arms.else_stmt, NodeId::NONE);
-            }
-            if row.kind == NodeKind::ExprBinary && row.flags == BinaryOp::AddAssign.code() {
-                saw_add_assign = true;
-            }
-        }), "walk");
+                if row.kind == NodeKind::VarDecl {
+                    let decl = must_some(ast.var_decl(row.id), "variable");
+                    if interner.get_bytes(decl.name) == b"offsets" {
+                        let array = must_some(ast.get(decl.ty), "array type");
+                        assert_eq!(array.kind, NodeKind::TyArray);
+                        assert_eq!(ast.int_lit_value(NodeId(array.rhs)), Some((4, false)));
+                        let list = ast.list(must_some(ast.node_range(decl.init), "initializer list"));
+                        assert_eq!(list.len(), 4);
+                        assert_eq!(ast.int_lit_value(list[3]), Some((4, false)));
+                        saw_offsets = true;
+                    }
+                }
+                if row.kind == NodeKind::StmtFor {
+                    let parts = must_some(ast.for_stmt(row.id), "for parts");
+                    let init = must_some(ast.var_decl(parts.init), "loop initializer");
+                    assert_eq!(interner.get_bytes(init.name), b"i");
+                    assert_eq!(ast.int_lit_value(init.init), Some((0, false)));
+                    assert_eq!(must_some(ast.get(parts.cond), "condition").flags, BinaryOp::Lt.code());
+                    assert_eq!(must_some(ast.get(parts.step), "step").flags, UnaryOp::PreInc.code());
+                    assert_eq!(must_some(ast.get(parts.body), "body").kind, NodeKind::StmtCompound);
+                }
+                if row.kind == NodeKind::StmtIf {
+                    let arms = must_some(ast.if_arms(row.id), "if arms");
+                    assert_eq!(must_some(ast.get(arms.then_stmt), "then arm").kind, NodeKind::StmtContinue);
+                    assert_eq!(arms.else_stmt, NodeId::NONE);
+                }
+                if row.kind == NodeKind::ExprBinary && row.flags == BinaryOp::AddAssign.code() {
+                    saw_add_assign = true;
+                }
+            }),
+            "walk",
+        );
         assert!(saw_offsets);
         assert!(saw_add_assign);
         for (kind, visited) in seen {
@@ -1392,10 +1421,13 @@ fn typedef_index_restores_each_shadowed_binding() {
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
         let mut front = AroFrontEnd::new();
-        must_ok(front.preprocess_and_parse(
-            arm64_macos_target(), CDialect::C11, Lang::C,
-            must_ok(RelPath::new("scope.c"), "path"),
-            br#"
+        must_ok(
+            front.preprocess_and_parse(
+                arm64_macos_target(),
+                CDialect::C11,
+                Lang::C,
+                must_ok(RelPath::new("scope.c"), "path"),
+                br#"
 typedef int T;
 int f(int T) {
     { typedef long T; T x = 0; }
@@ -1406,7 +1438,9 @@ int f(int T) {
 }
 T value;
 "#,
-        ), "restore parameter, implicit type and file scope");
+            ),
+            "restore parameter, implicit type and file scope",
+        );
         assert_eq!(front.ast().roots().len(), 3);
         front.drop_with(alloc);
     }
@@ -1466,35 +1500,38 @@ __attribute__((blaze_safety("raw"))) static Count read_entry(struct Entry *p) {
         let mut casts = 0;
         let mut members = [false; 2];
         let mut seen = [false; 6];
-        must_ok(ast.walk_preorder(root, |row, _| {
-            if row.kind == NodeKind::ExprCast {
-                casts += 1;
-                let ty = must_some(ast.get(NodeId(row.lhs)), "cast type");
-                assert_eq!(ty.kind, NodeKind::TyNamed);
-                assert_eq!(interner.get_bytes(Sym(ty.lhs)), b"Count");
-            }
-            if row.kind == NodeKind::ExprMember {
-                assert_eq!(interner.get_bytes(Sym(row.rhs)), b"value");
-                members[usize::from(row.flags)] = true;
-                if row.flags == 1 {
-                    let base = must_some(ast.get(NodeId(row.lhs)), "arrow base");
-                    assert_eq!(base.kind, NodeKind::ExprBinary);
-                    assert_eq!(base.flags, BinaryOp::Add.code());
+        must_ok(
+            ast.walk_preorder(root, |row, _| {
+                if row.kind == NodeKind::ExprCast {
+                    casts += 1;
+                    let ty = must_some(ast.get(NodeId(row.lhs)), "cast type");
+                    assert_eq!(ty.kind, NodeKind::TyNamed);
+                    assert_eq!(interner.get_bytes(Sym(ty.lhs)), b"Count");
                 }
-            }
-            seen[0] |= row.kind == NodeKind::ExprSizeofType;
-            seen[1] |= row.kind == NodeKind::ExprSizeofExpr;
-            if row.kind == NodeKind::ExprCall {
-                let callee = must_some(ast.get(NodeId(row.lhs)), "callee");
-                assert_eq!(callee.kind, NodeKind::ExprIdent);
-                assert_eq!(interner.get_bytes(Sym(callee.lhs)), b"transform");
-                assert_eq!(ast.list(must_some(ast.node_range(row.id), "arguments")).len(), 1);
-                seen[2] = true;
-            }
-            seen[3] |= row.kind == NodeKind::StmtAsm;
-            seen[4] |= row.kind == NodeKind::ExprCharLit && row.lhs == u32::from(b'a');
-            seen[5] |= row.kind == NodeKind::ExprBoolLit && row.lhs == 1;
-        }), "walk");
+                if row.kind == NodeKind::ExprMember {
+                    assert_eq!(interner.get_bytes(Sym(row.rhs)), b"value");
+                    members[usize::from(row.flags)] = true;
+                    if row.flags == 1 {
+                        let base = must_some(ast.get(NodeId(row.lhs)), "arrow base");
+                        assert_eq!(base.kind, NodeKind::ExprBinary);
+                        assert_eq!(base.flags, BinaryOp::Add.code());
+                    }
+                }
+                seen[0] |= row.kind == NodeKind::ExprSizeofType;
+                seen[1] |= row.kind == NodeKind::ExprSizeofExpr;
+                if row.kind == NodeKind::ExprCall {
+                    let callee = must_some(ast.get(NodeId(row.lhs)), "callee");
+                    assert_eq!(callee.kind, NodeKind::ExprIdent);
+                    assert_eq!(interner.get_bytes(Sym(callee.lhs)), b"transform");
+                    assert_eq!(ast.list(must_some(ast.node_range(row.id), "arguments")).len(), 1);
+                    seen[2] = true;
+                }
+                seen[3] |= row.kind == NodeKind::StmtAsm;
+                seen[4] |= row.kind == NodeKind::ExprCharLit && row.lhs == u32::from(b'a');
+                seen[5] |= row.kind == NodeKind::ExprBoolLit && row.lhs == 1;
+            }),
+            "walk",
+        );
         assert_eq!(casts, 2);
         assert_eq!(members, [true; 2]);
         assert_eq!(seen, [true; 6]);
@@ -1513,9 +1550,13 @@ fn literal_types_follow_target_long_width_and_plain_char_sign() {
             (big_endian_32_target(), 255, 1),
         ] {
             let mut front = AroFrontEnd::new();
-            must_ok(front.preprocess_and_parse(
-                target, CDialect::C11, Lang::C, must_ok(RelPath::new("target.c"), "path"),
-                br#"
+            must_ok(
+                front.preprocess_and_parse(
+                    target,
+                    CDialect::C11,
+                    Lang::C,
+                    must_ok(RelPath::new("target.c"), "path"),
+                    br#"
 #if ('\xff' < 0) == defined(__CHAR_UNSIGNED__)
 #error wrong character sign
 #endif
@@ -1524,7 +1565,9 @@ unsigned long a = 0xffffffffL;
 long long b = 0xffffffffLL;
 long long c = 4294967295L;
 "#,
-            ), "parse target literals");
+                ),
+                "parse target literals",
+            );
             let ast = front.ast();
             assert_eq!(ast.roots().len(), 4);
             let ch = must_some(ast.var_decl(ast.roots()[0]), "ch").init;
@@ -1602,10 +1645,7 @@ fn ast_rejects_invalid_roots_and_truncated_payloads() {
         let mut ast = Ast::new();
         assert_eq!(ast.push_root(NodeId::NONE), Err(AstError::InvalidNode { id: NodeId::NONE }));
         assert!(ast.roots().is_empty());
-        for (kind, lhs, rhs) in [
-            (NodeKind::TranslationUnit, u32::MAX, 2),
-            (NodeKind::FnDecl, 0, 0),
-        ] {
+        for (kind, lhs, rhs) in [(NodeKind::TranslationUnit, u32::MAX, 2), (NodeKind::FnDecl, 0, 0)] {
             let id = must_ok(ast.push_node(kind, 0, lhs, rhs, Span::SYNTHETIC), "raw row");
             assert_eq!(ast.max_depth(id), Err(AstError::InvalidNode { id }));
             assert_eq!(ast.node_range(id), None);
@@ -1613,10 +1653,7 @@ fn ast_rejects_invalid_roots_and_truncated_payloads() {
         let payload = must_ok(ast.push_extra(&[0, u32::MAX, 2, 0]), "invalid parameter range");
         let decl = must_ok(ast.push_node(NodeKind::FnDecl, 0, 0, payload.0, Span::SYNTHETIC), "decl");
         assert!(ast.fn_decl(decl).is_none());
-        let ty = must_ok(
-            ast.push_node(NodeKind::TyFunction, 0, 0, payload.0 + 1, Span::SYNTHETIC),
-            "type",
-        );
+        let ty = must_ok(ast.push_node(NodeKind::TyFunction, 0, 0, payload.0 + 1, Span::SYNTHETIC), "type");
         assert!(ast.function_ty(ty).is_none());
         ast.drop_with(alloc);
     }
@@ -1640,10 +1677,16 @@ fn parser_checks_int128_support_and_retains_each_packed_definition() {
         front.drop_with(alloc);
 
         let mut front = AroFrontEnd::new();
-        must_ok(front.preprocess_and_parse(
-            arm64_macos_target(), CDialect::Gnu23, Lang::C, path,
-            b"#pragma pack(1)\nstruct A { __int128 x; };\n#pragma pack(2)\nunion B { int y; };\n",
-        ), "packed declarations");
+        must_ok(
+            front.preprocess_and_parse(
+                arm64_macos_target(),
+                CDialect::Gnu23,
+                Lang::C,
+                path,
+                b"#pragma pack(1)\nstruct A { __int128 x; };\n#pragma pack(2)\nunion B { int y; };\n",
+            ),
+            "packed declarations",
+        );
         let ast = front.ast();
         assert_eq!(ast.roots().len(), 4);
         for (index, pack) in [(0, 1), (1, 2)] {
@@ -1668,13 +1711,16 @@ fn parser_marks_packed_definitions_after_pack_is_restored() {
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
             let mut front = AroFrontEnd::new();
-            must_ok(front.preprocess_and_parse(
-                arm64_macos_target(),
-                CDialect::Gnu23,
-                Lang::C,
-                must_ok(RelPath::new("pack.c"), "path"),
-                source,
-            ), "parse packed record");
+            must_ok(
+                front.preprocess_and_parse(
+                    arm64_macos_target(),
+                    CDialect::Gnu23,
+                    Lang::C,
+                    must_ok(RelPath::new("pack.c"), "path"),
+                    source,
+                ),
+                "parse packed record",
+            );
             let ast = front.ast();
             assert_eq!(front.preprocessor().current_pack(), None);
             let marker = must_some(ast.get(ast.roots()[1]), "packed record marker");
@@ -1693,10 +1739,16 @@ fn parser_checks_function_declarators_before_parameter_adjustment() {
     with alloc = erased.handle() {
         let path = must_ok(RelPath::new("declarators.c"), "path");
         let mut front = AroFrontEnd::new();
-        must_ok(front.preprocess_and_parse(
-            arm64_macos_target(), CDialect::C11, Lang::C, path,
-            b"int (*table[2])(void *); int (*factory(void))(int); int (*row(void))[2];",
-        ), "pointers separate function and array operators");
+        must_ok(
+            front.preprocess_and_parse(
+                arm64_macos_target(),
+                CDialect::C11,
+                Lang::C,
+                path,
+                b"int (*table[2])(void *); int (*factory(void))(int); int (*row(void))[2];",
+            ),
+            "pointers separate function and array operators",
+        );
         front.drop_with(alloc);
         for source in [
             b"int f(void)[2];".as_slice(),
@@ -1772,10 +1824,7 @@ fn parser_refusals_restore_ast_and_release_scratch() {
             front.parse_preprocessed(),
             Err(ParseError::PreprocessorIncomplete { state: FrontState::Begin })
         ));
-        let prior = must_ok(
-            front.ast_mut().push_int_lit(42, false, Span::SYNTHETIC),
-            "prior node",
-        );
+        let prior = must_ok(front.ast_mut().push_int_lit(42, false, Span::SYNTHETIC), "prior node");
         must_ok(front.ast_mut().push_root(prior), "prior root");
         assert!(matches!(
             front.preprocess_and_parse(
@@ -1868,10 +1917,7 @@ fn sim_if_expr_signed_unsigned_oracle() {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let got = with alloc = erased.handle() {
-            let mut src = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
+            let mut src = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
             src.push_str("#if (");
             if a_neg {
                 src.push('-');
@@ -1896,10 +1942,7 @@ fn sim_if_expr_signed_unsigned_oracle() {
             }
             src.push_str(")\nOK\n#endif\n");
 
-            let mut pp = LinearGuard::new(
-                Preprocessor::new(),
-                move |p: Preprocessor| p.drop_with(alloc),
-            );
+            let mut pp = LinearGuard::new(Preprocessor::new(), move |p: Preprocessor| p.drop_with(alloc));
             pp.preprocess_buffer(
                 arm64_macos_target(),
                 CDialect::Gnu11,
@@ -1928,15 +1971,10 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let mut src = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
+            let mut src = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
             // Reference pack stack model.
-            let mut model_stack = LinearGuard::new(
-                CompactVec::new(),
-                move |v: CompactVec<(u8, Option<u32>)>| v.drop_with(alloc),
-            );
+            let mut model_stack =
+                LinearGuard::new(CompactVec::new(), move |v: CompactVec<(u8, Option<u32>)>| v.drop_with(alloc));
             let mut model_pack: Option<u32> = None;
 
             // Include a macro pasting + blue-paint prologue driven by tape choices.
@@ -2016,10 +2054,7 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                 src.push('\n');
             }
 
-            let mut pp = LinearGuard::new(
-                Preprocessor::new(),
-                move |p: Preprocessor| p.drop_with(alloc),
-            );
+            let mut pp = LinearGuard::new(Preprocessor::new(), move |p: Preprocessor| p.drop_with(alloc));
             pp.preprocess_buffer(
                 arm64_macos_target(),
                 CDialect::Gnu23,
@@ -2059,10 +2094,7 @@ fn sim_deterministic_include_dag_and_read_lists() {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let mut root_src = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
+            let mut root_src = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
             root_src.push_str("#include \"a.h\"\n");
             if inc_a_twice {
                 root_src.push_str("#include \"a.h\"\n");
@@ -2070,10 +2102,7 @@ fn sim_deterministic_include_dag_and_read_lists() {
             root_src.push_str(if angled_b { "#include <b.h>\n" } else { "#include \"b.h\"\n" });
             root_src.push_str("ROOT_END\n");
 
-            let mut a_src = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
+            let mut a_src = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
             if use_once_a {
                 a_src.push_str("#pragma once\n");
             }
@@ -2082,10 +2111,7 @@ fn sim_deterministic_include_dag_and_read_lists() {
             }
             a_src.push_str("IN_A\n");
 
-            let mut b_src = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
+            let mut b_src = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
             if use_guard_b {
                 b_src.push_str("#ifndef B_GUARD\n#define B_GUARD\nIN_B\n#endif\n");
             } else {
@@ -2100,35 +2126,23 @@ fn sim_deterministic_include_dag_and_read_lists() {
                 out_reads: &mut CompactString,
             ) -> Result<(), Broke> using alloc: Alloc<'_> {
                 let req = make_request(&["root.h"], &["inc"], &[]);
-                let mut pp = LinearGuard::new(
-                    Preprocessor::new(),
-                    move |p: Preprocessor| p.drop_with(alloc),
-                );
+                let mut pp = LinearGuard::new(Preprocessor::new(), move |p: Preprocessor| p.drop_with(alloc));
                 let mut st = pp
-                    .step(
-                        PpInput::Begin {
-                            request: &req,
-                            target: arm64_macos_target(),
-                            dialect: CDialect::Gnu11,
-                            lang: Lang::C,
-                        },
-                    )
-                    .map_err(|cause| {
-                        Broke::oracle_shown(format_args!("begin failed {cause:?}"))
-                    })?;
+                    .step(PpInput::Begin {
+                        request: &req,
+                        target: arm64_macos_target(),
+                        dialect: CDialect::Gnu11,
+                        lang: Lang::C,
+                    })
+                    .map_err(|cause| Broke::oracle_shown(format_args!("begin failed {cause:?}")))?;
                 let mut fno = 0u32;
                 while st == FrontState::Reading {
-                    let pending = pp
-                        .pending_read()
-                        .ok_or_else(|| Broke::oracle("missing pending read"))?;
+                    let pending = pp.pending_read().ok_or_else(|| Broke::oracle("missing pending read"))?;
                     let req_name = pending.name().as_str();
                     out_reads.push_str(req_name);
                     out_reads.push(';');
 
-                    let mut cand = LinearGuard::new(
-                        CompactString::new(),
-                        move |s: CompactString| s.drop_with(alloc),
-                    );
+                    let mut cand = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
                     let mut resolved = None;
                     for k in 0..pending.len() {
                         let dir = must_some(pending.dir(k), "dir");
@@ -2151,23 +2165,14 @@ fn sim_deterministic_include_dag_and_read_lists() {
                     }
                     st = match resolved {
                         Some((r, bytes)) => {
-                            let place = Place {
-                                root: r,
-                                path: must_ok(RelPath::new(cand.as_str()), "rel"),
-                            };
-                            let step_res = pp.step(
-                                PpInput::File { file: FileNo(fno), place, text: bytes },
-                            );
+                            let place = Place { root: r, path: must_ok(RelPath::new(cand.as_str()), "rel") };
+                            let step_res = pp.step(PpInput::File { file: FileNo(fno), place, text: bytes });
                             fno += 1;
-                            step_res.map_err(|cause| {
-                                Broke::oracle_shown(format_args!("step file failed {cause:?}"))
-                            })?
+                            step_res.map_err(|cause| Broke::oracle_shown(format_args!("step file failed {cause:?}")))?
                         }
                         None => pp
                             .step(PpInput::Missing)
-                            .map_err(|cause| {
-                                Broke::oracle_shown(format_args!("unexpected missing {cause:?}"))
-                            })?,
+                            .map_err(|cause| Broke::oracle_shown(format_args!("unexpected missing {cause:?}")))?,
                     };
                 }
                 if st != FrontState::Done {
@@ -2179,22 +2184,10 @@ fn sim_deterministic_include_dag_and_read_lists() {
                 Ok(())
             }
 
-            let mut toks1 = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
-            let mut reads1 = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
-            let mut toks2 = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
-            let mut reads2 = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
+            let mut toks1 = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
+            let mut reads1 = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
+            let mut toks2 = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
+            let mut reads2 = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
 
             run_once(
                 root_src.as_str().as_bytes(),
@@ -2243,13 +2236,16 @@ JOIN(,,tail) JOIN(,a,b) JOIN(a,,b)
 OPT() OPT(EMPTY) OPT(1)
 LOG(one) LOG(two,)
 "#;
-        must_ok(pp.preprocess_buffer(
-            arm64_macos_target(),
-            CDialect::Gnu23,
-            Lang::C,
-            must_ok(RelPath::new("args.h"), "path"),
-            src,
-        ), "preprocess");
+        must_ok(
+            pp.preprocess_buffer(
+                arm64_macos_target(),
+                CDialect::Gnu23,
+                Lang::C,
+                must_ok(RelPath::new("args.h"), "path"),
+                src,
+            ),
+            "preprocess",
+        );
         let text = render_tokens(&pp);
         assert_eq!(
             text.as_str(),
@@ -2291,9 +2287,15 @@ fn pending_effect_replaces_search_and_validates_each_file_reply() {
     with alloc = erased.handle() {
         let mut pp = Preprocessor::new();
         let empty = make_request(&[], &[], &[]);
-        assert_eq!(pp.step(PpInput::Begin {
-            request: &empty, target: arm64_macos_target(), dialect: CDialect::Gnu11, lang: Lang::C,
-        }), Err(PpError::NoRootHeader));
+        assert_eq!(
+            pp.step(PpInput::Begin {
+                request: &empty,
+                target: arm64_macos_target(),
+                dialect: CDialect::Gnu11,
+                lang: Lang::C,
+            }),
+            Err(PpError::NoRootHeader)
+        );
         pp.drop_with(alloc);
 
         let req = make_request(&["pkg/root.h"], &["inc"], &[]);
@@ -2303,25 +2305,29 @@ fn pending_effect_replaces_search_and_validates_each_file_reply() {
             (FileNo(1), "pkg/foo.h", PpError::UnexpectedFilePlace { file: FileNo(1) }),
         ] {
             let mut pp = Preprocessor::new();
-            must_ok(pp.step(PpInput::Begin {
-                request: &req, target: arm64_macos_target(), dialect: CDialect::Gnu11, lang: Lang::C,
-            }), "begin");
-            let FrontEffect::Read { search, .. } = must_ok(
-                must_some(pp.next_front_effect(&mut buf), "root request"),
-                "root search",
+            must_ok(
+                pp.step(PpInput::Begin {
+                    request: &req,
+                    target: arm64_macos_target(),
+                    dialect: CDialect::Gnu11,
+                    lang: Lang::C,
+                }),
+                "begin",
             );
+            let FrontEffect::Read { search, .. } =
+                must_ok(must_some(pp.next_front_effect(&mut buf), "root request"), "root search");
             assert_eq!(search.len(), 1);
-            must_ok(pp.step(PpInput::File {
-                file: FileNo(0),
-                place: Place { root: Root::Package, path: req.headers[0] },
-                text: b"#define foo other\n#if __has_include(<foo.h>)\n#endif\n",
-            }), "probe");
+            must_ok(
+                pp.step(PpInput::File {
+                    file: FileNo(0),
+                    place: Place { root: Root::Package, path: req.headers[0] },
+                    text: b"#define foo other\n#if __has_include(<foo.h>)\n#endif\n",
+                }),
+                "probe",
+            );
             let pending = must_some(pp.pending_read(), "reading");
             assert!(pending.is_has_include());
-            let FrontEffect::Read { name, search } = must_ok(
-                pending.to_front_effect(&mut buf),
-                "probe search",
-            );
+            let FrontEffect::Read { name, search } = must_ok(pending.to_front_effect(&mut buf), "probe search");
             assert_eq!(name.as_str(), "foo.h");
             assert_eq!(search.len(), 2);
             assert_eq!(must_some(search.get(0), "inc").path, Some(req.include[0]));
@@ -2343,8 +2349,16 @@ fn standalone_buffer_finishes_probes_and_refuses_missing_or_absolute_headers() {
     with alloc = erased.handle() {
         let path = must_ok(RelPath::new("root.h"), "path");
         let mut pp = crate::scoped(Preprocessor::new());
-        must_ok(pp.preprocess_buffer(arm64_macos_target(), CDialect::Gnu11, Lang::C, path,
-            b"#if __has_include(<missing.h>)\n#error unexpected\n#endif\nAFTER\n"), "probe");
+        must_ok(
+            pp.preprocess_buffer(
+                arm64_macos_target(),
+                CDialect::Gnu11,
+                Lang::C,
+                path,
+                b"#if __has_include(<missing.h>)\n#error unexpected\n#endif\nAFTER\n",
+            ),
+            "probe",
+        );
         assert_eq!(pp.state(), FrontState::Done);
         let [only] = pp.tokens() else {
             panic!("expected exactly one token after the missing header probe");
@@ -2352,14 +2366,19 @@ fn standalone_buffer_finishes_probes_and_refuses_missing_or_absolute_headers() {
         assert_eq!(pp.token_text(*only), "AFTER");
 
         let mut pp = crate::scoped(Preprocessor::new());
-        let result = pp.preprocess_buffer(arm64_macos_target(), CDialect::Gnu11, Lang::C, path,
-            b"#include <missing.h>\n");
+        let result =
+            pp.preprocess_buffer(arm64_macos_target(), CDialect::Gnu11, Lang::C, path, b"#include <missing.h>\n");
         assert!(matches!(result, Err(PpError::IncludeNotFound { .. })));
         assert_eq!(pp.state(), FrontState::Failed);
 
         let mut pp = crate::scoped(Preprocessor::new());
-        let result = pp.preprocess_buffer(arm64_macos_target(), CDialect::Gnu11, Lang::C, path,
-            b"#include \"./C:/../local.h\"\n");
+        let result = pp.preprocess_buffer(
+            arm64_macos_target(),
+            CDialect::Gnu11,
+            Lang::C,
+            path,
+            b"#include \"./C:/../local.h\"\n",
+        );
         assert_eq!(result, Err(PpError::Path(crate::PlaceError::Absolute)));
     }
     counting.assert_empty();
@@ -2385,9 +2404,12 @@ fn literal_candidates_and_preprocessing_follow_target_and_dialect() {
             let mut source = CompactVec::new();
             must_ok(source.try_extend_from_slice(b"#if "), "prefix");
             must_ok(source.try_extend_from_slice(condition), "condition");
-            must_ok(source.try_extend_from_slice(
-                b" && !(-1 < U'A') && (-1 < 0xffffffffL) && 0b1'0 == 2 && 1wb\nint x = 0xffffffffL;\n#endif\n",
-            ), "suffix");
+            must_ok(
+                source.try_extend_from_slice(
+                    b" && !(-1 < U'A') && (-1 < 0xffffffffL) && 0b1'0 == 2 && 1wb\nint x = 0xffffffffL;\n#endif\n",
+                ),
+                "suffix",
+            );
             let mut front = AroFrontEnd::new();
             must_ok(
                 front.preprocess_and_parse(target, CDialect::C23, Lang::C, path, source.as_slice()),
@@ -2400,16 +2422,9 @@ fn literal_candidates_and_preprocessing_follow_target_and_dialect() {
             front.drop_with(alloc);
             source.drop_with(alloc);
         }
-        for src in [
-            &b"#if 0b1\n#endif\n"[..],
-            &b"#if 1wb\n#endif\n"[..],
-            &b"#if L'\\x10000'\n#endif\n"[..],
-        ] {
+        for src in [&b"#if 0b1\n#endif\n"[..], &b"#if 1wb\n#endif\n"[..], &b"#if L'\\x10000'\n#endif\n"[..]] {
             let mut pp = Preprocessor::new();
-            let err = must_err(
-                pp.preprocess_buffer(windows, CDialect::C17, Lang::C, path, src),
-                "invalid constant",
-            );
+            let err = must_err(pp.preprocess_buffer(windows, CDialect::C17, Lang::C, path, src), "invalid constant");
             assert!(matches!(err, PpError::InvalidExpr { .. }));
             pp.drop_with(alloc);
         }
@@ -2420,10 +2435,7 @@ fn literal_candidates_and_preprocessing_follow_target_and_dialect() {
             &b"#define UNUSED 'missing\n"[..],
         ] {
             let mut pp = Preprocessor::new();
-            let err = must_err(
-                pp.preprocess_buffer(windows, CDialect::C17, Lang::C, path, src),
-                "missing delimiter",
-            );
+            let err = must_err(pp.preprocess_buffer(windows, CDialect::C17, Lang::C, path, src), "missing delimiter");
             assert!(matches!(err, PpError::UnterminatedToken { .. }));
             pp.drop_with(alloc);
         }
@@ -2470,10 +2482,22 @@ __SIZEOF_SIZE_T__ __SIZEOF_PTRDIFF_T__ __SIZEOF_WCHAR_T__ __SIZEOF_LONG_DOUBLE__
 __POINTER_WIDTH__ __LONG_WIDTH__ __WCHAR_WIDTH__ __BYTE_ORDER__
 "#;
         for (target, expected) in [
-            (windows, "1 1 unsigned long long / long long / unsigned short / long long / long long / unsigned long long 8 8 2 8 64 32 16 1234"),
-            (big_endian_32_target(), "1 unsigned int / int / int / long long / long long / unsigned long long 4 4 4 8 32 32 32 4321"),
-            (arm64_macos_target(), "1 16 unsigned long / long / int / long long / long / unsigned long 8 8 4 8 64 64 32 1234"),
-            (x86_64_linux_target(), "1 16 unsigned long / long / int / long / long / unsigned long 8 8 4 16 64 64 32 1234"),
+            (
+                windows,
+                "1 1 unsigned long long / long long / unsigned short / long long / long long / unsigned long long 8 8 2 8 64 32 16 1234",
+            ),
+            (
+                big_endian_32_target(),
+                "1 unsigned int / int / int / long long / long long / unsigned long long 4 4 4 8 32 32 32 4321",
+            ),
+            (
+                arm64_macos_target(),
+                "1 16 unsigned long / long / int / long long / long / unsigned long 8 8 4 8 64 64 32 1234",
+            ),
+            (
+                x86_64_linux_target(),
+                "1 16 unsigned long / long / int / long / long / unsigned long 8 8 4 16 64 64 32 1234",
+            ),
         ] {
             let mut pp = Preprocessor::new();
             must_ok(pp.preprocess_buffer(target, CDialect::C17, Lang::C, path, source), "target");
@@ -2502,7 +2526,10 @@ fn request_macros_reject_reserved_or_truncated_input() {
             let req = make_request(&["root.h"], &[], &[def]);
             let mut pp = Preprocessor::new();
             let result = pp.step(PpInput::Begin {
-                request: &req, target: arm64_macos_target(), dialect: CDialect::C11, lang: Lang::C,
+                request: &req,
+                target: arm64_macos_target(),
+                dialect: CDialect::C11,
+                lang: Lang::C,
             });
             assert!(matches!(result, Err(PpError::MalformedDirective { .. } | PpError::UnterminatedToken { .. })));
             assert_eq!(pp.state(), FrontState::Failed);

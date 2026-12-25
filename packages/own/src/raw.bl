@@ -79,12 +79,7 @@ impl<T, A: Allocator> RawBuf<T, A> {
     /// No room; allocates nothing.
     #[inline]
     pub const fn new_in(alloc: A) -> RawBuf<T, A> {
-        RawBuf {
-            ptr: NonNull::dangling(),
-            cap: if is_zst::<T>() { usize::MAX } else { 0 },
-            alloc,
-            _owns: PhantomData,
-        }
+        RawBuf { ptr: NonNull::dangling(), cap: if is_zst::<T>() { usize::MAX } else { 0 }, alloc, _owns: PhantomData }
     }
 
     /// Room for at least `capacity` values.
@@ -176,20 +171,10 @@ impl<T, A: Allocator> RawBuf<T, A> {
 
     #[cold]
     #[inline(never)]
-    fn try_reserve_cold(
-        &mut self,
-        len: usize,
-        additional: usize,
-        exact: bool,
-    ) -> Result<(), AllocFailure> {
-        let overflow =
-            AllocFailure::CapacityOverflow { what: type_name::<T>(), len, additional };
+    fn try_reserve_cold(&mut self, len: usize, additional: usize, exact: bool) -> Result<(), AllocFailure> {
+        let overflow = AllocFailure::CapacityOverflow { what: type_name::<T>(), len, additional };
         let Some(required) = len.checked_add(additional) else { return Err(overflow) };
-        let cap = if exact {
-            required
-        } else {
-            growth_capacity::<T>(self.cap, required)
-        };
+        let cap = if exact { required } else { growth_capacity::<T>(self.cap, required) };
         self.grow_to(cap, overflow)
     }
 

@@ -20,7 +20,7 @@
 
 use core::fmt;
 
-use crate::bv_lrat::{width_mask as mask_width, sign_extend_u64 as to_signed};
+use crate::bv_lrat::{sign_extend_u64 as to_signed, width_mask as mask_width};
 use crate::opt_gate::splitmix64;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
@@ -221,11 +221,7 @@ pub enum AirTvResult {
     /// Found an exact concrete counterexample where `before ⊑ after` is violated!
     Counterexample(AirCounterexample),
     /// Deterministic fuel budget exhausted before completing all checks (no wall-clock timeout).
-    BudgetExhausted {
-        fuel_used: u64,
-        fuel_limit: u64,
-        vectors_checked: u64,
-    },
+    BudgetExhausted { fuel_used: u64, fuel_limit: u64, vectors_checked: u64 },
     /// Input AIR functions were structurally malformed or incompatible.
     Malformed(AirMalformedError),
 }
@@ -233,14 +229,7 @@ pub enum AirTvResult {
 impl fmt::Display for AirTvResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::Verified {
-                width,
-                exhaustive_width,
-                exact_exhaustive,
-                vectors_checked,
-                fuel_used,
-                rlimit,
-            } => write!(
+            Self::Verified { width, exhaustive_width, exact_exhaustive, vectors_checked, fuel_used, rlimit } => write!(
                 f,
                 "AIR TV verified ({width}-bit, exhaustive {exhaustive_width}-bit, exact={exact_exhaustive}, {vectors_checked} vectors, fuel={fuel_used}, rlimit={rlimit})"
             ),
@@ -252,10 +241,9 @@ impl fmt::Display for AirTvResult {
                 ce.after_outcome,
                 ce.active_inputs()
             ),
-            Self::BudgetExhausted { fuel_used, fuel_limit, vectors_checked } => write!(
-                f,
-                "AIR TV fuel budget exhausted ({fuel_used}/{fuel_limit} after {vectors_checked} vectors)"
-            ),
+            Self::BudgetExhausted { fuel_used, fuel_limit, vectors_checked } => {
+                write!(f, "AIR TV fuel budget exhausted ({fuel_used}/{fuel_limit} after {vectors_checked} vectors)")
+            }
             Self::Malformed(e) => write!(f, "AIR TV malformed input: {e:?}"),
         }
     }
@@ -276,26 +264,17 @@ fn validate_func(func: &AirFunc) -> Result<(), AirMalformedError> {
         return Err(AirMalformedError::UnsupportedWidth { width: func.width });
     }
     if usize::from(func.param_count) > MAX_AIR_PARAMS {
-        return Err(AirMalformedError::TooManyParams {
-            count: func.param_count,
-            max: MAX_AIR_PARAMS,
-        });
+        return Err(AirMalformedError::TooManyParams { count: func.param_count, max: MAX_AIR_PARAMS });
     }
     if func.nodes.is_empty() {
         return Err(AirMalformedError::EmptyFunction);
     }
     let max = MAX_AIR_NODES.min(usize::from(u16::MAX));
     if func.nodes.len() > max {
-        return Err(AirMalformedError::TooManyNodes {
-            count: func.nodes.len(),
-            max,
-        });
+        return Err(AirMalformedError::TooManyNodes { count: func.nodes.len(), max });
     }
     if usize::from(func.root.0) >= func.nodes.len() {
-        return Err(AirMalformedError::InvalidRoot {
-            root: func.root,
-            node_count: func.nodes.len(),
-        });
+        return Err(AirMalformedError::InvalidRoot { root: func.root, node_count: func.nodes.len() });
     }
     for (idx, &op) in (0..u16::MAX).zip(func.nodes.iter()) {
         let node_id = AirNodeId(idx);
@@ -359,10 +338,7 @@ fn validate_pair(before: &AirFunc, after: &AirFunc) -> Result<(), AirMalformedEr
         return Err(AirMalformedError::WidthMismatch { before: before.width, after: after.width });
     }
     if before.param_count != after.param_count {
-        return Err(AirMalformedError::ParamCountMismatch {
-            before: before.param_count,
-            after: after.param_count,
-        });
+        return Err(AirMalformedError::ParamCountMismatch { before: before.param_count, after: after.param_count });
     }
     Ok(())
 }
@@ -425,18 +401,12 @@ fn eval_node(
                 other @ (AirOutcome::Trap | AirOutcome::Ub) => other,
             }
         }
-        AirOp::Assume { cond, val } => {
-            match eval_node(func, cond, width, inputs, cache, fuel_used, fuel_limit)? {
-                AirOutcome::Ok(c) => {
-                    if c == 0 {
-                        AirOutcome::Ub
-                    } else {
-                        eval_node(func, val, width, inputs, cache, fuel_used, fuel_limit)?
-                    }
-                }
-                other @ (AirOutcome::Trap | AirOutcome::Ub) => other,
+        AirOp::Assume { cond, val } => match eval_node(func, cond, width, inputs, cache, fuel_used, fuel_limit)? {
+            AirOutcome::Ok(c) => {
+                if c == 0 { AirOutcome::Ub } else { eval_node(func, val, width, inputs, cache, fuel_used, fuel_limit)? }
             }
-        }
+            other @ (AirOutcome::Trap | AirOutcome::Ub) => other,
+        },
         AirOp::Add(a, b)
         | AirOp::Sub(a, b)
         | AirOp::Mul(a, b)
@@ -495,11 +465,7 @@ fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> Option<Air
             let sum = sa + sb;
             let min_s = -(1i128 << (width - 1));
             let max_s = (1i128 << (width - 1)) - 1;
-            if sum < min_s || sum > max_s {
-                AirOutcome::Ub
-            } else {
-                AirOutcome::Ok(a.wrapping_add(b) & mask)
-            }
+            if sum < min_s || sum > max_s { AirOutcome::Ub } else { AirOutcome::Ok(a.wrapping_add(b) & mask) }
         }
         AirOp::BitAnd(_, _) => AirOutcome::Ok((a & b) & mask),
         AirOp::BitOr(_, _) => AirOutcome::Ok((a | b) & mask),
@@ -528,12 +494,8 @@ fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> Option<Air
                 AirOutcome::Ok(u64::from_ne_bytes(to_signed(a, width).wrapping_shr(sh).to_ne_bytes()) & mask)
             }
         }
-        AirOp::UDiv(_, _) => {
-            if b == 0 { AirOutcome::Trap } else { AirOutcome::Ok((a / b) & mask) }
-        }
-        AirOp::URem(_, _) => {
-            if b == 0 { AirOutcome::Trap } else { AirOutcome::Ok((a % b) & mask) }
-        }
+        AirOp::UDiv(_, _) => if b == 0 { AirOutcome::Trap } else { AirOutcome::Ok((a / b) & mask) },
+        AirOp::URem(_, _) => if b == 0 { AirOutcome::Trap } else { AirOutcome::Ok((a % b) & mask) },
         AirOp::SDiv(_, _) => {
             let sa = to_signed(a, width);
             let sb = to_signed(b, width);
@@ -555,8 +517,14 @@ fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> Option<Air
         AirOp::Eq(_, _) => AirOutcome::Ok(u64::from(a == b) & mask),
         AirOp::Ult(_, _) => AirOutcome::Ok(u64::from(a < b) & mask),
         AirOp::Slt(_, _) => AirOutcome::Ok(u64::from(to_signed(a, width) < to_signed(b, width)) & mask),
-        AirOp::Param(_) | AirOp::Const(_) | AirOp::Not(_) | AirOp::Neg(_)
-        | AirOp::Select { .. } | AirOp::Assume { .. } | AirOp::Trap | AirOp::Ub => return None,
+        AirOp::Param(_)
+        | AirOp::Const(_)
+        | AirOp::Not(_)
+        | AirOp::Neg(_)
+        | AirOp::Select { .. }
+        | AirOp::Assume { .. }
+        | AirOp::Trap
+        | AirOp::Ub => return None,
     })
 }
 
@@ -593,10 +561,10 @@ fn edge_values_for_width(width: u8) -> ([u64; 12], usize) {
 fn exhaustive_input_width(before: &AirFunc) -> u8 {
     match before.param_count {
         0 => before.width,
-        1 => before.width.min(6), // <= 64 combinations
-        2 => before.width.min(4), // <= 256 combinations
-        3 => before.width.min(3), // <= 512 combinations
-        4 => before.width.min(2), // <= 256 combinations
+        1 => before.width.min(6),        // <= 64 combinations
+        2 => before.width.min(4),        // <= 256 combinations
+        3 => before.width.min(3),        // <= 512 combinations
+        4 => before.width.min(2),        // <= 256 combinations
         5..=8 if before.width == 1 => 1, // <= 256 combinations
         5..=u8::MAX => 0,
     }
@@ -631,13 +599,28 @@ fn choose_reduced_exhaustive_width(before: &AirFunc, after: &AirFunc) -> u8 {
                         return 0;
                     }
                 }
-                AirOp::Param(_) | AirOp::Not(_) | AirOp::Neg(_) | AirOp::Trap | AirOp::Ub
-                | AirOp::Select { .. } | AirOp::Assume { .. }
-                | AirOp::Add(..) | AirOp::Sub(..) | AirOp::Mul(..)
-                | AirOp::AddNuw(..) | AirOp::AddNsw(..)
-                | AirOp::BitAnd(..) | AirOp::BitOr(..) | AirOp::BitXor(..)
-                | AirOp::UDiv(..) | AirOp::SDiv(..) | AirOp::URem(..) | AirOp::SRem(..)
-                | AirOp::Eq(..) | AirOp::Ult(..) | AirOp::Slt(..) => {}
+                AirOp::Param(_)
+                | AirOp::Not(_)
+                | AirOp::Neg(_)
+                | AirOp::Trap
+                | AirOp::Ub
+                | AirOp::Select { .. }
+                | AirOp::Assume { .. }
+                | AirOp::Add(..)
+                | AirOp::Sub(..)
+                | AirOp::Mul(..)
+                | AirOp::AddNuw(..)
+                | AirOp::AddNsw(..)
+                | AirOp::BitAnd(..)
+                | AirOp::BitOr(..)
+                | AirOp::BitXor(..)
+                | AirOp::UDiv(..)
+                | AirOp::SDiv(..)
+                | AirOp::URem(..)
+                | AirOp::SRem(..)
+                | AirOp::Eq(..)
+                | AirOp::Ult(..)
+                | AirOp::Slt(..) => {}
             }
         }
     }
@@ -647,11 +630,7 @@ fn choose_reduced_exhaustive_width(before: &AirFunc, after: &AirFunc) -> u8 {
 /// Validate Alive2-style refinement `before ⊑ after` under a strictly deterministic `fuel` budget.
 ///
 /// Zero wall-clock timeouts, zero ambient randomness, zero heap allocations.
-pub fn validate_air_refinement(
-    before: &AirFunc,
-    after: &AirFunc,
-    fuel: u64,
-) -> AirTvResult {
+pub fn validate_air_refinement(before: &AirFunc, after: &AirFunc, fuel: u64) -> AirTvResult {
     if let Err(e) = validate_pair(before, after) {
         return AirTvResult::Malformed(e);
     }
@@ -668,9 +647,8 @@ pub fn validate_air_refinement(
 
     // A reduced-width mismatch is only a candidate until rechecked at full width.
     let mut check = |bits: u8, inputs: &[u64; MAX_AIR_PARAMS]| {
-        let outcomes = eval_air_at_width(before, bits, inputs, &mut fuel_used, fuel).and_then(|b| {
-            eval_air_at_width(after, bits, inputs, &mut fuel_used, fuel).map(|a| (b, a))
-        });
+        let outcomes = eval_air_at_width(before, bits, inputs, &mut fuel_used, fuel)
+            .and_then(|b| eval_air_at_width(after, bits, inputs, &mut fuel_used, fuel).map(|a| (b, a)));
         let Some((before_outcome, after_outcome)) = outcomes else {
             return Some(AirTvResult::BudgetExhausted { fuel_used, fuel_limit: fuel, vectors_checked });
         };
@@ -751,11 +729,7 @@ pub fn validate_air_refinement(
     // Stage 2: When arithmetic cannot be narrowed, still check the small input
     // grid at full width. This is sampling only, so exhaustive_width stays zero.
     let exh_w = choose_reduced_exhaustive_width(before, after);
-    let (input_w, eval_w) = if exh_w == 0 {
-        (exhaustive_input_width(before), width)
-    } else {
-        (exh_w, exh_w)
-    };
+    let (input_w, eval_w) = if exh_w == 0 { (exhaustive_input_width(before), width) } else { (exh_w, exh_w) };
     if input_w > 0 {
         let domain: u64 = 1u64 << input_w;
         let mut total: u64 = 1;
@@ -823,11 +797,8 @@ pub fn validate_air_refinement(
 /// `(set-option :rlimit <rlimit>)` (ZERO wall-clock timeouts!).
 ///
 /// The emitted query is `unsat` iff `before ⊑ after` holds for ALL bitvector inputs of width `W`.
-pub fn emit_smtlib2_qf_bv(
-    before: &AirFunc,
-    after: &AirFunc,
-    rlimit: u64,
-) -> Result<String, AirMalformedError> using alloc: Alloc<'_> {
+pub fn emit_smtlib2_qf_bv(before: &AirFunc, after: &AirFunc, rlimit: u64) -> Result<String, AirMalformedError>
+using alloc: Alloc<'_> {
     validate_pair(before, after)?;
 
     let w = before.width;
@@ -845,9 +816,12 @@ pub fn emit_smtlib2_qf_bv(
 
     let br = before.root.0;
     let ar = after.root.0;
-    format_into(out, format_args!(
-        "(assert (and (not b{br}_ub) (or a{ar}_ub (not (= b{br}_trap a{ar}_trap)) (and (not b{br}_trap) (not (= b{br}_val a{ar}_val))))))\n"
-    ));
+    format_into(
+        out,
+        format_args!(
+            "(assert (and (not b{br}_ub) (or a{ar}_ub (not (= b{br}_trap a{ar}_trap)) (and (not b{br}_trap) (not (= b{br}_val a{ar}_val))))))\n"
+        ),
+    );
     out.push_str("(check-sat)\n");
     Ok(LinearGuard::dismiss(buffer))
 }
@@ -873,89 +847,88 @@ fn emit_func_smt(out: &mut String, prefix: &str, func: &AirFunc) using alloc: Al
             AirOp::Param(p) => {
                 format_into(out, format_args!("(define-fun {prefix}{idx}_ub () Bool false)\n"));
                 format_into(out, format_args!("(define-fun {prefix}{idx}_trap () Bool false)\n"));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_val () (_ BitVec {w}) p{p})\n"
-                ));
+                format_into(out, format_args!("(define-fun {prefix}{idx}_val () (_ BitVec {w}) p{p})\n"));
                 continue;
             }
             AirOp::Const(c) => {
                 let cv = c & mask;
                 format_into(out, format_args!("(define-fun {prefix}{idx}_ub () Bool false)\n"));
                 format_into(out, format_args!("(define-fun {prefix}{idx}_trap () Bool false)\n"));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_val () (_ BitVec {w}) (_ bv{cv} {w}))\n"
-                ));
+                format_into(out, format_args!("(define-fun {prefix}{idx}_val () (_ BitVec {w}) (_ bv{cv} {w}))\n"));
                 continue;
             }
             AirOp::Trap => {
                 format_into(out, format_args!("(define-fun {prefix}{idx}_ub () Bool false)\n"));
                 format_into(out, format_args!("(define-fun {prefix}{idx}_trap () Bool true)\n"));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_val () (_ BitVec {w}) (_ bv0 {w}))\n"
-                ));
+                format_into(out, format_args!("(define-fun {prefix}{idx}_val () (_ BitVec {w}) (_ bv0 {w}))\n"));
                 continue;
             }
             AirOp::Ub => {
                 format_into(out, format_args!("(define-fun {prefix}{idx}_ub () Bool true)\n"));
                 format_into(out, format_args!("(define-fun {prefix}{idx}_trap () Bool false)\n"));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_val () (_ BitVec {w}) (_ bv0 {w}))\n"
-                ));
+                format_into(out, format_args!("(define-fun {prefix}{idx}_val () (_ BitVec {w}) (_ bv0 {w}))\n"));
                 continue;
             }
             AirOp::Not(a) => {
                 let a = a.0;
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_ub () Bool {prefix}{a}_ub)\n"
-                ));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_trap () Bool {prefix}{a}_trap)\n"
-                ));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_val () (_ BitVec {w}) (bvnot {prefix}{a}_val))\n"
-                ));
+                format_into(out, format_args!("(define-fun {prefix}{idx}_ub () Bool {prefix}{a}_ub)\n"));
+                format_into(out, format_args!("(define-fun {prefix}{idx}_trap () Bool {prefix}{a}_trap)\n"));
+                format_into(
+                    out,
+                    format_args!("(define-fun {prefix}{idx}_val () (_ BitVec {w}) (bvnot {prefix}{a}_val))\n"),
+                );
                 continue;
             }
             AirOp::Neg(a) => {
                 let a = a.0;
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_ub () Bool {prefix}{a}_ub)\n"
-                ));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_trap () Bool {prefix}{a}_trap)\n"
-                ));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_val () (_ BitVec {w}) (bvneg {prefix}{a}_val))\n"
-                ));
+                format_into(out, format_args!("(define-fun {prefix}{idx}_ub () Bool {prefix}{a}_ub)\n"));
+                format_into(out, format_args!("(define-fun {prefix}{idx}_trap () Bool {prefix}{a}_trap)\n"));
+                format_into(
+                    out,
+                    format_args!("(define-fun {prefix}{idx}_val () (_ BitVec {w}) (bvneg {prefix}{a}_val))\n"),
+                );
                 continue;
             }
             AirOp::Select { cond, then_v, else_v } => {
                 let c = cond.0;
                 let t = then_v.0;
                 let e = else_v.0;
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_ub () Bool (or {prefix}{c}_ub (and (not {prefix}{c}_trap) (ite (not (= {prefix}{c}_val (_ bv0 {w}))) {prefix}{t}_ub {prefix}{e}_ub))))\n"
-                ));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_trap () Bool (or (and (not {prefix}{c}_ub) {prefix}{c}_trap) (and (not {prefix}{c}_ub) (not {prefix}{c}_trap) (ite (not (= {prefix}{c}_val (_ bv0 {w}))) {prefix}{t}_trap {prefix}{e}_trap))))\n"
-                ));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_val () (_ BitVec {w}) (ite (not (= {prefix}{c}_val (_ bv0 {w}))) {prefix}{t}_val {prefix}{e}_val))\n"
-                ));
+                format_into(
+                    out,
+                    format_args!(
+                        "(define-fun {prefix}{idx}_ub () Bool (or {prefix}{c}_ub (and (not {prefix}{c}_trap) (ite (not (= {prefix}{c}_val (_ bv0 {w}))) {prefix}{t}_ub {prefix}{e}_ub))))\n"
+                    ),
+                );
+                format_into(
+                    out,
+                    format_args!(
+                        "(define-fun {prefix}{idx}_trap () Bool (or (and (not {prefix}{c}_ub) {prefix}{c}_trap) (and (not {prefix}{c}_ub) (not {prefix}{c}_trap) (ite (not (= {prefix}{c}_val (_ bv0 {w}))) {prefix}{t}_trap {prefix}{e}_trap))))\n"
+                    ),
+                );
+                format_into(
+                    out,
+                    format_args!(
+                        "(define-fun {prefix}{idx}_val () (_ BitVec {w}) (ite (not (= {prefix}{c}_val (_ bv0 {w}))) {prefix}{t}_val {prefix}{e}_val))\n"
+                    ),
+                );
                 continue;
             }
             AirOp::Assume { cond, val } => {
                 let c = cond.0;
                 let v = val.0;
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_ub () Bool (or {prefix}{c}_ub (and (not {prefix}{c}_trap) (or (= {prefix}{c}_val (_ bv0 {w})) {prefix}{v}_ub))))\n"
-                ));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_trap () Bool (or (and (not {prefix}{c}_ub) {prefix}{c}_trap) (and (not {prefix}{c}_ub) (not {prefix}{c}_trap) (not (= {prefix}{c}_val (_ bv0 {w}))) {prefix}{v}_trap)))\n"
-                ));
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_val () (_ BitVec {w}) {prefix}{v}_val)\n"
-                ));
+                format_into(
+                    out,
+                    format_args!(
+                        "(define-fun {prefix}{idx}_ub () Bool (or {prefix}{c}_ub (and (not {prefix}{c}_trap) (or (= {prefix}{c}_val (_ bv0 {w})) {prefix}{v}_ub))))\n"
+                    ),
+                );
+                format_into(
+                    out,
+                    format_args!(
+                        "(define-fun {prefix}{idx}_trap () Bool (or (and (not {prefix}{c}_ub) {prefix}{c}_trap) (and (not {prefix}{c}_ub) (not {prefix}{c}_trap) (not (= {prefix}{c}_val (_ bv0 {w}))) {prefix}{v}_trap)))\n"
+                    ),
+                );
+                format_into(out, format_args!("(define-fun {prefix}{idx}_val () (_ BitVec {w}) {prefix}{v}_val)\n"));
                 continue;
             }
             AirOp::Add(a, b) => (a, b, "bvadd", Bin::Plain),
@@ -981,67 +954,87 @@ fn emit_func_smt(out: &mut String, prefix: &str, func: &AirFunc) using alloc: Al
         let (a, b) = (a.0, b.0);
         match kind {
             Bin::Plain | Bin::Comparison => {}
-            Bin::UnsignedAdd => format_into(out, format_args!(
-                "(define-fun {prefix}{idx}_ovf () Bool (= ((_ extract {w} {w}) (bvadd ((_ zero_extend 1) {prefix}{a}_val) ((_ zero_extend 1) {prefix}{b}_val))) #b1))\n"
-            )),
+            Bin::UnsignedAdd => format_into(
+                out,
+                format_args!(
+                    "(define-fun {prefix}{idx}_ovf () Bool (= ((_ extract {w} {w}) (bvadd ((_ zero_extend 1) {prefix}{a}_val) ((_ zero_extend 1) {prefix}{b}_val))) #b1))\n"
+                ),
+            ),
             Bin::SignedAdd => {
                 let wm1 = w - 1;
-                format_into(out, format_args!(
-                    "(define-fun {prefix}{idx}_ovf () Bool (let ((s (bvadd ((_ sign_extend 1) {prefix}{a}_val) ((_ sign_extend 1) {prefix}{b}_val)))) (not (= ((_ extract {w} {w}) s) ((_ extract {wm1} {wm1}) s)))))\n"
-                ));
+                format_into(
+                    out,
+                    format_args!(
+                        "(define-fun {prefix}{idx}_ovf () Bool (let ((s (bvadd ((_ sign_extend 1) {prefix}{a}_val) ((_ sign_extend 1) {prefix}{b}_val)))) (not (= ((_ extract {w} {w}) s) ((_ extract {wm1} {wm1}) s)))))\n"
+                    ),
+                );
             }
             // Extend tiny widths so the shift limit itself cannot truncate.
-            Bin::Shift => format_into(out, format_args!(
-                "(define-fun {prefix}{idx}_ovf () Bool (bvuge ((_ zero_extend 8) {prefix}{b}_val) (_ bv{w} {})))\n", u16::from(w) + 8
-            )),
-            Bin::UnsignedDiv => format_into(out, format_args!(
-                "(define-fun {prefix}{idx}_trp () Bool (= {prefix}{b}_val (_ bv0 {w})))\n"
-            )),
-            Bin::SignedDiv => format_into(out, format_args!(
-                "(define-fun {prefix}{idx}_trp () Bool (or (= {prefix}{b}_val (_ bv0 {w})) (and (= {prefix}{a}_val (_ bv{sbit} {w})) (= {prefix}{b}_val (_ bv{all_ones} {w})))))\n"
-            )),
+            Bin::Shift => format_into(
+                out,
+                format_args!(
+                    "(define-fun {prefix}{idx}_ovf () Bool (bvuge ((_ zero_extend 8) {prefix}{b}_val) (_ bv{w} {})))\n",
+                    u16::from(w) + 8
+                ),
+            ),
+            Bin::UnsignedDiv => format_into(
+                out,
+                format_args!("(define-fun {prefix}{idx}_trp () Bool (= {prefix}{b}_val (_ bv0 {w})))\n"),
+            ),
+            Bin::SignedDiv => format_into(
+                out,
+                format_args!(
+                    "(define-fun {prefix}{idx}_trp () Bool (or (= {prefix}{b}_val (_ bv0 {w})) (and (= {prefix}{a}_val (_ bv{sbit} {w})) (= {prefix}{b}_val (_ bv{all_ones} {w})))))\n"
+                ),
+            ),
         }
         let overflow = matches!(kind, Bin::UnsignedAdd | Bin::SignedAdd | Bin::Shift);
         let trap = matches!(kind, Bin::UnsignedDiv | Bin::SignedDiv);
         emit_strict_bin_guards(out, prefix, idx, a, b, overflow, trap);
         if matches!(kind, Bin::Comparison) {
-            format_into(out, format_args!(
-                "(define-fun {prefix}{idx}_val () (_ BitVec {w}) (ite ({smt_op} {prefix}{a}_val {prefix}{b}_val) (_ bv1 {w}) (_ bv0 {w})))\n"
-            ));
+            format_into(
+                out,
+                format_args!(
+                    "(define-fun {prefix}{idx}_val () (_ BitVec {w}) (ite ({smt_op} {prefix}{a}_val {prefix}{b}_val) (_ bv1 {w}) (_ bv0 {w})))\n"
+                ),
+            );
         } else {
-            format_into(out, format_args!(
-                "(define-fun {prefix}{idx}_val () (_ BitVec {w}) ({smt_op} {prefix}{a}_val {prefix}{b}_val))\n"
-            ));
+            format_into(
+                out,
+                format_args!(
+                    "(define-fun {prefix}{idx}_val () (_ BitVec {w}) ({smt_op} {prefix}{a}_val {prefix}{b}_val))\n"
+                ),
+            );
         }
     }
 }
 
-fn emit_strict_bin_guards(
-    out: &mut String,
-    prefix: &str,
-    idx: usize,
-    a: u16,
-    b: u16,
-    overflow: bool,
-    trap: bool,
-) using alloc: Alloc<'_> {
-    format_into(out, format_args!(
-        "(define-fun {prefix}{idx}_ub () Bool (or {prefix}{a}_ub (and (not {prefix}{a}_trap) {prefix}{b}_ub)"
-    ));
+fn emit_strict_bin_guards(out: &mut String, prefix: &str, idx: usize, a: u16, b: u16, overflow: bool, trap: bool)
+using alloc: Alloc<'_> {
+    format_into(
+        out,
+        format_args!(
+            "(define-fun {prefix}{idx}_ub () Bool (or {prefix}{a}_ub (and (not {prefix}{a}_trap) {prefix}{b}_ub)"
+        ),
+    );
     if overflow {
-        format_into(out, format_args!(
-            " (and (not {prefix}{a}_trap) (not {prefix}{b}_trap) {prefix}{idx}_ovf)"
-        ));
+        format_into(out, format_args!(" (and (not {prefix}{a}_trap) (not {prefix}{b}_trap) {prefix}{idx}_ovf)"));
     }
     out.push_str("))\n");
 
-    format_into(out, format_args!(
-        "(define-fun {prefix}{idx}_trap () Bool (or (and (not {prefix}{a}_ub) {prefix}{a}_trap) (and (not {prefix}{a}_ub) (not {prefix}{a}_trap) (not {prefix}{b}_ub) {prefix}{b}_trap)"
-    ));
+    format_into(
+        out,
+        format_args!(
+            "(define-fun {prefix}{idx}_trap () Bool (or (and (not {prefix}{a}_ub) {prefix}{a}_trap) (and (not {prefix}{a}_ub) (not {prefix}{a}_trap) (not {prefix}{b}_ub) {prefix}{b}_trap)"
+        ),
+    );
     if trap {
-        format_into(out, format_args!(
-            " (and (not {prefix}{a}_ub) (not {prefix}{a}_trap) (not {prefix}{b}_ub) (not {prefix}{b}_trap) {prefix}{idx}_trp)"
-        ));
+        format_into(
+            out,
+            format_args!(
+                " (and (not {prefix}{a}_ub) (not {prefix}{a}_trap) (not {prefix}{b}_ub) (not {prefix}{b}_trap) {prefix}{idx}_trp)"
+            ),
+        );
     }
     out.push_str("))\n");
 }
@@ -1073,21 +1066,22 @@ mod tests {
                 let zero = a.push(AirOp::Const(0));
                 let trap = a.push(AirOp::Trap);
                 let mut after = LinearGuard::new(LinearGuard::dismiss(a).finish(zero), |f| f.drop_with(alloc));
-                assert!(matches!(
-                    validate_air_refinement(&before, &after, 10_000),
-                    AirTvResult::Verified { .. }
-                ));
+                assert!(matches!(validate_air_refinement(&before, &after, 10_000), AirTvResult::Verified { .. }));
 
                 let query = LinearGuard::new(
                     emit_smtlib2_qf_bv(&before, &after, 10_000).expect("emit signed operations"),
                     |s| s.drop_with(alloc),
                 );
-                let rem_guard = crate::guarded::format_scratch(alloc, format_args!(
-                    "(define-fun b2_trp () Bool (= b1_val (_ bv0 {w})))"
-                ));
-                let div_guard = crate::guarded::format_scratch(alloc, format_args!(
-                    "(define-fun b3_trp () Bool (or (= b1_val (_ bv0 {w})) (and (= b0_val (_ bv{min} {w})) (= b1_val (_ bv{neg_one} {w})))))"
-                ));
+                let rem_guard = crate::guarded::format_scratch(
+                    alloc,
+                    format_args!("(define-fun b2_trp () Bool (= b1_val (_ bv0 {w})))"),
+                );
+                let div_guard = crate::guarded::format_scratch(
+                    alloc,
+                    format_args!(
+                        "(define-fun b3_trp () Bool (or (= b1_val (_ bv0 {w})) (and (= b0_val (_ bv{min} {w})) (= b1_val (_ bv{neg_one} {w})))))"
+                    ),
+                );
                 assert!(query.as_str().contains(rem_guard.as_str()));
                 assert!(query.as_str().contains(div_guard.as_str()));
                 assert!(query.as_str().contains("(bvsrem b0_val b1_val)"));
@@ -1100,7 +1094,9 @@ mod tests {
                 assert!(matches!(
                     validate_air_refinement(&before, &after, 10),
                     AirTvResult::Counterexample(AirCounterexample {
-                        before_outcome: AirOutcome::Ok(0), after_outcome: AirOutcome::Trap, ..
+                        before_outcome: AirOutcome::Ok(0),
+                        after_outcome: AirOutcome::Trap,
+                        ..
                     })
                 ));
                 before.root = div;
@@ -1156,10 +1152,9 @@ mod tests {
             }
             f.width = 1;
             f.param_count = 8;
-            let query = LinearGuard::new(
-                emit_smtlib2_qf_bv(&f, &f, 10_000).expect("emit one-bit right shift"),
-                |s| s.drop_with(alloc),
-            );
+            let query = LinearGuard::new(emit_smtlib2_qf_bv(&f, &f, 10_000).expect("emit one-bit right shift"), |s| {
+                s.drop_with(alloc)
+            });
             assert!(query.as_str().contains("(bvuge ((_ zero_extend 8) b1_val) (_ bv1 9))"));
             assert!(query.as_str().contains("(bvashr b0_val b1_val)"));
             assert!(matches!(
@@ -1359,14 +1354,12 @@ mod tests {
             ));
 
             // Deterministic SMT-LIB2 QF_BV query emission includes `:rlimit` and Alive2 negation.
-            let smt1 = LinearGuard::new(
-                emit_smtlib2_qf_bv(&before, &after, 50_000).expect("emit smt 1"),
-                |s| s.drop_with(alloc),
-            );
-            let smt2 = LinearGuard::new(
-                emit_smtlib2_qf_bv(&before, &after, 50_000).expect("emit smt 2"),
-                |s| s.drop_with(alloc),
-            );
+            let smt1 = LinearGuard::new(emit_smtlib2_qf_bv(&before, &after, 50_000).expect("emit smt 1"), |s| {
+                s.drop_with(alloc)
+            });
+            let smt2 = LinearGuard::new(emit_smtlib2_qf_bv(&before, &after, 50_000).expect("emit smt 2"), |s| {
+                s.drop_with(alloc)
+            });
             assert_eq!(smt1.as_str(), smt2.as_str());
             assert!(smt1.as_str().contains("(set-logic QF_BV)"));
             assert!(smt1.as_str().contains("(set-option :rlimit 50000)"));

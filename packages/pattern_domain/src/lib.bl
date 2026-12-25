@@ -14,7 +14,6 @@
 
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
-
 #![forbid(unsafe_code)]
 
 use core::fmt;
@@ -137,15 +136,11 @@ impl ClosedRange for SemverRange {
     }
 }
 
-fn canonical<R: ClosedRange>(
-    raw: &[R],
-    out: &mut [R; MAX_DOMAIN_INTERVALS],
-) -> Result<u8, DomainParseError> {
+fn canonical<R: ClosedRange>(raw: &[R], out: &mut [R; MAX_DOMAIN_INTERVALS]) -> Result<u8, DomainParseError> {
     let mut buf = *out;
     for (i, &range) in raw.iter().enumerate() {
         range.validate()?;
-        let slot = buf.get_mut(i)
-            .ok_or(DomainParseError::TooManyBranches { max: MAX_DOMAIN_INTERVALS })?;
+        let slot = buf.get_mut(i).ok_or(DomainParseError::TooManyBranches { max: MAX_DOMAIN_INTERVALS })?;
         *slot = range;
     }
     let ranges = &mut buf[..raw.len()];
@@ -176,7 +171,8 @@ fn first_gap<'a, P, R: ClosedRange + 'a>(
     for interval in universe {
         let (mut cur, end) = interval.bounds();
         loop {
-            let best_hi = covered.iter()
+            let best_hi = covered
+                .iter()
                 .flat_map(&ranges)
                 .filter_map(|range| {
                     let (lo, hi) = range.bounds();
@@ -227,10 +223,7 @@ pub struct IntIntervalPat {
 
 impl IntIntervalPat {
     /// Empty pattern (matches no `i64`).
-    pub const EMPTY: Self = Self {
-        intervals: [IntInterval { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS],
-        len: 0,
-    };
+    pub const EMPTY: Self = Self { intervals: [IntInterval { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS], len: 0 };
 
     /// Constructs a canonical pattern from a slice of inclusive intervals (sorting & merging
     /// overlapping or adjacent intervals). Refuses any inverted interval (`lo > hi`).
@@ -324,9 +317,7 @@ impl PatternDomain<i64> for IntIntervalDomain {
     fn is_subset(a: &Self::Pat, b: &Self::Pat) -> bool {
         // Because `b` is canonical merged non-adjacent, every interval of `a` must lie inside a
         // single interval of `b`.
-        a.as_slice()
-            .iter()
-            .all(|iv_a| b.as_slice().iter().any(|iv_b| iv_a.is_subset_of(*iv_b)))
+        a.as_slice().iter().all(|iv_a| b.as_slice().iter().any(|iv_b| iv_a.is_subset_of(*iv_b)))
     }
 
     fn missing_witness(universe: &Self::Pat, covered: &[Self::Pat]) -> Option<i64> {
@@ -416,10 +407,7 @@ pub struct SemverPat {
 }
 
 impl SemverPat {
-    pub const EMPTY: Self = Self {
-        ranges: [SemverRange { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS],
-        len: 0,
-    };
+    pub const EMPTY: Self = Self { ranges: [SemverRange { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS], len: 0 };
 
     /// Constructs a canonical merged pattern from raw closed ranges. Refuses inverted or
     /// out-of-domain ranges (`lo > hi` or `hi > SEMVER_MAX_KEY`).
@@ -492,22 +480,12 @@ fn parse_semver_comparator(raw: &str) -> Result<Option<SemverRange>, DomainParse
     }
     if let Some(rest) = s.strip_prefix("<=") {
         let p = parse_partial_semver(rest)?;
-        let hi = Semver::new(
-            p.major,
-            p.minor.unwrap_or(u32::MAX),
-            p.patch.unwrap_or(u32::MAX),
-        )
-        .to_key();
+        let hi = Semver::new(p.major, p.minor.unwrap_or(u32::MAX), p.patch.unwrap_or(u32::MAX)).to_key();
         return Ok(Some(SemverRange { lo: 0, hi }));
     }
     if let Some(rest) = s.strip_prefix('>') {
         let p = parse_partial_semver(rest)?;
-        let boundary = Semver::new(
-            p.major,
-            p.minor.unwrap_or(u32::MAX),
-            p.patch.unwrap_or(u32::MAX),
-        )
-        .to_key();
+        let boundary = Semver::new(p.major, p.minor.unwrap_or(u32::MAX), p.patch.unwrap_or(u32::MAX)).to_key();
         if boundary >= SEMVER_MAX_KEY {
             return Ok(None);
         }
@@ -524,12 +502,7 @@ fn parse_semver_comparator(raw: &str) -> Result<Option<SemverRange>, DomainParse
     if let Some(rest) = s.strip_prefix("==").or_else(|| s.strip_prefix('=')) {
         let p = parse_partial_semver(rest)?;
         let lo = Semver::new(p.major, p.minor.unwrap_or(0), p.patch.unwrap_or(0)).to_key();
-        let hi = Semver::new(
-            p.major,
-            p.minor.unwrap_or(u32::MAX),
-            p.patch.unwrap_or(u32::MAX),
-        )
-        .to_key();
+        let hi = Semver::new(p.major, p.minor.unwrap_or(u32::MAX), p.patch.unwrap_or(u32::MAX)).to_key();
         return Ok(Some(SemverRange { lo, hi }));
     }
     if let Some(rest) = s.strip_prefix('~') {
@@ -620,9 +593,7 @@ impl PatternDomain<Semver> for SemverDomain {
     }
 
     fn is_subset(a: &Self::Pat, b: &Self::Pat) -> bool {
-        a.as_slice()
-            .iter()
-            .all(|ra| b.as_slice().iter().any(|rb| ra.is_subset_of(*rb)))
+        a.as_slice().iter().all(|ra| b.as_slice().iter().any(|rb| ra.is_subset_of(*rb)))
     }
 
     fn missing_witness(universe: &Self::Pat, covered: &[Self::Pat]) -> Option<Semver> {
@@ -785,10 +756,7 @@ mod tests {
         let lt_1 = SemverDomain::parse("<1.0.0").unwrap();
         let ge_2 = SemverDomain::parse(">=2.0.0").unwrap();
 
-        assert_eq!(
-            SemverDomain::missing_witness(&universe, &[caret_1, lt_1]),
-            Some(Semver::new(2, 0, 0))
-        );
+        assert_eq!(SemverDomain::missing_witness(&universe, &[caret_1, lt_1]), Some(Semver::new(2, 0, 0)));
         assert_eq!(SemverDomain::missing_witness(&universe, &[caret_1, lt_1, ge_2]), None);
 
         let ge_1 = SemverDomain::parse(">=1.0.0").unwrap();
@@ -813,10 +781,7 @@ mod tests {
         let hi_half = Ipv4CidrDomain::parse("128.0.0.0/1").unwrap();
 
         assert_eq!(Ipv4CidrDomain::missing_witness(&all, &[lo_half, hi_half]), None);
-        assert_eq!(
-            Ipv4CidrDomain::missing_witness(&all, &[lo_half]),
-            Some(Ipv4Addr::new(128, 0, 0, 0))
-        );
+        assert_eq!(Ipv4CidrDomain::missing_witness(&all, &[lo_half]), Some(Ipv4Addr::new(128, 0, 0, 0)));
 
         let net10 = Ipv4CidrDomain::parse("10.0.0.0/8").unwrap();
         let net10_42 = Ipv4CidrDomain::parse("10.42.0.0/16").unwrap();

@@ -21,7 +21,16 @@ pub trait Planted<P: Copy + Eq>: Copy {
 
 impl<P: Plants> Planted<P> for P {
     #[inline]
-    #[blaze::limit(panic, alloc, block, io, suspend, positions, state, trusted = "Plants impls are plain Copy + Eq unit enums")]
+    #[blaze::limit(
+        panic,
+        alloc,
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "Plants impls are plain Copy + Eq unit enums"
+    )]
     fn has(self, plant: P) -> bool {
         self == plant
     }
@@ -46,7 +55,16 @@ pub struct Plant<P>(pub P);
 
 impl<P: Copy + Eq> Planted<P> for Plant<P> {
     #[inline]
-    #[blaze::limit(panic, alloc, block, io, suspend, positions, state, trusted = "Plant wraps a plain Copy + Eq unit enum")]
+    #[blaze::limit(
+        panic,
+        alloc,
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "Plant wraps a plain Copy + Eq unit enum"
+    )]
     fn has(self, plant: P) -> bool {
         self.0 == plant
     }

@@ -42,11 +42,11 @@ use crate::lock::{
     Awaits, Lock, LockGuard, LockPlant, LockWait, Mode, Probe, Queued, ReadLock, graph, set_thread_mark,
     stall::{self, Blocked, Stall, WaitRow},
 };
-use blaze_own::testing::TestHeap;
 use crate::{
     Driver,
     sim::{Faults, Sim},
 };
+use blaze_own::testing::TestHeap;
 
 /// Cases the control searches for one its plant breaks.
 const CONTROL_SEEDS: u32 = 256;
@@ -313,11 +313,7 @@ fn run(tape: &Tape, plan: &Plan, plant: Plant, name: &'static str) -> Result<(),
     let ran: Result<(), Broke> = 'run: {
         for _ in 0..MOST_STEPS {
             let Some(at) = actors.iter().filter_map(|it| it.ready).min() else {
-                break 'run Err(Broke::Harness(format!(
-                    "no actor can step at {:?}\n{}",
-                    sim.now(),
-                    tail(&log)
-                )));
+                break 'run Err(Broke::Harness(format!("no actor can step at {:?}\n{}", sim.now(), tail(&log))));
             };
             let in_turn = actors.last().is_some_and(|it| !matches!(it.doing, Doing::Next));
             if in_turn && at.saturating_sub(turn_start) > TURN_BOUND {
@@ -329,12 +325,9 @@ fn run(tape: &Tape, plan: &Plan, plant: Plant, name: &'static str) -> Result<(),
             }
             let due = actors.iter().filter(|it| it.ready == Some(at)).count();
             let pick = crate::ok(usize::try_from(picks.next().unwrap_or(0))) % due;
-            let Some((i, _)) = actors
-                .iter()
-                .enumerate()
-                .filter(|(_, it)| it.ready == Some(at))
-                .nth(pick)
-            else { panic!("counted as due") };
+            let Some((i, _)) = actors.iter().enumerate().filter(|(_, it)| it.ready == Some(at)).nth(pick) else {
+                panic!("counted as due")
+            };
             sim.advance(at.saturating_sub(sim.now()));
             let now = sim.now();
             let actor = &mut actors[i];
@@ -460,12 +453,9 @@ fn run(tape: &Tape, plan: &Plan, plant: Plant, name: &'static str) -> Result<(),
     // Every wait and guard ends before the record is read.
     drop(actors);
     ran?;
-    let (began, ended) =
-        (probe.began.load(Ordering::Relaxed), probe.ended.load(Ordering::Relaxed));
+    let (began, ended) = (probe.began.load(Ordering::Relaxed), probe.ended.load(Ordering::Relaxed));
     if began != enqueued || ended != began {
-        return Err(Broke::Oracle(format!(
-            "{enqueued} waits opened {began} wait spans and closed {ended}"
-        )));
+        return Err(Broke::Oracle(format!("{enqueued} waits opened {began} wait spans and closed {ended}")));
     }
     let recorded = probe.recorded();
     if recorded.len() != expected.len() {
@@ -612,10 +602,7 @@ fn a_cycle_of_two_holders(tape: &Tape) {
             1 => (CYCLE_B, 2),
             _ => (CYCLE_A, 1),
         };
-        assert!(
-            matches!(row.on, Blocked::Lock { name, mode: Mode::Lock, .. } if name == want_on),
-            "{row:?}"
-        );
+        assert!(matches!(row.on, Blocked::Lock { name, mode: Mode::Lock, .. } if name == want_on), "{row:?}");
         assert_eq!(row.holder, Some(want_holder), "{row:?}");
         assert_eq!(row.span, span_of(row.thread), "{row:?}");
     }
@@ -784,8 +771,7 @@ fn oldest_in_row_order(rows: &[WaitRow]) -> u64 {
 #[test]
 fn the_oracle_catches_an_oldest_that_follows_the_row_order() {
     // alloc: a test's rows
-    let waiters: Vec<WaitRow> =
-        order_rows().into_iter().filter(|row| row.holder == Some(HEAD)).collect();
+    let waiters: Vec<WaitRow> = order_rows().into_iter().filter(|row| row.holder == Some(HEAD)).collect();
     let mut reversed = waiters.clone(); // alloc: a test's rows
     reversed.reverse();
     let (forward, backward) = (oldest_in_row_order(&waiters), oldest_in_row_order(&reversed));
@@ -857,10 +843,7 @@ fn a_contended_lock_on_two_threads_records_one_wait_behind_its_holder() {
     let lock: &'static Lock<u64> = Box::leak(Box::new(Lock::probed("dst.threads.state", 0, probe)));
     let line = line!() + 1;
     let held = lock.lock();
-    let waiter = crate::ok(std::thread::Builder::new()
-        .name("dst.lock.waiter".into())
-        .spawn(move || *lock.lock() += 1)
-    );
+    let waiter = crate::ok(std::thread::Builder::new().name("dst.lock.waiter".into()).spawn(move || *lock.lock() += 1));
     // The waiter counts as waiting from its wait span's start, before it parks: the holder's
     // release sees it from then.
     crate::ok(told.recv_timeout(Duration::from_secs(60)));

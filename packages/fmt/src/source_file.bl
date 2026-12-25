@@ -30,9 +30,8 @@ pub(crate) fn module_extension(name: &FileName) -> &'static str {
 /// Adds every Blaze file below `directory` to `files`, in a fixed order. Hidden directories and
 /// `target` hold nothing that a person wrote.
 pub(crate) fn blaze_files(directory: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    let mut entries = fs::read_dir(directory)?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<Vec<_>>>()?;
+    let mut entries =
+        fs::read_dir(directory)?.map(|entry| entry.map(|entry| entry.path())).collect::<io::Result<Vec<_>>>()?;
     entries.sort();
     for path in entries {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -81,11 +80,8 @@ where
         formatted_text.to_mut().insert(0, '\u{feff}');
     }
 
-    let formatted_file = emitter::FormattedFile {
-        filename,
-        original_text: original_text.as_str(),
-        formatted_text: &formatted_text,
-    };
+    let formatted_file =
+        emitter::FormattedFile { filename, original_text: original_text.as_str(), formatted_text: &formatted_text };
 
     emitter.emit_formatted_file(out, formatted_file)
 }

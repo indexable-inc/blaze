@@ -24,18 +24,16 @@ use core::alloc::Allocator;
 use blaze_hash::{FixedState, Set, SetOpts};
 
 use super::{
-    scratch_filled, scratch_vec,
-    decode::IntMode::Narrow,
-    SimplifyError,
+    SimplifyError, at_u16, at_u32,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each,
-        map_data_val, push_bin_emit,
-        push_bin, push_iconst, push_inst,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, map_data_val, push_bin,
+        push_bin_emit, push_iconst, push_inst,
     },
-    at_u16, at_u32, set_at, to_idx, to_u32,
+    decode::IntMode::Narrow,
+    scratch_filled, scratch_vec, set_at, to_idx, to_u32,
 };
 use crate::{
-    GuardedVec, Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
+    Block, BlockKind, Flags, Func, GuardedVec, IntCond, Op, Ty, View,
     builder::{Builder, Full, MemAttrs, Param, Variadic},
     cfg::CfgAnalysis,
     func::{Conv, Ext, FnAttrs, IntrinsicId, IntrinsicRec, ParamKind, ParamRec, SigRec},
@@ -172,14 +170,12 @@ pub(super) fn ensure_prefetch_intrinsic<A: Allocator>(func: &mut Func<A>) -> Int
     // A hint may receive a null or dangling address. Never inherit a stronger
     // parameter contract (or an indirect ABI) just because the name matches.
     let c_conv = Conv::C.to_byte();
-    let pointer = ParamRec {
-        facts: 0,
-        ty: Ty::PTR.0,
-        ext: Ext::None.to_byte(),
-        kind: ParamKind::Value.to_byte(),
-    };
+    let pointer = ParamRec { facts: 0, ty: Ty::PTR.0, ext: Ext::None.to_byte(), kind: ParamKind::Value.to_byte() };
     let compatible = |sig: &SigRec| {
-        sig.conv == c_conv && sig.bits == 0 && sig.params == 1 && sig.rets == 0
+        sig.conv == c_conv
+            && sig.bits == 0
+            && sig.params == 1
+            && sig.rets == 0
             && func.sig_params.get(to_idx(sig.first)) == Some(&pointer)
     };
     for (row, rec) in func.intrinsics.iter().enumerate() {
@@ -204,14 +200,7 @@ pub(super) fn ensure_prefetch_intrinsic<A: Allocator>(func: &mut Func<A>) -> Int
             let first = to_u32(func.sig_params.len());
             func.sig_params.push(pointer);
             let row = to_u32(func.sigs.len());
-            func.sigs.push(SigRec {
-                first,
-                params: 1,
-                rets: 0,
-                conv: c_conv,
-                bits: 0,
-                pad: [0; 2],
-            });
+            func.sigs.push(SigRec { first, params: 1, rets: 0, conv: c_conv, bits: 0, pad: [0; 2] });
             row
         }
     };
@@ -219,11 +208,7 @@ pub(super) fn ensure_prefetch_intrinsic<A: Allocator>(func: &mut Func<A>) -> Int
     let name_first = to_u32(func.names.len());
     func.names.extend_from_slice(want);
     let id = to_u32(func.intrinsics.len());
-    func.intrinsics.push(IntrinsicRec {
-        name_first,
-        name_len: to_u32(want.len()),
-        sig: sig_row,
-    });
+    func.intrinsics.push(IntrinsicRec { name_first, name_len: to_u32(want.len()), sig: sig_row });
     IntrinsicId(id)
 }
 
@@ -390,8 +375,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
 
         // Deduplicate during planning, preserving the first occurrence in body order.
         let mut strided = scratch_vec(0, wave_alloc);
-        let mut seen: Set<StridedLoad, FixedState, A> =
-            Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+        let mut seen: Set<StridedLoad, FixedState, A> = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut links = scratch_vec(0, wave_alloc);
 
         let is_invariant_base = |base: u32| -> bool {
@@ -441,13 +425,9 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         }
 
         set_at(&mut planned_body, body_i, plans.len());
-        with alloc = wave_alloc { plans.push(LoopPrefetchPlan {
-            iv,
-            bound,
-            lookahead_delta: lookahead.saturating_mul(step),
-            strided,
-            links,
-        }) };
+        with alloc = wave_alloc {
+            plans.push(LoopPrefetchPlan { iv, bound, lookahead_delta: lookahead.saturating_mul(step), strided, links })
+        };
     }
 
     if plans.is_empty() {
@@ -489,22 +469,13 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             // lookahead cannot wrap to an earlier (potentially inaccessible) table entry.
             let k_la = push_iconst(&mut func, Ty::I64, plan.lookahead_delta);
             let k_one = push_iconst(&mut func, Ty::I64, 1);
-            let last_idx = push_bin_emit(
-                &mut func,
-                Op::Sub,
-                Flags::NONE,
-                Ty::I64,
-                bound_new,
-                EmitVal::New(k_one),
-                &mut fixups,
-            );
-            let remaining = push_bin_emit(
-                &mut func, Op::Sub, Flags::NONE, Ty::I64, EmitVal::New(last_idx), iv_new, &mut fixups,
-            );
+            let last_idx =
+                push_bin_emit(&mut func, Op::Sub, Flags::NONE, Ty::I64, bound_new, EmitVal::New(k_one), &mut fixups);
+            let remaining =
+                push_bin_emit(&mut func, Op::Sub, Flags::NONE, Ty::I64, EmitVal::New(last_idx), iv_new, &mut fixups);
             let delta = push_bin(&mut func, Op::Umin, Flags::NONE, Ty::I64, k_la, remaining);
-            let i_pf = push_bin_emit(
-                &mut func, Op::Add, Flags::NONE, Ty::I64, iv_new, EmitVal::New(delta), &mut fixups,
-            );
+            let i_pf =
+                push_bin_emit(&mut func, Op::Add, Flags::NONE, Ty::I64, iv_new, EmitVal::New(delta), &mut fixups);
 
             for s in plan.strided.iter() {
                 // An earlier trap or diverging call can prevent the original
@@ -518,8 +489,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             }
         }
 
-        let mut links = plan.into_iter().flat_map(|p| p.links.iter())
-            .take(MAX_PREFETCHES_PER_LOOP - inserted_here);
+        let mut links = plan.into_iter().flat_map(|p| p.links.iter()).take(MAX_PREFETCHES_PER_LOOP - inserted_here);
         let mut next_link = links.next().copied();
         for inst in range {
             let mapped = copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut fixups);
@@ -557,16 +527,9 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
 /// - `bits = (m * 0x0002_0408_1020_4081) >> 56` (exact 8-bit mask in 1 multiply + 1 shift)
 ///
 /// Runs identically in both `eval::run_calls_in` and native AArch64/x86-64 opt codegen.
-pub fn build_swisstable_probe_16b<A: Allocator + Copy>(
-    alloc: A,
-) -> Result<Func<A>, SimplifyError> {
+pub fn build_swisstable_probe_16b<A: Allocator + Copy>(alloc: A) -> Result<Func<A>, SimplifyError> {
     let mut b = Builder::<A, Full>::new_in(64, alloc);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(Ty::PTR), Param::of(Ty::I8)],
-        &[Param::of(Ty::I64)],
-    );
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I8)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
 
     let entry = b.create_block(BlockKind::Normal);
@@ -625,16 +588,10 @@ pub fn build_swisstable_probe_16b<A: Allocator + Copy>(
 /// multiply with zero hardware `udiv` instructions.
 pub fn build_fast_utoa_u64<A: Allocator + Copy>(alloc: A) -> Result<Func<A>, SimplifyError> {
     let mut b = Builder::<A, Full>::new_in(64, alloc);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(Ty::I64), Param::of(Ty::PTR)],
-        &[Param::of(Ty::I64)],
-    );
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
 
-    let [entry, write_loop, rev_init, rev_hdr, rev_body, done] =
-        [(); 6].map(|_| b.create_block(BlockKind::Normal));
+    let [entry, write_loop, rev_init, rev_hdr, rev_body, done] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
 
     b.begin(entry);
     let val = b.param(Ty::I64);
@@ -693,8 +650,8 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::{
-        BlockKind, Builder, Conv, Flags, FnAttrs, Full, Func, IntCond, IntrinsicId, MemAttrs, Narrow,
-        Op, PREFETCH_READ_L1_INTRINSIC, Param, PrefetchStats, Ty, Variadic, View, build_fast_utoa_u64,
+        BlockKind, Builder, Conv, Flags, FnAttrs, Full, Func, IntCond, IntrinsicId, MemAttrs, Narrow, Op,
+        PREFETCH_READ_L1_INTRINSIC, Param, PrefetchStats, Ty, Variadic, View, build_fast_utoa_u64,
         build_swisstable_probe_16b, insert_software_prefetch, to_idx, to_u32, verify,
     };
     use crate::simplify::sound_tests::{must_ok, must_ok_msg, must_some};
@@ -803,9 +760,7 @@ mod tests {
 
     fn pointer_walk(inverted: bool, hint: Flags, flags: Flags) -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::PTR)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::PTR)]);
         b.set_signature(sig);
         let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);
@@ -881,12 +836,7 @@ mod tests {
     fn eval_swisstable_probe(probe: &Func<TestHeap>, ctrl: [u8; 16], h2: u8) -> u64 {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let caller_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8)], &[Param::of(Ty::I64)]);
-        let probe_sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I8)],
-            &[Param::of(Ty::I64)],
-        );
+        let probe_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I8)], &[Param::of(Ty::I64)]);
         b.set_signature(caller_sig);
         let callee_ref = b.reference(RefKind::Func, 0);
         let slot = b.slot(16, 0, SlotKind::Temp);
@@ -905,14 +855,7 @@ mod tests {
 
         let bodies = SingleCallee { func: probe };
         let outcome = must_ok_msg(
-            run_calls_in(
-                harness.view(),
-                CALLER_ID,
-                &[Val::Int(u128::from(h2))],
-                FUEL,
-                &bodies,
-                TestHeap,
-            ),
+            run_calls_in(harness.view(), CALLER_ID, &[Val::Int(u128::from(h2))], FUEL, &bodies, TestHeap),
             "evaluator runs swisstable_probe_16b",
         );
         match outcome {
@@ -944,32 +887,14 @@ mod tests {
             ([0x80; 16], 0x80),
             ([0x80; 16], 0x42),
             // Adjacent `h2` and `h2 ^ 1` (catches naive SWAR cross-byte borrow bugs!).
-            (
-                [
-                    0x42, 0x43, 0x42, 0x41, 0x80, 0xFE, 0x00, 0x42,
-                    0x43, 0x42, 0x43, 0xFF, 0x7F, 0x42, 0x43, 0x42,
-                ],
-                0x42,
-            ),
+            ([0x42, 0x43, 0x42, 0x41, 0x80, 0xFE, 0x00, 0x42, 0x43, 0x42, 0x43, 0xFF, 0x7F, 0x42, 0x43, 0x42], 0x42),
             // Boundary lanes: 0, 7, 8, 15.
-            (
-                [
-                    0x19, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x19,
-                    0x19, 0x80, 0x81, 0xFE, 0xFF, 0x18, 0x1A, 0x19,
-                ],
-                0x19,
-            ),
+            ([0x19, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x19, 0x19, 0x80, 0x81, 0xFE, 0xFF, 0x18, 0x1A, 0x19], 0x19),
             // All 0x00 and all 0xFF extremes.
             ([0x00; 16], 0x00),
             ([0xFF; 16], 0xFF),
             // Alternating pattern.
-            (
-                [
-                    0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5,
-                    0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5,
-                ],
-                0xA5,
-            ),
+            ([0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5], 0xA5),
         ];
 
         for (ctrl, h2) in cases {
@@ -988,18 +913,8 @@ mod tests {
 
     fn eval_fast_utoa(utoa: &Func<TestHeap>, val: u64, expected: &[u8]) {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let caller_sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64)],
-            &[Param::of(Ty::I64), Param::of(Ty::I32)],
-        );
-        let utoa_sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::PTR)],
-            &[Param::of(Ty::I64)],
-        );
+        let caller_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64), Param::of(Ty::I32)]);
+        let utoa_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
         b.set_signature(caller_sig);
         let callee_ref = b.reference(RefKind::Func, 0);
         let dst_slot = b.slot(24, 0, SlotKind::Temp);
@@ -1022,14 +937,7 @@ mod tests {
 
         let bodies = SingleCallee { func: utoa };
         let outcome = must_ok_msg(
-            run_calls_in(
-                harness.view(),
-                CALLER_ID,
-                &[Val::Int(u128::from(val))],
-                FUEL,
-                &bodies,
-                TestHeap,
-            ),
+            run_calls_in(harness.view(), CALLER_ID, &[Val::Int(u128::from(val))], FUEL, &bodies, TestHeap),
             "evaluator runs fast_utoa_u64",
         );
         match outcome {

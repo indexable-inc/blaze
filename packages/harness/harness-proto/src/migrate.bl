@@ -20,12 +20,12 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::String;
 use crate::OwnedVec;
+use blaze_own::String;
 use blaze_text::{PutDisplay, Writes, text_in};
 
 use crate::event::{Body, Event};
-use crate::log::{self, MAGIC, LogError};
+use crate::log::{self, LogError, MAGIC};
 
 /// The converted log's name while it is written, beside `chat`.
 pub const TMP: &str = "chat.migrating";
@@ -63,7 +63,11 @@ pub enum Plant {
 ///
 /// # Errors
 /// An unrecognized log, a rejected frame, or insufficient storage for the conversion or plan.
-pub fn plan<A: Allocator + Copy>(marked: bool, chat: Option<&[u8]>, alloc: A) -> Result<OwnedVec<Step<A>, A>, LogError> {
+pub fn plan<A: Allocator + Copy>(
+    marked: bool,
+    chat: Option<&[u8]>,
+    alloc: A,
+) -> Result<OwnedVec<Step<A>, A>, LogError> {
     plan_planted(marked, chat, Plant::None, alloc)
 }
 
@@ -115,7 +119,8 @@ pub fn convert<A: Allocator + Copy>(ndjson: &[u8], alloc: A) -> Result<crate::fr
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let report = |cause| Event { ts, body: Body::Error { text: dropped(i.saturating_add(1), line.len(), cause, alloc) } };
+        let report =
+            |cause| Event { ts, body: Body::Error { text: dropped(i.saturating_add(1), line.len(), cause, alloc) } };
         let ev = match blaze_json::read_in(line, blaze_json::Limits::SHIPPED, alloc) {
             Ok(value) => Event::from_json(&value, alloc).unwrap_or_else(|| report(None)),
             Err(error) => report(Some(error)),
@@ -186,7 +191,8 @@ mod tests {
         fn step(&mut self, s: &Step<TestHeap>) -> Result<(), Why> {
             match s {
                 Step::WriteTmp(b) => {
-                    self.files.push(File { data: OwnedVec::from_slice_in(b.as_slice(), H), synced: OwnedVec::new_in(H) });
+                    self.files
+                        .push(File { data: OwnedVec::from_slice_in(b.as_slice(), H), synced: OwnedVec::new_in(H) });
                     self.names.insert(TMP, self.files.len() - 1);
                 }
                 Step::SyncTmp => {
@@ -279,11 +285,14 @@ mod tests {
         let mut lines = log.as_slice().split(|&b| b == b'\n');
         let last = lines.next_back().ok_or_else(|| why("missing torn line"))?;
         for line in lines {
-            let value = blaze_json::read_in(line, blaze_json::Limits::SHIPPED, H).map_err(|e| text_in(H, |o| o.put_display(&e)))?;
+            let value = blaze_json::read_in(line, blaze_json::Limits::SHIPPED, H)
+                .map_err(|e| text_in(H, |o| o.put_display(&e)))?;
             evs.push(Event::from_json(&value, H).ok_or_else(|| why("not an event"))?);
         }
         assert_eq!(evs.len(), 10);
-        let error = blaze_json::read_in(last, blaze_json::Limits::SHIPPED, H).err().ok_or_else(|| why("expected invalid JSON"))?;
+        let error = blaze_json::read_in(last, blaze_json::Limits::SHIPPED, H)
+            .err()
+            .ok_or_else(|| why("expected invalid JSON"))?;
         evs.push(Event { ts: 10, body: Body::Error { text: dropped(11, last.len(), Some(error), H) } });
         Ok(evs)
     }
@@ -423,7 +432,11 @@ mod tests {
     #[test]
     fn each_planted_bug_is_caught() -> Result<(), Why> {
         let want = expected()?;
-        for (plant, name) in [(Plant::NoSync, "NoSync"), (Plant::MarkFirst, "MarkFirst"), (Plant::TrustMark, "TrustMark")] {
+        for (plant, name) in [
+            (Plant::NoSync, "NoSync"),
+            (Plant::MarkFirst, "MarkFirst"),
+            (Plant::TrustMark, "TrustMark"),
+        ] {
             assert!(search(plant, want.as_slice()).is_some(), "{name} went uncaught");
         }
         Ok(())
@@ -450,8 +463,14 @@ mod tests {
         let parsed = log::read(converted.as_slice(), H).map_err(describe)?;
         assert_eq!(parsed.torn, None);
         assert_eq!(parsed.records.len(), 3);
-        assert!(matches!(parsed.records.get(1).and_then(|r| r.event.as_ref().ok()), Some(Event { ts: 42, body: Body::Error { .. } })));
-        assert!(matches!(parsed.records.get(2).and_then(|r| r.event.as_ref().ok()), Some(Event { ts: 42, body: Body::Error { .. } })));
+        assert!(matches!(
+            parsed.records.get(1).and_then(|r| r.event.as_ref().ok()),
+            Some(Event { ts: 42, body: Body::Error { .. } })
+        ));
+        assert!(matches!(
+            parsed.records.get(2).and_then(|r| r.event.as_ref().ok()),
+            Some(Event { ts: 42, body: Body::Error { .. } })
+        ));
         Ok(())
     }
 }

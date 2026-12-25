@@ -21,7 +21,9 @@ impl App {
         let Some(p) = self.palette.as_mut().filter(|p| p.mode != Mode::New) else { return false };
         let before = p.query.text.clone(); // alloc: short search query, compared only on an input event
         f(&mut p.query);
-        if p.query.text.contains(['\n', '\r', '\t']) { p.query.text = p.query.text.replace(['\n', '\r', '\t'], " "); }
+        if p.query.text.contains(['\n', '\r', '\t']) {
+            p.query.text = p.query.text.replace(['\n', '\r', '\t'], " ");
+        }
         if before != p.query.text {
             p.at = 0;
             p.changed = self.time;
@@ -51,12 +53,20 @@ impl App {
         }
         self.sync_draft_caret(text, [caret, anchor, lo, hi], self.focused);
         // A long query stays on one line. Follow the caret horizontally without a distracting visible scroller.
-        if let (Some(area), Some([left, _, width, _])) = (field.entity().try_cloned::<&Laid>(), words_caret(&mut self.paint.borrow_mut(), text.entity())) {
+        if let (Some(area), Some([left, _, width, _])) =
+            (field.entity().try_cloned::<&Laid>(), words_caret(&mut self.paint.borrow_mut(), text.entity()))
+        {
             let shown = field.entity().try_cloned::<&ScrollState>().unwrap_or_default();
-            let x = if left < area.x { shown.x + left - area.x }
-                else if left + width > area.x + area.w { shown.x + left + width - area.x - area.w }
-                else { shown.x };
-            if (x.max(0.0) - shown.x).abs() > 0.01 { scroll_quietly(field.entity(), ScrollState { x: x.max(0.0), y: 0.0 }); }
+            let x = if left < area.x {
+                shown.x + left - area.x
+            } else if left + width > area.x + area.w {
+                shown.x + left + width - area.x - area.w
+            } else {
+                shown.x
+            };
+            if (x.max(0.0) - shown.x).abs() > 0.01 {
+                scroll_quietly(field.entity(), ScrollState { x: x.max(0.0), y: 0.0 });
+            }
         }
     }
 
@@ -69,21 +79,32 @@ impl App {
 
     pub(in crate::app) fn palette_pointer_down(&mut self, clicks: isize) {
         let (x, y) = (self.pointer.x, self.pointer.y);
-        let inside = self.palette_field().and_then(|f| f.entity().try_cloned::<&Laid>()).is_some_and(|l| l.contains(x, y));
-        if !inside { return; }
+        let inside =
+            self.palette_field().and_then(|f| f.entity().try_cloned::<&Laid>()).is_some_and(|l| l.contains(x, y));
+        if !inside {
+            return;
+        }
         let Some(at) = self.palette_index(x, y) else { return };
         let unit = Unit::of_clicks(clicks);
         let Some(p) = self.palette.as_mut() else { return };
-        if p.query.marked.is_some() { return; }
-        if self.mods.shift && clicks == 1 { p.query.caret = at; }
-        else { let span = p.query.press(at, unit); p.query_drag = Some((unit, span)); }
+        if p.query.marked.is_some() {
+            return;
+        }
+        if self.mods.shift && clicks == 1 {
+            p.query.caret = at;
+        } else {
+            let span = p.query.press(at, unit);
+            p.query_drag = Some((unit, span));
+        }
         self.poke();
     }
 
     pub(in crate::app) fn palette_pointer_drag(&mut self) {
         let Some((unit, span)) = self.palette.as_ref().and_then(|p| p.query_drag) else { return };
         let Some(at) = self.palette_index(self.pointer.x, self.pointer.y) else { return };
-        if let Some(p) = self.palette.as_mut() { p.query.drag_to(at, unit, span); }
+        if let Some(p) = self.palette.as_mut() {
+            p.query.drag_to(at, unit, span);
+        }
         self.poke();
     }
 }

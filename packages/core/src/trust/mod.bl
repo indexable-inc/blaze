@@ -22,20 +22,16 @@
 //!
 //! Sizes are bounded before anything is kept ([`MOST_FILE`], [`MOST_ROOTS`], [`MOST_DER`]).
 
-use std::{
-    alloc::Allocator,
-    fmt,
-    path::PathBuf,
-};
+use std::{alloc::Allocator, fmt, path::PathBuf};
 
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code, reason = "Security.framework and CoreFoundation calls, opened at first use")]
 pub mod macos;
+pub mod pem;
 #[cfg(target_os = "windows")]
 pub mod windows;
-pub mod pem;
 
 /// The most bytes of one bundle file read.
 pub const MOST_FILE: u64 = 16 << 20;

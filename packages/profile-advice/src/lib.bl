@@ -468,7 +468,8 @@ impl<A: Allocator> ProfileSummary<A> {
                 max_ns: row.most,
             });
         }
-        top_waits.sort_unstable_by(|a, b| b.total_ns.cmp(&a.total_ns).then_with(|| a.name.as_str().cmp(b.name.as_str())));
+        top_waits
+            .sort_unstable_by(|a, b| b.total_ns.cmp(&a.total_ns).then_with(|| a.name.as_str().cmp(b.name.as_str())));
         top_waits.truncate(MAX_SUMMARY_WAITS);
 
         let mut effects = Vec::new_in(alloc);
@@ -549,9 +550,10 @@ pub fn analyze_in<A: Allocator + Copy>(summary: &ProfileSummary<A>, alloc: A) ->
     let mut out = Vec::new_in(alloc);
 
     // 1. Critical path: hottest span > 25% of wall_ns -> exact share + Amdahl max speedup.
-    let top = summary.top_spans.iter().max_by(|a, b| {
-        a.wall_ns.cmp(&b.wall_ns).then_with(|| b.path.as_str().cmp(a.path.as_str()))
-    });
+    let top = summary
+        .top_spans
+        .iter()
+        .max_by(|a, b| a.wall_ns.cmp(&b.wall_ns).then_with(|| b.path.as_str().cmp(a.path.as_str())));
     let critical = top.filter(|span| summary.wall_ns > 0 && u128::from(span.wall_ns) * 4 > u128::from(summary.wall_ns));
     if let Some(top) = critical {
         let share = pct_of(top.wall_ns, summary.wall_ns);
@@ -694,11 +696,8 @@ pub fn analyze_in<A: Allocator + Copy>(summary: &ProfileSummary<A>, alloc: A) ->
         let denom = u128::from(summary.wall_ns) * u128::from(summary.workers);
         let used_pct = Cast::<u128, u8>::truncate(((u128::from(summary.cpu_ns) * 100) / denom).min(100));
         let idle_headroom = 100u8.saturating_sub(used_pct);
-        let severity = if summary.workers >= 8 || summary.cpu_ns <= summary.wall_ns {
-            Severity::High
-        } else {
-            Severity::Medium
-        };
+        let severity =
+            if summary.workers >= 8 || summary.cpu_ns <= summary.wall_ns { Severity::High } else { Severity::Medium };
         out.push(Advice {
             severity,
             category: Category::Parallelism,
@@ -869,11 +868,8 @@ pub fn analyze_in<A: Allocator + Copy>(summary: &ProfileSummary<A>, alloc: A) ->
     const MIB_128: u64 = 128 * 1024 * 1024;
     for site in summary.top_sites.iter() {
         if site.bytes > MIB_32 || site.allocs > 100_000 {
-            let severity = if site.bytes > MIB_128 || site.allocs > 500_000 {
-                Severity::High
-            } else {
-                Severity::Medium
-            };
+            let severity =
+                if site.bytes > MIB_128 || site.allocs > 500_000 { Severity::High } else { Severity::Medium };
             let impact_pct = if severity == Severity::High { 20 } else { 10 };
             out.push(Advice {
                 severity,

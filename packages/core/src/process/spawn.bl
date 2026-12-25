@@ -93,11 +93,7 @@ pub(super) struct Spawned {
 
 /// `program` started with its output piped, its input piped where it has `input` (else
 /// `/dev/null`), joining the cgroup whose `cgroup.procs` is `procs` before its program runs.
-pub(super) fn spawn(
-    program: &Program<'_>,
-    input: bool,
-    procs: Option<&CStr>,
-) -> io::Result<Spawned> {
+pub(super) fn spawn(program: &Program<'_>, input: bool, procs: Option<&CStr>) -> io::Result<Spawned> {
     spawn_with(program, input, procs, &[], false)
 }
 
@@ -241,37 +237,30 @@ impl Plan {
         }
         argv.push(ptr::null());
         envp.push(ptr::null());
-        Ok(Plan {
-            program: base.wrapping_add(resolved),
-            argv,
-            envp,
-            dir: base.wrapping_add(dir),
-            _bytes: bytes,
-        })
+        Ok(Plan { program: base.wrapping_add(resolved), argv, envp, dir: base.wrapping_add(dir), _bytes: bytes })
     }
 }
 
 /// Writes to `into` the file `program` names: itself where it has a `/`, else the first
 /// executable file of that name on the command's `PATH`. Relative and empty entries are
 /// relative to the command's directory, where the child will run, never the daemon's.
-fn resolve(
-    program: &Path,
-    env: &[(OsString, OsString)],
-    dir: &Path,
-    into: &mut Vec<u8>,
-) -> io::Result<()> {
+fn resolve(program: &Path, env: &[(OsString, OsString)], dir: &Path, into: &mut Vec<u8>) -> io::Result<()> {
     let named = program.as_os_str().as_bytes();
     if named.contains(&b'/') {
         into.extend_from_slice(named);
         return Ok(());
     }
-    let path = env.iter().rev().find(|(name, _)| name == "PATH").map(|(_, value)| value.as_os_str()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            // alloc: an error path.
-            format!("{}: PATH is not set in the command's environment; set PATH or name the program by path", program.display()),
-        )
-    })?;
+    let path =
+        env.iter().rev().find(|(name, _)| name == "PATH").map(|(_, value)| value.as_os_str()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                // alloc: an error path.
+                format!(
+                    "{}: PATH is not set in the command's environment; set PATH or name the program by path",
+                    program.display()
+                ),
+            )
+        })?;
     // A relative working directory is relative to the parent once; exec runs after chdir.
     let absolute;
     let dir = if dir.is_absolute() {
@@ -287,8 +276,8 @@ fn resolve(
             candidate.push(dir);
             candidate.push(OsStr::from_bytes(entry));
             candidate.push(program);
-            let runs = std::fs::metadata(&*candidate)
-                .is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0);
+            let runs =
+                std::fs::metadata(&*candidate).is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0);
             if runs {
                 into.extend_from_slice(candidate.as_os_str().as_bytes());
                 return true;
@@ -355,8 +344,8 @@ mod sources {
 
     pub(super) fn open(path: &CStr, access: OpenFlags) -> io::Result<ExecSource> {
         let flags = access | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
-        let fd = crate::raw::retry_intr(|| blaze_sys::posix::io::open(Path::new(path), flags, 0))
-            .map_err(super::os_error)?;
+        let fd =
+            crate::raw::retry_intr(|| blaze_sys::posix::io::open(Path::new(path), flags, 0)).map_err(super::os_error)?;
         // SAFETY: open returned a fresh descriptor whose sole ownership transfers here.
         ExecSource::above_stdio(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) })
     }
@@ -441,8 +430,8 @@ fn clone(plan: &Plan, fds: [&ExecSource; 3], ask: &ChildAsk<'_>) -> io::Result<C
         // alloc: once per thread that spawns, kept: the child's stack, its room unwritten.
         stack.clear();
         stack.reserve(STACK);
-        let stack = stack.spare_capacity_mut().get_mut(..STACK)
-            .ok_or_else(|| io::Error::other("insufficient child stack"))?;
+        let stack =
+            stack.spare_capacity_mut().get_mut(..STACK).ok_or_else(|| io::Error::other("insufficient child stack"))?;
         clone_on(stack, plan, fds, ask)
     })
 }
@@ -660,9 +649,7 @@ fn run(child: &mut Child<'_>) -> i32 {
             linux::exit_group(crate::exit::Exit::ExecFailed.code());
         }
     }
-    let errno = if let (Some(exec_fd), Some((argv, envp))) =
-        (child.confine.and_then(|c| c.exec_fd), child.exec_args)
-    {
+    let errno = if let (Some(exec_fd), Some((argv, envp))) = (child.confine.and_then(|c| c.exec_fd), child.exec_args) {
         linux::execveat(exec_fd, SysPath::EMPTY, argv, envp, linux::AtFlags::EMPTY_PATH)
     } else {
         // SAFETY: `plan.program` is a live NUL-terminated path and `plan.argv`/`plan.envp` are
@@ -755,7 +742,8 @@ fn posix_spawn(
     check(unsafe { proc::posix_spawnattr_setsigmask(&mut attr.0, &none) })?;
     let signals = core::ffi::c_short::try_from(proc::POSIX_SPAWN_SETSIGDEF | proc::POSIX_SPAWN_SETSIGMASK)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    let flags = CLOEXEC_DEFAULT | signals
+    let flags = CLOEXEC_DEFAULT
+        | signals
         | if session {
             SETSID
         } else if group {

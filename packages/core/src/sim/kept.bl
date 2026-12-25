@@ -73,12 +73,7 @@ impl Descriptors {
     }
 
     fn close_oldest(&mut self) {
-        let Some((oldest, _)) = self
-            .entries
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, it)| it.used)
-        else { return };
+        let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, it)| it.used) else { return };
         self.entries.remove(oldest);
         self.closed = self.closed.saturating_add(1);
     }

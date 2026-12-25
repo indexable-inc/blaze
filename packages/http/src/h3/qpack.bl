@@ -7,8 +7,8 @@
 
 use core::{fmt, str};
 
-use blaze_own::{AllocFailure, DropWith, SharedAlloc, cap, replace_linear};
 use crate::Scratch;
+use blaze_own::{AllocFailure, DropWith, SharedAlloc, cap, replace_linear};
 
 use super::frame::{MOST_FRAME, code};
 use super::huffman::{self, HuffmanError};
@@ -195,9 +195,7 @@ impl fmt::Display for QpackError {
                 f.write_str(match what {
                     DynamicRef::RequiredInsertCount => "its Required Insert Count is not 0",
                     DynamicRef::IndexedLine => "an indexed field line names the dynamic table",
-                    DynamicRef::NameReference => {
-                        "a literal's name reference names the dynamic table"
-                    }
+                    DynamicRef::NameReference => "a literal's name reference names the dynamic table",
                     DynamicRef::PostBase => "a field line uses a post-base index",
                 })?;
                 f.write_str(
@@ -215,9 +213,7 @@ impl fmt::Display for QpackError {
                 write!(f, "static table index {index} is past its 99 entries")
             }
             QpackError::CutInteger => f.write_str("the field section ends inside an integer"),
-            QpackError::IntegerPast64Bits => {
-                f.write_str("an integer in the field section is past 64 bits")
-            }
+            QpackError::IntegerPast64Bits => f.write_str("an integer in the field section is past 64 bits"),
             QpackError::StringPastSection { len } => {
                 write!(f, "a string of {len} bytes runs past the field section")
             }
@@ -237,17 +233,25 @@ impl QpackError {
     /// Only malformed QPACK representations are decompression failures.
     pub(super) fn code(self) -> u64 {
         match self {
-            Self::Allocation(_) | Self::Huffman(HuffmanError::Allocation(_))
-            | Self::InvalidRange { .. } => code::H3_INTERNAL_ERROR,
-            Self::TooManyFields | Self::SectionTooLarge
-            | Self::Huffman(HuffmanError::OutputLimit) => code::H3_EXCESSIVE_LOAD,
-            Self::UppercaseName { .. } | Self::NotUtf8 { .. } => code::H3_MESSAGE_ERROR,
-            Self::Dynamic(_) | Self::NegativeBase | Self::StaticIndex { .. }
-            | Self::CutInteger | Self::IntegerPast64Bits | Self::StringPastSection { .. }
-            | Self::Huffman(HuffmanError::CodePast30Bits | HuffmanError::Eos
-                | HuffmanError::LongPadding | HuffmanError::PaddingNotOnes) => {
-                code::QPACK_DECOMPRESSION_FAILED
+            Self::Allocation(_) | Self::Huffman(HuffmanError::Allocation(_)) | Self::InvalidRange { .. } => {
+                code::H3_INTERNAL_ERROR
             }
+            Self::TooManyFields | Self::SectionTooLarge | Self::Huffman(HuffmanError::OutputLimit) => {
+                code::H3_EXCESSIVE_LOAD
+            }
+            Self::UppercaseName { .. } | Self::NotUtf8 { .. } => code::H3_MESSAGE_ERROR,
+            Self::Dynamic(_)
+            | Self::NegativeBase
+            | Self::StaticIndex { .. }
+            | Self::CutInteger
+            | Self::IntegerPast64Bits
+            | Self::StringPastSection { .. }
+            | Self::Huffman(
+                HuffmanError::CodePast30Bits
+                | HuffmanError::Eos
+                | HuffmanError::LongPadding
+                | HuffmanError::PaddingNotOnes,
+            ) => code::QPACK_DECOMPRESSION_FAILED,
         }
     }
 }
@@ -308,9 +312,7 @@ impl<'b, 'a> Section<'b, 'a> {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
         let decoded = self.decoded.as_str();
         // decode validates both ranges before storing a line. The text is immutable here.
-        self.lines.iter().map_while(move |&(name, value)| {
-            Some((name.of(decoded)?, value.of(decoded)?))
-        })
+        self.lines.iter().map_while(move |&(name, value)| Some((name.of(decoded)?, value.of(decoded)?)))
     }
 
     /// The value of the first field named `name`.
@@ -327,10 +329,7 @@ impl fmt::Debug for Section<'_, '_> {
 
 /// The fields of the section `block`, in order, or why it is not one this endpoint reads. The
 /// section's lines and Huffman text are in `alloc`; everything else is borrowed from `block`.
-pub(crate) fn decode<'b, 'a>(
-    block: &'b [u8],
-    alloc: SharedAlloc<'a>,
-) -> Result<Section<'b, 'a>, QpackError> {
+pub(crate) fn decode<'b, 'a>(block: &'b [u8], alloc: SharedAlloc<'a>) -> Result<Section<'b, 'a>, QpackError> {
     let Ok(limit) = usize::try_from(MOST_FRAME) else { return Err(QpackError::SectionTooLarge) };
     if block.len() > limit {
         return Err(QpackError::SectionTooLarge);
@@ -444,9 +443,7 @@ pub(super) fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64),
         if shift == 63 && byte > 1 {
             return Err(QpackError::IntegerPast64Bits);
         }
-        let group = u64::from(byte & 0x7f)
-            .checked_shl(shift)
-            .ok_or(QpackError::IntegerPast64Bits)?;
+        let group = u64::from(byte & 0x7f).checked_shl(shift).ok_or(QpackError::IntegerPast64Bits)?;
         value = value.checked_add(group).ok_or(QpackError::IntegerPast64Bits)?;
         if byte & 0x80 == 0 {
             return Ok((flags, value));
@@ -511,8 +508,7 @@ mod tests {
     use blaze_own::testing;
 
     use super::{
-        AllocFailure, DynamicRef, HuffmanError, MOST_FRAME, QpackError, Scratch, code, decode,
-        encode, get_int, put_int,
+        AllocFailure, DynamicRef, HuffmanError, MOST_FRAME, QpackError, Scratch, code, decode, encode, get_int, put_int,
     };
     use crate::{must_err, must_ok, must_some};
 
@@ -527,7 +523,10 @@ mod tests {
 
     #[test]
     fn failed_decode_releases_partial_lines_and_huffman_text() {
-        use blaze_own::{Erased, testing::{Counting, FailAt}};
+        use blaze_own::{
+            Erased,
+            testing::{Counting, FailAt},
+        };
 
         // Static :status 200, then :authority with the Huffman encoding of "0".
         let block = [0, 0, 0xd9, 0x50, 0x81, 0x07];
@@ -541,11 +540,14 @@ mod tests {
             let failing = Erased::new(FailAt::at(&counted, at));
             let error = must_err(decode(&block, failing.shared()), "allocation refused");
             assert_eq!(error.code(), code::H3_INTERNAL_ERROR);
-            assert!(matches!(
-                error,
-                QpackError::Allocation(AllocFailure::Refused { .. })
-                | QpackError::Huffman(HuffmanError::Allocation(AllocFailure::Refused { .. }))
-            ), "allocation {at}: {error}");
+            assert!(
+                matches!(
+                    error,
+                    QpackError::Allocation(AllocFailure::Refused { .. })
+                        | QpackError::Huffman(HuffmanError::Allocation(AllocFailure::Refused { .. }))
+                ),
+                "allocation {at}: {error}"
+            );
             counted.assert_empty();
         }
     }
@@ -653,16 +655,11 @@ mod tests {
     fn huffman_values_and_long_indexes_are_read() {
         let alloc = testing::heap().shared();
         let mut block = Scratch::from_slice_in(&[0, 0, 0x50, 0x80 | 12], alloc);
-        block.extend_from_slice(&[
-            0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
-        ]);
+        block.extend_from_slice(&[0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]);
         // Indexed, static, index 95 (`user-agent`): 0xff then 95 - 63 = 32.
         block.extend_from_slice(&[0xff, 32]);
         let fields = must_ok(decode(block.as_slice(), alloc), "decode field section");
-        assert!(
-            fields.iter().eq([(":authority", "www.example.com"), ("user-agent", "")]),
-            "{fields:?}"
-        );
+        assert!(fields.iter().eq([(":authority", "www.example.com"), ("user-agent", "")]), "{fields:?}");
     }
 
     #[test]

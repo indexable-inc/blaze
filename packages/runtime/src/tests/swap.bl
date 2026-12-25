@@ -63,8 +63,7 @@ impl Drop for Value {
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let dropped: Arc<[AtomicU32; MAX_IDS]> =
-        Arc::new(core::array::from_fn(|_| AtomicU32::new(0)));
+    let dropped: Arc<[AtomicU32; MAX_IDS]> = Arc::new(core::array::from_fn(|_| AtomicU32::new(0)));
     let made = |id| Value { id, dropped: Arc::clone(&dropped) };
     let swap = Swap::planted("test.swap", made(0), Global, plant);
     let mut tasks: Vec<reclaim::Guard> = Vec::new();
@@ -96,14 +95,18 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
                 if let Some(task) = tasks.last() {
                     let seen = swap.read(task).id;
                     if seen != current {
-                        wrong = Some(Broke::Oracle(format!("step {step}: a reader saw value {seen}, and {current} was published last")));
+                        wrong = Some(Broke::Oracle(format!(
+                            "step {step}: a reader saw value {seen}, and {current} was published last"
+                        )));
                         break;
                     }
                 }
             }
         }
         if let Some(&id) = guarded.iter().find(|&&id| dropped[id].load(Ordering::SeqCst) > 0) {
-            wrong = Some(Broke::Oracle(format!("step {step}: value {id} was dropped while a task in when it was replaced is still in")));
+            wrong = Some(Broke::Oracle(format!(
+                "step {step}: value {id} was dropped while a task in when it was replaced is still in"
+            )));
             break;
         }
         if dropped[current].load(Ordering::SeqCst) > 0 {
@@ -119,7 +122,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let counts: Vec<u32> = (0..next).map(|id| dropped[id].load(Ordering::SeqCst)).collect();
     match counts.iter().all(|&c| c == 1) {
         true => Ok(()),
-        false => Err(Broke::Oracle(format!("{next} values were published and drop counts were {counts:?}, not each once"))),
+        false => {
+            Err(Broke::Oracle(format!("{next} values were published and drop counts were {counts:?}, not each once")))
+        }
     }
 }
 

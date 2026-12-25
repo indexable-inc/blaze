@@ -5,31 +5,28 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Errno;
 
-pub mod ro_map;
-pub mod slab;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod ro_map;
+pub mod slab;
 #[cfg(windows)]
 pub mod windows;
 
-pub use ro_map::SealedRoMap;
-pub use slab::FixedSlabPool;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub use linux::{
-    LinuxBulkIo as NativeBulkIo, LinuxBulkReader as NativeBulkReader,
-    LinuxSliceWriter as NativeSliceWriter,
+    LinuxBulkIo as NativeBulkIo, LinuxBulkReader as NativeBulkReader, LinuxSliceWriter as NativeSliceWriter,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{
-    MacosBulkIo as NativeBulkIo, MacosBulkReader as NativeBulkReader,
-    MacosSliceWriter as NativeSliceWriter,
+    MacosBulkIo as NativeBulkIo, MacosBulkReader as NativeBulkReader, MacosSliceWriter as NativeSliceWriter,
 };
+pub use ro_map::SealedRoMap;
+pub use slab::FixedSlabPool;
 #[cfg(windows)]
 pub use windows::{
-    WindowsBulkIo as NativeBulkIo, WindowsBulkReader as NativeBulkReader,
-    WindowsSliceWriter as NativeSliceWriter,
+    WindowsBulkIo as NativeBulkIo, WindowsBulkReader as NativeBulkReader, WindowsSliceWriter as NativeSliceWriter,
 };
 
 pub const SLAB_ALIGN: usize = 2 * 1024 * 1024;
@@ -82,12 +79,7 @@ pub enum BulkError {
     InvalidPath { index: usize },
     SlotOutOfRange { slot: usize, slot_count: usize },
     BufferTooSmall { needed: usize, capacity: usize },
-    OverlappingWrite {
-        first_offset: u64,
-        first_len: usize,
-        second_offset: u64,
-        second_len: usize,
-    },
+    OverlappingWrite { first_offset: u64, first_len: usize, second_offset: u64, second_len: usize },
     ShortIoExhausted { op: BulkOp, offset: u64, transferred: usize, expected: usize },
     OutputMismatch { requests: usize, outcomes: usize },
     UnsupportedTarget { op: BulkOp },
@@ -106,7 +98,10 @@ impl fmt::Display for BulkError {
                 write!(out, "need {needed} bytes but the buffer holds {capacity}")
             }
             Self::OverlappingWrite { first_offset, first_len, second_offset, second_len } => {
-                write!(out, "write of {first_len} bytes at {first_offset} overlaps write of {second_len} bytes at {second_offset}")
+                write!(
+                    out,
+                    "write of {first_len} bytes at {first_offset} overlaps write of {second_len} bytes at {second_offset}"
+                )
             }
             Self::ShortIoExhausted { op, offset, transferred, expected } => {
                 write!(out, "{op:?} at {offset} transferred {transferred} of {expected} bytes")
@@ -193,9 +188,8 @@ impl AtomicBulkStats {
     }
 
     fn record(counter: &AtomicU64, count: u64) {
-        let _updated = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-            Some(value.saturating_add(count))
-        });
+        let _updated =
+            counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| Some(value.saturating_add(count)));
     }
 }
 
@@ -272,10 +266,7 @@ impl ReadProgress {
     #[blaze::limit(panic, alloc)]
     pub fn next_action(&self) -> ReadAction {
         match self.state {
-            ReadState::Reading => ReadAction::Read {
-                offset: self.transferred,
-                len: self.step_len(),
-            },
+            ReadState::Reading => ReadAction::Read { offset: self.transferred, len: self.step_len() },
             ReadState::ProbingCap => ReadAction::ProbeCap { offset: crate::usize_to_u64(self.transferred) },
             ReadState::Done(outcome) => ReadAction::Complete(outcome),
             ReadState::Failed(err) => ReadAction::Error(err),
@@ -386,21 +377,15 @@ pub fn validate_disjoint_writes(slices: &[DisjointWrite<'_>]) -> Result<u64, Bul
 }
 
 #[blaze::limit(alloc)]
-pub fn validate_disjoint_fixed_writes(
-    pool: &FixedSlabPool,
-    slices: &[FixedSliceWrite],
-) -> Result<u64, BulkError> {
+pub fn validate_disjoint_fixed_writes(pool: &FixedSlabPool, slices: &[FixedSliceWrite]) -> Result<u64, BulkError> {
     for slice in slices {
         if slice.slot_index >= pool.slot_count() {
-            return Err(BulkError::SlotOutOfRange {
-                slot: slice.slot_index,
-                slot_count: pool.slot_count(),
-            });
+            return Err(BulkError::SlotOutOfRange { slot: slice.slot_index, slot_count: pool.slot_count() });
         }
-        let end = slice.slot_offset.checked_add(slice.len).ok_or(BulkError::InvalidArg {
-            op: BulkOp::WriteFixed,
-            what: "slot range overflows",
-        })?;
+        let end = slice
+            .slot_offset
+            .checked_add(slice.len)
+            .ok_or(BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "slot range overflows" })?;
         if end > pool.slot_bytes() {
             return Err(BulkError::BufferTooSmall { needed: end, capacity: pool.slot_bytes() });
         }
@@ -434,8 +419,7 @@ impl<'a> WriteRanges<'a> {
 
 #[blaze::limit(alloc)]
 fn validate_write_ranges(slices: WriteRanges<'_>) -> Result<u64, BulkError> {
-    let overflow: BulkError =
-        BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file range overflows" };
+    let overflow: BulkError = BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file range overflows" };
     let mut total: u64 = 0;
     let mut prev_start: u64 = 0;
     let mut prev_end: u64 = 0;
@@ -495,12 +479,7 @@ fn validate_write_ranges(slices: WriteRanges<'_>) -> Result<u64, BulkError> {
             }
             let second_end: u64 = second_offset.wrapping_add(crate::usize_to_u64(second_len));
             if first_offset < second_end {
-                return Err(BulkError::OverlappingWrite {
-                    first_offset,
-                    first_len,
-                    second_offset,
-                    second_len,
-                });
+                return Err(BulkError::OverlappingWrite { first_offset, first_len, second_offset, second_len });
             }
         }
     }
@@ -535,11 +514,7 @@ pub trait SliceWriter {
         slices: &[DisjointWrite<'_>],
     ) -> Result<u64, BulkError>;
 
-    fn write_fixed_slices(
-        &mut self,
-        pool: &FixedSlabPool,
-        slices: &[FixedSliceWrite],
-    ) -> Result<u64, BulkError>;
+    fn write_fixed_slices(&mut self, pool: &FixedSlabPool, slices: &[FixedSliceWrite]) -> Result<u64, BulkError>;
 
     fn sync_data(&mut self) -> Result<(), BulkError>;
     fn sync_full(&mut self) -> Result<(), BulkError>;
@@ -547,26 +522,22 @@ pub trait SliceWriter {
 }
 
 pub trait BulkWriter: SliceWriter {
-    fn write_slice_at(
-        &mut self,
-        pool: &mut FixedSlabPool,
-        file_offset: u64,
-        bytes: &[u8],
-    ) -> Result<usize, BulkError> {
+    fn write_slice_at(&mut self, pool: &mut FixedSlabPool, file_offset: u64, bytes: &[u8]) -> Result<usize, BulkError> {
         let written = self.write_disjoint_slices(pool, &[DisjointWrite { file_offset, bytes }])?;
         let Ok(len) = usize::try_from(written) else {
-            return Err(BulkError::InvalidArg {
-                op: BulkOp::WriteFixed,
-                what: "written length exceeds usize",
-            });
+            return Err(BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "written length exceeds usize" });
         };
         Ok(len)
     }
 }
 
 pub trait BulkIo {
-    type Reader<'a>: BulkReader where Self: 'a;
-    type Writer<'a>: BulkWriter where Self: 'a;
+    type Reader<'a>: BulkReader
+    where
+        Self: 'a;
+    type Writer<'a>: BulkWriter
+    where
+        Self: 'a;
     type RoMap: AsRef<[u8]>;
 
     fn reader(&mut self) -> Self::Reader<'_>;
@@ -586,17 +557,17 @@ pub trait BulkIo {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn read_output_slice_at(fd: crate::Fd, offset: u64, dst: &mut [u8]) -> Result<(), BulkError> {
     let expected = dst.len();
-    if !matches!(offset.checked_add(crate::usize_to_u64(expected)), Some(end) if end <= u64::from_ne_bytes(i64::MAX.to_ne_bytes())) {
+    if !matches!(offset.checked_add(crate::usize_to_u64(expected)), Some(end) if end <= u64::from_ne_bytes(i64::MAX.to_ne_bytes()))
+    {
         return Err(BulkError::InvalidArg { op: BulkOp::ReadFixed, what: "output read range overflows" });
     }
     let mut transferred = 0;
     let mut retries = 0;
     while transferred < expected {
         let at = offset + crate::usize_to_u64(transferred);
-        let remaining = dst.get_mut(transferred..).ok_or(BulkError::InvalidArg {
-            op: BulkOp::ReadFixed,
-            what: "output read position exceeds buffer",
-        })?;
+        let remaining = dst
+            .get_mut(transferred..)
+            .ok_or(BulkError::InvalidArg { op: BulkOp::ReadFixed, what: "output read position exceeds buffer" })?;
         match crate::posix::io::pread(fd, remaining, at) {
             Ok(0) => break,
             Ok(count) if count > remaining.len() => {
@@ -655,22 +626,12 @@ pub fn read_host_file_chunked(
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 const UNIX_PATH_BYTES: usize = 4096;
 
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 #[blaze::limit(panic, alloc)]
-fn unix_path<'a>(
-    path: &[u8],
-    buffer: &'a mut [u8],
-    index: usize,
-) -> Result<crate::Path<'a>, BulkError> {
+fn unix_path<'a>(path: &[u8], buffer: &'a mut [u8], index: usize) -> Result<crate::Path<'a>, BulkError> {
     if path.is_empty() {
         return Err(BulkError::InvalidPath { index });
     }
@@ -756,8 +717,7 @@ mod host {
 #[cfg(test)]
 mod validate_write_ranges_tests {
     use super::{
-        BulkError, BulkOp, DisjointWrite, FixedSliceWrite, WriteRanges, validate_disjoint_writes,
-        validate_write_ranges,
+        BulkError, BulkOp, DisjointWrite, FixedSliceWrite, WriteRanges, validate_disjoint_writes, validate_write_ranges,
     };
 
     #[test]
@@ -792,18 +752,11 @@ mod validate_write_ranges_tests {
         });
         assert_eq!(validate_write_ranges(WriteRanges::Fixed(&fixed)), Ok(9));
 
-        let sorted_overlap: [DisjointWrite<'_>; 2] = [
-            DisjointWrite { file_offset: 10, bytes: b"abcd" },
-            DisjointWrite { file_offset: 13, bytes: b"xy" },
-        ];
+        let sorted_overlap: [DisjointWrite<'_>; 2] =
+            [DisjointWrite { file_offset: 10, bytes: b"abcd" }, DisjointWrite { file_offset: 13, bytes: b"xy" }];
         assert_eq!(
             validate_disjoint_writes(&sorted_overlap),
-            Err(BulkError::OverlappingWrite {
-                first_offset: 10,
-                first_len: 4,
-                second_offset: 13,
-                second_len: 2,
-            })
+            Err(BulkError::OverlappingWrite { first_offset: 10, first_len: 4, second_offset: 13, second_len: 2 })
         );
 
         let unsorted_overlap: [DisjointWrite<'_>; 3] = [
@@ -813,12 +766,7 @@ mod validate_write_ranges_tests {
         ];
         assert_eq!(
             validate_disjoint_writes(&unsorted_overlap),
-            Err(BulkError::OverlappingWrite {
-                first_offset: 100,
-                first_len: 4,
-                second_offset: 102,
-                second_len: 2,
-            })
+            Err(BulkError::OverlappingWrite { first_offset: 100, first_len: 4, second_offset: 102, second_len: 2 })
         );
 
         let overflow: [DisjointWrite<'_>; 1] =

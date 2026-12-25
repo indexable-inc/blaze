@@ -10,7 +10,9 @@
 use core::mem::size_of;
 
 use crate::fs_watch::{WatchEvent, WatchEventKind, WatchToken};
-use crate::{CoreTicks, Errno, Timespec, u16_to_u32, u16_to_usize, u32_to_u64, u32_to_usize, u128_from_u64, usize_to_u64};
+use crate::{
+    CoreTicks, Errno, Timespec, u16_to_u32, u16_to_usize, u32_to_u64, u32_to_usize, u128_from_u64, usize_to_u64,
+};
 
 /// 4 KiB page size used for WHPX guest-physical address and host RAM alignment.
 pub const WHPX_PAGE_SIZE: u64 = 4096;
@@ -116,44 +118,40 @@ pub const fn validate_beneath_relative_utf16(rel_utf16: &[u16]) -> Result<(), Be
 /// so no error code is silently turned into success.
 pub const fn win32_error_to_errno(code: u32) -> Errno {
     match code {
-        1 => Errno::OpNotSupp,      // ERROR_INVALID_FUNCTION
-        2 | 3 => Errno::NoEnt,      // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
-        4 => Errno::MFile,          // ERROR_TOO_MANY_OPEN_FILES
-        5 => Errno::Acces,          // ERROR_ACCESS_DENIED
-        6 => Errno::BadF,           // ERROR_INVALID_HANDLE
-        8 | 14 => Errno::NoMem,     // ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY
-        17 => Errno::XDev,          // ERROR_NOT_SAME_DEVICE
-        19 => Errno::RoFs,          // ERROR_WRITE_PROTECT
-        32 | 33 => Errno::Busy,     // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
-        50 => Errno::OpNotSupp,     // ERROR_NOT_SUPPORTED
-        80 | 183 => Errno::Exist,   // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+        1 => Errno::OpNotSupp,          // ERROR_INVALID_FUNCTION
+        2 | 3 => Errno::NoEnt,          // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+        4 => Errno::MFile,              // ERROR_TOO_MANY_OPEN_FILES
+        5 => Errno::Acces,              // ERROR_ACCESS_DENIED
+        6 => Errno::BadF,               // ERROR_INVALID_HANDLE
+        8 | 14 => Errno::NoMem,         // ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY
+        17 => Errno::XDev,              // ERROR_NOT_SAME_DEVICE
+        19 => Errno::RoFs,              // ERROR_WRITE_PROTECT
+        32 | 33 => Errno::Busy,         // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+        50 => Errno::OpNotSupp,         // ERROR_NOT_SUPPORTED
+        80 | 183 => Errno::Exist,       // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
         87 | 123 | 161 => Errno::Inval, // ERROR_INVALID_PARAMETER, ERROR_INVALID_NAME, ERROR_BAD_PATHNAME
         109 | 232 | 233 => Errno::Pipe, // ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED
-        112 => Errno::NoSpc,        // ERROR_DISK_FULL
-        122 => Errno::Range,        // ERROR_INSUFFICIENT_BUFFER
-        145 => Errno::NotEmpty,     // ERROR_DIR_NOT_EMPTY
-        206 => Errno::NameTooLong,  // ERROR_FILENAME_EXCED_RANGE
-        258 | 1460 => Errno::TimedOut, // WAIT_TIMEOUT, ERROR_TIMEOUT
-        267 => Errno::NotDir,       // ERROR_DIRECTORY
-        995 => Errno::Canceled,     // ERROR_OPERATION_ABORTED
-        997 => Errno::InProgress,   // ERROR_IO_PENDING
-        1236 => Errno::ConnAborted, // ERROR_CONNECTION_ABORTED
-        1921 => Errno::Loop,        // ERROR_CANT_RESOLVE_FILENAME
-        10054 => Errno::ConnReset,  // WSAECONNRESET
-        10057 => Errno::NotConn,    // WSAENOTCONN
-        10060 => Errno::TimedOut,   // WSAETIMEDOUT
-        10061 => Errno::ConnRefused, // WSAECONNREFUSED
-        10048 => Errno::AddrInUse,  // WSAEADDRINUSE
-        10049 => Errno::AddrNotAvail, // WSAEADDRNOTAVAIL
-        10035 => Errno::Again,      // WSAEWOULDBLOCK
-        10036 => Errno::InProgress, // WSAEINPROGRESS
+        112 => Errno::NoSpc,            // ERROR_DISK_FULL
+        122 => Errno::Range,            // ERROR_INSUFFICIENT_BUFFER
+        145 => Errno::NotEmpty,         // ERROR_DIR_NOT_EMPTY
+        206 => Errno::NameTooLong,      // ERROR_FILENAME_EXCED_RANGE
+        258 | 1460 => Errno::TimedOut,  // WAIT_TIMEOUT, ERROR_TIMEOUT
+        267 => Errno::NotDir,           // ERROR_DIRECTORY
+        995 => Errno::Canceled,         // ERROR_OPERATION_ABORTED
+        997 => Errno::InProgress,       // ERROR_IO_PENDING
+        1236 => Errno::ConnAborted,     // ERROR_CONNECTION_ABORTED
+        1921 => Errno::Loop,            // ERROR_CANT_RESOLVE_FILENAME
+        10054 => Errno::ConnReset,      // WSAECONNRESET
+        10057 => Errno::NotConn,        // WSAENOTCONN
+        10060 => Errno::TimedOut,       // WSAETIMEDOUT
+        10061 => Errno::ConnRefused,    // WSAECONNREFUSED
+        10048 => Errno::AddrInUse,      // WSAEADDRINUSE
+        10049 => Errno::AddrNotAvail,   // WSAEADDRNOTAVAIL
+        10035 => Errno::Again,          // WSAEWOULDBLOCK
+        10036 => Errno::InProgress,     // WSAEINPROGRESS
         _ => {
             let [b0, b1, b2, b3] = code.to_le_bytes();
-            if b2 == 0 && b3 == 0 {
-                Errno::Unlisted(u16::from_le_bytes([b0, b1]))
-            } else {
-                Errno::Unlisted(u16::MAX)
-            }
+            if b2 == 0 && b3 == 0 { Errno::Unlisted(u16::from_le_bytes([b0, b1])) } else { Errno::Unlisted(u16::MAX) }
         }
     }
 }
@@ -210,28 +208,19 @@ pub const fn qpc_to_timespec(ticks: i64, freq: i64) -> Option<Timespec> {
 ///
 /// On Windows, `lpKernelTime` INCLUDES `lpIdleTime` (processthreadsapi.h), so `system` is
 /// `kernel_100ns.saturating_sub(idle_100ns)`.
-pub const fn windows_times_to_core_ticks(
-    idle_100ns: u64,
-    kernel_100ns: u64,
-    user_100ns: u64,
-) -> CoreTicks {
-    CoreTicks {
-        user: user_100ns,
-        system: kernel_100ns.saturating_sub(idle_100ns),
-        idle: idle_100ns,
-        nice: 0,
-    }
+pub const fn windows_times_to_core_ticks(idle_100ns: u64, kernel_100ns: u64, user_100ns: u64) -> CoreTicks {
+    CoreTicks { user: user_100ns, system: kernel_100ns.saturating_sub(idle_100ns), idle: idle_100ns, nice: 0 }
 }
 
 /// Maps a Win32 `FILE_NOTIFY_INFORMATION::Action` code (`FILE_ACTION_*`) into a
 /// `(WatchEventKind, needs_rearm)` pair.
 pub const fn map_windows_file_action(action: u32) -> (WatchEventKind, bool) {
     match action {
-        1 => (WatchEventKind::CREATE, false),            // FILE_ACTION_ADDED
-        2 => (WatchEventKind::DELETE, true),             // FILE_ACTION_REMOVED
-        3 => (WatchEventKind::WRITE, false),             // FILE_ACTION_MODIFIED
-        4 => (WatchEventKind::RENAME, true),             // FILE_ACTION_RENAMED_OLD_NAME
-        5 => (WatchEventKind::RENAME, false),            // FILE_ACTION_RENAMED_NEW_NAME
+        1 => (WatchEventKind::CREATE, false), // FILE_ACTION_ADDED
+        2 => (WatchEventKind::DELETE, true),  // FILE_ACTION_REMOVED
+        3 => (WatchEventKind::WRITE, false),  // FILE_ACTION_MODIFIED
+        4 => (WatchEventKind::RENAME, true),  // FILE_ACTION_RENAMED_OLD_NAME
+        5 => (WatchEventKind::RENAME, false), // FILE_ACTION_RENAMED_NEW_NAME
         _ => (WatchEventKind::ATTRIB, false),
     }
 }
@@ -241,11 +230,7 @@ pub const fn map_windows_file_action(action: u32) -> (WatchEventKind, bool) {
 ///
 /// Bounded by `buf.len() / 12` iterations and `out.len()` (Rule 18). Never panics on malformed or
 /// truncated buffers.
-pub fn parse_windows_notify_buffer(
-    buf: &[u8],
-    token: WatchToken,
-    out: &mut [WatchEvent],
-) -> usize {
+pub fn parse_windows_notify_buffer(buf: &[u8], token: WatchToken, out: &mut [WatchEvent]) -> usize {
     const HEADER_BYTES: usize = 12; // NextEntryOffset (u32) + Action (u32) + FileNameLength (u32)
     let mut offset: usize = 0;
     let mut written: usize = 0;
@@ -317,10 +302,7 @@ pub const fn whpx_validate_gpa_mapping(
     }
     let page_mask = WHPX_PAGE_SIZE.wrapping_sub(1);
     let host_off_u64 = usize_to_u64(host_offset);
-    if (host_off_u64 & page_mask) != 0
-        || (guest_address & page_mask) != 0
-        || (size_in_bytes & page_mask) != 0
-    {
+    if (host_off_u64 & page_mask) != 0 || (guest_address & page_mask) != 0 || (size_in_bytes & page_mask) != 0 {
         return Err(WhvMapRangeError::Unaligned);
     }
     let ram_len_u64 = usize_to_u64(ram_len);
@@ -556,10 +538,7 @@ pub fn parse_pe_header_bounds(prefix: &[u8]) -> Option<(usize, u32, u32)> {
     if size_of_image == 0 || size_of_image > PE_MAX_IMAGE_SIZE {
         return None;
     }
-    if size_of_headers == 0
-        || size_of_headers > PE_MAX_HEADER_SIZE
-        || size_of_headers > size_of_image
-    {
+    if size_of_headers == 0 || size_of_headers > PE_MAX_HEADER_SIZE || size_of_headers > size_of_image {
         return None;
     }
     let sec_bytes = u16_to_usize(num_sections).checked_mul(PE_SECTION_HEADER_SIZE)?;
@@ -621,17 +600,13 @@ pub fn parse_pe_header_info(headers: &[u8]) -> Option<PeHeaderInfo> {
 
     // Fold every 40-byte IMAGE_SECTION_HEADER deterministically into an 8-byte summary.
     let sections_offset = opt_end;
-    let mut fold: u64 = u32_to_u64(u16_to_u32(magic))
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ u32_to_u64(size_of_headers).rotate_left(17);
+    let mut fold: u64 =
+        u32_to_u64(u16_to_u32(magic)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u32_to_u64(size_of_headers).rotate_left(17);
     for idx in 0..u16_to_usize(num_sections) {
         let sec = sections_offset.checked_add(idx.checked_mul(PE_SECTION_HEADER_SIZE)?)?;
         for word_idx in 0..5usize {
             let word = pe_le_u64_at(headers, sec.checked_add(word_idx.checked_mul(8)?)?)?;
-            fold = fold
-                .wrapping_add(word)
-                .rotate_left(27)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            fold = fold.wrapping_add(word).rotate_left(27).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
     }
 
@@ -644,8 +619,8 @@ pub fn parse_pe_header_info(headers: &[u8]) -> Option<PeHeaderInfo> {
     let [ch0, ch1] = characteristics.to_le_bytes();
     let [f0, f1, f2, f3, f4, f5, f6, f7] = fold.to_le_bytes();
     let header_identity = [
-        t0, t1, t2, t3, s0, s1, s2, s3, c0, c1, c2, c3, e0, e1, e2, e3, m0, m1, n0, n1,
-        major_linker, minor_linker, ch0, ch1, f0, f1, f2, f3, f4, f5, f6, f7,
+        t0, t1, t2, t3, s0, s1, s2, s3, c0, c1, c2, c3, e0, e1, e2, e3, m0, m1, n0, n1, major_linker, minor_linker,
+        ch0, ch1, f0, f1, f2, f3, f4, f5, f6, f7,
     ];
 
     Some(PeHeaderInfo {
@@ -853,12 +828,11 @@ pub fn parse_pe_file_build_id(file: &[u8]) -> Option<PeBuildId> {
 mod tests {
     use super::{
         CODEVIEW_RSDS_SIGNATURE, CoreTicks, Errno, FILETIME_TICKS_PER_SEC, IMAGE_DEBUG_TYPE_CODEVIEW,
-        IMAGE_SCN_MEM_READ, PE32_OPT_SIGNATURE, PE32PLUS_OPT_SIGNATURE, PE_DOS_SIGNATURE,
-        PE_HEADER_ID_LEN, PE_NT_SIGNATURE, PeBuildId, Timespec, Utf16DecodeError,
-        WINDOWS_TO_UNIX_EPOCH_SECS, WatchEvent, WatchEventKind, WatchToken, filetime_to_unix_timespec,
-        parse_pe_build_id, parse_pe_file_build_id, parse_pe_header_info, parse_windows_notify_buffer,
-        qpc_to_timespec, utf16_to_utf8, validate_beneath_relative_utf16, whpx_validate_gpa_mapping,
-        win32_error_to_errno, windows_times_to_core_ticks,
+        IMAGE_SCN_MEM_READ, PE_DOS_SIGNATURE, PE_HEADER_ID_LEN, PE_NT_SIGNATURE, PE32_OPT_SIGNATURE,
+        PE32PLUS_OPT_SIGNATURE, PeBuildId, Timespec, Utf16DecodeError, WINDOWS_TO_UNIX_EPOCH_SECS, WatchEvent,
+        WatchEventKind, WatchToken, filetime_to_unix_timespec, parse_pe_build_id, parse_pe_file_build_id,
+        parse_pe_header_info, parse_windows_notify_buffer, qpc_to_timespec, utf16_to_utf8,
+        validate_beneath_relative_utf16, whpx_validate_gpa_mapping, win32_error_to_errno, windows_times_to_core_ticks,
     };
     use crate::test_support::some;
 
@@ -1058,8 +1032,8 @@ mod tests {
     #[blaze::may(panic, alloc)]
     fn pe64_rsds_extracts_exact_20_byte_id_in_memory_and_on_disk() {
         let want: [u8; 20] = [
-            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
-            0xFF, 0x10, 0x03, 0x00, 0x00, 0x00,
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x10, 0x03, 0x00,
+            0x00, 0x00,
         ];
         let img = build_synthetic_pe64(Some(&want), 0x6700_0001, 1024);
         assert!(parse_pe_build_id(&img) == Some(PeBuildId::CodeViewRsds(want)));
@@ -1231,10 +1205,7 @@ mod tests {
 
         // Unpaired high surrogate and unpaired low surrogate fail cleanly.
         assert!(utf16_to_utf8(&[0xD83Eu16], &mut out) == Err(Utf16DecodeError::InvalidSurrogate));
-        assert!(
-            utf16_to_utf8(&[0xD83Eu16, u16::from(b'x')], &mut out)
-                == Err(Utf16DecodeError::InvalidSurrogate)
-        );
+        assert!(utf16_to_utf8(&[0xD83Eu16, u16::from(b'x')], &mut out) == Err(Utf16DecodeError::InvalidSurrogate));
         assert!(utf16_to_utf8(&[0xDD80u16], &mut out) == Err(Utf16DecodeError::InvalidSurrogate));
     }
 }

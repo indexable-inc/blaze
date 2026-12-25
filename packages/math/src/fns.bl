@@ -174,13 +174,11 @@ pub(crate) const PIO2_3T: f64 = 8.478_427_660_368_899_569_97e-32;
 /// (`pi = 16 atan(1/5) - 4 atan(1/239)`) in integer arithmetic at 1536 bits and a long division,
 /// and the test `two_over_pi_is_machins` recomputes every word the same way and compares.
 pub(crate) const TWO_OVER_PI: [u64; 21] = [
-    0xa2f9_836e_4e44_1529, 0xfc27_57d1_f534_ddc0, 0xdb62_9599_3c43_9041,
-    0xfe51_63ab_debb_c561, 0xb724_6e3a_424d_d2e0, 0x0649_2eea_09d1_921c,
-    0xfe1d_eb1c_b129_a73e, 0xe882_35f5_2ebb_4484, 0xe99c_7026_b45f_7e41,
-    0x3991_d639_8353_39f4, 0x9c84_5f8b_bdf9_283b, 0x1ff8_97ff_de05_980f,
-    0xef2f_118b_5a0a_6d1f, 0x6d36_7ecf_27cb_09b7, 0x4f46_3f66_9e5f_ea2d,
-    0x7527_bac7_ebe5_f17b, 0x3d07_39f7_8a52_92ea, 0x6bfb_5fb1_1f8d_5d08,
-    0x5603_3046_fc7b_6bab, 0xf0cf_bc20_9af4_361d, 0xa9e3_9161_5ee6_1b08,
+    0xa2f9_836e_4e44_1529, 0xfc27_57d1_f534_ddc0, 0xdb62_9599_3c43_9041, 0xfe51_63ab_debb_c561, 0xb724_6e3a_424d_d2e0,
+    0x0649_2eea_09d1_921c, 0xfe1d_eb1c_b129_a73e, 0xe882_35f5_2ebb_4484, 0xe99c_7026_b45f_7e41, 0x3991_d639_8353_39f4,
+    0x9c84_5f8b_bdf9_283b, 0x1ff8_97ff_de05_980f, 0xef2f_118b_5a0a_6d1f, 0x6d36_7ecf_27cb_09b7, 0x4f46_3f66_9e5f_ea2d,
+    0x7527_bac7_ebe5_f17b, 0x3d07_39f7_8a52_92ea, 0x6bfb_5fb1_1f8d_5d08, 0x5603_3046_fc7b_6bab, 0xf0cf_bc20_9af4_361d,
+    0xa9e3_9161_5ee6_1b08,
 ];
 
 const S1: f64 = -1.666_666_666_666_663_243_48e-01;
@@ -409,10 +407,18 @@ pub fn tan<R: Real>(x: R) -> R {
 
 // ---- atan, atan2: fdlibm's s_atan.c, e_atan2.c -------------------------------------------------
 
-const ATANHI: [f64; 4] =
-    [4.636_476_090_008_060_935_15e-01, 7.853_981_633_974_482_789_99e-01, 9.827_937_232_473_290_540_82e-01, 1.570_796_326_794_896_558_00e+00];
-const ATANLO: [f64; 4] =
-    [2.269_877_745_296_168_709_24e-17, 3.061_616_997_868_383_017_93e-17, 1.390_331_103_123_099_845_16e-17, 6.123_233_995_736_766_035_87e-17];
+const ATANHI: [f64; 4] = [
+    4.636_476_090_008_060_935_15e-01,
+    7.853_981_633_974_482_789_99e-01,
+    9.827_937_232_473_290_540_82e-01,
+    1.570_796_326_794_896_558_00e+00,
+];
+const ATANLO: [f64; 4] = [
+    2.269_877_745_296_168_709_24e-17,
+    3.061_616_997_868_383_017_93e-17,
+    1.390_331_103_123_099_845_16e-17,
+    6.123_233_995_736_766_035_87e-17,
+];
 const AT: [f64; 11] = [
     3.333_333_333_333_293_180_27e-01,
     -1.999_999_999_987_648_324_76e-01,
@@ -523,8 +529,12 @@ const PS: [f64; 6] = [
     7.915_349_942_898_145_321_76e-04,
     3.479_331_075_960_211_675_70e-05,
 ];
-const QS: [f64; 4] =
-    [-2.403_394_911_734_414_218_78e+00, 2.020_945_760_233_505_694_71e+00, -6.882_839_716_054_532_930_30e-01, 7.703_815_055_590_193_527_91e-02];
+const QS: [f64; 4] = [
+    -2.403_394_911_734_414_218_78e+00,
+    2.020_945_760_233_505_694_71e+00,
+    -6.882_839_716_054_532_930_30e-01,
+    7.703_815_055_590_193_527_91e-02,
+];
 
 /// fdlibm's rational approximation of `(asin(sqrt z) - sqrt z) / z^(3/2)`.
 #[inline]
@@ -611,7 +621,8 @@ pub(crate) const LN2_TAIL: f64 = 2.319_046_813_846_299_558_42e-17;
 fn exp_kernel<R: Real>(hi: R, lo: R, k: R) -> R {
     let x = hi - lo;
     let xx = x * x;
-    let c = x - xx * (R::splat(P1) + xx * (R::splat(P2) + xx * (R::splat(P3) + xx * (R::splat(P4) + xx * R::splat(P5)))));
+    let c =
+        x - xx * (R::splat(P1) + xx * (R::splat(P2) + xx * (R::splat(P3) + xx * (R::splat(P4) + xx * R::splat(P5)))));
     let y = R::splat(1.0) + (x * c / (R::splat(2.0) - c) - lo + hi);
     scale(y, k)
 }
@@ -814,8 +825,16 @@ pub fn hypot<R: Real>(x: R, y: R) -> R {
     let small = R::select(ax.lt(ay), ax, ay);
     let up = big.lt(R::splat(3.054_936_363_499_604_7e-151)); // 2^-500
     let down = R::splat(3.273_390_607_896_141_9e150).lt(big); // 2^500
-    let sc = R::select(up, R::splat(4.149_515_568_880_993e180), R::select(down, R::splat(2.409_919_865_102_884_6e-181), R::splat(1.0)));
-    let unsc = R::select(up, R::splat(2.409_919_865_102_884_6e-181), R::select(down, R::splat(4.149_515_568_880_993e180), R::splat(1.0)));
+    let sc = R::select(
+        up,
+        R::splat(4.149_515_568_880_993e180),
+        R::select(down, R::splat(2.409_919_865_102_884_6e-181), R::splat(1.0)),
+    );
+    let unsc = R::select(
+        up,
+        R::splat(2.409_919_865_102_884_6e-181),
+        R::select(down, R::splat(4.149_515_568_880_993e180), R::splat(1.0)),
+    );
     let a = big * sc;
     let b = small * sc;
     let a2 = a * a;
@@ -837,7 +856,13 @@ pub fn hypot<R: Real>(x: R, y: R) -> R {
 
 const B1: u64 = 715_094_163;
 const B2: u64 = 696_219_795;
-const CP: [f64; 5] = [1.875_951_824_271_770_096_43, -1.884_979_795_433_771_698_75, 1.621_429_720_105_354_466_140, -0.758_397_934_778_766_047_437, 0.145_996_192_886_612_446_982];
+const CP: [f64; 5] = [
+    1.875_951_824_271_770_096_43,
+    -1.884_979_795_433_771_698_75,
+    1.621_429_720_105_354_466_140,
+    -0.758_397_934_778_766_047_437,
+    0.145_996_192_886_612_446_982,
+];
 
 /// `cbrt x`: an exponent-divided-by-three first guess (Kahan's bit trick), a polynomial step to
 /// 23 bits, rounded to 21 bits, then one Newton step in full precision (musl's s_cbrt.c, from

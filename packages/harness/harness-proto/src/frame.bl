@@ -63,7 +63,9 @@ impl Show for FrameError {
                     .int(T_DATA)
                     .str(" for terminal bytes): update the other side");
             }
-            Self::UnknownType { t } => _ = out.str("frame type ").int(t).str(" is not in harness schema ").int(crate::SCHEMA),
+            Self::UnknownType { t } => {
+                _ = out.str("frame type ").int(t).str(" is not in harness schema ").int(crate::SCHEMA)
+            }
             Self::TooLong { len } => {
                 out.str("a frame of ").int(len).str(" bytes is past the ").int(MAX_FRAME).str("-byte limit");
             }

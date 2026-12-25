@@ -285,13 +285,13 @@ fn finite_segments_include_their_interiors_endpoints_and_collapsed_edges() {
     let z = Vec3::new(0.0, 0.0, 1.0);
     let closest = closest_points_segment_segment;
     assert_eq!(closest(-x, x, -y, y), (0.5, 0.5, o, o));
-    assert_eq!(closest(-x, x, z-y, z+y), (0.5, 0.5, o, z));
-    assert_eq!(closest(o, x, x+x, x+x+y), (1.0, 0.0, x, x+x));
-    assert_eq!(closest(x, x, o, x+x), (0.0, 0.5, x, x));
-    assert_eq!(closest(o, x+x, x, x), (0.5, 0.0, x, x));
+    assert_eq!(closest(-x, x, z - y, z + y), (0.5, 0.5, o, z));
+    assert_eq!(closest(o, x, x + x, x + x + y), (1.0, 0.0, x, x + x));
+    assert_eq!(closest(x, x, o, x + x), (0.0, 0.5, x, x));
+    assert_eq!(closest(o, x + x, x, x), (0.5, 0.0, x, x));
     assert_eq!(closest(o, o, z, z), (0.0, 0.0, o, z));
-    let (_, _, a, b) = closest(o, x+x, x+x+y, x+y);
-    assert_eq!(b-a, y);
+    let (_, _, a, b) = closest(o, x + x, x + x + y, x + y);
+    assert_eq!(b - a, y);
 }
 
 /// A 3 by 3 matrix, by rows.
@@ -547,7 +547,11 @@ impl Affine3 {
         let t = self.m.apply(inner.t) + self.t;
         let inv_m = inner.inv_m.mul(&self.inv_m);
         let inv_t = inner.inv_m.apply(self.inv_t) + inner.inv_t;
-        let metric = if self.metric == Metric::Keeps && inner.metric == Metric::Keeps { Metric::Keeps } else { Metric::Distorts };
+        let metric = if self.metric == Metric::Keeps && inner.metric == Metric::Keeps {
+            Metric::Keeps
+        } else {
+            Metric::Distorts
+        };
         Affine3 { m, t, inv_m, inv_t, metric }
     }
 
@@ -659,7 +663,12 @@ impl Aabb3 {
 
     /// Whether `p` is inside or on the boundary.
     pub fn contains(&self, p: Vec3) -> bool {
-        p.x >= self.lo.x && p.x <= self.hi.x && p.y >= self.lo.y && p.y <= self.hi.y && p.z >= self.lo.z && p.z <= self.hi.z
+        p.x >= self.lo.x
+            && p.x <= self.hi.x
+            && p.y >= self.lo.y
+            && p.y <= self.hi.y
+            && p.z >= self.lo.z
+            && p.z <= self.hi.z
     }
 
     /// Whether `o` lies inside this box.
@@ -684,7 +693,13 @@ impl Aabb3 {
     /// overlap), rounded down.
     pub fn gap(&self, o: &Aabb3) -> f64 {
         let d = |alo: f64, ahi: f64, blo: f64, bhi: f64| {
-            let g = if blo > ahi { blo - ahi } else if alo > bhi { alo - bhi } else { 0.0 };
+            let g = if blo > ahi {
+                blo - ahi
+            } else if alo > bhi {
+                alo - bhi
+            } else {
+                0.0
+            };
             Interval::point(crate::next_down(g).max(0.0)).square()
         };
         let x = d(self.lo.x, self.hi.x, o.lo.x, o.hi.x);
@@ -718,11 +733,7 @@ impl Aabb3 {
     /// zero area to its adjoining faces.
     pub fn faces(&self) -> [[Vec3; 4]; 6] {
         let [a, b, c, d, e, f, g, h] = self.corners();
-        [
-            [a, e, g, c], [b, d, h, f],
-            [a, b, f, e], [c, g, h, d],
-            [a, c, d, b], [e, f, h, g],
-        ]
+        [[a, e, g, c], [b, d, h, f], [a, b, f, e], [c, g, h, d], [a, c, d, b], [e, f, h, g]]
     }
 
     /// The eight octants, in corner order.

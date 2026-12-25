@@ -108,10 +108,7 @@ fn kitty_mods_modifier_sequence_values() {
 #[test]
 fn kitty_sequence_backspace() {
     assert_eq!(run(seq(127, b'u')), b"\x1B[127u");
-    assert_eq!(
-        run(KittySequence { event: KittyEvent::Release, ..seq(127, b'u') }),
-        b"\x1B[127;1:3u"
-    );
+    assert_eq!(run(KittySequence { event: KittyEvent::Release, ..seq(127, b'u') }), b"\x1B[127;1:3u");
     assert_eq!(run(KittySequence { mods: KSHIFT, ..seq(127, b'u') }), b"\x1B[127;2u");
 }
 
@@ -119,14 +116,8 @@ fn kitty_sequence_backspace() {
 #[test]
 fn kitty_sequence_text() {
     assert_eq!(run(KittySequence { text: b"A", ..seq(127, b'u') }), b"\x1B[127;;65u");
-    assert_eq!(
-        run(KittySequence { event: KittyEvent::Release, text: b"A", ..seq(127, b'u') }),
-        b"\x1B[127;1:3;65u"
-    );
-    assert_eq!(
-        run(KittySequence { mods: KSHIFT, text: b"A", ..seq(127, b'u') }),
-        b"\x1B[127;2;65u"
-    );
+    assert_eq!(run(KittySequence { event: KittyEvent::Release, text: b"A", ..seq(127, b'u') }), b"\x1B[127;1:3;65u");
+    assert_eq!(run(KittySequence { mods: KSHIFT, text: b"A", ..seq(127, b'u') }), b"\x1B[127;2;65u");
 }
 
 // ghostty key_encode.zig:1167 "KittySequence: text with control characters"
@@ -151,10 +142,7 @@ fn kitty_sequence_special_mods_only() {
 // ghostty key_encode.zig:1211 "KittySequence: special mods and event"
 #[test]
 fn kitty_sequence_special_mods_and_event() {
-    assert_eq!(
-        run(KittySequence { event: KittyEvent::Release, mods: KSHIFT, ..seq(1, b'A') }),
-        b"\x1B[1;2:3A"
-    );
+    assert_eq!(run(KittySequence { event: KittyEvent::Release, mods: KSHIFT, ..seq(1, b'A') }), b"\x1B[1;2:3A");
 }
 
 // ghostty key_encode.zig:1224 "kitty: plain text"
@@ -287,13 +275,7 @@ fn kitty_composed_text_with_report_all() {
 // ghostty key_encode.zig:1495 "kitty: shift+a on US keyboard"
 #[test]
 fn kitty_shift_a_on_us_keyboard() {
-    let e = KeyEvent {
-        key: Key::KeyA,
-        mods: Mods::SHIFT,
-        utf8: b"A",
-        unshifted_codepoint: Some('a'),
-        ..ev()
-    };
+    let e = KeyEvent { key: Key::KeyA, mods: Mods::SHIFT, utf8: b"A", unshifted_codepoint: Some('a'), ..ev() };
     both(e, kitty_opts(D | ALT), b"\x1b[97:65;2u");
 }
 
@@ -302,51 +284,28 @@ fn kitty_shift_a_on_us_keyboard() {
 fn kitty_matching_unshifted_codepoint() {
     // Not a valid encoding: a hypothetical one that checks the base-key alternate is given
     // when the unshifted code point is not the base key.
-    let e = KeyEvent {
-        key: Key::KeyA,
-        mods: Mods::SHIFT,
-        utf8: b"A",
-        unshifted_codepoint: Some('A'),
-        ..ev()
-    };
+    let e = KeyEvent { key: Key::KeyA, mods: Mods::SHIFT, utf8: b"A", unshifted_codepoint: Some('A'), ..ev() };
     both(e, kitty_opts(D | ALT), b"\x1b[65::97;2u");
 }
 
 // ghostty key_encode.zig:1533 "kitty: report alternates with caps"
 #[test]
 fn kitty_report_alternates_with_caps() {
-    let e = KeyEvent {
-        key: Key::KeyJ,
-        mods: Mods::CAPS_LOCK,
-        utf8: b"J",
-        unshifted_codepoint: Some('j'),
-        ..ev()
-    };
+    let e = KeyEvent { key: Key::KeyJ, mods: Mods::CAPS_LOCK, utf8: b"J", unshifted_codepoint: Some('j'), ..ev() };
     both(e, kitty_opts(D | ALL | ALT | ASSOC), b"\x1b[106;65;74u");
 }
 
 // ghostty key_encode.zig:1552 "kitty: report alternates colon (shift+';')"
 #[test]
 fn kitty_report_alternates_colon_shift_semicolon() {
-    let e = KeyEvent {
-        key: Key::Semicolon,
-        mods: Mods::SHIFT,
-        utf8: b":",
-        unshifted_codepoint: Some(';'),
-        ..ev()
-    };
+    let e = KeyEvent { key: Key::Semicolon, mods: Mods::SHIFT, utf8: b":", unshifted_codepoint: Some(';'), ..ev() };
     both(e, kitty_opts(D | ALL | ALT | ASSOC), b"\x1b[59:58;2;58u");
 }
 
 // ghostty key_encode.zig:1571 "kitty: report alternates with ru layout"
 #[test]
 fn kitty_report_alternates_with_ru_layout() {
-    let e = KeyEvent {
-        key: Key::Semicolon,
-        utf8: "ч".as_bytes(),
-        unshifted_codepoint: Some('ч'),
-        ..ev()
-    };
+    let e = KeyEvent { key: Key::Semicolon, utf8: "ч".as_bytes(), unshifted_codepoint: Some('ч'), ..ev() };
     both(e, kitty_opts(D | ALL | ALT | ASSOC), b"\x1b[1095::59;;1095u");
 }
 
@@ -420,30 +379,18 @@ fn kitty_left_shift_with_report_all() {
 // ghostty key_encode.zig:1703 "kitty: report associated with alt text on macOS with option"
 #[test]
 fn kitty_report_associated_with_alt_text_on_macos_with_option() {
-    let e = KeyEvent {
-        key: Key::KeyW,
-        mods: Mods::ALT,
-        utf8: "∑".as_bytes(),
-        unshifted_codepoint: Some('w'),
-        ..ev()
-    };
-    let o =
-        EncodeOpts { macos_option_as_alt: OptionAsAlt::False, ..kitty_opts(D | ALL | ALT | ASSOC) };
+    let e =
+        KeyEvent { key: Key::KeyW, mods: Mods::ALT, utf8: "∑".as_bytes(), unshifted_codepoint: Some('w'), ..ev() };
+    let o = EncodeOpts { macos_option_as_alt: OptionAsAlt::False, ..kitty_opts(D | ALL | ALT | ASSOC) };
     mac(e, o, b"\x1b[119;3;8721u");
 }
 
 // ghostty key_encode.zig:1725 "kitty: report associated with alt text on macOS with alt"
 #[test]
 fn kitty_report_associated_with_alt_text_on_macos_with_alt() {
-    let o =
-        EncodeOpts { macos_option_as_alt: OptionAsAlt::True, ..kitty_opts(D | ALL | ALT | ASSOC) };
-    let e = KeyEvent {
-        key: Key::KeyW,
-        mods: Mods::ALT,
-        utf8: "∑".as_bytes(),
-        unshifted_codepoint: Some('w'),
-        ..ev()
-    };
+    let o = EncodeOpts { macos_option_as_alt: OptionAsAlt::True, ..kitty_opts(D | ALL | ALT | ASSOC) };
+    let e =
+        KeyEvent { key: Key::KeyW, mods: Mods::ALT, utf8: "∑".as_bytes(), unshifted_codepoint: Some('w'), ..ev() };
     // With alt.
     mac(e, o, b"\x1b[119;3u");
     // Without alt.
@@ -453,26 +400,14 @@ fn kitty_report_associated_with_alt_text_on_macos_with_alt() {
 // ghostty key_encode.zig:1771 "kitty: report associated with modifiers"
 #[test]
 fn kitty_report_associated_with_modifiers() {
-    let e = KeyEvent {
-        key: Key::KeyJ,
-        mods: Mods::CTRL,
-        utf8: b"j",
-        unshifted_codepoint: Some('j'),
-        ..ev()
-    };
+    let e = KeyEvent { key: Key::KeyJ, mods: Mods::CTRL, utf8: b"j", unshifted_codepoint: Some('j'), ..ev() };
     both(e, kitty_opts(D | ALL | ALT | ASSOC), b"\x1b[106;5u");
 }
 
 // ghostty key_encode.zig:1790 "kitty: report associated"
 #[test]
 fn kitty_report_associated() {
-    let e = KeyEvent {
-        key: Key::KeyJ,
-        mods: Mods::SHIFT,
-        utf8: b"J",
-        unshifted_codepoint: Some('j'),
-        ..ev()
-    };
+    let e = KeyEvent { key: Key::KeyJ, mods: Mods::SHIFT, utf8: b"J", unshifted_codepoint: Some('j'), ..ev() };
     both(e, kitty_opts(D | ALL | ALT | ASSOC), b"\x1b[106:74;2;74u");
 }
 
@@ -591,13 +526,8 @@ fn legacy_alt_e_only_unshifted() {
 // ghostty key_encode.zig:2024 "legacy: alt+x macos"
 #[test]
 fn legacy_alt_x_macos() {
-    let e = KeyEvent {
-        key: Key::KeyC,
-        utf8: "≈".as_bytes(),
-        unshifted_codepoint: Some('c'),
-        mods: Mods::ALT,
-        ..ev()
-    };
+    let e =
+        KeyEvent { key: Key::KeyC, utf8: "≈".as_bytes(), unshifted_codepoint: Some('c'), mods: Mods::ALT, ..ev() };
     let o = EncodeOpts { alt_esc_prefix: true, macos_option_as_alt: OptionAsAlt::True, ..opts() };
     mac(e, o, b"\x1Bc");
 }
@@ -691,13 +621,7 @@ fn legacy_ctrl_shift_char_with_modify_other_state_2() {
 // ghostty key_encode.zig:2160 "legacy: ctrl+shift+char with modify other state 2 and consumed mods"
 #[test]
 fn legacy_ctrl_shift_char_with_modify_other_state_2_and_consumed_mods() {
-    let e = KeyEvent {
-        key: Key::KeyH,
-        mods: Mods::CTRL | Mods::SHIFT,
-        consumed_mods: Mods::SHIFT,
-        utf8: b"H",
-        ..ev()
-    };
+    let e = KeyEvent { key: Key::KeyH, mods: Mods::CTRL | Mods::SHIFT, consumed_mods: Mods::SHIFT, utf8: b"H", ..ev() };
     both(e, mok2(), b"\x1b[27;6;72~");
 }
 
@@ -713,13 +637,7 @@ fn legacy_alt_digit_with_modify_other_state_2() {
 #[test]
 fn legacy_alt_digit_with_modify_other_state_2_and_macos_option_as_alt_false() {
     // `[` is option+8's common translation on European layouts.
-    let e = KeyEvent {
-        key: Key::Digit8,
-        mods: Mods::ALT,
-        consumed_mods: Mods::ALT,
-        utf8: b"[",
-        ..ev()
-    };
+    let e = KeyEvent { key: Key::Digit8, mods: Mods::ALT, consumed_mods: Mods::ALT, utf8: b"[", ..ev() };
     let o = EncodeOpts { macos_option_as_alt: OptionAsAlt::False, ..mok2() };
     mac(e, o, b"[");
 }
@@ -745,13 +663,8 @@ fn legacy_fixterm_awkward_letters() {
 // unshifted letter with shift)
 #[test]
 fn legacy_ctrl_shift_letter_ascii() {
-    let e = KeyEvent {
-        key: Key::KeyM,
-        mods: Mods::CTRL | Mods::SHIFT,
-        utf8: b"M",
-        unshifted_codepoint: Some('m'),
-        ..ev()
-    };
+    let e =
+        KeyEvent { key: Key::KeyM, mods: Mods::CTRL | Mods::SHIFT, utf8: b"M", unshifted_codepoint: Some('m'), ..ev() };
     both(e, opts(), b"\x1b[109;6u");
 }
 
@@ -857,16 +770,14 @@ fn legacy_super_and_other_mods_on_macos_with_text() {
 // ghostty key_encode.zig:2463 "legacy: backspace with DEL utf8 (DECBKM reset)"
 #[test]
 fn legacy_backspace_with_del_utf8_decbkm_reset() {
-    let e =
-        KeyEvent { key: Key::Backspace, utf8: &[0x7F], unshifted_codepoint: Some('\x08'), ..ev() };
+    let e = KeyEvent { key: Key::Backspace, utf8: &[0x7F], unshifted_codepoint: Some('\x08'), ..ev() };
     both(e, decbkm(false), b"\x7F");
 }
 
 // ghostty key_encode.zig:2474 "legacy: backspace with DEL utf8 (DECBKM set)"
 #[test]
 fn legacy_backspace_with_del_utf8_decbkm_set() {
-    let e =
-        KeyEvent { key: Key::Backspace, utf8: &[0x7F], unshifted_codepoint: Some('\x08'), ..ev() };
+    let e = KeyEvent { key: Key::Backspace, utf8: &[0x7F], unshifted_codepoint: Some('\x08'), ..ev() };
     both(e, decbkm(true), b"\x08");
 }
 
@@ -879,10 +790,7 @@ fn ctrlseq_normal_ctrl_c() {
 // ghostty key_encode.zig:2490 "ctrlseq: normal ctrl c, right control"
 #[test]
 fn ctrlseq_normal_ctrl_c_right_control() {
-    assert_eq!(
-        ctrl_seq(Key::Unidentified, b"c", Some('c'), Mods::CTRL | Mods::CTRL_RIGHT_SIDE),
-        Some(0x03)
-    );
+    assert_eq!(ctrl_seq(Key::Unidentified, b"c", Some('c'), Mods::CTRL | Mods::CTRL_RIGHT_SIDE), Some(0x03));
 }
 
 // ghostty key_encode.zig:2495 "ctrlseq: alt should be allowed"
@@ -906,10 +814,7 @@ fn ctrlseq_shifted_non_character() {
 // ghostty key_encode.zig:2509 "ctrlseq: caps ascii letter"
 #[test]
 fn ctrlseq_caps_ascii_letter() {
-    assert_eq!(
-        ctrl_seq(Key::Unidentified, b"C", Some('c'), Mods::CTRL | Mods::CAPS_LOCK),
-        Some(0x03)
-    );
+    assert_eq!(ctrl_seq(Key::Unidentified, b"C", Some('c'), Mods::CTRL | Mods::CAPS_LOCK), Some(0x03));
 }
 
 // ghostty key_encode.zig:2514 "ctrlseq: shift does not generate ctrl seq"
@@ -928,28 +833,19 @@ fn ctrlseq_russian_ctrl_c() {
 // ghostty key_encode.zig:2524 "ctrlseq: russian shifted ctrl c"
 #[test]
 fn ctrlseq_russian_shifted_ctrl_c() {
-    assert_eq!(
-        ctrl_seq(Key::KeyC, "с".as_bytes(), Some('\u{441}'), Mods::CTRL | Mods::SHIFT),
-        None
-    );
+    assert_eq!(ctrl_seq(Key::KeyC, "с".as_bytes(), Some('\u{441}'), Mods::CTRL | Mods::SHIFT), None);
 }
 
 // ghostty key_encode.zig:2529 "ctrlseq: russian alt ctrl c"
 #[test]
 fn ctrlseq_russian_alt_ctrl_c() {
-    assert_eq!(
-        ctrl_seq(Key::KeyC, "с".as_bytes(), Some('\u{441}'), Mods::CTRL | Mods::ALT),
-        Some(0x03)
-    );
+    assert_eq!(ctrl_seq(Key::KeyC, "с".as_bytes(), Some('\u{441}'), Mods::CTRL | Mods::ALT), Some(0x03));
 }
 
 // ghostty key_encode.zig:2534 "ctrlseq: right ctrl c"
 #[test]
 fn ctrlseq_right_ctrl_c() {
-    assert_eq!(
-        ctrl_seq(Key::KeyC, "с".as_bytes(), Some('c'), Mods::CTRL | Mods::CTRL_RIGHT_SIDE),
-        Some(0x03)
-    );
+    assert_eq!(ctrl_seq(Key::KeyC, "с".as_bytes(), Some('c'), Mods::CTRL | Mods::CTRL_RIGHT_SIDE), Some(0x03));
 }
 
 // ghostty function_keys.zig:298 "keys": every sequence fits termio's small write (38 bytes).
@@ -1078,15 +974,12 @@ fn every_encoding_fits_max_len() {
         Key::Unidentified,
         Key::MediaPlayPause,
     ];
-    const ALT_OPTS: [OptionAsAlt; 4] =
-        [OptionAsAlt::False, OptionAsAlt::True, OptionAsAlt::Left, OptionAsAlt::Right];
+    const ALT_OPTS: [OptionAsAlt; 4] = [OptionAsAlt::False, OptionAsAlt::True, OptionAsAlt::Left, OptionAsAlt::Right];
     const ACTIONS: [Action; 3] = [Action::Press, Action::Release, Action::Repeat];
     const CHARS: &[char] = &['a', 'A', '\u{10FFFF}', 'ч', '\x7F', '\x1B', ' ', '\u{337}', '\r'];
     blaze_sim::check(blaze_sim::Config::cases(4000), |tape| {
-        let text: alloc::string::String = tape
-            .vec(0..=6, "text", |t| *t.pick(CHARS, "char").unwrap_or(&'a'))
-            .into_iter()
-            .collect();
+        let text: alloc::string::String =
+            tape.vec(0..=6, "text", |t| *t.pick(CHARS, "char").unwrap_or(&'a')).into_iter().collect();
         let mut bytes = text.into_bytes();
         if tape.coin("invalid") {
             bytes.push(0xFF);

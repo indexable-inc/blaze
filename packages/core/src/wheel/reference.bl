@@ -164,9 +164,7 @@ impl<T> Wheel<T> {
     }
 
     fn live(&self, handle: Handle) -> bool {
-        self.links
-            .get(handle.index.to_usize())
-            .is_some_and(|it| it.generation == handle.generation && it.slot != NIL)
+        self.links.get(handle.index.to_usize()).is_some_and(|it| it.generation == handle.generation && it.slot != NIL)
     }
 
     fn first(&self) -> Option<(usize, usize)> {

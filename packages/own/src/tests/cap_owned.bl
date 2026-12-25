@@ -164,16 +164,9 @@ fn retained_allocators_follow_clones_and_linear_extraction() {
 
 #[test]
 fn owned_payload_lifetimes_can_shorten_together() {
-    type Owners<'a, 'n> = (
-        OwnedVec<'a, &'n u32>,
-        OwnedBox<'a, &'n u32>,
-        OwnedSoa<'a, (&'n u32, u8)>,
-    );
+    type Owners<'a, 'n> = (OwnedVec<'a, &'n u32>, OwnedBox<'a, &'n u32>, OwnedSoa<'a, (&'n u32, u8)>);
 
-    fn shorten<'a, 'long: 'short, 'short>(
-        owners: Owners<'a, 'long>,
-        value: &'short u32,
-    ) -> Owners<'a, 'short> {
+    fn shorten<'a, 'long: 'short, 'short>(owners: Owners<'a, 'long>, value: &'short u32) -> Owners<'a, 'short> {
         let (mut values, mut boxed, mut rows): Owners<'a, 'short> = owners;
         values.push_in(value);
         *boxed = value;
@@ -186,11 +179,8 @@ fn owned_payload_lifetimes_can_shorten_together() {
     let alloc = erased.handle();
     {
         let value = 9;
-        let owners: Owners<'_, 'static> = (
-            OwnedVec::new_in(alloc),
-            OwnedBox::new_in(&0, alloc),
-            OwnedSoa::new_in(alloc),
-        );
+        let owners: Owners<'_, 'static> =
+            (OwnedVec::new_in(alloc), OwnedBox::new_in(&0, alloc), OwnedSoa::new_in(alloc));
         let (values, boxed, rows) = shorten(owners, &value);
         assert_eq!(values.as_slice(), rows.column::<0>());
         assert_eq!(*boxed, &value);

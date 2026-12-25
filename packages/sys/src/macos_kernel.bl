@@ -94,10 +94,10 @@ impl Timebase {
     /// * n / d`, which is exact and stops at `u64::MAX`.
     #[blaze::limit(panic, alloc)]
     pub fn nanos(self, ticks: u64) -> u64 {
-        crate::macos_proc::ticks_to_ns(ticks, crate::macos_proc::MachTimebase {
-            numer: self.numer.get(),
-            denom: self.denom.get(),
-        })
+        crate::macos_proc::ticks_to_ns(
+            ticks,
+            crate::macos_proc::MachTimebase { numer: self.numer.get(), denom: self.denom.get() },
+        )
     }
 
     /// `nanos` in ticks of Mach time, the inverse of [`Timebase::nanos`] (rounded down).
@@ -804,8 +804,8 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     use super::Trap;
     use super::{
-        AtomicU32, Calls, Entry, Errno, Fd, KERNEL_ENTRIES, Kernel, MacFacts, MachTime, NonZeroU32,
-        OpenFlags, OwnedFd, Path, Public, Timebase, find, stat,
+        AtomicU32, Calls, Entry, Errno, Fd, KERNEL_ENTRIES, Kernel, MacFacts, MachTime, NonZeroU32, OpenFlags, OwnedFd,
+        Path, Public, Timebase, find, stat,
     };
     use crate::test_support::{ok, some};
 
@@ -869,7 +869,8 @@ mod tests {
         let wake_alone = ok(calls.wake(&word));
         let soon = MachTime::now().after(1_000_000_000, facts().timebase);
         let wait_differs = calls.wait(&word, 8, soon).is_ok();
-        let timed_out = calls.wait(&word, 7, MachTime::now().after(1_000_000, facts().timebase)) == Err(Errno::TimedOut);
+        let timed_out =
+            calls.wait(&word, 7, MachTime::now().after(1_000_000, facts().timebase)) == Err(Errno::TimedOut);
 
         Seen {
             pid: calls.getpid(),

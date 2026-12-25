@@ -19,8 +19,8 @@ use core::fmt::{self, Debug, Display, Write};
 
 use blaze_own::{AllocFailure, LinearGuard};
 
-use blaze_own::cap;
 use blaze_own::Alloc;
+use blaze_own::cap;
 
 /// Syntax errors point to the first offending brace in UTF-8 bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,11 +131,7 @@ pub const fn validate_fmt(fmt: &str, arity: usize) -> Result<(), FmtSpecError> {
             Err(error) => return Err(error),
         }
     }
-    if found == arity {
-        Ok(())
-    } else {
-        Err(FmtSpecError::ArityMismatch { expected: arity, found })
-    }
+    if found == arity { Ok(()) } else { Err(FmtSpecError::ArityMismatch { expected: arity, found }) }
 }
 
 /// A checked template with exactly `ARITY` positional placeholders.
@@ -334,9 +330,14 @@ impl<A: FmtArg, B: FmtArg, C: FmtArg, D: FmtArg, E: FmtArg, F: FmtArg, G: FmtArg
     }
 }
 
-impl<A: FmtArg, B: FmtArg, C: FmtArg, D: FmtArg, E: FmtArg, F: FmtArg, G: FmtArg> FmtArity<7> for (A, B, C, D, E, F, G) {}
+impl<A: FmtArg, B: FmtArg, C: FmtArg, D: FmtArg, E: FmtArg, F: FmtArg, G: FmtArg> FmtArity<7>
+    for (A, B, C, D, E, F, G)
+{
+}
 
-impl<A: FmtArg, B: FmtArg, C: FmtArg, D: FmtArg, E: FmtArg, F: FmtArg, G: FmtArg, H: FmtArg> FmtArgs for (A, B, C, D, E, F, G, H) {
+impl<A: FmtArg, B: FmtArg, C: FmtArg, D: FmtArg, E: FmtArg, F: FmtArg, G: FmtArg, H: FmtArg> FmtArgs
+    for (A, B, C, D, E, F, G, H)
+{
     const ARITY: usize = 8;
 
     fn fmt_arg(&self, index: usize, kind: PlaceholderKind, out: &mut dyn Write) -> fmt::Result {
@@ -354,7 +355,10 @@ impl<A: FmtArg, B: FmtArg, C: FmtArg, D: FmtArg, E: FmtArg, F: FmtArg, G: FmtArg
     }
 }
 
-impl<A: FmtArg, B: FmtArg, C: FmtArg, D: FmtArg, E: FmtArg, F: FmtArg, G: FmtArg, H: FmtArg> FmtArity<8> for (A, B, C, D, E, F, G, H) {}
+impl<A: FmtArg, B: FmtArg, C: FmtArg, D: FmtArg, E: FmtArg, F: FmtArg, G: FmtArg, H: FmtArg> FmtArity<8>
+    for (A, B, C, D, E, F, G, H)
+{
+}
 
 /// Return a template whose syntax and placeholder count match the arguments.
 pub trait FmtInput<A: FmtArgs> {
@@ -509,11 +513,7 @@ impl Write for CapStringWriter<'_, '_> {
 /// As with [`blaze_own::cap::String::try_push_str`], if appending grows `out`,
 /// `alloc` must be the same allocator that backs `out`. For allocator-bound or
 /// fixed-capacity [`core::fmt::Write`] sinks, use [`format_to`].
-pub fn format_into<A: FmtArgs, F: FmtInput<A>>(
-    out: &mut cap::String,
-    fmt: F,
-    args: A,
-) -> Result<(), FmtError>
+pub fn format_into<A: FmtArgs, F: FmtInput<A>>(out: &mut cap::String, fmt: F, args: A) -> Result<(), FmtError>
 using alloc: Alloc<'_> {
     let mut writer = CapStringWriter { buf: out, alloc, failure: None };
     let result = format_to(&mut writer, fmt, args);
@@ -524,11 +524,8 @@ using alloc: Alloc<'_> {
 }
 
 /// Allocate the result through the caller's capability. Free any partial result on error.
-pub fn format<A: FmtArgs, F: FmtInput<A>>(fmt: F, args: A) -> Result<cap::String, FmtError>
-using alloc: Alloc<'_> {
-    let mut buf = LinearGuard::new(cap::String::new(), |s| {
-        with alloc = alloc { s.free() }
-    });
+pub fn format<A: FmtArgs, F: FmtInput<A>>(fmt: F, args: A) -> Result<cap::String, FmtError> using alloc: Alloc<'_> {
+    let mut buf = LinearGuard::new(cap::String::new(), |s| with alloc = alloc { s.free() });
     format_into(&mut buf, fmt, args)?;
     Ok(LinearGuard::dismiss(buf))
 }
@@ -536,13 +533,12 @@ using alloc: Alloc<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FmtError, FmtSpec, FmtSpecError, PutSink, dbg, format, format_into, format_to,
-        format_to_bytes, validate_fmt,
+        FmtError, FmtSpec, FmtSpecError, PutSink, dbg, format, format_into, format_to, format_to_bytes, validate_fmt,
     };
-    use blaze_runtime::io::Io;
-    use blaze_runtime::mem::TASK_FRAME;
     use blaze_own::testing::{Counting, FailAt, TestHeap, heap};
     use blaze_own::{Alloc, AllocFailure, Erased, FixedString, Inline, ScratchBuf};
+    use blaze_runtime::io::Io;
+    use blaze_runtime::mem::TASK_FRAME;
     use core::time::Duration;
 
     const SPEC_0: FmtSpec<0> = FmtSpec::new("λ={{}}");
@@ -553,9 +549,7 @@ mod tests {
 
     #[test]
     fn validation_counts_fields_and_reports_utf8_byte_offsets() {
-        use FmtSpecError::{
-            ArityMismatch, UnmatchedCloseBrace, UnmatchedOpenBrace, UnsupportedSpecifier,
-        };
+        use FmtSpecError::{ArityMismatch, UnmatchedCloseBrace, UnmatchedOpenBrace, UnsupportedSpecifier};
         const OPEN: Result<(), FmtSpecError> = validate_fmt("λ{x", 0);
         const CLOSE: Result<(), FmtSpecError> = validate_fmt("λ}}}", 0);
         const NAMED: Result<(), FmtSpecError> = validate_fmt("λ{x}", 1);
@@ -609,9 +603,10 @@ mod tests {
         let mut text: blaze_own::cap::String = expect_ok(format(SPEC_2, (9, "λ")));
         assert_eq!(text.as_str(), "x=9, y=\"λ\"");
         expect_ok(format_into(&mut text, ESCAPED, ("中",)));
-        assert!(matches!(format_into(&mut text, "prefix {", ()), Err(FmtError::Spec(
-            FmtSpecError::UnmatchedOpenBrace { byte_offset: 7 }
-        ))));
+        assert!(matches!(
+            format_into(&mut text, "prefix {", ()),
+            Err(FmtError::Spec(FmtSpecError::UnmatchedOpenBrace { byte_offset: 7 }))
+        ));
         assert_eq!(text.as_str(), "x=9, y=\"λ\"{ 中 }");
         assert!(used() > before);
         text.free();
@@ -654,9 +649,7 @@ mod tests {
         let long = expect_ok(core::str::from_utf8(&[b'x'; 256]));
         with alloc = erased.handle() {
             let invalid = format("prefix {", ()).map(|s| s.free());
-            assert!(matches!(invalid, Err(FmtError::Spec(
-                FmtSpecError::UnmatchedOpenBrace { byte_offset: 7 }
-            ))));
+            assert!(matches!(invalid, Err(FmtError::Spec(FmtSpecError::UnmatchedOpenBrace { byte_offset: 7 }))));
             assert_eq!(failing.seen(), 0);
             let refused = format("prefix {}", (long,)).map(|s| s.free());
             assert!(matches!(refused, Err(FmtError::Alloc(AllocFailure::Refused { .. }))));

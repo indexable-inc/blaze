@@ -85,12 +85,18 @@ pub fn measure<K: Ex, P: Planted<CadPlant>>(
     let view = mesh.view();
     let at = |v: u32| {
         let index = usize::try_from(v).unwrap_or(usize::MAX);
-        view.positions().get(index).map(|&[x, y, z]| part.placement.apply(Vec3::new(f64::from(x), f64::from(y), f64::from(z))))
+        view.positions()
+            .get(index)
+            .map(|&[x, y, z]| part.placement.apply(Vec3::new(f64::from(x), f64::from(y), f64::from(z))))
     };
     let (mut bounds, mut twice_area) = (Aabb3::EMPTY, 0.0);
     for &[a, b, c] in view.triangles() {
         let (Some(a), Some(b), Some(c)) = (at(a), at(b), at(c)) else {
-            return Err(ModelError::Argument { function: "measure", arg: "mesh", accepted: "triangles of the mesh's own vertices" });
+            return Err(ModelError::Argument {
+                function: "measure",
+                arg: "mesh",
+                accepted: "triangles of the mesh's own vertices",
+            });
         };
         for p in [a, b, c] {
             bounds = bounds.union(&Aabb3::new(p, p));
@@ -102,7 +108,8 @@ pub fn measure<K: Ex, P: Planted<CadPlant>>(
     }
     let shape = topology(&view, o.scratch)?;
     // The mesh is closed, so its genus is a number.
-    let through_holes = shape.genus.ok_or(ModelError::Argument { function: "measure", arg: "mesh", accepted: "a closed mesh" })?;
+    let through_holes =
+        shape.genus.ok_or(ModelError::Argument { function: "measure", arg: "mesh", accepted: "a closed mesh" })?;
     let side = |v: Vec3| {
         let [x, y, z] = v.to_array();
         Ok::<_, ModelError>([checked_m(x)?, checked_m(y)?, checked_m(z)?])

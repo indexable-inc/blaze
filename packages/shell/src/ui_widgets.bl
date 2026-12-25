@@ -86,15 +86,7 @@ pub fn draw_scrollbar(
     let track_h = track_y1 - track_y0;
     let radius = (track_x1 - track_x0) * 0.5;
 
-    scene.over_round_rect(
-        track_x0,
-        track_y0,
-        track_x1,
-        track_y1,
-        radius,
-        theme::rgba(0xff, 0xff, 0xff, 0.05),
-        clip_id,
-    );
+    scene.over_round_rect(track_x0, track_y0, track_x1, track_y1, radius, theme::rgba(0xff, 0xff, 0xff, 0.05), clip_id);
 
     let visible_ratio = (state.viewport_h / state.content_h.max(1.0)).clamp(0.0, 1.0);
     let thumb_h = (track_h * visible_ratio).max(24.0).min(track_h);
@@ -211,8 +203,8 @@ pub fn draw_status_pill(
 #[cfg(test)]
 mod tests {
     use super::{
-        CellMetrics, HitAction, Scene, ScrollState, TextFace, draw_pill_button, draw_scrollbar,
-        draw_section_header, draw_status_pill, theme,
+        CellMetrics, HitAction, Scene, ScrollState, TextFace, draw_pill_button, draw_scrollbar, draw_section_header,
+        draw_status_pill, theme,
     };
 
     #[test]

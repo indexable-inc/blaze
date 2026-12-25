@@ -7,11 +7,11 @@ use std::rc::Rc;
 
 #[derive(Clone, Debug)]
 pub type Value {
-    Unset
-    | Number(f64)
-    | Text(Rc<Vec<u8>>)
-    | /// A text from outside, which is a number too if it looks like one.
-      Input(Rc<Vec<u8>>)
+    Unset |
+    Number(f64) |
+    Text(Rc<Vec<u8>>) |
+    /// A text from outside, which is a number too if it looks like one.
+    Input(Rc<Vec<u8>>)
 }
 
 impl Value {
@@ -43,7 +43,7 @@ impl Value {
     /// Appends the text. `format` is for numbers that are not whole.
     pub fn push(self, format: &[u8], mut out: Vec<u8>) {
         match self {
-            Value::Unset => {},
+            Value::Unset => {}
             Value::Number(number) => push_number(number, format, mut out),
             Value::Text(text) | Value::Input(text) => out.extend_from_slice(text),
         }

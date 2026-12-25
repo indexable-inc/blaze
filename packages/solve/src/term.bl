@@ -1088,8 +1088,13 @@ pub const CONST_SLOT: u32 = 1 << 31;
 
 pub(crate) fn is_const(k: TyKind) -> bool {
     matches!(k, TyKind::Bound(_, i) | TyKind::Placeholder(_, i) if i & CONST_SLOT != 0)
-        || matches!(k, TyKind::ConstParam(_) | TyKind::ConstValue(..)
-            | TyKind::Alias(_, AliasKind::Const, ..) | TyKind::Infer(Var { kind: VarKind::Const, .. }))
+        || matches!(
+            k,
+            TyKind::ConstParam(_)
+                | TyKind::ConstValue(..)
+                | TyKind::Alias(_, AliasKind::Const, ..)
+                | TyKind::Infer(Var { kind: VarKind::Const, .. })
+        )
 }
 
 /// Whether a kind is a region.

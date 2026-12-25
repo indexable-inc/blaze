@@ -40,20 +40,13 @@ fn what_names_nothing_fails() {
             Effect::Unlisten { tag: Tag(2) },
             Effect::Recv { conn: Conn(77), most: 8, into: b"kept".to_vec(), tag: Tag(3) },
             Effect::Hangup { conn: Conn(77), tag: Tag(4) },
-            Effect::Connect {
-                at: Address::Unix(name("nobody")),
-                options: crate::sockopt::Tcp::DEFAULT,
-                tag: Tag(5),
-            },
+            Effect::Connect { at: Address::Unix(name("nobody")), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(5) },
             Effect::Kill { tag: Tag(6) },
         ],
     );
     assert_eq!(seen.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     assert!(matches!(&seen[&3], Done::Broken { buffer, .. } if buffer == b"kept"), "{seen:?}");
-    assert!(
-        seen.iter().all(|(tag, it)| *tag == 3 || matches!(it, Done::Failed(_))),
-        "{seen:?}"
-    );
+    assert!(seen.iter().all(|(tag, it)| *tag == 3 || matches!(it, Done::Failed(_))), "{seen:?}");
     drop(driver);
     crate::ok(std::fs::remove_dir_all(root));
 }
@@ -62,9 +55,8 @@ fn what_names_nothing_fails() {
 fn timers_fire_in_their_order() {
     let root = dir("timers");
     let mut driver = crate::ok(NativeDriver::new(root.path(), 1));
-    let mut effects: Vec<Effect> = (0..3)
-        .map(|n| Effect::Timer { after: Duration::from_millis(10 * (3 - n)), tag: Tag(n) })
-        .collect();
+    let mut effects: Vec<Effect> =
+        (0..3).map(|n| Effect::Timer { after: Duration::from_millis(10 * (3 - n)), tag: Tag(n) }).collect();
     effects.push(Effect::Timer { after: Duration::ZERO, tag: Tag(3) });
     let mut fired = Vec::new();
     crate::ok(run_until_idle(&mut driver, &mut effects, |done, _| {
@@ -84,10 +76,7 @@ fn a_wait_ends_at_its_time() {
     let until = Deadline::after(driver.now(), Duration::from_millis(20));
     assert_eq!(driver.poll(&mut out, until), 0);
     let waited = began.elapsed();
-    assert!(
-        waited >= Duration::from_millis(19) && waited < Duration::from_secs(5),
-        "{waited:?}"
-    );
+    assert!(waited >= Duration::from_millis(19) && waited < Duration::from_secs(5), "{waited:?}");
     assert_eq!(driver.in_flight(), 1);
 }
 
@@ -96,10 +85,7 @@ fn a_mapping_is_the_file() {
     let root = dir("map");
     let mut driver = crate::ok(NativeDriver::new(&root, 2));
     let file = name("store/pack");
-    let seen = run(
-        &mut driver,
-        vec![Effect::Write { file: file.clone(), bytes: b"packed".to_vec(), tag: Tag(1) }],
-    );
+    let seen = run(&mut driver, vec![Effect::Write { file: file.clone(), bytes: b"packed".to_vec(), tag: Tag(1) }]);
     assert_eq!(seen[&1], Done::Written);
     let seen = run(
         &mut driver,
@@ -134,22 +120,12 @@ fn exchange(driver: &mut impl Driver, mut effects: Vec<Effect>, kept: &[u8]) {
             assert_eq!(bytes, b"ping");
             let (server, client) = (crate::some(server), crate::some(client));
             effects.push(Effect::Send { conn: server, bytes: b"pong".to_vec(), tag: Tag(5) });
-            effects.push(Effect::Recv {
-                conn: client,
-                most: 64,
-                into: Vec::new(),
-                tag: Tag(6),
-            });
+            effects.push(Effect::Recv { conn: client, most: 64, into: Vec::new(), tag: Tag(6) });
         }
         (6, Done::Read(bytes)) => {
             assert_eq!(bytes, b"pong");
             effects.push(Effect::Hangup { conn: crate::some(client), tag: Tag(7) });
-            effects.push(Effect::Recv {
-                conn: crate::some(server),
-                most: 64,
-                into: kept.to_vec(),
-                tag: Tag(8),
-            });
+            effects.push(Effect::Recv { conn: crate::some(server), most: 64, into: kept.to_vec(), tag: Tag(8) });
         }
         (8, Done::Read(bytes)) => {
             assert_eq!(bytes, kept, "nothing appended once the peer hung up");
@@ -167,17 +143,13 @@ fn exchange(driver: &mut impl Driver, mut effects: Vec<Effect>, kept: &[u8]) {
 }
 
 fn file_script(driver: &mut impl Driver, file: &FileName) -> Vec<String> {
-    let mut effects =
-        vec![Effect::Write { file: file.clone(), bytes: b"one".to_vec(), tag: Tag(1) }];
+    let mut effects = vec![Effect::Write { file: file.clone(), bytes: b"one".to_vec(), tag: Tag(1) }];
     let mut seen = Vec::new();
     crate::ok(run_until_idle(driver, &mut effects, |done, effects| {
         seen.push(match done.done {
             Done::Stat(Some(meta)) => format!("stat {} {}", meta.len, meta.dir),
             Done::Listed(entries) => {
-                let entries: Vec<_> = entries
-                    .iter()
-                    .map(|(name, meta)| (name.as_str(), meta.len, meta.dir))
-                    .collect();
+                let entries: Vec<_> = entries.iter().map(|(name, meta)| (name.as_str(), meta.len, meta.dir)).collect();
                 format!("listed {entries:?}")
             }
             Done::Failed(_) => "failed".to_owned(),
@@ -198,25 +170,13 @@ fn file_script(driver: &mut impl Driver, file: &FileName) -> Vec<String> {
             12 => Effect::Stat { file: name("out/l"), tag: Tag(13) },
             13 => Effect::ReadAll { file: name("missing"), tag: Tag(14) },
             14 => Effect::Read { file: name("missing"), at: 0, len: 1, tag: Tag(15) },
-            15 => Effect::WriteAt {
-                file: file.clone(),
-                at: 6,
-                bytes: b"!".to_vec(),
-                tag: Tag(16),
-            },
+            15 => Effect::WriteAt { file: file.clone(), at: 6, bytes: b"!".to_vec(), tag: Tag(16) },
             16 => Effect::ReadAll { file: file.clone(), tag: Tag(17) },
             17 => Effect::Mode { file: file.clone(), mode: 0o600, tag: Tag(18) },
-            18 => {
-                Effect::Rename { from: file.clone(), to: name("vfs/moved"), tag: Tag(19) }
-            }
+            18 => Effect::Rename { from: file.clone(), to: name("vfs/moved"), tag: Tag(19) },
             19 => Effect::List { dir: name("vfs").into(), tag: Tag(20) },
             20 => Effect::List { dir: name("missing").into(), tag: Tag(21) },
-            21 => Effect::WriteAt {
-                file: name("missing"),
-                at: 0,
-                bytes: vec![1],
-                tag: Tag(22),
-            },
+            21 => Effect::WriteAt { file: name("missing"), at: 0, bytes: vec![1], tag: Tag(22) },
             _ => return,
         };
         effects.push(next);

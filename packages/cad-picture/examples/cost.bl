@@ -15,17 +15,23 @@ use blaze_units::{Angle, Length};
 
 fn model<'a>(alloc: Alloc<'a>, frames: u32) -> Result<Tape<'a>, Box<dyn std::error::Error>> {
     let mut g = Graph::new(GraphOpts { alloc, .. });
-    let keel = g.cuboid(BoxOpts { size: [Length::mm(40.0 * f64::from(frames)), Length::mm(20.0), Length::mm(20.0)], .. })?;
+    let keel =
+        g.cuboid(BoxOpts { size: [Length::mm(40.0 * f64::from(frames)), Length::mm(20.0), Length::mm(20.0)], .. })?;
     let mut acc: Solid<Outside> = keel.weaken::<Outside>();
     for i in 0..frames {
         let x = Length::mm(40.0 * f64::from(i) - 20.0 * f64::from(frames) + 20.0);
-        let frame = g.cuboid(BoxOpts { size: [Length::mm(6.0), Length::mm(160.0), Length::mm(90.0)], round: Length::mm(2.0), .. })?;
+        let frame = g.cuboid(BoxOpts {
+            size: [Length::mm(6.0), Length::mm(160.0), Length::mm(90.0)],
+            round: Length::mm(2.0),
+            ..
+        })?;
         let frame = g.place(frame, Placement::shift(x, Length::ZERO, Length::mm(40.0)))?;
         acc = g.union(acc, frame)?;
     }
     for end in [-1.0, 1.0] {
         let ball = g.sphere(SphereOpts { radius: Length::mm(30.0), .. })?;
-        let ball = g.place(ball, Placement::shift(Length::mm(end * 20.0 * f64::from(frames)), Length::ZERO, Length::ZERO))?;
+        let ball =
+            g.place(ball, Placement::shift(Length::mm(end * 20.0 * f64::from(frames)), Length::ZERO, Length::ZERO))?;
         acc = g.union(acc, ball)?;
     }
     Ok(compile(&g, acc.id(), CompileOpts { alloc, .. })?)
@@ -64,12 +70,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 s.hits,
                 s.most_steps,
             );
-            let png = pic.png(blaze_cad_out::PngOpts {
-                level: blaze_deflate::Level::Default,
-                limits: blaze_cad_out::Limits::SHIPPED,
-                alloc,
-                scratch: alloc,
-            }).map_err(|e| format!("encode {side} px picture: {e:?}"))?;
+            let png = pic
+                .png(blaze_cad_out::PngOpts {
+                    level: blaze_deflate::Level::Default,
+                    limits: blaze_cad_out::Limits::SHIPPED,
+                    alloc,
+                    scratch: alloc,
+                })
+                .map_err(|e| format!("encode {side} px picture: {e:?}"))?;
             last = Some(png.len());
         }
     }

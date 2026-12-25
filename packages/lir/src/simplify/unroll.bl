@@ -19,22 +19,16 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::Alloc;
 
 use super::{
-    scratch_filled, scratch_vec,
-    decode::IntMode::ZeroIndex,
-    SimplifyError,
+    SimplifyError, at,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, emit_data_val,
-        for_each_use, forward_fixups_with_aliases, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
-        scratch_owners, push_bin, push_iconst, push_raw_inst, removable,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, emit_data_val, for_each_use,
+        forward_fixups_with_aliases, push_bin, push_bin_emit, push_br_emit, push_icmp_emit, push_iconst,
+        push_jump_emit, push_raw_inst, removable, scratch_owners,
     },
-    at, idx_or_zero as to_idx, set_at, to_u32,
+    decode::IntMode::ZeroIndex,
+    idx_or_zero as to_idx, scratch_filled, scratch_vec, set_at, to_u32,
 };
-use crate::{
-    GuardedVec, Block, Flags, Func, IntCond, Op, Ty, View,
-    cfg::AllPreds,
-    func::BlockKind,
-    verify,
-};
+use crate::{Block, Flags, Func, GuardedVec, IntCond, Op, Ty, View, cfg::AllPreds, func::BlockKind, verify};
 
 /// Telemetry returned by [`unroll_scalar_loops`].
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -137,7 +131,11 @@ struct UnrollPlan<'a> {
     promoted_exits: GuardedVec<'a, usize>,
 }
 
-fn find_unrollable_loop<'a, A: Allocator + Copy>(view: &View<'_>, alloc: A, wave_alloc: Alloc<'a>) -> Option<UnrollPlan<'a>> {
+fn find_unrollable_loop<'a, A: Allocator + Copy>(
+    view: &View<'_>,
+    alloc: A,
+    wave_alloc: Alloc<'a>,
+) -> Option<UnrollPlan<'a>> {
     let blocks = view.blocks();
     let len = view.len();
     if blocks < 2 {
@@ -251,7 +249,13 @@ fn find_unrollable_loop<'a, A: Allocator + Copy>(view: &View<'_>, alloc: A, wave
             if (h_params.end..(h_range.end - 1)).any(|inst| inst != to_idx(cv)) {
                 continue;
             }
-            (ScalarLoopShape::HeaderBody { header, body: latch, exit: e_blk }, latch, bat + 2, cv, scratch_vec(0, wave_alloc))
+            (
+                ScalarLoopShape::HeaderBody { header, body: latch, exit: e_blk },
+                latch,
+                bat + 2,
+                cv,
+                scratch_vec(0, wave_alloc),
+            )
         };
 
         let is_loop_blk = |b: u32| b == header || b == body_block;
@@ -260,7 +264,9 @@ fn find_unrollable_loop<'a, A: Allocator + Copy>(view: &View<'_>, alloc: A, wave
             continue;
         }
         let cat = to_idx(at(view.data, ci));
-        let Some(cmp_cond) = IntCond::from_word(at(view.extra, cat)).filter(|c| matches!(c, IntCond::Ult | IntCond::Ule)) else {
+        let Some(cmp_cond) =
+            IntCond::from_word(at(view.extra, cat)).filter(|c| matches!(c, IntCond::Ult | IntCond::Ule))
+        else {
             continue;
         };
         let cmp_lhs = at(view.extra, cat + 1);
@@ -377,8 +383,8 @@ fn find_unrollable_loop<'a, A: Allocator + Copy>(view: &View<'_>, alloc: A, wave
                 bad_param = true;
                 break;
             }
-            let is_int_red = (p_ty == Ty::I64 || p_ty == Ty::I32)
-                && matches!(bop, Op::Add | Op::Xor | Op::Or | Op::And);
+            let is_int_red =
+                (p_ty == Ty::I64 || p_ty == Ty::I32) && matches!(bop, Op::Add | Op::Xor | Op::Or | Op::And);
             let is_fp_red = (p_ty == Ty::F64 || p_ty == Ty::F32) && bop == Op::Fadd;
             let mut matched_simple = None;
             if is_int_red || is_fp_red {
@@ -412,38 +418,40 @@ fn find_unrollable_loop<'a, A: Allocator + Copy>(view: &View<'_>, alloc: A, wave
                         });
                     }
                     if !other_use {
-                        matched_simple = Some((
-                            if is_fp_red { RedKind::StrictFadd } else { RedKind::AssocInt },
-                            elem_val,
-                        ));
+                        matched_simple =
+                            Some((if is_fp_red { RedKind::StrictFadd } else { RedKind::AssocInt }, elem_val));
                     }
                 }
             }
             if let Some((kind, elem_val)) = matched_simple {
                 set_at(&mut is_red_upd, bi, true);
-                with alloc = wave_alloc { reductions.push(ScalarReduction {
-                    param_pos: pos,
-                    param_inst: p_inst,
-                    init_val: at(&pre_args, pos),
-                    op: bop,
-                    flags: bflags,
-                    ty: p_ty,
-                    kind,
-                    update_inst: back_v,
-                    elem_val,
-                }) };
+                with alloc = wave_alloc {
+                    reductions.push(ScalarReduction {
+                        param_pos: pos,
+                        param_inst: p_inst,
+                        init_val: at(&pre_args, pos),
+                        op: bop,
+                        flags: bflags,
+                        ty: p_ty,
+                        kind,
+                        update_inst: back_v,
+                        elem_val,
+                    })
+                };
             } else if matches!(p_ty, Ty::I64 | Ty::I32 | Ty::F64 | Ty::F32) {
-                with alloc = wave_alloc { reductions.push(ScalarReduction {
-                    param_pos: pos,
-                    param_inst: p_inst,
-                    init_val: at(&pre_args, pos),
-                    op: bop,
-                    flags: bflags,
-                    ty: p_ty,
-                    kind: RedKind::Serial,
-                    update_inst: back_v,
-                    elem_val: NONE,
-                }) };
+                with alloc = wave_alloc {
+                    reductions.push(ScalarReduction {
+                        param_pos: pos,
+                        param_inst: p_inst,
+                        init_val: at(&pre_args, pos),
+                        op: bop,
+                        flags: bflags,
+                        ty: p_ty,
+                        kind: RedKind::Serial,
+                        update_inst: back_v,
+                        elem_val: NONE,
+                    })
+                };
             } else {
                 bad_param = true;
                 break;
@@ -464,9 +472,7 @@ fn find_unrollable_loop<'a, A: Allocator + Copy>(view: &View<'_>, alloc: A, wave
             update_index.insert(red.update_inst, idx);
         }
         let can_promote_exit = match shape {
-            ScalarLoopShape::SingleBlock { header: sh, exit: ex } => {
-                preds.get(to_idx(ex)) == Some(&[sh])
-            }
+            ScalarLoopShape::SingleBlock { header: sh, exit: ex } => preds.get(to_idx(ex)) == Some(&[sh]),
             ScalarLoopShape::HeaderBody { .. } => false,
         };
         // HeaderBody always enters the original header before exiting, so
@@ -476,7 +482,8 @@ fn find_unrollable_loop<'a, A: Allocator + Copy>(view: &View<'_>, alloc: A, wave
         let extra_defs = if body_block == header { 0..0 } else { body_range.clone() };
         for vi in header_defs.chain(extra_defs) {
             let user = at(&foreign, vi);
-            if user == NONE || (!at(&multiple, vi) && is_loop_blk(user))
+            if user == NONE
+                || (!at(&multiple, vi) && is_loop_blk(user))
                 || (header_dominates_exit && h_params.contains(&vi))
             {
                 continue;
@@ -555,7 +562,8 @@ fn find_unrollable_loop<'a, A: Allocator + Copy>(view: &View<'_>, alloc: A, wave
                                 let sat = to_idx(at(view.data, by));
                                 let lhs = at(view.extra, sat);
                                 let ok = is_iv_val(lhs)
-                                    && ZeroIndex.const_u64(view, to_idx(at(view.extra, sat + 1))) == Some(u64::from(shift));
+                                    && ZeroIndex.const_u64(view, to_idx(at(view.extra, sat + 1)))
+                                        == Some(u64::from(shift));
                                 let z = if ok && lhs != iv_inst { Some(to_idx(lhs)) } else { None };
                                 (ok, z)
                             } else if view.op(by) == Op::Mul {
@@ -575,14 +583,16 @@ fn find_unrollable_loop<'a, A: Allocator + Copy>(view: &View<'_>, alloc: A, wave
                             (false, None)
                         };
                         if is_unit {
-                            with alloc = wave_alloc { unit_loads.push(UnitLoad {
-                                inst: to_u32(inst),
-                                base,
-                                ty: lty,
-                                shift,
-                                off,
-                                mem_attr: at(view.attrs, inst),
-                            }) };
+                            with alloc = wave_alloc {
+                                unit_loads.push(UnitLoad {
+                                    inst: to_u32(inst),
+                                    base,
+                                    ty: lty,
+                                    shift,
+                                    off,
+                                    mem_attr: at(view.attrs, inst),
+                                })
+                            };
                             set_at(&mut is_unit_load_or_addr, inst, true);
                             if at(&local_uses, ptr) == 1 {
                                 set_at(&mut is_unit_load_or_addr, ptr, true);
@@ -728,10 +738,7 @@ struct UnrollPtrStream {
 }
 
 /// Unrolls an eligible scalar integer reduction loop 4x with 4 independent accumulators.
-pub fn unroll_scalar_loops<A: Allocator + Copy>(
-    view: View<'_>,
-    alloc: A,
-) -> Result<UnrollOutput<A>, SimplifyError> {
+pub fn unroll_scalar_loops<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<UnrollOutput<A>, SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let Some(plan) = find_unrollable_loop(&view, alloc, wave_alloc) else {
@@ -750,7 +757,9 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
     for b in 0..blocks {
-        with alloc = wave_alloc { with alloc = wave_alloc { blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + 3) }) } };
+        with alloc = wave_alloc {
+            with alloc = wave_alloc { blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + 3) }) }
+        };
     }
     let orig_header_new = match plan.shape {
         ScalarLoopShape::HeaderBody { header, .. } | ScalarLoopShape::SingleBlock { header, .. } => {
@@ -801,27 +810,26 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
 
         if b_u32 == plan.preheader {
             for inst in range.start..term {
-                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut outer_fixups);
+                let mapped =
+                    copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut outer_fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             let iv_init_emit = EmitVal::resolve(&val_map, plan.iv_init);
             let bound_emit = EmitVal::resolve(&val_map, plan.bound);
             let has_rem = push_icmp_emit(&mut func, IntCond::Ult, iv_init_emit, bound_emit, &mut outer_fixups);
-            let rem_val = push_bin_emit(&mut func, Op::Sub, Flags::NONE, plan.iv_ty, bound_emit, iv_init_emit, &mut outer_fixups);
+            let rem_val =
+                push_bin_emit(&mut func, Op::Sub, Flags::NONE, plan.iv_ty, bound_emit, iv_init_emit, &mut outer_fixups);
             let k4 = push_iconst(&mut func, plan.iv_ty, unroll_u64);
-            let enough = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(rem_val), EmitVal::New(k4), &mut outer_fixups);
+            let enough =
+                push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(rem_val), EmitVal::New(k4), &mut outer_fixups);
             let mut go_unroll = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, has_rem, enough);
             let needs_iv_u = plan.reductions.iter().any(|r| {
-                if r.kind == RedKind::Serial {
-                    r.update_inst == plan.iv_inst
-                } else {
-                    r.elem_val == plan.iv_inst
-                }
+                if r.kind == RedKind::Serial { r.update_inst == plan.iv_inst } else { r.elem_val == plan.iv_inst }
             }) || plan.body_insts.iter().any(|&bi| {
-                    let mut used = false;
-                    for_each_use(&view, to_idx(bi), |v| used |= v == plan.iv_inst);
-                    used
-                });
+                let mut used = false;
+                for_each_use(&view, to_idx(bi), |v| used |= v == plan.iv_inst);
+                used
+            });
             let use_ptr_iv = !plan.unit_loads.is_empty() && !needs_iv_u;
             // Pointer order can wrap across address zero. Terminate by equality
             // and prove the first stream cannot reach its sentinel a lap early.
@@ -829,7 +837,13 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                 if let Some(first) = plan.unit_loads.first().filter(|load| load.shift != 0) {
                     let shift = first.shift;
                     let max_count = push_iconst(&mut func, Ty::I64, u64::MAX >> shift);
-                    let fits = push_icmp_emit(&mut func, IntCond::Ule, EmitVal::New(rem_val), EmitVal::New(max_count), &mut outer_fixups);
+                    let fits = push_icmp_emit(
+                        &mut func,
+                        IntCond::Ule,
+                        EmitVal::New(rem_val),
+                        EmitVal::New(max_count),
+                        &mut outer_fixups,
+                    );
                     go_unroll = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, go_unroll, fits);
                 }
             }
@@ -841,7 +855,15 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             for &a in plan.pre_args.iter() {
                 with alloc = wave_alloc { fb_args.push(EmitVal::resolve(&val_map, a)) };
             }
-            push_br_emit(&mut func, EmitVal::New(go_unroll), u_pre_blk, &[], orig_header_new, &fb_args, &mut outer_fixups);
+            push_br_emit(
+                &mut func,
+                EmitVal::New(go_unroll),
+                u_pre_blk,
+                &[],
+                orig_header_new,
+                &fb_args,
+                &mut outer_fixups,
+            );
 
             // --- `u_pre`: compute `u_end = iv_init + (rem & !3)`, running pointers, and init accumulators ---
             func.block_starts.push(to_u32(func.ops.len()));
@@ -852,13 +874,17 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             let u_end = if iv_starts_zero {
                 u_cnt
             } else {
-                push_bin_emit(&mut func, Op::Add, Flags::NONE, plan.iv_ty, iv_init_emit, EmitVal::New(u_cnt), &mut outer_fixups)
+                push_bin_emit(
+                    &mut func,
+                    Op::Add,
+                    Flags::NONE,
+                    plan.iv_ty,
+                    iv_init_emit,
+                    EmitVal::New(u_cnt),
+                    &mut outer_fixups,
+                )
             };
-            let header_cond_true = if plan.header_cond_used {
-                push_iconst(&mut func, Ty::I1, 1)
-            } else {
-                NONE
-            };
+            let header_cond_true = if plan.header_cond_used { push_iconst(&mut func, Ty::I1, 1) } else { NONE };
 
             let mut ptr_streams = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.unit_loads.len()) },
@@ -890,12 +916,30 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                                 iv_init64
                             } else {
                                 let ks = push_iconst(&mut func, Ty::I64, u64::from(ul.shift));
-                                EmitVal::New(push_bin_emit(&mut func, Op::Shl, Flags::NONE, Ty::I64, iv_init64, EmitVal::New(ks), &mut outer_fixups))
+                                EmitVal::New(push_bin_emit(
+                                    &mut func,
+                                    Op::Shl,
+                                    Flags::NONE,
+                                    Ty::I64,
+                                    iv_init64,
+                                    EmitVal::New(ks),
+                                    &mut outer_fixups,
+                                ))
                             };
-                            EmitVal::New(push_bin_emit(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, base_emit, init_off, &mut outer_fixups))
+                            EmitVal::New(push_bin_emit(
+                                &mut func,
+                                Op::PtrAdd,
+                                Flags::NONE,
+                                Ty::PTR,
+                                base_emit,
+                                init_off,
+                                &mut outer_fixups,
+                            ))
                         };
                         let si = ptr_streams.len();
-                        with alloc = wave_alloc { ptr_streams.push(UnrollPtrStream { base: ul.base, shift: ul.shift, init_ptr }) };
+                        with alloc = wave_alloc {
+                            ptr_streams.push(UnrollPtrStream { base: ul.base, shift: ul.shift, init_ptr })
+                        };
                         with alloc = wave_alloc { load_stream_idx.push(si) };
                     }
                 }
@@ -911,7 +955,15 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                         let ks = push_iconst(&mut func, Ty::I64, u64::from(s0.shift));
                         push_bin(&mut func, Op::Shl, Flags::NONE, Ty::I64, u_cnt64, ks)
                     };
-                    p0_end = push_bin_emit(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, s0.init_ptr, EmitVal::New(total_bytes), &mut outer_fixups);
+                    p0_end = push_bin_emit(
+                        &mut func,
+                        Op::PtrAdd,
+                        Flags::NONE,
+                        Ty::PTR,
+                        s0.init_ptr,
+                        EmitVal::New(total_bytes),
+                        &mut outer_fixups,
+                    );
                 }
             }
 
@@ -948,7 +1000,9 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             );
             let iv0 = if use_ptr_iv {
                 for _ in 0..ptr_streams.len() {
-                    with alloc = wave_alloc { ptr_params.push(push_raw_inst(&mut func, Op::Param, Flags::NONE, Ty::PTR, 0)) };
+                    with alloc = wave_alloc {
+                        ptr_params.push(push_raw_inst(&mut func, Op::Param, Flags::NONE, Ty::PTR, 0))
+                    };
                 }
                 NONE
             } else {
@@ -1068,7 +1122,9 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                     move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
                 );
                 for ridx in 0..plan.reductions.len() {
-                    with alloc = wave_alloc { cur_serial.push(acc_params.get(ridx).map_or(NONE, |&[first, ..]| first)) };
+                    with alloc = wave_alloc {
+                        cur_serial.push(acc_params.get(ridx).map_or(NONE, |&[first, ..]| first))
+                    };
                 }
                 for (u, lm) in local_maps.iter_mut().enumerate() {
                     if !use_ptr_iv {
@@ -1092,7 +1148,8 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                     }
                     for &bi in plan.body_insts.iter() {
                         let bi_idx = to_idx(bi);
-                        let mapped = copy_remapped_with_fixups(&view, bi_idx, lm, Some(&blk_map), &mut func, &mut outer_fixups);
+                        let mapped =
+                            copy_remapped_with_fixups(&view, bi_idx, lm, Some(&blk_map), &mut func, &mut outer_fixups);
                         set_at(lm, bi_idx, mapped);
                     }
                     for (ridx, red) in plan.reductions.iter().enumerate() {
@@ -1139,7 +1196,14 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                         let bi_idx = to_idx(bi);
                         for u in pair {
                             if let Some(lm) = local_maps.get_mut(u) {
-                                let mapped = copy_remapped_with_fixups(&view, bi_idx, lm, Some(&blk_map), &mut func, &mut outer_fixups);
+                                let mapped = copy_remapped_with_fixups(
+                                    &view,
+                                    bi_idx,
+                                    lm,
+                                    Some(&blk_map),
+                                    &mut func,
+                                    &mut outer_fixups,
+                                );
                                 set_at(lm, bi_idx, mapped);
                             }
                         }
@@ -1171,7 +1235,8 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                                 for u in pair {
                                     if let Some(lm) = local_maps.get(u) {
                                         let elem_v = EmitVal::resolve(lm, red.elem_val);
-                                        let acc_u = acc_params.get(ridx).and_then(|row| row.get(u)).copied().unwrap_or(NONE);
+                                        let acc_u =
+                                            acc_params.get(ridx).and_then(|row| row.get(u)).copied().unwrap_or(NONE);
                                         let next_v = push_bin_emit(
                                             &mut func,
                                             red.op,
@@ -1224,11 +1289,25 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                 }
             }
             let keep = if use_ptr_iv {
-                push_icmp_emit(&mut func, IntCond::Ne, EmitVal::New(at(&ptr_nexts, 0)), EmitVal::New(p0_end), &mut outer_fixups)
+                push_icmp_emit(
+                    &mut func,
+                    IntCond::Ne,
+                    EmitVal::New(at(&ptr_nexts, 0)),
+                    EmitVal::New(p0_end),
+                    &mut outer_fixups,
+                )
             } else {
                 push_icmp_emit(&mut func, IntCond::Ult, EmitVal::New(iv_next), EmitVal::New(u_end), &mut outer_fixups)
             };
-            push_br_emit(&mut func, EmitVal::New(keep), u_loop_blk, &back_args, u_red_blk, &red_args, &mut outer_fixups);
+            push_br_emit(
+                &mut func,
+                EmitVal::New(keep),
+                u_loop_blk,
+                &back_args,
+                u_red_blk,
+                &red_args,
+                &mut outer_fixups,
+            );
 
             // --- `u_red`: tree-reduce associative accumulators (uses `u_end` from `u_pre`!) ---
             func.block_starts.push(to_u32(func.ops.len()));
@@ -1247,7 +1326,9 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                 } else {
                     let c01 = push_bin(&mut func, red.op, Flags::NONE, red.ty, d0, d1);
                     let c23 = push_bin(&mut func, red.op, Flags::NONE, red.ty, d2, d3);
-                    with alloc = wave_alloc { reduced_vals.push(push_bin(&mut func, red.op, Flags::NONE, red.ty, c01, c23)) };
+                    with alloc = wave_alloc {
+                        reduced_vals.push(push_bin(&mut func, red.op, Flags::NONE, red.ty, c01, c23))
+                    };
                 }
             }
 
@@ -1265,10 +1346,16 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                 }
             }
             match plan.shape {
-                ScalarLoopShape::HeaderBody { .. } => push_jump_emit(&mut func, orig_header_new, &tail_args, &mut outer_fixups),
+                ScalarLoopShape::HeaderBody { .. } => {
+                    push_jump_emit(&mut func, orig_header_new, &tail_args, &mut outer_fixups)
+                }
                 ScalarLoopShape::SingleBlock { .. } => {
-                    let has_tail = push_icmp_emit(&mut func, plan.cmp_cond, EmitVal::New(u_end), bound_emit, &mut outer_fixups);
-                    let mut direct_exit_args: GuardedVec<'_, EmitVal> = scratch_vec(plan.single_exit_args.len().checked_add(plan.promoted_exits.len()).ok_or_else(overflow)?, wave_alloc);
+                    let has_tail =
+                        push_icmp_emit(&mut func, plan.cmp_cond, EmitVal::New(u_end), bound_emit, &mut outer_fixups);
+                    let mut direct_exit_args: GuardedVec<'_, EmitVal> = scratch_vec(
+                        plan.single_exit_args.len().checked_add(plan.promoted_exits.len()).ok_or_else(overflow)?,
+                        wave_alloc,
+                    );
                     for &ea in plan.single_exit_args.iter() {
                         if let Some(ridx) = plan.reductions.iter().position(|r| r.update_inst == ea) {
                             with alloc = wave_alloc { direct_exit_args.push(EmitVal::New(at(&reduced_vals, ridx))) };
@@ -1295,7 +1382,8 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
         {
             // Append promoted reduction updates onto the scalar tail's edge to `exit`.
             for inst in range.start..term {
-                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut header_fixups);
+                let mapped =
+                    copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut header_fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             for &ridx in plan.promoted_exits.iter() {
@@ -1307,7 +1395,10 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             let cv = EmitVal::resolve(&val_map, at(view.extra, idx));
             let t_blk = at(&blk_map, to_idx(at(view.extra, idx + 1)));
             let t_argc = to_idx(at(view.extra, idx + 2));
-            let then_args = view.extra.get(idx + 3..).and_then(|args| args.get(..t_argc))
+            let then_args = view
+                .extra
+                .get(idx + 3..)
+                .and_then(|args| args.get(..t_argc))
                 .ok_or(SimplifyError::Refused { inst: term, what: "truncated unroll then arguments" })?;
             let mut t_args = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(then_args.len()) },
@@ -1319,9 +1410,14 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             let e_at = idx + 3 + t_argc;
             let e_blk = at(&blk_map, to_idx(at(view.extra, e_at)));
             let e_argc = to_idx(at(view.extra, e_at + 1));
-            let else_args = view.extra.get(e_at + 2..).and_then(|args| args.get(..e_argc))
+            let else_args = view
+                .extra
+                .get(e_at + 2..)
+                .and_then(|args| args.get(..e_argc))
                 .ok_or(SimplifyError::Refused { inst: term, what: "truncated unroll else arguments" })?;
-            let exit_count = else_args.len().checked_add(plan.promoted_exits.len())
+            let exit_count = else_args
+                .len()
+                .checked_add(plan.promoted_exits.len())
                 .ok_or(SimplifyError::Refused { inst: term, what: "unrolled exit argument count overflow" })?;
             let mut e_args = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(exit_count) },
@@ -1342,7 +1438,8 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             // Materialize the promoted `Op::Param`s at the top of `exit` and remap their uses.
             let params_end = view.params(Block(b_u32)).end;
             for inst in range.start..params_end {
-                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut outer_fixups);
+                let mapped =
+                    copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut outer_fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             for &ridx in plan.promoted_exits.iter() {
@@ -1353,12 +1450,14 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                 }
             }
             for inst in params_end..range.end {
-                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut outer_fixups);
+                let mapped =
+                    copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut outer_fixups);
                 set_at(&mut val_map, inst, mapped);
             }
         } else {
             for inst in range {
-                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut outer_fixups);
+                let mapped =
+                    copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut outer_fixups);
                 set_at(&mut val_map, inst, mapped);
             }
         }
@@ -1379,10 +1478,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
     }
     apply_val_fixups(&mut func, &val_map, &outer_fixups, "unmapped operand in unroll_scalar_loops")?;
     verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
-    Ok(UnrollOutput {
-        func,
-        stats: UnrollStats { loops_unrolled: 1 },
-    })
+    Ok(UnrollOutput { func, stats: UnrollStats { loops_unrolled: 1 } })
 }
 
 /// Why [`rotate_loops`] left a loop as it was: the pass's own legality check (a shape the
@@ -1616,10 +1712,7 @@ pub struct RotateOutput<A: Allocator> {
 /// or a header parameter, which becomes a new parameter of a dedicated exit fed from the guard
 /// and from every latch (LCSSA form); the use scan sees every use, block arguments included
 /// (`dce::for_each_use`).
-pub fn rotate_loops<A: Allocator + Copy>(
-    view: View<'_>,
-    alloc: A,
-) -> Result<RotateOutput<A>, SimplifyError> {
+pub fn rotate_loops<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<RotateOutput<A>, SimplifyError> {
     let mut cur = view.to_func_in(alloc);
     let mut total_rotated = 0u32;
     let mut declined = RotateDeclines::default();
@@ -1636,10 +1729,7 @@ pub fn rotate_loops<A: Allocator + Copy>(
             }
         }
     }
-    Ok(RotateOutput {
-        func: cur,
-        stats: RotateStats { loops_rotated: total_rotated, declined },
-    })
+    Ok(RotateOutput { func: cur, stats: RotateStats { loops_rotated: total_rotated, declined } })
 }
 
 /// What one scan of [`rotate_one_loop`] did.
@@ -1687,10 +1777,7 @@ struct RotatePlan<'a, A: Allocator> {
     in_loop: Map<u32, (), FixedState, A>,
 }
 
-fn rotate_one_loop<A: Allocator + Copy>(
-    view: View<'_>,
-    alloc: A,
-) -> Result<Scan<A>, SimplifyError> {
+fn rotate_one_loop<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Scan<A>, SimplifyError> {
     let blocks = view.blocks();
     let mut declines = RotateDeclines::default();
     if blocks < 3 {
@@ -2065,7 +2152,9 @@ fn rewrite_rotation<A: Allocator + Copy>(
     for b in 0..blocks {
         let b_u32 = to_u32(b);
         if plan.pre_edge == PreEdge::Jump {
-            with alloc = wave_alloc { blk_map.push(if b_u32 < plan.header { b_u32 } else { to_u32(b.saturating_sub(1)) }) };
+            with alloc = wave_alloc {
+                blk_map.push(if b_u32 < plan.header { b_u32 } else { to_u32(b.saturating_sub(1)) })
+            };
         } else {
             with alloc = wave_alloc { blk_map.push(b_u32) };
         }
@@ -2088,9 +2177,14 @@ fn rewrite_rotation<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let exit_args = view.extra.get(plan.exit_args_at..).and_then(|args| args.get(..plan.exit_argc))
+    let exit_args = view
+        .extra
+        .get(plan.exit_args_at..)
+        .and_then(|args| args.get(..plan.exit_argc))
         .ok_or(SimplifyError::Refused { inst: h_body_end, what: "truncated rotation exit arguments" })?;
-    let exit_count = exit_args.len().checked_add(plan.promoted_params.len())
+    let exit_count = exit_args
+        .len()
+        .checked_add(plan.promoted_params.len())
         .ok_or(SimplifyError::Refused { inst: h_body_end, what: "rotation exit argument count overflow" })?;
     let emit_cloned_header_br = |func: &mut Func<A>,
                                  val_map: &[u32],
@@ -2143,7 +2237,10 @@ fn rewrite_rotation<A: Allocator + Copy>(
             with alloc = wave_alloc { br_exit_args.push(resolve_local(arg)) };
         }
         for &ppos in plan.promoted_params.iter() {
-            with alloc = wave_alloc { br_exit_args.push(edge_args.get(ppos).copied().unwrap_or(EmitVal::Pending(to_u32(h_params.start + ppos)))) };
+            with alloc = wave_alloc {
+                br_exit_args
+                    .push(edge_args.get(ppos).copied().unwrap_or(EmitVal::Pending(to_u32(h_params.start + ppos))))
+            };
         }
         if plan.body_on_then {
             push_br_emit(func, br_cond, body_new, &edge_args, exit_new, &br_exit_args, target_fixups);
@@ -2197,7 +2294,10 @@ fn rewrite_rotation<A: Allocator + Copy>(
                     let e_at = pidx + 3 + t_argc;
                     let e_blk = at(&blk_map, to_idx(at(view.extra, e_at)));
                     let e_argc = to_idx(at(view.extra, e_at + 1));
-                    let args = view.extra.get(e_at + 2..).and_then(|tail| tail.get(..e_argc))
+                    let args = view
+                        .extra
+                        .get(e_at + 2..)
+                        .and_then(|tail| tail.get(..e_argc))
                         .ok_or(SimplifyError::Refused { inst: term, what: "truncated rotation else arguments" })?;
                     let mut e_args = blaze_own::LinearGuard::new(
                         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(args.len()) },
@@ -2213,7 +2313,10 @@ fn rewrite_rotation<A: Allocator + Copy>(
                     let p_cond = EmitVal::resolve(&val_map, at(view.extra, pidx));
                     let t_blk = at(&blk_map, to_idx(at(view.extra, pidx + 1)));
                     let t_argc = to_idx(at(view.extra, pidx + 2));
-                    let args = view.extra.get(pidx + 3..).and_then(|tail| tail.get(..t_argc))
+                    let args = view
+                        .extra
+                        .get(pidx + 3..)
+                        .and_then(|tail| tail.get(..t_argc))
                         .ok_or(SimplifyError::Refused { inst: term, what: "truncated rotation then arguments" })?;
                     let mut t_args: GuardedVec<'_, EmitVal> = scratch_vec(args.len(), wave_alloc);
                     for &arg in args {
@@ -2234,13 +2337,15 @@ fn rewrite_rotation<A: Allocator + Copy>(
             }
             if let Some(back_args_at) = latch_args_at {
                 for inst in range.start..term {
-                    let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, target_fixups);
+                    let mapped =
+                        copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, target_fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
                 emit_cloned_header_br(&mut func, &val_map, back_args_at, target_fixups);
             } else {
                 for inst in range {
-                    let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, target_fixups);
+                    let mapped =
+                        copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, target_fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
             }
@@ -2288,13 +2393,9 @@ fn rewrite_rotation<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use alloc::format;
-    use blaze_own::testing::TestHeap;
-    use blaze_sim::{Broke, Config, Tape};
     use super::{
-        Block, BlockKind, Flags, Func, IntCond, NotRotated, Op, RedKind, SimplifyError, Ty, View,
-        find_unrollable_loop, for_each_use, plan_rotation, rewrite_rotation, rotate_cfg, rotate_loops,
-        to_u32, unroll_scalar_loops, verify,
+        Block, BlockKind, Flags, Func, IntCond, NotRotated, Op, RedKind, SimplifyError, Ty, View, find_unrollable_loop,
+        for_each_use, plan_rotation, rewrite_rotation, rotate_cfg, rotate_loops, to_u32, unroll_scalar_loops, verify,
     };
     use crate::simplify::sound_tests::{must_ok, must_ok_msg, must_some};
     use crate::{
@@ -2302,6 +2403,9 @@ mod tests {
         eval::{self, Outcome, Val},
         func::{Conv, SlotKind},
     };
+    use alloc::format;
+    use blaze_own::testing::TestHeap;
+    use blaze_sim::{Broke, Config, Tape};
 
     #[test]
     fn scalar_unroll_emits_all_reduction_params_before_combining_lanes() {
@@ -2554,12 +2658,7 @@ mod tests {
     #[test]
     fn scalar_unroll_4x_wyhash_serial_recurrence_and_matches_eval() {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let arr_slot = b.slot(16 * 8, 3, SlotKind::Temp);
         let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
@@ -2624,15 +2723,10 @@ mod tests {
 
     #[test]
     fn scalar_unroll_4x_pointer_iv_and_breadth_first_interleave_arx_mix() {
-    let wave_allocator = blaze_own::Erased::new(TestHeap);
-    let wave_alloc = wave_allocator.handle();
+        let wave_allocator = blaze_own::Erased::new(TestHeap);
+        let wave_alloc = wave_allocator.handle();
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let arr_slot = b.slot(20 * 8, 3, SlotKind::Temp);
         let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
@@ -2700,17 +2794,7 @@ mod tests {
         assert_eq!(mul_idxs[3], mul_idxs[2] + 1, "expected pair (2,3) muls contiguous");
         assert!(mul_idxs[2] > mul_idxs[1] + 1, "expected pair (0,1) ops before pair (2,3) muls");
 
-        for &(s, nv) in &[
-            (0u128, 0u128),
-            (0, 4),
-            (0, 17),
-            (3, 3),
-            (3, 6),
-            (3, 7),
-            (3, 8),
-            (3, 19),
-            (3, 20),
-        ] {
+        for &(s, nv) in &[(0u128, 0u128), (0, 4), (0, 17), (3, 3), (3, 6), (3, 7), (3, 8), (3, 19), (3, 20)] {
             let args = [Val::Int(s), Val::Int(nv)];
             let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                 panic!("orig arx ptr-iv eval");
@@ -2725,17 +2809,11 @@ mod tests {
     #[test]
     fn rotate_loops_nested_bsearch_batch_rotates_outer_and_inner_and_matches_eval() {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let arr_slot = b.slot(8 * 8, 3, SlotKind::Temp);
         let qry_slot = b.slot(8 * 8, 3, SlotKind::Temp);
-        let [entry, h_q, b_q, h_bs, b_bs, end_bs, exit_all] =
-            [(); 7].map(|_| b.create_block(BlockKind::Normal));
+        let [entry, h_q, b_q, h_bs, b_bs, end_bs, exit_all] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
 
         b.begin(entry);
         let n_q = b.param(Ty::I64);
@@ -2809,15 +2887,7 @@ mod tests {
             "rotated nested bsearch_batch must have ZERO unconditional Jump back-edges"
         );
 
-        for &(nq, na) in &[
-            (0u128, 0u128),
-            (0, 8),
-            (1, 0),
-            (1, 1),
-            (1, 8),
-            (3, 5),
-            (8, 8),
-        ] {
+        for &(nq, na) in &[(0u128, 0u128), (0, 8), (1, 0), (1, 1), (1, 8), (3, 5), (8, 8)] {
             let args = [Val::Int(nq), Val::Int(na)];
             let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                 panic!("orig bsearch_batch eval");
@@ -2834,8 +2904,7 @@ mod tests {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
-        let [entry, header, body, even_b, odd_b, exit] =
-            [(); 6].map(|_| b.create_block(BlockKind::Normal));
+        let [entry, header, body, even_b, odd_b, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
 
         b.begin(entry);
         let n = b.param(Ty::I64);
@@ -2891,12 +2960,7 @@ mod tests {
     fn rotate_loops_preheader_br_rotates_unswitched_outer_loops_and_matches_eval() {
         // Mirrors post-`unswitch_loops` `bsearch_batch`: `entry` ends in `Br(0 < n_arr, L_true(0, 0), L_false(0, 0))`!
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let [entry, lt_hdr, lt_body, lt_inner, lt_latch, lf_hdr, lf_body, exit_all] =
             [(); 8].map(|_| b.create_block(BlockKind::Normal));
@@ -2958,16 +3022,7 @@ mod tests {
         // Only the entry jump `lt_body -> lt_inner` remains; ZERO outer-loop Jump back-edges!
         assert_eq!((0..rv.len()).filter(|&k| rv.op(k) == Op::Jump).count(), 1);
 
-        for &(nq, na) in &[
-            (0u128, 0u128),
-            (0, 5),
-            (1, 0),
-            (1, 1),
-            (1, 5),
-            (4, 0),
-            (4, 6),
-            (7, 3),
-        ] {
+        for &(nq, na) in &[(0u128, 0u128), (0, 5), (1, 0), (1, 1), (1, 5), (4, 0), (4, 6), (7, 3)] {
             let args = [Val::Int(nq), Val::Int(na)];
             let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                 panic!("orig unswitched outer eval");
@@ -3286,9 +3341,8 @@ mod tests {
             .map_err(|why| Broke::Oracle(format!("the rotated function is not LIR: {why}\n{}", crate::print(view))))?;
         let callees = input.callees();
         for args in crate::random::pass_args() {
-            let run = |v: View<'_>, fuel: u64| {
-                eval::run_calls_in(v, crate::random::ROOT, &args, fuel, &callees, TestHeap)
-            };
+            let run =
+                |v: View<'_>, fuel: u64| eval::run_calls_in(v, crate::random::ROOT, &args, fuel, &callees, TestHeap);
             let a = run(view, 2_000_000)
                 .map_err(|why| Broke::Harness(format!("the evaluator refused a generated pass input: {why:?}")))?;
             if matches!(a, Outcome::Undefined { .. } | Outcome::OutOfFuel) {
@@ -3362,7 +3416,8 @@ mod tests {
             let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(nv)], 20_000, TestHeap)) else {
                 panic!("orig eval at n={nv}");
             };
-            let Outcome::Returned(b_res) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv)], 20_000, TestHeap)) else {
+            let Outcome::Returned(b_res) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv)], 20_000, TestHeap))
+            else {
                 panic!("unroll eval at n={nv}");
             };
             assert_eq!(a, b_res, "unroll mismatch at n={nv}");
@@ -3404,7 +3459,8 @@ mod tests {
             b.ret(&[res]);
             let func = must_ok(b.finish_checked());
 
-            let out = must_ok_msg(unroll_scalar_loops(func.view(), TestHeap), "SingleBlock assume(cond_val) must verify");
+            let out =
+                must_ok_msg(unroll_scalar_loops(func.view(), TestHeap), "SingleBlock assume(cond_val) must verify");
             assert_eq!(out.stats.loops_unrolled, 0, "SingleBlock reading cond_val must decline cleanly");
             assert!(verify(out.func.view()).is_ok());
             agree_on(&func, &out.func, &[1, 2, 4, 5, 9], "SingleBlock assume(cond_val)");
@@ -3472,7 +3528,8 @@ mod tests {
             b.ret(&[out_v]);
             let func = must_ok(b.finish_checked());
 
-            let out = must_ok_msg(unroll_scalar_loops(func.view(), TestHeap), "SingleBlock header-param escape must verify");
+            let out =
+                must_ok_msg(unroll_scalar_loops(func.view(), TestHeap), "SingleBlock header-param escape must verify");
             assert_eq!(out.stats.loops_unrolled, 0, "SingleBlock with header param escaping to exit must decline");
             assert!(verify(out.func.view()).is_ok());
             agree_on(&func, &out.func, &[1, 2, 4, 5, 9], "SingleBlock header-param escape");
@@ -3565,14 +3622,9 @@ mod tests {
                     b.jump((header, &[i2, acc2]));
 
                     b.begin(exit);
-                    let out_v = if escape_hparam {
-                        b.binary(Op::Xor, Flags::NONE, acc, i)
-                    } else {
-                        acc
-                    };
+                    let out_v = if escape_hparam { b.binary(Op::Xor, Flags::NONE, acc, i) } else { acc };
                     b.ret(&[out_v]);
-                    b.finish_checked()
-                        .map_err(|e| Broke::Harness(format!("header_body build failed: {e}")))?
+                    b.finish_checked().map_err(|e| Broke::Harness(format!("header_body build failed: {e}")))?
                 } else {
                     let [entry, loop_b, exit_b] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
                     b.begin(entry);
@@ -3636,8 +3688,7 @@ mod tests {
                         res
                     };
                     b.ret(&[out_v]);
-                    b.finish_checked()
-                        .map_err(|e| Broke::Harness(format!("single_block build failed: {e}")))?
+                    b.finish_checked().map_err(|e| Broke::Harness(format!("single_block build failed: {e}")))?
                 };
 
                 let out = unroll_scalar_loops(func.view(), TestHeap).map_err(|why| {
@@ -3656,7 +3707,8 @@ mod tests {
                     tape.reached("declined guarded loop");
                 }
 
-                let trip_counts: &[u128] = if single_block { &[1, 2, 3, 4, 5, 8, 9, 13] } else { &[0, 1, 2, 3, 4, 5, 8, 9, 13] };
+                let trip_counts: &[u128] =
+                    if single_block { &[1, 2, 3, 4, 5, 8, 9, 13] } else { &[0, 1, 2, 3, 4, 5, 8, 9, 13] };
                 for &nv in trip_counts {
                     let a = eval::run_in(func.view(), &[Val::Int(nv)], 20_000, TestHeap)
                         .map_err(|e| Broke::Harness(format!("orig eval err: {e:?}")))?;

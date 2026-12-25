@@ -1,112 +1,130 @@
 //! Projection and shadow footprint of a pinned sheet. Run these tests on
 //! the host with `blaze test packages/page-wasm/src/display/layout.bl`.
 
-fn coarse(window:f64,screen:f64)->bool {
-    window.min(screen)<700.0
+fn coarse(window: f64, screen: f64) -> bool {
+    window.min(screen) < 700.0
 }
 
-type Layout = [f32;15];
+type Layout = [f32; 15];
 
 /// The first eight floats are one uniform block. The last four give
 /// the vertex count, destination and two source texture indices.
-type Passes = [[f32;12];7];
+type Passes = [[f32; 12]; 7];
 
 // Pipeline indices in the browser binding. The last uniform lane is
 // padding for WebGPU, so the host reads the pipeline choice there.
 type Pipeline { Cast | Blur | Wall | Surface }
 
-fn passes(p:Layout, cloth:usize, all:usize, dark:bool)->Passes {
-    let night=if dark { 1.0 } else { 0.0 };
-    let up=0.0;
-    let scratch=1.0;
-    let sharp=2.0;
-    let soft=3.0;
-    let screen=4.0;
-    let draw=|phase,pipeline:Pipeline,dx,dy,n,target,first,second| {
-        [phase,night,p[9],p[10],dx,dy,p[4],pipeline as u8 as f32,n,target,first,second]
+fn passes(p: Layout, cloth: usize, all: usize, dark: bool) -> Passes {
+    let night = if dark { 1.0 } else { 0.0 };
+    let up = 0.0;
+    let scratch = 1.0;
+    let sharp = 2.0;
+    let soft = 3.0;
+    let screen = 4.0;
+    let draw = |phase, pipeline: Pipeline, dx, dy, n, target, first, second| {
+        [phase, night, p[9], p[10], dx, dy, p[4], pipeline as u8 as f32, n, target, first, second]
     };
     [
-        draw(0.0,Pipeline::Cast,0.0,0.0,cloth as f32,up,scratch,scratch),
-        draw(1.0,Pipeline::Blur,p[11],0.0,3.0,scratch,up,up),
-        draw(2.0,Pipeline::Blur,0.0,p[12],3.0,sharp,scratch,scratch),
-        draw(3.0,Pipeline::Blur,p[13],0.0,3.0,scratch,sharp,sharp),
-        draw(4.0,Pipeline::Blur,0.0,p[14],3.0,soft,scratch,scratch),
-        draw(5.0,Pipeline::Wall,0.0,0.0,3.0,screen,sharp,soft),
-        draw(6.0,Pipeline::Surface,0.0,0.0,all as f32,screen,up,up),
+        draw(0.0, Pipeline::Cast, 0.0, 0.0, cloth as f32, up, scratch, scratch),
+        draw(1.0, Pipeline::Blur, p[11], 0.0, 3.0, scratch, up, up),
+        draw(2.0, Pipeline::Blur, 0.0, p[12], 3.0, sharp, scratch, scratch),
+        draw(3.0, Pipeline::Blur, p[13], 0.0, 3.0, scratch, sharp, sharp),
+        draw(4.0, Pipeline::Blur, 0.0, p[14], 3.0, soft, scratch, scratch),
+        draw(5.0, Pipeline::Wall, 0.0, 0.0, 3.0, screen, sharp, soft),
+        draw(6.0, Pipeline::Surface, 0.0, 0.0, all as f32, screen, up, up),
     ]
 }
 
 // CSS dimensions are nonnegative. Round each dimension once, before
 // using it for a different target or for the projection.
-fn pixels(n:f64)->f64 { (n+0.5) as u32 as f64 }
+fn pixels(n: f64) -> f64 {
+    (n + 0.5) as u32 as f64
+}
 
-fn plan(width:f64,height:f64,density:f64,margin:f64,scale:f64)->Layout {
-    let m=pixels(margin*height);
-    let x=width+2.0*m;
-    let y=height+2.0*m;
-    let d=density.min(2.0).min(core::f64::math::sqrt(5500000.0/(x*y)));
-    let ratio=(1500.0/x.max(y)).min(1.0);
-    let a=pixels(x*ratio).max(2.0);
-    let b=pixels(y*ratio).max(2.0);
-    let u=(a as u32/2) as f64;
-    let v=(b as u32/2) as f64;
-    let k=height/592.0*(u/(x/2.0));
+fn plan(width: f64, height: f64, density: f64, margin: f64, scale: f64) -> Layout {
+    let m = pixels(margin * height);
+    let x = width + 2.0 * m;
+    let y = height + 2.0 * m;
+    let d = density.min(2.0).min(core::f64::math::sqrt(5500000.0 / (x * y)));
+    let ratio = (1500.0 / x.max(y)).min(1.0);
+    let a = pixels(x * ratio).max(2.0);
+    let b = pixels(y * ratio).max(2.0);
+    let u = (a as u32 / 2) as f64;
+    let v = (b as u32 / 2) as f64;
+    let k = height / 592.0 * (u / (x / 2.0));
     [
-        m,x,y,pixels(x*d),pixels(y*d),
-        a,b,u,v,
-        scale*height/x,scale*height/y,
-        0.55*k/u,0.55*k/v,2.0*k/u,2.0*k/v,
-    ].map(|n|n as f32)
+        m,
+        x,
+        y,
+        pixels(x * d),
+        pixels(y * d),
+        a,
+        b,
+        u,
+        v,
+        scale * height / x,
+        scale * height / y,
+        0.55 * k / u,
+        0.55 * k / v,
+        2.0 * k / u,
+        2.0 * k / v,
+    ]
+    .map(|n| n as f32)
 }
 
 #[test]
 fn idle_preparation_and_paint_choose_the_same_weave() {
-    assert!(coarse(699.0,1920.0));
-    assert!(coarse(1024.0,390.0));
-    assert!(!coarse(700.0,700.0));
+    assert!(coarse(699.0, 1920.0));
+    assert!(coarse(1024.0, 390.0));
+    assert!(!coarse(700.0, 700.0));
 }
 
 #[test]
 fn shadow_offsets_use_the_rounded_half_resolution_target() {
-    let p=plan(805.0,592.0,2.0,0.16,0.9);
-    assert_eq!(&p[..9],&[95.0,995.0,782.0,1990.0,1564.0,995.0,782.0,497.0,391.0]);
-    let k=497.0/497.5;
-    assert_eq!(p[9],(0.9*592.0/995.0) as f32);
-    assert_eq!(p[10],(0.9*592.0/782.0) as f32);
-    assert_eq!(p[11],(0.55*k/497.0) as f32);
-    assert_eq!(p[14],(2.0*k/391.0) as f32);
+    let p = plan(805.0, 592.0, 2.0, 0.16, 0.9);
+    assert_eq!(&p[..9], &[95.0, 995.0, 782.0, 1990.0, 1564.0, 995.0, 782.0, 497.0, 391.0]);
+    let k = 497.0 / 497.5;
+    assert_eq!(p[9], (0.9 * 592.0 / 995.0) as f32);
+    assert_eq!(p[10], (0.9 * 592.0 / 782.0) as f32);
+    assert_eq!(p[11], (0.55 * k / 497.0) as f32);
+    assert_eq!(p[14], (2.0 * k / 391.0) as f32);
 }
 
 #[test]
 fn a_wide_margin_limits_pixels_without_changing_css_size() {
-    let p=plan(3000.0,2000.0,3.0,0.66,0.9);
-    assert_eq!(&p[..3],&[1320.0,5640.0,4640.0]);
-    assert!((p[3]*p[4]-5500000.0).abs()<3000.0);
-    assert_eq!(&p[5..9],&[1500.0,1234.0,750.0,617.0]);
+    let p = plan(3000.0, 2000.0, 3.0, 0.66, 0.9);
+    assert_eq!(&p[..3], &[1320.0, 5640.0, 4640.0]);
+    assert!((p[3] * p[4] - 5500000.0).abs() < 3000.0);
+    assert_eq!(&p[5..9], &[1500.0, 1234.0, 750.0, 617.0]);
 }
 
 #[test]
 fn shadow_reads_only_finished_passes_and_pins_only_reach_the_eye() {
-    let p=plan(805.0,592.0,2.0,0.16,0.9);
-    let draws=passes(p,30,42,true);
-    assert_eq!(draws.map(|row|row[7]),[0.0,1.0,1.0,1.0,1.0,2.0,3.0]);
-    assert_eq!(&draws[0][8..],&[30.0,0.0,1.0,1.0]);
-    assert_eq!(&draws[5][8..],&[3.0,4.0,2.0,3.0]);
-    assert_eq!(&draws[6][8..],&[42.0,4.0,0.0,0.0]);
-    let mut ready=[false;4];
-    for (i,row) in draws.iter().enumerate() {
-        assert_eq!(row[0],i as f32);
-        assert_eq!(&row[1..4],&[1.0,p[9],p[10]]);
-        assert_eq!(row[6],p[4]);
+    let p = plan(805.0, 592.0, 2.0, 0.16, 0.9);
+    let draws = passes(p, 30, 42, true);
+    assert_eq!(draws.map(|row| row[7]), [0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0]);
+    assert_eq!(&draws[0][8..], &[30.0, 0.0, 1.0, 1.0]);
+    assert_eq!(&draws[5][8..], &[3.0, 4.0, 2.0, 3.0]);
+    assert_eq!(&draws[6][8..], &[42.0, 4.0, 0.0, 0.0]);
+    let mut ready = [false; 4];
+    for (i, row) in draws.iter().enumerate() {
+        assert_eq!(row[0], i as f32);
+        assert_eq!(&row[1..4], &[1.0, p[9], p[10]]);
+        assert_eq!(row[6], p[4]);
         for input in &row[10..] {
-            assert_ne!(row[9],*input);
-            if i>0 { assert_eq!(ready.get(*input as usize),Some(&true)); }
+            assert_ne!(row[9], *input);
+            if i > 0 {
+                assert_eq!(ready.get(*input as usize), Some(&true));
+            }
         }
-        let dest=row[9] as usize;
-        if dest<ready.len() { ready[dest]=true; }
+        let dest = row[9] as usize;
+        if dest < ready.len() {
+            ready[dest] = true;
+        }
     }
-    assert_eq!(&draws[1][4..6],&[p[11],0.0]);
-    assert_eq!(&draws[2][4..6],&[0.0,p[12]]);
-    assert_eq!(&draws[3][4..6],&[p[13],0.0]);
-    assert_eq!(&draws[4][4..6],&[0.0,p[14]]);
+    assert_eq!(&draws[1][4..6], &[p[11], 0.0]);
+    assert_eq!(&draws[2][4..6], &[0.0, p[12]]);
+    assert_eq!(&draws[3][4..6], &[p[13], 0.0]);
+    assert_eq!(&draws[4][4..6], &[0.0, p[14]]);
 }

@@ -91,10 +91,7 @@ impl SipKey {
             assert!(ok != 0, "ProcessPrng refused 16 bytes for a SipHash key ({ok})");
         }
         let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
-        SipKey::new(
-            u64::from_le_bytes([a, b, c, d, e, f, g, h]),
-            u64::from_le_bytes([i, j, k, l, m, n, o, p]),
-        )
+        SipKey::new(u64::from_le_bytes([a, b, c, d, e, f, g, h]), u64::from_le_bytes([i, j, k, l, m, n, o, p]))
     }
 
     /// The key's two words, for a format that stores it.

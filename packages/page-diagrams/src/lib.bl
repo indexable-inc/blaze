@@ -9,8 +9,8 @@ mod tests;
 
 mod balls;
 mod blocks;
-mod scene;
 mod light;
+mod scene;
 mod switches;
 
 // A call can cross both edges of two lanes, or one floor contact per substep.
@@ -22,33 +22,71 @@ const METAL: u32 = 4;
 const KEY: u32 = 5;
 
 type State(
-    grants: u32, switches: [f64; 4], switch_time: f64, race: f64,
-    lanes: [blocks::Lane; 2], manual: bool,
-    mask: u32, from: u32, to: u32, jump: f64, sequence: u32,
-    hovering: bool, selected: bool,
-    keys_time: f64, press: [f64; 24], glow: [f64; 24],
-    rows: bool, columns_time: f64, scan: f64, rest: f64, words: [[f64; 3]; 168],
-    scene: scene::Scene, effects: Effects,
-    live: balls::Live, replay: u32, recording: balls::Recording,
+    grants: u32,
+    switches: [f64; 4],
+    switch_time: f64,
+    race: f64,
+    lanes: [blocks::Lane; 2],
+    manual: bool,
+    mask: u32,
+    from: u32,
+    to: u32,
+    jump: f64,
+    sequence: u32,
+    hovering: bool,
+    selected: bool,
+    keys_time: f64,
+    press: [f64; 24],
+    glow: [f64; 24],
+    rows: bool,
+    columns_time: f64,
+    scan: f64,
+    rest: f64,
+    words: [[f64; 3]; 168],
+    scene: scene::Scene,
+    effects: Effects,
+    live: balls::Live,
+    replay: u32,
+    recording: balls::Recording,
 )
 
 fn new() -> State {
     State(
-        grants: 1, switches: [1.0, 0.0, 0.0, 0.0], switch_time: -1.0, race: -1.0,
-        lanes: [blocks::Lane::Building; 2], manual: false,
-        mask: 15, from: 5, to: 5, jump: -1.0, sequence: 0,
-        hovering: false, selected: false,
-        keys_time: -1.0, press: [0.0; 24], glow: [0.0; 24],
-        rows: false, columns_time: -1.0, scan: -8.0, rest: 0.0, words: [[0.0; 3]; 168],
-        scene: scene::new(), effects: [None; 4],
-        live: balls::start(), replay: 320, recording: balls::record(),
+        grants: 1,
+        switches: [1.0, 0.0, 0.0, 0.0],
+        switch_time: -1.0,
+        race: -1.0,
+        lanes: [blocks::Lane::Building; 2],
+        manual: false,
+        mask: 15,
+        from: 5,
+        to: 5,
+        jump: -1.0,
+        sequence: 0,
+        hovering: false,
+        selected: false,
+        keys_time: -1.0,
+        press: [0.0; 24],
+        glow: [0.0; 24],
+        rows: false,
+        columns_time: -1.0,
+        scan: -8.0,
+        rest: 0.0,
+        words: [[0.0; 3]; 168],
+        scene: scene::new(),
+        effects: [None; 4],
+        live: balls::start(),
+        replay: 320,
+        recording: balls::record(),
     )
 }
 
 /// Material, strength, size, horizontal position and delay of the next contact.
 fn next_effect(state: &mut State) -> Option<(u32, f64, f64, f64, f64)> {
     for slot in &mut state.effects {
-        if let Some(event) = slot.take() { return Some(event); }
+        if let Some(event) = slot.take() {
+            return Some(event);
+        }
     }
     None
 }
@@ -65,9 +103,12 @@ fn active(s: State, id: u32, t: f64) -> bool {
 
 fn leave(s: &mut State, id: u32) {
     match id {
-        32 => { s.hovering = false; s.selected = false; }
+        32 => {
+            s.hovering = false;
+            s.selected = false;
+        }
         34 => s.live.last = -1.0,
-        _ => {},
+        _ => {}
     }
 }
 
@@ -91,7 +132,9 @@ fn control(s: &mut State, id: u32, n: u32, t: f64) {
         }
         157..=160 => {
             balls::edit(mut s.live, id, n, t);
-            if id >= 159 { s.effects[0] = Some((KEY, 0.5, 1.2, 0.0, 0.0)); }
+            if id >= 159 {
+                s.effects[0] = Some((KEY, 0.5, 1.2, 0.0, 0.0));
+            }
         }
         161 => {
             let next = n.min(800);
@@ -100,44 +143,70 @@ fn control(s: &mut State, id: u32, n: u32, t: f64) {
             }
             s.replay = next;
         }
-        _ => {},
+        _ => {}
     }
 }
 
 fn pointer(s: &mut State, view: u32, event: u32, u: f64, v: f64, aspect: f64, t: f64) {
     s.effects = [None; 4];
-    if view == 32 { s.hovering = event != 3; }
+    if view == 32 {
+        s.hovering = event != 3;
+    }
     if view == 30 {
         let cell = (u * 4.0) as u32;
-        s.scene.over = (0.0..1.0).contains(&u) && (u * 4.0 - cell as f64 - 0.5).abs() * aspect * 0.5 < 0.75
+        s.scene.over = (0.0..1.0).contains(&u)
+            && (u * 4.0 - cell as f64 - 0.5).abs() * aspect * 0.5 < 0.75
             && (v - 0.5).abs() < 0.25;
-        if event == 1 && s.scene.over { control(mut *s, 150 + cell, 0, t); }
+        if event == 1 && s.scene.over {
+            control(mut *s, 150 + cell, 0, t);
+        }
         return;
     }
-    if event != 1 || !(0.0..1.0).contains(&u) { return; }
+    if event != 1 || !(0.0..1.0).contains(&u) {
+        return;
+    }
     match view {
-        31 => if s.race >= 0.0 && blocks::elapsed(*s, t) > 3.2 { blocks::again(mut *s, t); },
-        32 => if aspect > 0.0 {
-            let key = (2.0 * u - 1.0) * aspect / blocks::spacing(aspect) + 12.0;
-            if (0.0..24.0).contains(&key) {
-                s.selected = true;
-                if s.mask < 16 { blocks::go(mut *s, key as u32, t); }
-                else { s.effects[0] = Some((STONE, 0.35, 1.2, 2.0 * u - 1.0, 0.0)); }
+        31 => {
+            if s.race >= 0.0 && blocks::elapsed(*s, t) > 3.2 {
+                blocks::again(mut *s, t);
             }
-        },
+        }
+        32 => {
+            if aspect > 0.0 {
+                let key = (2.0 * u - 1.0) * aspect / blocks::spacing(aspect) + 12.0;
+                if (0.0..24.0).contains(&key) {
+                    s.selected = true;
+                    if s.mask < 16 {
+                        blocks::go(mut *s, key as u32, t);
+                    } else {
+                        s.effects[0] = Some((STONE, 0.35, 1.2, 2.0 * u - 1.0, 0.0));
+                    }
+                }
+            }
+        }
         34 => {
             s.live.v = 2.1;
             s.live.wake = t;
             s.live.remaining = 4.0;
             s.effects[0] = Some((WOOD, 0.4, 1.3, 0.0, 0.0));
-        },
-        _ => {},
+        }
+        _ => {}
     }
 }
 
 /// Supply the canvas geometry before drawing. The host reads the returned
 /// buffer after draw, before any other diagram changes it.
-fn stage(s: &mut State, id: u32, canvas: page_cad::Canvas, top: f64, height: f64, window: f64, dark: bool, still: bool, entered: bool) -> usize {
+fn stage(
+    s: &mut State,
+    id: u32,
+    canvas: page_cad::Canvas,
+    top: f64,
+    height: f64,
+    window: f64,
+    dark: bool,
+    still: bool,
+    entered: bool,
+) -> usize {
     let b = &mut s.scene;
     b.aspect = canvas.aspect().clamp(0.31, 64.0);
     b.data[8] = canvas.width as f32;
@@ -174,5 +243,8 @@ fn draw(out: &mut impl core::fmt::Write, s: &mut State, id: u32, t: f64, still: 
 
 fn say(out: &mut impl core::fmt::Write, id: &str, ok: bool, message: &str) -> core::fmt::Result {
     let style = if ok { "yes" } else { "no" };
-    write!(out, r#"<template data-target="{id} .says">{message}</template><template data-target="{id} .says" data-attr="class">says {style}</template>"#)
+    write!(
+        out,
+        r#"<template data-target="{id} .says">{message}</template><template data-target="{id} .says" data-attr="class">says {style}</template>"#
+    )
 }

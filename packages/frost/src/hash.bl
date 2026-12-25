@@ -57,11 +57,7 @@ pub fn h2(input: &[u8]) -> Scalar {
 /// Matches RFC 8032 byte-for-byte so aggregated FROST signatures verify directly under standard
 /// Ed25519 verifiers including [`blaze_ed25519::verify`].
 #[must_use]
-pub fn h2_challenge(
-    group_commitment: &GroupElement,
-    group_public_key: &GroupElement,
-    message: &[u8],
-) -> Scalar {
+pub fn h2_challenge(group_commitment: &GroupElement, group_public_key: &GroupElement, message: &[u8]) -> Scalar {
     let mut hasher = Sha512::new();
     hasher.update(group_commitment.as_bytes());
     hasher.update(group_public_key.as_bytes());
@@ -139,11 +135,7 @@ pub(crate) fn h5_commitments(commitments: &[SigningCommitments]) -> [u8; 64] {
 /// Pedersen DKG Schnorr proof-of-knowledge challenge:
 /// `HDKG(SerializeScalar(id) || SerializeElement(C_0) || SerializeElement(R))`.
 #[must_use]
-pub fn h_dkg_challenge(
-    move id: ParticipantId,
-    commitment_0: &GroupElement,
-    r: &GroupElement,
-) -> Scalar {
+pub fn h_dkg_challenge(move id: ParticipantId, commitment_0: &GroupElement, r: &GroupElement) -> Scalar {
     let mut hasher = Sha512::new();
     hasher.update(CONTEXT_STRING);
     hasher.update(b"dkg");

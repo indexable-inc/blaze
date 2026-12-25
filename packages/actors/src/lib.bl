@@ -62,7 +62,6 @@
 
 #![forbid(unsafe_code)]
 #![blaze::limit(io)]
-
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
@@ -75,10 +74,8 @@ use blaze_machine::{Handler, Perform, Request};
 use blaze_own::FixedVec;
 use blaze_text::{Put, Show, Writes as _};
 
+use blaze_runtime::cx::{CancelSource, CancelToken};
 use blaze_stop::Unfinished;
-use blaze_runtime::{
-    cx::{CancelSource, CancelToken},
-};
 
 /// Default maximum byte slice length requested by [`Tcp::recv`].
 pub const DEFAULT_TCP_RECV_MAX: usize = 4096;
@@ -394,7 +391,13 @@ impl Show for TcpError {
                 out.str("TCP connection ").show(&conn).str(" is closed");
             }
             TcpError::NotOwner { conn, caller, owner } => {
-                out.str("actor ").show(&caller).str(" does not own ").show(&conn).str(" (owned by ").show(&owner).byte(b')');
+                out.str("actor ")
+                    .show(&caller)
+                    .str(" does not own ")
+                    .show(&conn)
+                    .str(" (owned by ")
+                    .show(&owner)
+                    .byte(b')');
             }
             TcpError::TargetActorUnknown { target } => {
                 out.str("cannot rebind TCP connection to unknown actor ").show(&target);
@@ -463,10 +466,7 @@ impl Actors {
     /// Builds an [`OutboxBatchReq`] flushing all queued outbound messages in `outbox` in a single
     /// sans-IO batch (`actors.send_batch(&mut outbox).do`).
     #[inline]
-    pub fn send_batch<'a, M, const CAP: usize>(
-        self,
-        outbox: &'a mut Outbox<M, CAP>,
-    ) -> OutboxBatchReq<'a, M, CAP> {
+    pub fn send_batch<'a, M, const CAP: usize>(self, outbox: &'a mut Outbox<M, CAP>) -> OutboxBatchReq<'a, M, CAP> {
         outbox.flush_batch()
     }
 
@@ -513,9 +513,7 @@ impl Actors {
         self,
         runtime: &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
         opts: ActorScopeOpts,
-        body: impl FnOnce(
-            &mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
-        ) -> R,
+        body: impl FnOnce(&mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>) -> R,
     ) -> ActorScopeOutcome<R> {
         let mut actor_scope = ActorScope::open_parts(runtime, opts.deadline, opts.cancel);
         let value = body(&mut actor_scope);
@@ -539,9 +537,7 @@ impl Actors {
         self,
         runtime: &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
         opts: ActorScopeOpts,
-        body: impl FnOnce(
-            &mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
-        ) -> R,
+        body: impl FnOnce(&mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>) -> R,
         drain: impl FnMut(
             &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
             ActorId,
@@ -697,10 +693,7 @@ impl<M> Inbox<M> {
     /// contiguous [`EventBatch`] `out` in one bulk step (`inbox.drain_into(&mut batch).do`).
     #[blaze::max_complexity(O(1))]
     #[inline]
-    pub fn drain_into<'a, const CAP: usize>(
-        &self,
-        out: &'a mut EventBatch<M, CAP>,
-    ) -> DrainBatchReq<'a, M, CAP> {
+    pub fn drain_into<'a, const CAP: usize>(&self, out: &'a mut EventBatch<M, CAP>) -> DrainBatchReq<'a, M, CAP> {
         DrainBatchReq { out }
     }
 }
@@ -787,21 +780,14 @@ impl Timer {
     #[blaze::max_complexity(O(1))]
     #[inline]
     pub const fn tick_wait(self) -> TimerTickReq {
-        TimerTickReq {
-            timer_id: self.timer_id,
-            period_ms: self.period_ms,
-            repeating: self.repeating,
-        }
+        TimerTickReq { timer_id: self.timer_id, period_ms: self.period_ms, repeating: self.repeating }
     }
 
     /// Builds a [`DrainTimersReq`] draining all currently due timers into the contiguous
     /// [`DueBatch`] `out` in one bulk step (`timer.drain_due(&mut tm_buf).do`).
     #[blaze::max_complexity(O(1))]
     #[inline]
-    pub fn drain_due<'a, const CAP: usize>(
-        &self,
-        out: &'a mut DueBatch<CAP>,
-    ) -> DrainTimersReq<'a, CAP> {
+    pub fn drain_due<'a, const CAP: usize>(&self, out: &'a mut DueBatch<CAP>) -> DrainTimersReq<'a, CAP> {
         DrainTimersReq { out }
     }
 }
@@ -861,11 +847,7 @@ impl<M> Waitable for Inbox<M> {
 impl Waitable for Timer {
     #[inline]
     fn wait_source(&self) -> WaitSource {
-        WaitSource::Timer {
-            timer_id: self.timer_id,
-            period_ms: self.period_ms,
-            repeating: self.repeating,
-        }
+        WaitSource::Timer { timer_id: self.timer_id, period_ms: self.period_ms, repeating: self.repeating }
     }
 }
 
@@ -965,16 +947,8 @@ pub fn wait_any2<A: Waitable, B: Waitable>(first: &A, second: &B) -> WaitAny2Req
 /// and clean loop-top hot-reload.
 #[blaze::max_complexity(O(1))]
 #[inline]
-pub fn wait_any3<A: Waitable, B: Waitable, C: Waitable>(
-    first: &A,
-    second: &B,
-    third: &C,
-) -> WaitAny3Req {
-    WaitAny3Req {
-        first: first.wait_source(),
-        second: second.wait_source(),
-        third: third.wait_source(),
-    }
+pub fn wait_any3<A: Waitable, B: Waitable, C: Waitable>(first: &A, second: &B, third: &C) -> WaitAny3Req {
+    WaitAny3Req { first: first.wait_source(), second: second.wait_source(), third: third.wait_source() }
 }
 
 /// Typed failure returned by [`SimActorContext`] when a passive wait or timer tick has no ready
@@ -1001,7 +975,13 @@ impl Show for WaitError {
                 out.str("no passive Waitable source is currently ready");
             }
             WaitError::TimerNotElapsed { timer_id, now_ms, due_ms } => {
-                out.str("timer #").int(timer_id).str(" has not elapsed yet (now=").int(now_ms).str("ms, due=").int(due_ms).str("ms)");
+                out.str("timer #")
+                    .int(timer_id)
+                    .str(" has not elapsed yet (now=")
+                    .int(now_ms)
+                    .str("ms, due=")
+                    .int(due_ms)
+                    .str("ms)");
             }
             WaitError::TimerTableFull { max_timers } => {
                 out.str("timer table full (bounded capacity ").int(max_timers).byte(b')');
@@ -1509,10 +1489,7 @@ impl<const CAP: usize> TimerQueue<CAP> {
         if period_ms == 0 {
             return Err(TimerError::ZeroPeriod);
         }
-        self.arm(TimerSchedule::Repeating {
-            next_due_ms: now_ms.saturating_add(period_ms),
-            period_ms,
-        })
+        self.arm(TimerSchedule::Repeating { next_due_ms: now_ms.saturating_add(period_ms), period_ms })
     }
 
     /// Arms a timer with an explicit [`TimerSchedule`].
@@ -1521,11 +1498,7 @@ impl<const CAP: usize> TimerQueue<CAP> {
         if let TimerSchedule::Repeating { period_ms: 0, .. } = schedule {
             return Err(TimerError::ZeroPeriod);
         }
-        let slot = self
-            .entries
-            .iter_mut()
-            .find(|s| s.is_none())
-            .ok_or(TimerError::TableFull { max_timers: CAP })?;
+        let slot = self.entries.iter_mut().find(|s| s.is_none()).ok_or(TimerError::TableFull { max_timers: CAP })?;
         let id = TimerId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
         *slot = Some(TimerQueueEntry { id, schedule });
@@ -1578,11 +1551,7 @@ impl<const CAP: usize> TimerQueue<CAP> {
     /// Drains all timers due at or before `now_ms` into `out` in deterministic `(due_ms, id)`
     /// order, coalescing overdue repeating ticks without phase drift in O(N log N) time.
     #[blaze::max_complexity(O(N log N))]
-    pub fn drain_due<const OUT_CAP: usize>(
-        &mut self,
-        now_ms: u64,
-        out: &mut DueBatch<OUT_CAP>,
-    ) -> usize {
+    pub fn drain_due<const OUT_CAP: usize>(&mut self, now_ms: u64, out: &mut DueBatch<OUT_CAP>) -> usize {
         out.clear();
         if out.remaining() == 0 {
             return 0;
@@ -1614,12 +1583,7 @@ impl<const CAP: usize> TimerQueue<CAP> {
                         *slot = None;
                     }
                     self.len = self.len.saturating_sub(1);
-                    DueTimer {
-                        id: entry.id,
-                        scheduled_ms: deadline_ms,
-                        fired_at_ms: now_ms,
-                        missed_ticks: 0,
-                    }
+                    DueTimer { id: entry.id, scheduled_ms: deadline_ms, fired_at_ms: now_ms, missed_ticks: 0 }
                 }
                 TimerSchedule::Repeating { next_due_ms, period_ms } => {
                     let late_ms = now_ms.saturating_sub(next_due_ms);
@@ -1630,18 +1594,10 @@ impl<const CAP: usize> TimerQueue<CAP> {
                     if let Some(slot) = self.entries.get_mut(idx) {
                         *slot = Some(TimerQueueEntry {
                             id: entry.id,
-                            schedule: TimerSchedule::Repeating {
-                                next_due_ms: updated_due,
-                                period_ms,
-                            },
+                            schedule: TimerSchedule::Repeating { next_due_ms: updated_due, period_ms },
                         });
                     }
-                    DueTimer {
-                        id: entry.id,
-                        scheduled_ms: next_due_ms,
-                        fired_at_ms: now_ms,
-                        missed_ticks,
-                    }
+                    DueTimer { id: entry.id, scheduled_ms: next_due_ms, fired_at_ms: now_ms, missed_ticks }
                 }
             };
             if out.push(due_event).is_err() {
@@ -1737,9 +1693,7 @@ pub struct WaitBatchReq<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize> {
     timers: &'tm mut DueBatch<TM_CAP>,
 }
 
-impl<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize>
-    WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>
-{
+impl<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize> WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP> {
     /// Consumes this request into `(events, timers)`.
     #[blaze::consumes]
     #[inline]
@@ -1748,9 +1702,7 @@ impl<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize>
     }
 }
 
-impl<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize> Request
-    for WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>
-{
+impl<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize> Request for WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP> {
     type Answer<'s> = BatchWake<'ev, 'tm, M>;
 }
 
@@ -2328,18 +2280,12 @@ impl Show for RestartPolicy {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
             RestartPolicy::Never => out.str("never"),
-            RestartPolicy::Transient { max_restarts, window_ms } => out
-                .str("transient(")
-                .int(max_restarts)
-                .byte(b'/')
-                .int(window_ms)
-                .str("ms)"),
-            RestartPolicy::Permanent { max_restarts, window_ms } => out
-                .str("permanent(")
-                .int(max_restarts)
-                .byte(b'/')
-                .int(window_ms)
-                .str("ms)"),
+            RestartPolicy::Transient { max_restarts, window_ms } => {
+                out.str("transient(").int(max_restarts).byte(b'/').int(window_ms).str("ms)")
+            }
+            RestartPolicy::Permanent { max_restarts, window_ms } => {
+                out.str("permanent(").int(max_restarts).byte(b'/').int(window_ms).str("ms)")
+            }
         };
     }
 }
@@ -2453,8 +2399,7 @@ impl<const CAP: usize> SupervisorBudget<CAP> {
     pub fn restarts_in_window(&self, now_ms: u64) -> u16 {
         let window_ms = match self.policy {
             RestartPolicy::Never => return 0,
-            RestartPolicy::Transient { window_ms, .. }
-            | RestartPolicy::Permanent { window_ms, .. } => window_ms,
+            RestartPolicy::Transient { window_ms, .. } | RestartPolicy::Permanent { window_ms, .. } => window_ms,
         };
         let mut count = 0usize;
         for idx in 0..self.len {
@@ -2519,23 +2464,14 @@ impl ActorBlockVol {
     /// Creates an empty [`ActorBlockVol`] bound to `volume_id`.
     #[inline]
     pub const fn new(volume_id: u64) -> Self {
-        Self {
-            volume_id,
-            commit_gen: 0,
-            len: 0,
-            checkpoint: [0u8; ACTOR_BLOCK_VOL_CHECKPOINT_CAP],
-        }
+        Self { volume_id, commit_gen: 0, len: 0, checkpoint: [0u8; ACTOR_BLOCK_VOL_CHECKPOINT_CAP] }
     }
 
     /// Persists a bounded durable checkpoint slice into this volume, returning the new commit
     /// generation.
     pub fn write_checkpoint(&mut self, actor: ActorId, bytes: &[u8]) -> Result<u64, ActorError> {
         if bytes.len() > ACTOR_BLOCK_VOL_CHECKPOINT_CAP {
-            return Err(ActorError::CheckpointTooLarge {
-                actor,
-                len: bytes.len(),
-                max: ACTOR_BLOCK_VOL_CHECKPOINT_CAP,
-            });
+            return Err(ActorError::CheckpointTooLarge { actor, len: bytes.len(), max: ACTOR_BLOCK_VOL_CHECKPOINT_CAP });
         }
         let len_u8 = u8::try_from(bytes.len()).map_err(|_| ActorError::CheckpointTooLarge {
             actor,
@@ -2747,10 +2683,7 @@ impl<R, E> ReplySlot<R, E> {
             return Err(ReplyError::CallerMismatch { expected: self.caller, got: reply.caller });
         }
         if reply.corr_id != self.corr_id {
-            return Err(ReplyError::CorrelationMismatch {
-                expected: self.corr_id,
-                got: reply.corr_id,
-            });
+            return Err(ReplyError::CorrelationMismatch { expected: self.corr_id, got: reply.corr_id });
         }
         if self.value.is_some() {
             return Err(ReplyError::AlreadyCompleted { corr_id: self.corr_id });
@@ -2792,10 +2725,7 @@ impl<R, E> ReplyOnce<R, E> {
     /// Creates a paired inline `(ReplySlot<R, E>, ReplyOnce<R, E>)` with zero heap allocation.
     #[inline]
     pub const fn pair(caller: ActorId, corr_id: u64) -> (ReplySlot<R, E>, Self) {
-        (
-            ReplySlot { caller, corr_id, value: None },
-            Self { caller, corr_id, _reply: PhantomData },
-        )
+        (ReplySlot { caller, corr_id, value: None }, Self { caller, corr_id, _reply: PhantomData })
     }
 
     /// Caller identity awaiting this reply.
@@ -2885,11 +2815,7 @@ impl<T> HandoffTicket<T> {
     #[blaze::consumes]
     #[inline]
     pub fn commit_for(self, receiver: ActorId) -> Result<T, Self> {
-        if self.to == receiver {
-            Ok(self.value)
-        } else {
-            Err(self)
-        }
+        if self.to == receiver { Ok(self.value) } else { Err(self) }
     }
 
     /// Linearly rolls back only when `sender == self.from`; on mismatch returns `Err(self)`
@@ -2897,11 +2823,7 @@ impl<T> HandoffTicket<T> {
     #[blaze::consumes]
     #[inline]
     pub fn rollback_for(self, sender: ActorId) -> Result<T, Self> {
-        if self.from == sender {
-            Ok(self.value)
-        } else {
-            Err(self)
-        }
+        if self.from == sender { Ok(self.value) } else { Err(self) }
     }
 }
 
@@ -3094,9 +3016,7 @@ impl<K, V, const CAP: usize> LatticeTable<K, V, CAP> {
                 if self.entries.is_full() {
                     return Err(TableFull { capacity: CAP });
                 }
-                self.entries
-                    .insert_shift(idx, LatticeEntry { key, value })
-                    .map_err(|_| TableFull { capacity: CAP })?;
+                self.entries.insert_shift(idx, LatticeEntry { key, value }).map_err(|_| TableFull { capacity: CAP })?;
                 Ok(true)
             }
         }
@@ -3217,13 +3137,7 @@ impl SuperstepClock {
 
 impl Show for SuperstepClock {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("superstep(tick=")
-            .int(self.tick)
-            .str(", hop=")
-            .int(self.hop)
-            .byte(b'/')
-            .int(self.max_hops)
-            .byte(b')');
+        out.str("superstep(tick=").int(self.tick).str(", hop=").int(self.hop).byte(b'/').int(self.max_hops).byte(b')');
     }
 }
 
@@ -3346,13 +3260,8 @@ pub struct SimActorRuntime<
     timers: [Option<SimTimerSlot>; SIM_DEFAULT_MAX_TIMERS],
 }
 
-impl<
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+impl<E, const MAX_ACTORS: usize, const MAILBOX_CAP: usize, const MAX_CONNS: usize, const BUF_CAP: usize>
+    SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
 {
     /// Creates an empty deterministic simulation runtime for host node `node_id`.
     pub fn new(node_id: u32) -> Self {
@@ -3417,11 +3326,8 @@ impl<
             return Err(WaitError::ZeroPeriod);
         }
         let due_ms = self.now_ms.saturating_add(timer.period_ms);
-        if let Some(existing) = self
-            .timers
-            .iter_mut()
-            .flatten()
-            .find(|t| t.owner == owner && t.timer_id == timer.timer_id)
+        if let Some(existing) =
+            self.timers.iter_mut().flatten().find(|t| t.owner == owner && t.timer_id == timer.timer_id)
         {
             existing.period_ms = timer.period_ms;
             existing.repeating = timer.repeating;
@@ -3447,12 +3353,7 @@ impl<
 
     /// Stages a zero-copy code-only live hot-reload swap (`migrated_bytes: 0`) for `actor` to
     /// execute on its next loop-top [`HotSafepoint`] without disconnecting any sockets.
-    pub fn stage_hot_reload(
-        &mut self,
-        actor: ActorId,
-        to_gen: u64,
-        swap_ns: u64,
-    ) -> Result<HotSwapInfo, ActorError> {
+    pub fn stage_hot_reload(&mut self, actor: ActorId, to_gen: u64, swap_ns: u64) -> Result<HotSwapInfo, ActorError> {
         self.stage_hot_reload_migrated(actor, to_gen, swap_ns, 0)
     }
 
@@ -3497,11 +3398,8 @@ impl<
         cancel: CancelToken,
         initial: impl FnOnce() -> Option<E>,
     ) -> Result<ActorRef<M>, ActorError> {
-        let slot = self
-            .actors
-            .iter_mut()
-            .find(|s| s.is_none())
-            .ok_or(ActorError::ActorTableFull { max_actors: MAX_ACTORS })?;
+        let slot =
+            self.actors.iter_mut().find(|s| s.is_none()).ok_or(ActorError::ActorTableFull { max_actors: MAX_ACTORS })?;
         let instance_id = self.next_instance_id;
         let id = ActorId::new(program_id, instance_id);
         // User conversion can unwind. Publish neither the slot nor its ID until it succeeds.
@@ -3619,11 +3517,7 @@ impl<
 
     /// Returns the number of currently live (`Running` or `Hibernated`) actors in this runtime.
     pub fn active_actor_count(&self) -> usize {
-        self.actors
-            .iter()
-            .flatten()
-            .filter(|a| !matches!(a.lifecycle, ActorLifecycle::Stopped(_)))
-            .count()
+        self.actors.iter().flatten().filter(|a| !matches!(a.lifecycle, ActorLifecycle::Stopped(_))).count()
     }
 
     /// Returns the inherited [`Deadline`] bound to `actor` by its enclosing [`ActorScope`], or
@@ -3640,25 +3534,20 @@ impl<
     /// Returns `true` if `actor`'s inherited [`CancelToken`] is cancelled or its enclosing
     /// [`ActorScope`] has signalled cooperative shutdown.
     pub fn actor_is_cancelled(&self, actor: ActorId) -> Result<bool, ActorError> {
-        self.find_actor(actor)
-            .map(|s| s.cancel.is_cancelled() || s.shutdown_reason.is_some())
+        self.find_actor(actor).map(|s| s.cancel.is_cancelled() || s.shutdown_reason.is_some())
     }
 
     /// Returns `true` if `actor` has an inherited [`Deadline`] that has already elapsed on this
     /// runtime's virtual clock (`now_ms`).
     pub fn actor_deadline_passed(&self, actor: ActorId) -> Result<bool, ActorError> {
         let now = Duration::from_millis(self.now_ms);
-        self.find_actor(actor)
-            .map(|s| s.deadline.is_some_and(|d| d.passed(now)))
+        self.find_actor(actor).map(|s| s.deadline.is_some_and(|d| d.passed(now)))
     }
 
     /// Cooperative shutdown poll for `actor`: returns `Some(reason)` if `actor` should drain and
     /// exit due to lexical [`ActorScope`] shutdown, cancellation, or deadline expiry, or `None`
     /// while live and within budget.
-    pub fn actor_should_stop(
-        &self,
-        actor: ActorId,
-    ) -> Result<Option<ScopeShutdownReason>, ActorError> {
+    pub fn actor_should_stop(&self, actor: ActorId) -> Result<Option<ScopeShutdownReason>, ActorError> {
         let now = Duration::from_millis(self.now_ms);
         let slot = self.find_actor(actor)?;
         if let Some(reason) = slot.shutdown_reason {
@@ -3697,11 +3586,7 @@ impl<
     }
 
     fn actor_lifecycle_opt(&self, actor: ActorId) -> Option<ActorLifecycle> {
-        self.actors
-            .iter()
-            .flatten()
-            .find(|a| a.id == actor)
-            .map(|a| a.lifecycle)
+        self.actors.iter().flatten().find(|a| a.id == actor).map(|a| a.lifecycle)
     }
 
     fn signal_actor_shutdown(&mut self, actor: ActorId, reason: ScopeShutdownReason) {
@@ -3713,10 +3598,7 @@ impl<
     }
 
     fn actor_is_live(&self, actor: ActorId) -> bool {
-        matches!(
-            self.actor_lifecycle_opt(actor),
-            Some(ActorLifecycle::Running | ActorLifecycle::Hibernated)
-        )
+        matches!(self.actor_lifecycle_opt(actor), Some(ActorLifecycle::Running | ActorLifecycle::Hibernated))
     }
 
     /// Stops `actor` cleanly if it exists and is currently `Running` or `Hibernated`, notifying
@@ -3746,10 +3628,7 @@ impl<
 
     /// Executes a [`SpawnReq<M>`], allocating a fresh actor slot and optionally enqueueing its
     /// initial message.
-    pub fn exec_spawn<M>(
-        &mut self,
-        #[blaze::consumes] req: SpawnReq<M>,
-    ) -> Result<ActorRef<M>, ActorError>
+    pub fn exec_spawn<M>(&mut self, #[blaze::consumes] req: SpawnReq<M>) -> Result<ActorRef<M>, ActorError>
     where
         E: From<M>,
     {
@@ -3777,11 +3656,7 @@ impl<
     }
 
     /// Executes a [`RecvReq<M>`] for `caller`, popping the next message from `caller`'s mailbox.
-    pub fn exec_recv<M>(
-        &mut self,
-        caller: ActorRef<M>,
-        #[blaze::consumes] req: RecvReq<M>,
-    ) -> Result<M, ActorError>
+    pub fn exec_recv<M>(&mut self, caller: ActorRef<M>, #[blaze::consumes] req: RecvReq<M>) -> Result<M, ActorError>
     where
         E: TryInto<M>,
     {
@@ -3916,11 +3791,7 @@ impl<
     }
 
     /// Executes a [`TcpCloseReq`], verifying `caller` owns `conn` and closing the socket cleanly.
-    pub fn exec_tcp_close(
-        &mut self,
-        caller: ActorId,
-        #[blaze::consumes] req: TcpCloseReq,
-    ) -> Result<(), TcpError> {
+    pub fn exec_tcp_close(&mut self, caller: ActorId, #[blaze::consumes] req: TcpCloseReq) -> Result<(), TcpError> {
         let conn = req.into_conn();
         let slot = self.find_conn_mut(conn)?;
         if slot.closed {
@@ -3975,16 +3846,12 @@ impl<
             return false;
         }
         match source {
-            WaitSource::TcpAccept { port } => self
-                .conns
-                .iter()
-                .flatten()
-                .any(|c| c.port == port && c.owner.is_none() && !c.closed),
-            WaitSource::TcpReadable { conn } => self.find_conn(conn).is_ok_and(|c| {
-                !c.closed
-                    && c.owner == Some(caller)
-                    && c.client_to_server.len() > c.c2s_pos
-            }),
+            WaitSource::TcpAccept { port } => {
+                self.conns.iter().flatten().any(|c| c.port == port && c.owner.is_none() && !c.closed)
+            }
+            WaitSource::TcpReadable { conn } => self
+                .find_conn(conn)
+                .is_ok_and(|c| !c.closed && c.owner == Some(caller) && c.client_to_server.len() > c.c2s_pos),
             WaitSource::Inbox => self.find_actor(caller).is_ok_and(|a| a.inbox.len() > 0),
             WaitSource::Timer { repeating: true, period_ms: 0, .. } => false,
             WaitSource::Timer { timer_id, period_ms, .. } => self
@@ -3998,11 +3865,7 @@ impl<
 
     /// Executes a passive non-cancelling [`WaitAny2Req`] for `caller`, returning [`Ready2`]
     /// without consuming either source or cancelling any in-flight work.
-    pub fn exec_wait_any2(
-        &self,
-        caller: ActorId,
-        #[blaze::consumes] req: WaitAny2Req,
-    ) -> Result<Ready2, WaitError> {
+    pub fn exec_wait_any2(&self, caller: ActorId, #[blaze::consumes] req: WaitAny2Req) -> Result<Ready2, WaitError> {
         let (first, second) = req.into_parts();
         if self.is_source_ready(caller, first) {
             Ok(Ready2::First)
@@ -4015,11 +3878,7 @@ impl<
 
     /// Executes a passive non-cancelling [`WaitAny3Req`] for `caller`, returning [`Ready3`]
     /// without consuming any source or cancelling any in-flight work.
-    pub fn exec_wait_any3(
-        &self,
-        caller: ActorId,
-        #[blaze::consumes] req: WaitAny3Req,
-    ) -> Result<Ready3, WaitError> {
+    pub fn exec_wait_any3(&self, caller: ActorId, #[blaze::consumes] req: WaitAny3Req) -> Result<Ready3, WaitError> {
         let (first, second, third) = req.into_parts();
         if self.is_source_ready(caller, first) {
             Ok(Ready3::First)
@@ -4034,11 +3893,7 @@ impl<
 
     /// Executes a [`TimerTickReq`] (`timer.tick_wait().do`) against the runtime's deterministic
     /// virtual clock, re-arming repeating interval timers automatically.
-    pub fn exec_timer_tick(
-        &mut self,
-        caller: ActorId,
-        #[blaze::consumes] req: TimerTickReq,
-    ) -> Result<u64, WaitError> {
+    pub fn exec_timer_tick(&mut self, caller: ActorId, #[blaze::consumes] req: TimerTickReq) -> Result<u64, WaitError> {
         let (timer_id, period_ms, repeating) = req.into_parts();
         if !self.actor_is_live(caller) {
             return Err(WaitError::UnknownActor { actor: caller });
@@ -4046,18 +3901,9 @@ impl<
         if repeating && period_ms == 0 {
             return Err(WaitError::ZeroPeriod);
         }
-        if let Some(slot) = self
-            .timers
-            .iter_mut()
-            .flatten()
-            .find(|t| t.owner == caller && t.timer_id == timer_id)
-        {
+        if let Some(slot) = self.timers.iter_mut().flatten().find(|t| t.owner == caller && t.timer_id == timer_id) {
             if !slot.armed || self.now_ms < slot.due_ms {
-                return Err(WaitError::TimerNotElapsed {
-                    timer_id,
-                    now_ms: self.now_ms,
-                    due_ms: slot.due_ms,
-                });
+                return Err(WaitError::TimerNotElapsed { timer_id, now_ms: self.now_ms, due_ms: slot.due_ms });
             }
             let fired_at = self.now_ms;
             if slot.repeating {
@@ -4068,11 +3914,7 @@ impl<
             return Ok(fired_at);
         }
         if self.now_ms < period_ms {
-            return Err(WaitError::TimerNotElapsed {
-                timer_id,
-                now_ms: self.now_ms,
-                due_ms: period_ms,
-            });
+            return Err(WaitError::TimerNotElapsed { timer_id, now_ms: self.now_ms, due_ms: period_ms });
         }
         if repeating {
             self.arm_timer(caller, Timer::interval_ms(period_ms).with_id(timer_id))?;
@@ -4081,11 +3923,7 @@ impl<
     }
 
     /// Arms a one-shot timer in `actor`'s [`TimerQueue`] firing at `deadline_ms`.
-    pub fn arm_once_timer(
-        &mut self,
-        actor: ActorId,
-        deadline_ms: u64,
-    ) -> Result<TimerId, TimerError> {
+    pub fn arm_once_timer(&mut self, actor: ActorId, deadline_ms: u64) -> Result<TimerId, TimerError> {
         let slot = self.find_actor_mut(actor).map_err(|_| TimerError::UnknownActor(actor))?;
         if matches!(slot.lifecycle, ActorLifecycle::Stopped(_)) {
             return Err(TimerError::UnknownActor(actor));
@@ -4095,11 +3933,7 @@ impl<
 
     /// Arms a drift-free repeating timer in `actor`'s [`TimerQueue`] firing every `period_ms`
     /// starting at `self.now_ms() + period_ms`.
-    pub fn arm_repeating_timer(
-        &mut self,
-        actor: ActorId,
-        period_ms: u64,
-    ) -> Result<TimerId, TimerError> {
+    pub fn arm_repeating_timer(&mut self, actor: ActorId, period_ms: u64) -> Result<TimerId, TimerError> {
         let now_ms = self.now_ms;
         let slot = self.find_actor_mut(actor).map_err(|_| TimerError::UnknownActor(actor))?;
         if matches!(slot.lifecycle, ActorLifecycle::Stopped(_)) {
@@ -4169,9 +4003,7 @@ impl<
     {
         let now_ms = self.now_ms;
         let (ev_buf, tm_buf) = req.into_buffers();
-        let slot = self
-            .find_actor_mut(caller)
-            .map_err(|_| WaitError::UnknownActor { actor: caller })?;
+        let slot = self.find_actor_mut(caller).map_err(|_| WaitError::UnknownActor { actor: caller })?;
         let has_events = slot.inbox.len() > 0;
         let has_timers = slot.timer_queue.has_due(now_ms);
         if !has_events && !has_timers {
@@ -4259,11 +4091,7 @@ impl<
     }
 
     /// Persists durable checkpoint bytes into `actor`'s exclusive [`ActorBlockVol`].
-    pub fn write_actor_block_vol(
-        &mut self,
-        actor: ActorId,
-        bytes: &[u8],
-    ) -> Result<u64, ActorError> {
+    pub fn write_actor_block_vol(&mut self, actor: ActorId, bytes: &[u8]) -> Result<u64, ActorError> {
         let slot = self.find_actor_mut(actor)?;
         slot.block_vol.write_checkpoint(actor, bytes)
     }
@@ -4288,12 +4116,7 @@ impl<
         let id = MonitorId(self.next_monitor_id);
         self.next_monitor_id = self.next_monitor_id.wrapping_add(1).max(1);
         if let ActorLifecycle::Stopped(reason) = target_lifecycle {
-            let exit = ActorExit {
-                actor: target,
-                reason,
-                generation: target_gen,
-                at_ms: self.now_ms,
-            };
+            let exit = ActorExit { actor: target, reason, generation: target_gen, at_ms: self.now_ms };
             if let Ok(wslot) = self.find_actor_mut(watcher) {
                 let _ = wslot.exit_inbox.push(exit);
             }
@@ -4310,20 +4133,14 @@ impl<
 
     /// Executes a [`StopReq`], stopping `target` cleanly, reclaiming its volatile slice RAM, and
     /// notifying all monitors with [`ExitReason::Stopped`].
-    pub fn exec_stop(
-        &mut self,
-        #[blaze::consumes] req: StopReq,
-    ) -> Result<ActorExit, ActorError> {
+    pub fn exec_stop(&mut self, #[blaze::consumes] req: StopReq) -> Result<ActorExit, ActorError> {
         let target = req.into_target();
         self.transition_actor_exit(target, ExitReason::Stopped)
     }
 
     /// Executes a [`KillReq`], terminating `target`, reclaiming its volatile slice RAM without
     /// disturbing sibling actors, and notifying all monitors with [`ExitReason::Killed`].
-    pub fn exec_kill(
-        &mut self,
-        #[blaze::consumes] req: KillReq,
-    ) -> Result<ActorExit, ActorError> {
+    pub fn exec_kill(&mut self, #[blaze::consumes] req: KillReq) -> Result<ActorExit, ActorError> {
         let target = req.into_target();
         self.transition_actor_exit(target, ExitReason::Killed)
     }
@@ -4331,10 +4148,7 @@ impl<
     /// Executes a [`HibernateReq`], reclaiming `target`'s volatile `TenantMemorySlice` RAM (`0`
     /// bytes) while preserving its durable [`ActorBlockVol`] intact and notifying monitors with
     /// [`ExitReason::Hibernated`].
-    pub fn exec_hibernate(
-        &mut self,
-        #[blaze::consumes] req: HibernateReq,
-    ) -> Result<ActorExit, ActorError> {
+    pub fn exec_hibernate(&mut self, #[blaze::consumes] req: HibernateReq) -> Result<ActorExit, ActorError> {
         let target = req.into_target();
         self.transition_actor_exit(target, ExitReason::Hibernated)
     }
@@ -4342,11 +4156,7 @@ impl<
     /// Faults `target` with a runtime trap reason (such as [`ExitReason::OutOfFuel`] or
     /// [`ExitReason::Panicked`]), reclaiming `target`'s volatile slice RAM without disturbing
     /// sibling actors and notifying all active monitors with [`ActorExit`].
-    pub fn trap_actor(
-        &mut self,
-        target: ActorId,
-        reason: ExitReason,
-    ) -> Result<ActorExit, ActorError> {
+    pub fn trap_actor(&mut self, target: ActorId, reason: ExitReason) -> Result<ActorExit, ActorError> {
         self.transition_actor_exit(target, reason)
     }
 
@@ -4401,11 +4211,7 @@ impl<
         Ok(drained)
     }
 
-    fn transition_actor_exit(
-        &mut self,
-        target: ActorId,
-        reason: ExitReason,
-    ) -> Result<ActorExit, ActorError> {
+    fn transition_actor_exit(&mut self, target: ActorId, reason: ExitReason) -> Result<ActorExit, ActorError> {
         let generation = {
             let slot = self.find_actor_mut(target)?;
             slot.slice_ram_bytes = 0;
@@ -4424,8 +4230,7 @@ impl<
             self.retire_actor_resources(target)?;
         }
         let exit = ActorExit { actor: target, reason, generation, at_ms: self.now_ms };
-        let mut watchers: [Option<ActorId>; SIM_DEFAULT_MAX_MONITORS] =
-            [None; SIM_DEFAULT_MAX_MONITORS];
+        let mut watchers: [Option<ActorId>; SIM_DEFAULT_MAX_MONITORS] = [None; SIM_DEFAULT_MAX_MONITORS];
         let mut watcher_count = 0usize;
         let retire_monitor = reason.is_terminal();
         for slot in &mut self.monitors {
@@ -4479,38 +4284,19 @@ impl<
     }
 
     fn find_actor(&self, actor: ActorId) -> Result<&SimActorSlot<E, MAILBOX_CAP>, ActorError> {
-        self.actors
-            .iter()
-            .flatten()
-            .find(|a| a.id == actor)
-            .ok_or(ActorError::UnknownActor { actor })
+        self.actors.iter().flatten().find(|a| a.id == actor).ok_or(ActorError::UnknownActor { actor })
     }
 
-    fn find_actor_mut(
-        &mut self,
-        actor: ActorId,
-    ) -> Result<&mut SimActorSlot<E, MAILBOX_CAP>, ActorError> {
-        self.actors
-            .iter_mut()
-            .flatten()
-            .find(|a| a.id == actor)
-            .ok_or(ActorError::UnknownActor { actor })
+    fn find_actor_mut(&mut self, actor: ActorId) -> Result<&mut SimActorSlot<E, MAILBOX_CAP>, ActorError> {
+        self.actors.iter_mut().flatten().find(|a| a.id == actor).ok_or(ActorError::UnknownActor { actor })
     }
 
     fn find_conn(&self, conn: ConnHandle) -> Result<&SimTcpConn<BUF_CAP>, TcpError> {
-        self.conns
-            .iter()
-            .flatten()
-            .find(|c| c.handle == conn)
-            .ok_or(TcpError::UnknownConnection { conn })
+        self.conns.iter().flatten().find(|c| c.handle == conn).ok_or(TcpError::UnknownConnection { conn })
     }
 
     fn find_conn_mut(&mut self, conn: ConnHandle) -> Result<&mut SimTcpConn<BUF_CAP>, TcpError> {
-        self.conns
-            .iter_mut()
-            .flatten()
-            .find(|c| c.handle == conn)
-            .ok_or(TcpError::UnknownConnection { conn })
+        self.conns.iter_mut().flatten().find(|c| c.handle == conn).ok_or(TcpError::UnknownConnection { conn })
     }
 }
 
@@ -4531,14 +4317,8 @@ pub struct SimActorContext<
     recv_scratch: [u8; BUF_CAP],
 }
 
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+impl<'rt, E, const MAX_ACTORS: usize, const MAILBOX_CAP: usize, const MAX_CONNS: usize, const BUF_CAP: usize>
+    SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
 {
     /// Returns the actor identity currently executing in this handler context.
     #[inline]
@@ -4563,7 +4343,8 @@ mod sim_dispatch {
         const MAILBOX_CAP: usize,
         const MAX_CONNS: usize,
         const BUF_CAP: usize,
-    >: Request {
+    >: Request
+    {
         type Error;
 
         #[blaze::consumes]
@@ -4576,15 +4357,8 @@ mod sim_dispatch {
 
 use sim_dispatch::SimRequest;
 
-impl<
-    'rt,
-    E,
-    R,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<R> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+impl<'rt, E, R, const MAX_ACTORS: usize, const MAILBOX_CAP: usize, const MAX_CONNS: usize, const BUF_CAP: usize>
+    Handler<R> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
 where
     R: SimRequest<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
 {
@@ -4600,8 +4374,8 @@ where
     }
 }
 
-impl<E: From<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for SpawnReq<M>
+impl<E: From<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B>
+    for SpawnReq<M>
 {
     type Error = core::convert::Infallible;
 
@@ -4614,8 +4388,8 @@ impl<E: From<M>, M, const A: usize, const Q: usize, const C: usize, const B: usi
     }
 }
 
-impl<E: From<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for SendReq<M>
+impl<E: From<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B>
+    for SendReq<M>
 {
     type Error = core::convert::Infallible;
 
@@ -4628,8 +4402,8 @@ impl<E: From<M>, M, const A: usize, const Q: usize, const C: usize, const B: usi
     }
 }
 
-impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for RecvReq<M>
+impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B>
+    for RecvReq<M>
 {
     type Error = core::convert::Infallible;
 
@@ -4643,8 +4417,8 @@ impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: 
     }
 }
 
-impl<E, const PORT: u16, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for AcceptReq<PORT>
+impl<E, const PORT: u16, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B>
+    for AcceptReq<PORT>
 {
     type Error = core::convert::Infallible;
 
@@ -4657,8 +4431,8 @@ impl<E, const PORT: u16, const A: usize, const Q: usize, const C: usize, const B
     }
 }
 
-impl<E, M, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for RebindConnReq<M>
+impl<E, M, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B>
+    for RebindConnReq<M>
 {
     type Error = core::convert::Infallible;
 
@@ -4671,9 +4445,7 @@ impl<E, M, const A: usize, const Q: usize, const C: usize, const B: usize>
     }
 }
 
-impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for TcpRecvReq
-{
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B> for TcpRecvReq {
     type Error = core::convert::Infallible;
 
     #[blaze::consumes]
@@ -4685,9 +4457,7 @@ impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
     }
 }
 
-impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for TcpSendReq<'_>
-{
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B> for TcpSendReq<'_> {
     type Error = core::convert::Infallible;
 
     #[blaze::consumes]
@@ -4699,9 +4469,7 @@ impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
     }
 }
 
-impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for TcpCloseReq
-{
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B> for TcpCloseReq {
     type Error = core::convert::Infallible;
 
     #[blaze::consumes]
@@ -4713,8 +4481,8 @@ impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
     }
 }
 
-impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for RecvNeed<M>
+impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B>
+    for RecvNeed<M>
 {
     type Error = ActorError;
 
@@ -4728,8 +4496,8 @@ impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: 
     }
 }
 
-impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for TryRecvReq<M>
+impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B>
+    for TryRecvReq<M>
 {
     type Error = ActorError;
 
@@ -4743,9 +4511,7 @@ impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: 
     }
 }
 
-impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for WaitAny2Req
-{
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B> for WaitAny2Req {
     type Error = WaitError;
 
     #[blaze::consumes]
@@ -4757,9 +4523,7 @@ impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
     }
 }
 
-impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for WaitAny3Req
-{
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B> for WaitAny3Req {
     type Error = WaitError;
 
     #[blaze::consumes]
@@ -4771,9 +4535,7 @@ impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
     }
 }
 
-impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for TimerTickReq
-{
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B> for TimerTickReq {
     type Error = WaitError;
 
     #[blaze::consumes]
@@ -4785,9 +4547,7 @@ impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
     }
 }
 
-impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for HotSafepoint
-{
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B> for HotSafepoint {
     type Error = ActorError;
 
     #[blaze::consumes]
@@ -4799,15 +4559,7 @@ impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
     }
 }
 
-impl<
-    E: TryInto<M>,
-    M,
-    const CAP: usize,
-    const A: usize,
-    const Q: usize,
-    const C: usize,
-    const B: usize,
->
+impl<E: TryInto<M>, M, const CAP: usize, const A: usize, const Q: usize, const C: usize, const B: usize>
     SimRequest<E, A, Q, C, B> for DrainBatchReq<'_, M, CAP>
 {
     type Error = ActorError;
@@ -4821,8 +4573,8 @@ impl<
     }
 }
 
-impl<E, const CAP: usize, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for DrainTimersReq<'_, CAP>
+impl<E, const CAP: usize, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B>
+    for DrainTimersReq<'_, CAP>
 {
     type Error = ActorError;
 
@@ -4846,8 +4598,7 @@ impl<
     const Q: usize,
     const C: usize,
     const B: usize,
->
-    SimRequest<E, A, Q, C, B> for WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>
+> SimRequest<E, A, Q, C, B> for WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>
 {
     type Error = WaitError;
 
@@ -4860,15 +4611,7 @@ impl<
     }
 }
 
-impl<
-    E: From<M>,
-    M,
-    const CAP: usize,
-    const A: usize,
-    const Q: usize,
-    const C: usize,
-    const B: usize,
->
+impl<E: From<M>, M, const CAP: usize, const A: usize, const Q: usize, const C: usize, const B: usize>
     SimRequest<E, A, Q, C, B> for OutboxBatchReq<'_, M, CAP>
 {
     type Error = core::convert::Infallible;
@@ -4882,9 +4625,7 @@ impl<
     }
 }
 
-impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for StopReq
-{
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B> for StopReq {
     type Error = core::convert::Infallible;
 
     #[blaze::consumes]
@@ -4896,9 +4637,7 @@ impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
     }
 }
 
-impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for KillReq
-{
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B> for KillReq {
     type Error = core::convert::Infallible;
 
     #[blaze::consumes]
@@ -4910,9 +4649,7 @@ impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
     }
 }
 
-impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for HibernateReq
-{
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B> for HibernateReq {
     type Error = core::convert::Infallible;
 
     #[blaze::consumes]
@@ -4924,9 +4661,7 @@ impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
     }
 }
 
-impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
-    SimRequest<E, A, Q, C, B> for MonitorReq
-{
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize> SimRequest<E, A, Q, C, B> for MonitorReq {
     type Error = core::convert::Infallible;
 
     #[blaze::consumes]
@@ -4964,9 +4699,7 @@ impl Show for ScopeShutdownReason {
         match *self {
             ScopeShutdownReason::ScopeExit => out.str("scope-exit"),
             ScopeShutdownReason::Cancelled => out.str("cancelled"),
-            ScopeShutdownReason::Deadline { at_ms } => {
-                out.str("deadline(").int(at_ms).str("ms)")
-            }
+            ScopeShutdownReason::Deadline { at_ms } => out.str("deadline(").int(at_ms).str("ms)"),
         };
     }
 }
@@ -5043,13 +4776,8 @@ struct ActorScopeLive<
     armed: bool,
 }
 
-impl<
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> ActorScopeLive<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+impl<E, const MAX_ACTORS: usize, const MAILBOX_CAP: usize, const MAX_CONNS: usize, const BUF_CAP: usize>
+    ActorScopeLive<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
 {
     fn shutdown_reason(&self) -> ScopeShutdownReason {
         if self.source.is_cancelled() {
@@ -5117,13 +4845,8 @@ impl<
     }
 }
 
-impl<
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Drop for ActorScopeLive<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+impl<E, const MAX_ACTORS: usize, const MAILBOX_CAP: usize, const MAX_CONNS: usize, const BUF_CAP: usize> Drop
+    for ActorScopeLive<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
 {
     fn drop(&mut self) {
         if self.armed {
@@ -5152,14 +4875,8 @@ pub struct ActorScope<
     unfinished: Unfinished,
 }
 
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> ActorScope<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+impl<'rt, E, const MAX_ACTORS: usize, const MAILBOX_CAP: usize, const MAX_CONNS: usize, const BUF_CAP: usize>
+    ActorScope<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
 {
     /// Opens a linear [`ActorScope`] bound to `runtime` inheriting `opts.deadline` and
     /// `opts.cancel`. Finish with [`ActorScope::close`] or [`ActorScope::close_with_drain`].
@@ -5179,13 +4896,7 @@ impl<
     ) -> Self {
         let source = cancel.into_child();
         Self {
-            live: ActorScopeLive {
-                runtime,
-                deadline,
-                source,
-                children: FixedVec::new(),
-                armed: true,
-            },
+            live: ActorScopeLive { runtime, deadline, source, children: FixedVec::new(), armed: true },
             unfinished: Unfinished::new("actors::ActorScope", "close()"),
         }
     }
@@ -5218,9 +4929,7 @@ impl<
     /// Returns `true` if this scope's [`Deadline`] has already passed on the runtime clock.
     #[inline]
     pub fn is_deadline_passed(&self) -> bool {
-        self.live
-            .deadline
-            .passed(Duration::from_millis(self.live.runtime.now_ms()))
+        self.live.deadline.passed(Duration::from_millis(self.live.runtime.now_ms()))
     }
 
     /// Borrows the slice of [`ActorId`]s spawned directly inside this scope, in spawn order.
@@ -5231,18 +4940,14 @@ impl<
 
     /// Borrows the underlying [`SimActorRuntime`] read-only.
     #[inline]
-    pub fn runtime(
-        &self,
-    ) -> &SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP> {
+    pub fn runtime(&self) -> &SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP> {
         self.live.runtime
     }
 
     /// Mutably borrows the underlying [`SimActorRuntime`] to send/receive messages or advance
     /// virtual time within the scope body.
     #[inline]
-    pub fn runtime_mut(
-        &mut self,
-    ) -> &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP> {
+    pub fn runtime_mut(&mut self) -> &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP> {
         self.live.runtime
     }
 
@@ -5258,11 +4963,7 @@ impl<
 
     /// Spawns a scoped actor running `program_id` seeded with `initial_msg`, inheriting this
     /// scope's [`Deadline`] and [`CancelToken`].
-    pub fn spawn_with<M>(
-        &mut self,
-        program_id: u64,
-        initial_msg: M,
-    ) -> Result<ActorRef<M>, ActorError>
+    pub fn spawn_with<M>(&mut self, program_id: u64, initial_msg: M) -> Result<ActorRef<M>, ActorError>
     where
         E: From<M>,
     {
@@ -5272,10 +4973,7 @@ impl<
 
     /// Executes a linear [`SpawnReq<M>`] (built from `actors.spawn` / `actors.spawn_with`) inside
     /// this lexical [`ActorScope`], attaching the scope's deadline and [`CancelToken`].
-    pub fn exec_spawn<M>(
-        &mut self,
-        #[blaze::consumes] req: SpawnReq<M>,
-    ) -> Result<ActorRef<M>, ActorError>
+    pub fn exec_spawn<M>(&mut self, #[blaze::consumes] req: SpawnReq<M>) -> Result<ActorRef<M>, ActorError>
     where
         E: From<M>,
     {
@@ -5285,9 +4983,7 @@ impl<
             return Err(ActorError::ScopeCancelled);
         }
         if self.is_deadline_passed() {
-            return Err(ActorError::ScopeDeadlinePassed {
-                at_ms: deadline_to_ms(self.live.deadline),
-            });
+            return Err(ActorError::ScopeDeadlinePassed { at_ms: deadline_to_ms(self.live.deadline) });
         }
         if self.live.children.is_full() {
             return Err(ActorError::ActorTableFull { max_actors: MAX_ACTORS });
@@ -5311,17 +5007,11 @@ impl<
     pub fn child_scope<R>(
         &mut self,
         deadline: Deadline,
-        body: impl FnOnce(
-            &mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
-        ) -> R,
+        body: impl FnOnce(&mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>) -> R,
     ) -> ActorScopeOutcome<R> {
         let narrowed = self.live.deadline.min(deadline);
         let parent_token = self.live.source.token();
-        scope(
-            self.live.runtime,
-            ActorScopeOpts { deadline: narrowed, cancel: parent_token },
-            body,
-        )
+        scope(self.live.runtime, ActorScopeOpts { deadline: narrowed, cancel: parent_token }, body)
     }
 
     /// Cooperatively signals shutdown to every scoped child actor, stops all still-live children
@@ -5354,14 +5044,7 @@ impl<
 /// shutdown and drains cleanly — leaving zero leaked actors while keeping detached
 /// [`Actors::spawn`] actors untouched.
 #[track_caller]
-pub fn scope<
-    E,
-    R,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
->(
+pub fn scope<E, R, const MAX_ACTORS: usize, const MAILBOX_CAP: usize, const MAX_CONNS: usize, const BUF_CAP: usize>(
     runtime: &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
     opts: ActorScopeOpts,
     body: impl FnOnce(&mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>) -> R,
@@ -5388,11 +5071,7 @@ pub fn scope_with_drain<
     runtime: &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
     opts: ActorScopeOpts,
     body: impl FnOnce(&mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>) -> R,
-    drain: impl FnMut(
-        &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
-        ActorId,
-        ScopeShutdownReason,
-    ),
+    drain: impl FnMut(&mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>, ActorId, ScopeShutdownReason),
 ) -> ActorScopeOutcome<R> {
     let mut actor_scope = ActorScope::open_parts(runtime, opts.deadline, opts.cancel);
     let value = body(&mut actor_scope);
@@ -5411,17 +5090,15 @@ mod tests {
     use blaze_machine::{DriveOpts, Handler, Machine, Perform, Request, Turn, drive};
 
     use super::{
-        AcceptReq, ActorBlockVol, ActorError, ActorExit, ActorId, ActorLifecycle, ActorRef,
-        ActorScopeOpts, ActorScopeOutcome, ActorScopeReport, Actors, ConnHandle, DueBatch,
-        DueTimer, EventBatch, EventQueue, ExitReason, HandoffTicket, HibernateReq, HotSafepoint,
-        HotSwapInfo, Inbox, Join, KillReq, LatticeEntry, LatticeMap, LatticeTable, MaxU8,
-        MonitorReq, Outbox, QueueFull, Ready2, Ready3, RebindConnReq, RecvNeed, Reply,
-        ReplyError, ReplyOnce, ReplySlot, RestartDecision, RestartPolicy,
-        SIM_DEFAULT_SLICE_RAM_BYTES, ScopeShutdownReason, SendReq, SimActorRuntime, SourcePower,
-        SpawnReq, StopReq, SuperstepBudget, SuperstepBudgetExceeded, SuperstepClock,
-        SupervisorBudget, TableFull, Tcp, TcpCloseReq, TcpError, TcpListen, TcpRecvReq,
-        TcpSendReq, Timer, TimerError, TimerId, TimerQueue, WaitError, WaitSource, Waitable,
-        hot_safepoint, scope, scope_with_drain, wait_any2, wait_any3, wait_batch,
+        AcceptReq, ActorBlockVol, ActorError, ActorExit, ActorId, ActorLifecycle, ActorRef, ActorScopeOpts,
+        ActorScopeOutcome, ActorScopeReport, Actors, ConnHandle, DueBatch, DueTimer, EventBatch, EventQueue,
+        ExitReason, HandoffTicket, HibernateReq, HotSafepoint, HotSwapInfo, Inbox, Join, KillReq, LatticeEntry,
+        LatticeMap, LatticeTable, MaxU8, MonitorReq, Outbox, QueueFull, Ready2, Ready3, RebindConnReq, RecvNeed, Reply,
+        ReplyError, ReplyOnce, ReplySlot, RestartDecision, RestartPolicy, SIM_DEFAULT_SLICE_RAM_BYTES,
+        ScopeShutdownReason, SendReq, SimActorRuntime, SourcePower, SpawnReq, StopReq, SuperstepBudget,
+        SuperstepBudgetExceeded, SuperstepClock, SupervisorBudget, TableFull, Tcp, TcpCloseReq, TcpError, TcpListen,
+        TcpRecvReq, TcpSendReq, Timer, TimerError, TimerId, TimerQueue, WaitError, WaitSource, Waitable, hot_safepoint,
+        scope, scope_with_drain, wait_any2, wait_any3, wait_batch,
     };
 
     // Deriving Debug here would unnecessarily require M: Debug.
@@ -5474,10 +5151,7 @@ mod tests {
 
     impl<M: fmt::Debug> fmt::Debug for QueueFull<M> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("QueueFull")
-                .field("value", &self.value)
-                .field("capacity", &self.capacity)
-                .finish()
+            f.debug_struct("QueueFull").field("value", &self.value).field("capacity", &self.capacity).finish()
         }
     }
 
@@ -5533,10 +5207,7 @@ mod tests {
 
     impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for LatticeEntry<K, V> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("LatticeEntry")
-                .field("key", &self.key)
-                .field("value", &self.value)
-                .finish()
+            f.debug_struct("LatticeEntry").field("key", &self.key).field("value", &self.value).finish()
         }
     }
 
@@ -5548,10 +5219,7 @@ mod tests {
 
     impl<R: fmt::Debug> fmt::Debug for ActorScopeOutcome<R> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("ActorScopeOutcome")
-                .field("value", &self.value)
-                .field("report", &self.report)
-                .finish()
+            f.debug_struct("ActorScopeOutcome").field("value", &self.value).field("report", &self.report).finish()
         }
     }
 
@@ -5640,11 +5308,7 @@ mod tests {
         }
 
         fn insert(&mut self, entity: PlayerEntity) {
-            let slot = self
-                .entities
-                .iter_mut()
-                .find(|s| s.is_none())
-                .expect("shard inline entity table has room");
+            let slot = self.entities.iter_mut().find(|s| s.is_none()).expect("shard inline entity table has room");
             *slot = Some(entity);
         }
 
@@ -5662,11 +5326,7 @@ mod tests {
         }
 
         fn entity_pos(&self, entity_id: u64) -> Option<(i32, i32)> {
-            self.entities
-                .iter()
-                .flatten()
-                .find(|e| e.entity_id == entity_id)
-                .map(|e| (e.x, e.y))
+            self.entities.iter().flatten().find(|e| e.entity_id == entity_id).map(|e| (e.x, e.y))
         }
 
         fn step_one(
@@ -5683,23 +5343,16 @@ mod tests {
                     self.insert(entity);
                 }
                 ShardMsg::Move { entity_id, dx, dy } => {
-                    let mut entity = self
-                        .take_entity(entity_id)
-                        .expect("moving entity must live on target shard");
+                    let mut entity = self.take_entity(entity_id).expect("moving entity must live on target shard");
                     entity.x += dx;
                     entity.y += dy;
                     if self.coords == (0, 0) && entity.x >= SHARD_BORDER_X {
                         // Linear handoff: `entity` is moved out of `(0, 0)` and into `(1, 0)` with
                         // zero clone and zero duplicate existence.
                         let east = self.east_neighbor.expect("east shard configured");
-                        rt.exec_send(east.send(ShardMsg::Handoff(entity)))
-                            .expect("handoff send ok");
+                        rt.exec_send(east.send(ShardMsg::Handoff(entity))).expect("handoff send ok");
                     } else {
-                        let ack = PlayerMsg::Ack {
-                            shard_coords: self.coords,
-                            x: entity.x,
-                            y: entity.y,
-                        };
+                        let ack = PlayerMsg::Ack { shard_coords: self.coords, x: entity.x, y: entity.y };
                         let player_actor = entity.player_actor;
                         self.insert(entity);
                         rt.exec_send(player_actor.send(ack)).expect("ack send ok");
@@ -5753,15 +5406,13 @@ mod tests {
                 PlayerMsg::Ack { shard_coords, x, y } => {
                     let conn = self.conn.expect("attached conn");
                     let frame = [b'A', low(shard_coords.0), low(shard_coords.1), low(x), low(y)];
-                    rt.exec_tcp_send(self_ref.raw_id(), tcp.send(conn, &frame))
-                        .expect("tcp send ack ok");
+                    rt.exec_tcp_send(self_ref.raw_id(), tcp.send(conn, &frame)).expect("tcp send ack ok");
                 }
                 PlayerMsg::ShardMigrated { new_shard, shard_coords, x, y } => {
                     self.shard = Some(new_shard);
                     let conn = self.conn.expect("attached conn");
                     let frame = [b'M', low(shard_coords.0), low(shard_coords.1), low(x), low(y)];
-                    rt.exec_tcp_send(self_ref.raw_id(), tcp.send(conn, &frame))
-                        .expect("tcp send migration ack ok");
+                    rt.exec_tcp_send(self_ref.raw_id(), tcp.send(conn, &frame)).expect("tcp send migration ack ok");
                 }
             }
             true
@@ -5776,8 +5427,7 @@ mod tests {
             let Some(conn) = self.conn else { return false };
             let Some(shard) = self.shard else { return false };
             let mut buf = [0u8; 2];
-            let Ok(bytes) = rt.exec_tcp_recv(self_ref.raw_id(), tcp.recv_max(conn, 2), &mut buf)
-            else {
+            let Ok(bytes) = rt.exec_tcp_recv(self_ref.raw_id(), tcp.recv_max(conn, 2), &mut buf) else {
                 return false;
             };
             assert_eq!(bytes.len(), 2);
@@ -5822,10 +5472,8 @@ mod tests {
         // 1. Register `WorldCoordinator` and spawn `RegionShard(0,0)` + `RegionShard(1,0)`.
         let coordinator: ActorRef<PlayerMsg> =
             rt.register_actor(WORLD_COORDINATOR_PROGRAM).expect("register coordinator");
-        let shard_10 =
-            rt.exec_spawn(actors.spawn::<ShardMsg>(REGION_SHARD_PROGRAM)).expect("spawn shard 1,0");
-        let shard_00 =
-            rt.exec_spawn(actors.spawn::<ShardMsg>(REGION_SHARD_PROGRAM)).expect("spawn shard 0,0");
+        let shard_10 = rt.exec_spawn(actors.spawn::<ShardMsg>(REGION_SHARD_PROGRAM)).expect("spawn shard 1,0");
+        let shard_00 = rt.exec_spawn(actors.spawn::<ShardMsg>(REGION_SHARD_PROGRAM)).expect("spawn shard 0,0");
 
         let mut state_00 = RegionShardState::new((0, 0), Some(shard_10));
         let mut state_10 = RegionShardState::new((1, 0), None);
@@ -5838,17 +5486,12 @@ mod tests {
         rt.inject_client_bytes(client_conn, &[10, 0, 8, 0, 3, 1]).expect("client bytes");
 
         // 3. `WorldCoordinator`: TcpAccept -> actors.spawn -> tcp.rebind -> Enter(entity).
-        let accepted = rt
-            .exec_accept(coordinator.raw_id(), tcp_listen.accept())
-            .expect("coordinator accept");
+        let accepted = rt.exec_accept(coordinator.raw_id(), tcp_listen.accept()).expect("coordinator accept");
         assert_eq!(accepted, client_conn);
         assert_eq!(rt.conn_owner(accepted), Some(coordinator.raw_id()));
 
         let player_ref = rt
-            .exec_spawn(actors.spawn_with(
-                PLAYER_CONN_PROGRAM,
-                PlayerMsg::Attach { conn: accepted, shard: shard_00 },
-            ))
+            .exec_spawn(actors.spawn_with(PLAYER_CONN_PROGRAM, PlayerMsg::Attach { conn: accepted, shard: shard_00 }))
             .expect("spawn player actor");
 
         rt.exec_rebind(coordinator.raw_id(), tcp_listen.rebind(accepted, player_ref))
@@ -5862,11 +5505,7 @@ mod tests {
         let mut probe = [0u8; 4];
         assert_eq!(
             rt.exec_tcp_recv(coordinator.raw_id(), tcp.recv(accepted), &mut probe),
-            Err(TcpError::NotOwner {
-                conn: accepted,
-                caller: coordinator.raw_id(),
-                owner: player_ref.raw_id(),
-            })
+            Err(TcpError::NotOwner { conn: accepted, caller: coordinator.raw_id(), owner: player_ref.raw_id() })
         );
 
         let entity_id = 777;
@@ -5964,30 +5603,22 @@ mod tests {
                 #[blaze::consumes] deliver: impl FnOnce(Perform<CoordAns>) -> Out,
             ) -> Result<Out, Self::Error> {
                 match request {
-                    CoordReq::Accept(r) => self
-                        .0
-                        .perform(r, |p| match p {
-                            Perform::Answered(a) => deliver(Perform::Answered(CoordAns::Accept(a))),
-                            Perform::Stopped(s) => deliver(Perform::Stopped(s)),
-                        }),
-                    CoordReq::Spawn(r) => self
-                        .0
-                        .perform(r, |p| match p {
-                            Perform::Answered(a) => deliver(Perform::Answered(CoordAns::Spawn(a))),
-                            Perform::Stopped(s) => deliver(Perform::Stopped(s)),
-                        }),
-                    CoordReq::Rebind(r) => self
-                        .0
-                        .perform(r, |p| match p {
-                            Perform::Answered(a) => deliver(Perform::Answered(CoordAns::Rebind(a))),
-                            Perform::Stopped(s) => deliver(Perform::Stopped(s)),
-                        }),
-                    CoordReq::Send(r) => self
-                        .0
-                        .perform(r, |p| match p {
-                            Perform::Answered(a) => deliver(Perform::Answered(CoordAns::Send(a))),
-                            Perform::Stopped(s) => deliver(Perform::Stopped(s)),
-                        }),
+                    CoordReq::Accept(r) => self.0.perform(r, |p| match p {
+                        Perform::Answered(a) => deliver(Perform::Answered(CoordAns::Accept(a))),
+                        Perform::Stopped(s) => deliver(Perform::Stopped(s)),
+                    }),
+                    CoordReq::Spawn(r) => self.0.perform(r, |p| match p {
+                        Perform::Answered(a) => deliver(Perform::Answered(CoordAns::Spawn(a))),
+                        Perform::Stopped(s) => deliver(Perform::Stopped(s)),
+                    }),
+                    CoordReq::Rebind(r) => self.0.perform(r, |p| match p {
+                        Perform::Answered(a) => deliver(Perform::Answered(CoordAns::Rebind(a))),
+                        Perform::Stopped(s) => deliver(Perform::Stopped(s)),
+                    }),
+                    CoordReq::Send(r) => self.0.perform(r, |p| match p {
+                        Perform::Answered(a) => deliver(Perform::Answered(CoordAns::Send(a))),
+                        Perform::Stopped(s) => deliver(Perform::Stopped(s)),
+                    }),
                 }
             }
         }
@@ -6005,15 +5636,11 @@ mod tests {
             type Out = (ConnHandle, ActorRef<PlayerMsg>);
             type Err = &'static str;
 
-            fn start(
-                self,
-                cx: &mut (Actors, TcpListen<WORLD_PORT>),
-            ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+            fn start(self, cx: &mut (Actors, TcpListen<WORLD_PORT>)) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
                 match self {
-                    CoordMachine::Start { shard } => Turn::Ask {
-                        request: CoordReq::Accept(cx.1.accept()),
-                        next: CoordMachine::Accepting { shard },
-                    },
+                    CoordMachine::Start { shard } => {
+                        Turn::Ask { request: CoordReq::Accept(cx.1.accept()), next: CoordMachine::Accepting { shard } }
+                    }
                     _ => Turn::Fail("unexpected start state"),
                 }
             }
@@ -6025,22 +5652,16 @@ mod tests {
             ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
                 match (self, answer) {
                     (CoordMachine::Accepting { shard }, CoordAns::Accept(Ok(conn))) => Turn::Ask {
-                        request: CoordReq::Spawn(cx.0.spawn_with(
-                            PLAYER_CONN_PROGRAM,
-                            PlayerMsg::Attach { conn, shard },
-                        )),
+                        request: CoordReq::Spawn(
+                            cx.0.spawn_with(PLAYER_CONN_PROGRAM, PlayerMsg::Attach { conn, shard }),
+                        ),
                         next: CoordMachine::Spawning { shard, conn },
                     },
-                    (CoordMachine::Spawning { shard, conn }, CoordAns::Spawn(Ok(player))) => {
-                        Turn::Ask {
-                            request: CoordReq::Rebind(cx.1.rebind(conn, player)),
-                            next: CoordMachine::Rebinding { shard, conn, player },
-                        }
-                    }
-                    (
-                        CoordMachine::Rebinding { shard, conn, player },
-                        CoordAns::Rebind(Ok(())),
-                    ) => Turn::Ask {
+                    (CoordMachine::Spawning { shard, conn }, CoordAns::Spawn(Ok(player))) => Turn::Ask {
+                        request: CoordReq::Rebind(cx.1.rebind(conn, player)),
+                        next: CoordMachine::Rebinding { shard, conn, player },
+                    },
+                    (CoordMachine::Rebinding { shard, conn, player }, CoordAns::Rebind(Ok(()))) => Turn::Ask {
                         request: CoordReq::Send(shard.send(ShardMsg::Enter(PlayerEntity {
                             entity_id: 42,
                             x: 1,
@@ -6050,9 +5671,7 @@ mod tests {
                         }))),
                         next: CoordMachine::Notifying { conn, player },
                     },
-                    (CoordMachine::Notifying { conn, player }, CoordAns::Send(Ok(()))) => {
-                        Turn::Done((conn, player))
-                    }
+                    (CoordMachine::Notifying { conn, player }, CoordAns::Send(Ok(()))) => Turn::Done((conn, player)),
                     _ => Turn::Fail("unexpected transition"),
                 }
             }
@@ -6063,8 +5682,7 @@ mod tests {
         let tcp_listen = rt.tcp_listen::<WORLD_PORT>();
         let tcp = rt.tcp();
 
-        let coord: ActorRef<PlayerMsg> =
-            rt.register_actor(WORLD_COORDINATOR_PROGRAM).expect("register coord");
+        let coord: ActorRef<PlayerMsg> = rt.register_actor(WORLD_COORDINATOR_PROGRAM).expect("register coord");
         let shard = rt.register_actor::<ShardMsg>(REGION_SHARD_PROGRAM).expect("register shard");
         let conn = rt.inject_tcp_connect(WORLD_PORT).expect("connect");
         rt.inject_client_bytes(conn, b"ping").expect("queue ping");
@@ -6073,13 +5691,8 @@ mod tests {
             let mut ctx = rt.context_for(coord.raw_id());
             let mut handler = CoordHandler(&mut ctx);
             let mut caps = (actors, tcp_listen);
-            drive(
-                &mut handler,
-                &mut caps,
-                CoordMachine::Start { shard },
-                DriveOpts { max_steps: 16 },
-            )
-            .expect("machine completed")
+            drive(&mut handler, &mut caps, CoordMachine::Start { shard }, DriveOpts { max_steps: 16 })
+                .expect("machine completed")
         };
 
         assert_eq!(accepted_conn, conn);
@@ -6109,9 +5722,7 @@ mod tests {
             assert_eq!(wrote, 4);
 
             let close_req: TcpCloseReq = tcp.close(conn);
-            let closed = pctx
-                .perform(close_req, |p| matches!(p, Perform::Answered(Ok(()))))
-                .expect("infallible");
+            let closed = pctx.perform(close_req, |p| matches!(p, Perform::Answered(Ok(())))).expect("infallible");
             assert!(closed);
         }
 
@@ -6127,51 +5738,30 @@ mod tests {
         let listen = rt.tcp_listen::<8080>();
         let tcp = rt.tcp();
 
-        assert_eq!(
-            rt.exec_spawn(actors.spawn::<u32>(0)),
-            Err(ActorError::UnknownProgram { program_id: 0 })
-        );
+        assert_eq!(rt.exec_spawn(actors.spawn::<u32>(0)), Err(ActorError::UnknownProgram { program_id: 0 }));
 
         let a1 = rt.exec_spawn(actors.spawn::<u32>(1)).expect("a1");
         let a2 = rt.exec_spawn(actors.spawn::<u32>(1)).expect("a2");
         assert_eq!(rt.actor_count(), 2);
-        assert_eq!(
-            rt.exec_spawn(actors.spawn::<u32>(1)),
-            Err(ActorError::ActorTableFull { max_actors: 2 })
-        );
+        assert_eq!(rt.exec_spawn(actors.spawn::<u32>(1)), Err(ActorError::ActorTableFull { max_actors: 2 }));
 
         // Mailbox bounded to 1 message.
         rt.exec_send(a1.send(10)).expect("first msg ok");
-        assert_eq!(
-            rt.exec_send(a1.send(20)),
-            Err(ActorError::MailboxFull { actor: a1.raw_id(), capacity: 1 })
-        );
+        assert_eq!(rt.exec_send(a1.send(20)), Err(ActorError::MailboxFull { actor: a1.raw_id(), capacity: 1 }));
         assert_eq!(rt.exec_recv(a1, actors.recv::<u32>()), Ok(10));
-        assert_eq!(
-            rt.exec_recv(a1, actors.recv::<u32>()),
-            Err(ActorError::MailboxEmpty { actor: a1.raw_id() })
-        );
+        assert_eq!(rt.exec_recv(a1, actors.recv::<u32>()), Err(ActorError::MailboxEmpty { actor: a1.raw_id() }));
 
         // Unknown actor target fails loudly.
         let ghost = ActorRef::<u32>::new(1, 999);
-        assert_eq!(
-            rt.exec_send(ghost.send(1)),
-            Err(ActorError::UnknownActor { actor: ghost.raw_id() })
-        );
+        assert_eq!(rt.exec_send(ghost.send(1)), Err(ActorError::UnknownActor { actor: ghost.raw_id() }));
 
         // Empty accept queue fails loudly.
-        assert_eq!(
-            rt.exec_accept(a1.raw_id(), listen.accept()),
-            Err(TcpError::NoPendingConnection { port: 8080 })
-        );
+        assert_eq!(rt.exec_accept(a1.raw_id(), listen.accept()), Err(TcpError::NoPendingConnection { port: 8080 }));
 
         // Bounded connection table & buffer cap.
         let c1 = rt.inject_tcp_connect(8080).expect("c1");
         assert_eq!(rt.inject_tcp_connect(8080), Err(TcpError::ConnTableFull { max_conns: 1 }));
-        assert_eq!(
-            rt.inject_client_bytes(c1, b"12345"),
-            Err(TcpError::BufferFull { conn: c1, capacity: 4 })
-        );
+        assert_eq!(rt.inject_client_bytes(c1, b"12345"), Err(TcpError::BufferFull { conn: c1, capacity: 4 }));
         assert_eq!(rt.exec_accept(a1.raw_id(), listen.accept()), Ok(c1));
         assert_eq!(
             rt.exec_rebind(a1.raw_id(), listen.rebind(c1, ghost)),
@@ -6183,10 +5773,7 @@ mod tests {
             Err(TcpError::NotOwner { conn: c1, caller: a1.raw_id(), owner: a2.raw_id() })
         );
         assert_eq!(rt.exec_tcp_close(a2.raw_id(), tcp.close(c1)), Ok(()));
-        assert_eq!(
-            rt.exec_tcp_close(a2.raw_id(), tcp.close(c1)),
-            Err(TcpError::ConnectionClosed { conn: c1 })
-        );
+        assert_eq!(rt.exec_tcp_close(a2.raw_id(), tcp.close(c1)), Err(TcpError::ConnectionClosed { conn: c1 }));
     }
 
     #[test]
@@ -6204,53 +5791,35 @@ mod tests {
 
         let heartbeat = Timer::interval_ms(50).with_id(1);
         assert!(heartbeat.is_repeating());
-        assert_eq!(
-            heartbeat.wait_source(),
-            WaitSource::Timer { timer_id: 1, period_ms: 50, repeating: true }
-        );
+        assert_eq!(heartbeat.wait_source(), WaitSource::Timer { timer_id: 1, period_ms: 50, repeating: true });
 
         let mut rt: SimActorRuntime<WorldEnvelope> = SimActorRuntime::new(4);
         let tcp_listen = rt.tcp_listen::<WORLD_PORT>();
         let tcp = rt.tcp();
         let inbox = rt.inbox::<PlayerMsg>();
 
-        let coord: ActorRef<PlayerMsg> =
-            rt.register_actor(WORLD_COORDINATOR_PROGRAM).expect("register coord");
-        let player: ActorRef<PlayerMsg> =
-            rt.register_actor(PLAYER_CONN_PROGRAM).expect("register player");
-        let shard: ActorRef<ShardMsg> =
-            rt.register_actor(REGION_SHARD_PROGRAM).expect("register shard");
+        let coord: ActorRef<PlayerMsg> = rt.register_actor(WORLD_COORDINATOR_PROGRAM).expect("register coord");
+        let player: ActorRef<PlayerMsg> = rt.register_actor(PLAYER_CONN_PROGRAM).expect("register player");
+        let shard: ActorRef<ShardMsg> = rt.register_actor(REGION_SHARD_PROGRAM).expect("register shard");
 
         // 1. Passive 2-way wait (`wait_any2(&tcp_listen, &inbox)`): nothing ready yet.
-        assert_eq!(
-            rt.exec_wait_any2(coord.raw_id(), wait_any2(&tcp_listen, &inbox)),
-            Err(WaitError::NoneReady)
-        );
+        assert_eq!(rt.exec_wait_any2(coord.raw_id(), wait_any2(&tcp_listen, &inbox)), Err(WaitError::NoneReady));
 
         // Inbound TCP connect makes `First` ready without accepting/mutating anything yet.
         let conn = rt.inject_tcp_connect(WORLD_PORT).expect("connect");
-        assert_eq!(
-            rt.exec_wait_any2(coord.raw_id(), wait_any2(&tcp_listen, &inbox)),
-            Ok(Ready2::First)
-        );
+        assert_eq!(rt.exec_wait_any2(coord.raw_id(), wait_any2(&tcp_listen, &inbox)), Ok(Ready2::First));
         let accepted = rt.exec_accept(coord.raw_id(), tcp_listen.accept()).expect("accept");
         assert_eq!(accepted, conn);
         rt.exec_rebind(coord.raw_id(), tcp_listen.rebind(conn, player)).expect("rebind");
 
         // 2. Passive 3-way wait (`wait_any3(&inbox, &conn, &heartbeat)`) for `player`.
         rt.arm_timer(player.raw_id(), heartbeat).expect("arm heartbeat");
-        assert_eq!(
-            rt.exec_wait_any3(player.raw_id(), wait_any3(&inbox, &conn, &heartbeat)),
-            Err(WaitError::NoneReady)
-        );
+        assert_eq!(rt.exec_wait_any3(player.raw_id(), wait_any3(&inbox, &conn, &heartbeat)), Err(WaitError::NoneReady));
 
         // Advance virtual clock by 50 ms -> `Third` (heartbeat timer) becomes ready without
         // touching `inbox` or `conn`.
         assert_eq!(rt.advance_clock_ms(50), 50);
-        assert_eq!(
-            rt.exec_wait_any3(player.raw_id(), wait_any3(&inbox, &conn, &heartbeat)),
-            Ok(Ready3::Third)
-        );
+        assert_eq!(rt.exec_wait_any3(player.raw_id(), wait_any3(&inbox, &conn, &heartbeat)), Ok(Ready3::Third));
         assert_eq!(rt.exec_timer_tick(player.raw_id(), heartbeat.tick_wait()), Ok(50));
         // Repeating interval timer re-armed for t=100 ms.
         assert_eq!(
@@ -6261,21 +5830,15 @@ mod tests {
         // Client writes bytes -> `Second` becomes ready; bytes remain completely intact until
         // explicitly read by `tcp.recv(conn)`.
         rt.inject_client_bytes(conn, b"move!").expect("client bytes");
-        assert_eq!(
-            rt.exec_wait_any3(player.raw_id(), wait_any3(&inbox, &conn, &heartbeat)),
-            Ok(Ready3::Second)
-        );
+        assert_eq!(rt.exec_wait_any3(player.raw_id(), wait_any3(&inbox, &conn, &heartbeat)), Ok(Ready3::Second));
         let mut scratch = [0u8; 8];
-        let got = rt
-            .exec_tcp_recv(player.raw_id(), tcp.recv(conn), &mut scratch)
-            .expect("tcp recv");
+        let got = rt.exec_tcp_recv(player.raw_id(), tcp.recv(conn), &mut scratch).expect("tcp recv");
         assert_eq!(got, b"move!");
 
         // Enqueue 2 typed messages -> `First` becomes ready; `RecvNeed<M>` yields `M` directly
         // and `try_recv_req` drains the remaining message non-blockingly.
         rt.exec_send(player.send(PlayerMsg::Attach { conn, shard })).expect("send 1");
-        rt.exec_send(player.send(PlayerMsg::Ack { shard_coords: (1, 0), x: 18, y: 0 }))
-            .expect("send 2");
+        rt.exec_send(player.send(PlayerMsg::Ack { shard_coords: (1, 0), x: 18, y: 0 })).expect("send 2");
 
         {
             let mut pctx = rt.context_for(player.raw_id());
@@ -6324,10 +5887,8 @@ mod tests {
         let mut rt: SimActorRuntime<WorldEnvelope> = SimActorRuntime::new(5);
         let tcp_listen = rt.tcp_listen::<WORLD_PORT>();
         let tcp = rt.tcp();
-        let coord: ActorRef<PlayerMsg> =
-            rt.register_actor(WORLD_COORDINATOR_PROGRAM).expect("register coord");
-        let player: ActorRef<PlayerMsg> =
-            rt.register_actor(PLAYER_CONN_PROGRAM).expect("register player");
+        let coord: ActorRef<PlayerMsg> = rt.register_actor(WORLD_COORDINATOR_PROGRAM).expect("register coord");
+        let player: ActorRef<PlayerMsg> = rt.register_actor(PLAYER_CONN_PROGRAM).expect("register player");
 
         let conn = rt.inject_tcp_connect(WORLD_PORT).expect("connect");
         rt.exec_accept(coord.raw_id(), tcp_listen.accept()).expect("accept");
@@ -6339,13 +5900,8 @@ mod tests {
         assert_eq!(rt.exec_hot_safepoint(player.raw_id(), HotSafepoint::new()), Ok(None));
 
         // Stage zero-copy code-only live hot-reload from generation 1 -> 2 (`migrated_bytes == 0`).
-        let staged = rt
-            .stage_hot_reload(player.raw_id(), 2, 420)
-            .expect("stage hot reload");
-        assert_eq!(
-            staged,
-            HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 420, migrated_bytes: 0 }
-        );
+        let staged = rt.stage_hot_reload(player.raw_id(), 2, 420).expect("stage hot reload");
+        assert_eq!(staged, HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 420, migrated_bytes: 0 });
         assert!(staged.is_zero_copy());
 
         // Hit loop-top `HotSafepoint` through `blaze_machine::Handler`: swaps cleanly to gen 2
@@ -6358,10 +5914,7 @@ mod tests {
             })
             .expect("hot safepoint ok")
         };
-        assert_eq!(
-            swapped,
-            Some(HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 420, migrated_bytes: 0 })
-        );
+        assert_eq!(swapped, Some(HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 420, migrated_bytes: 0 }));
         assert_eq!(rt.actor_code_gen(player.raw_id()), Ok(2));
         assert_eq!(local_world_x, 18);
         assert!(rt.conn_is_open(conn));
@@ -6511,10 +6064,8 @@ mod tests {
         let tcp = rt.tcp();
         let timer = Timer::interval_ms(50);
 
-        let world_ref: ActorRef<EntityMove> =
-            rt.register_actor(ECS_WORLD_PROGRAM).expect("register world");
-        let observer_ref: ActorRef<PosSync> =
-            rt.register_actor(OBSERVER_PROGRAM).expect("register observer");
+        let world_ref: ActorRef<EntityMove> = rt.register_actor(ECS_WORLD_PROGRAM).expect("register world");
+        let observer_ref: ActorRef<PosSync> = rt.register_actor(OBSERVER_PROGRAM).expect("register observer");
 
         // Attach a live TCP connection to the world actor so we verify zero disconnects across
         // hot-reload between bulk ticks.
@@ -6522,12 +6073,9 @@ mod tests {
         rt.exec_accept(world_ref.raw_id(), tcp_listen.accept()).expect("accept");
         rt.exec_tcp_send(world_ref.raw_id(), tcp.send(conn, b"t0")).expect("send t0");
 
-        let tick_id: TimerId =
-            rt.arm_repeating_timer(world_ref.raw_id(), 50).expect("arm 50ms tick");
-        let spell_id: TimerId =
-            rt.arm_once_timer(world_ref.raw_id(), 50).expect("arm 50ms spell cooldown");
-        let bogus_id: TimerId =
-            rt.arm_once_timer(world_ref.raw_id(), 40).expect("arm cancelled timer");
+        let tick_id: TimerId = rt.arm_repeating_timer(world_ref.raw_id(), 50).expect("arm 50ms tick");
+        let spell_id: TimerId = rt.arm_once_timer(world_ref.raw_id(), 50).expect("arm 50ms spell cooldown");
+        let bogus_id: TimerId = rt.arm_once_timer(world_ref.raw_id(), 40).expect("arm cancelled timer");
         assert_eq!(rt.cancel_timer(world_ref.raw_id(), bogus_id), Ok(()));
         assert_eq!(rt.next_timer_deadline_ms(world_ref.raw_id()), Ok(Some(50)));
 
@@ -6535,12 +6083,7 @@ mod tests {
         for idx in 0..ENTITY_COUNT {
             let entity_idx = u8::try_from(idx).expect("idx < 32");
             let delta = i16::try_from(idx + 1).expect("delta fits i16");
-            rt.exec_send(world_ref.send(EntityMove {
-                entity_idx,
-                dx: delta,
-                dy: -delta,
-            }))
-            .expect("enqueue move");
+            rt.exec_send(world_ref.send(EntityMove { entity_idx, dx: delta, dy: -delta })).expect("enqueue move");
         }
         assert_eq!(rt.mailbox_len(world_ref.raw_id()), ENTITY_COUNT);
 
@@ -6555,10 +6098,7 @@ mod tests {
         // Bulk Tick #1: ONE `wait_batch` drains all 32 events + both due timers together!
         {
             let wake = rt
-                .exec_wait_batch(
-                    world_ref.raw_id(),
-                    wait_batch(&inbox, &timer, &mut ev_buf, &mut tm_buf),
-                )
+                .exec_wait_batch(world_ref.raw_id(), wait_batch(&inbox, &timer, &mut ev_buf, &mut tm_buf))
                 .expect("bulk wake #1");
             assert_eq!(wake.batch_seq, 1);
             assert_eq!(wake.now_ms, 50);
@@ -6575,14 +6115,7 @@ mod tests {
                 ecs.pos_x[idx] += ev.dx;
                 ecs.pos_y[idx] += ev.dy;
                 reply_writer
-                    .push(
-                        observer_ref,
-                        PosSync {
-                            entity_idx: ev.entity_idx,
-                            x: ecs.pos_x[idx],
-                            y: ecs.pos_y[idx],
-                        },
-                    )
+                    .push(observer_ref, PosSync { entity_idx: ev.entity_idx, x: ecs.pos_x[idx], y: ecs.pos_y[idx] })
                     .expect("outbox has room");
             }
             assert_eq!(reply_writer.pushed(), ENTITY_COUNT);
@@ -6611,9 +6144,7 @@ mod tests {
 
         // Flush ALL 32 outbound position syncs in ONE sans-IO batch (`actors.send_batch`).
         assert_eq!(outbox.len(), ENTITY_COUNT);
-        let flushed = rt
-            .exec_send_batch(actors.send_batch(&mut outbox))
-            .expect("flush outbox batch");
+        let flushed = rt.exec_send_batch(actors.send_batch(&mut outbox)).expect("flush outbox batch");
         assert_eq!(flushed, ENTITY_COUNT);
         assert!(outbox.is_empty());
         assert_eq!(rt.mailbox_len(observer_ref.raw_id()), ENTITY_COUNT);
@@ -6634,13 +6165,8 @@ mod tests {
         // 3. Hot-reload cleanly at loop-top safepoint between bulk ticks (zero-copy, zero TCP
         //    disconnects!).
         rt.stage_hot_reload(world_ref.raw_id(), 2, 180).expect("stage hot reload");
-        let swap = rt
-            .exec_hot_safepoint(world_ref.raw_id(), HotSafepoint::new())
-            .expect("hot safepoint");
-        assert_eq!(
-            swap,
-            Some(HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 180, migrated_bytes: 0 })
-        );
+        let swap = rt.exec_hot_safepoint(world_ref.raw_id(), HotSafepoint::new()).expect("hot safepoint");
+        assert_eq!(swap, Some(HotSwapInfo { from_gen: 1, to_gen: 2, swap_ns: 180, migrated_bytes: 0 }));
         assert!(swap.expect("swapped").is_zero_copy());
         assert_eq!(rt.actor_code_gen(world_ref.raw_id()), Ok(2));
         assert!(rt.conn_is_open(conn));
@@ -6662,15 +6188,7 @@ mod tests {
                         assert_eq!(wake.remaining_events, 0);
                         assert_eq!(wake.remaining_timers, 0);
                         let due = wake.timers()[0];
-                        assert_eq!(
-                            due,
-                            DueTimer {
-                                id: tick_id,
-                                scheduled_ms: 100,
-                                fired_at_ms: 225,
-                                missed_ticks: 2,
-                            }
-                        );
+                        assert_eq!(due, DueTimer { id: tick_id, scheduled_ms: 100, fired_at_ms: 225, missed_ticks: 2 });
                         let ticks = due.missed_ticks.saturating_add(1);
                         ecs.world_ticks += ticks;
                         wake.timers_len
@@ -6684,16 +6202,12 @@ mod tests {
         // Verify backpressure metadata (`remaining_events > 0`) when event buffer is smaller than
         // the queued burst.
         for idx in 0..5u8 {
-            rt.exec_send(world_ref.send(EntityMove { entity_idx: idx, dx: 1, dy: 0 }))
-                .expect("enqueue burst");
+            rt.exec_send(world_ref.send(EntityMove { entity_idx: idx, dx: 1, dy: 0 })).expect("enqueue burst");
         }
         let mut tiny_ev: EventBatch<EntityMove, 2> = EventBatch::new();
         {
             let wake = rt
-                .exec_wait_batch(
-                    world_ref.raw_id(),
-                    wait_batch(&inbox, &timer, &mut tiny_ev, &mut tm_buf),
-                )
+                .exec_wait_batch(world_ref.raw_id(), wait_batch(&inbox, &timer, &mut tiny_ev, &mut tm_buf))
                 .expect("backpressure wake");
             assert_eq!(wake.batch_seq, 3);
             assert_eq!(wake.events_len, 2);
@@ -6701,10 +6215,7 @@ mod tests {
             assert!(wake.has_backlog());
         }
         // Drain remaining 3 events so inbox is clean.
-        assert_eq!(
-            rt.exec_drain_batch(world_ref.raw_id(), inbox.drain_into(&mut ev_buf)),
-            Ok(3)
-        );
+        assert_eq!(rt.exec_drain_batch(world_ref.raw_id(), inbox.drain_into(&mut ev_buf)), Ok(3));
 
         // Total ticks = 1 (at 50ms) + 3 (at 100, 150, 200ms) = 4, and next deadline is 250ms!
         assert_eq!(ecs.world_ticks, 4);
@@ -6742,12 +6253,9 @@ mod tests {
         let actors = rt.actors();
 
         let supervisor: ActorRef<u32> = rt.register_actor(SUP_PROGRAM).expect("register sup");
-        let secondary_watcher: ActorRef<u32> =
-            rt.register_actor(SUP_PROGRAM).expect("register watcher2");
-        let worker: ActorRef<u32> =
-            rt.exec_spawn(actors.spawn::<u32>(WORKER_PROGRAM)).expect("spawn worker");
-        let sibling: ActorRef<u32> =
-            rt.exec_spawn(actors.spawn::<u32>(SIBLING_PROGRAM)).expect("spawn sibling");
+        let secondary_watcher: ActorRef<u32> = rt.register_actor(SUP_PROGRAM).expect("register watcher2");
+        let worker: ActorRef<u32> = rt.exec_spawn(actors.spawn::<u32>(WORKER_PROGRAM)).expect("spawn worker");
+        let sibling: ActorRef<u32> = rt.exec_spawn(actors.spawn::<u32>(SIBLING_PROGRAM)).expect("spawn sibling");
 
         // Persist durable checkpoints into both actors' exclusive `ActorBlockVol`s.
         assert_eq!(rt.write_actor_block_vol(worker.raw_id(), b"worker-state-v1"), Ok(1));
@@ -6770,70 +6278,39 @@ mod tests {
             .expect("infallible")
             .expect("monitor 1")
         };
-        let mon_2 = rt
-            .exec_monitor(secondary_watcher.raw_id(), actors.monitor(worker))
-            .expect("monitor 2");
+        let mon_2 = rt.exec_monitor(secondary_watcher.raw_id(), actors.monitor(worker)).expect("monitor 2");
         assert_ne!(mon_1, mon_2);
 
         // Configure pure sans-IO `SupervisorBudget`: Transient(max_restarts=2, window_ms=1000).
-        let mut budget: SupervisorBudget = SupervisorBudget::new(RestartPolicy::Transient {
-            max_restarts: 2,
-            window_ms: 1000,
-        });
-        assert_eq!(
-            budget.policy(),
-            RestartPolicy::Transient { max_restarts: 2, window_ms: 1000 }
-        );
+        let mut budget: SupervisorBudget =
+            SupervisorBudget::new(RestartPolicy::Transient { max_restarts: 2, window_ms: 1000 });
+        assert_eq!(budget.policy(), RestartPolicy::Transient { max_restarts: 2, window_ms: 1000 });
 
         // Clean/orderly exits under `Transient` are ignored without consuming restart budget.
-        assert_eq!(
-            budget.record_exit(ExitReason::Normal, 10),
-            RestartDecision::Ignore
-        );
-        assert_eq!(
-            budget.record_exit(ExitReason::Stopped, 20),
-            RestartDecision::Ignore
-        );
-        assert_eq!(
-            budget.record_exit(ExitReason::Hibernated, 30),
-            RestartDecision::Ignore
-        );
+        assert_eq!(budget.record_exit(ExitReason::Normal, 10), RestartDecision::Ignore);
+        assert_eq!(budget.record_exit(ExitReason::Stopped, 20), RestartDecision::Ignore);
+        assert_eq!(budget.record_exit(ExitReason::Hibernated, 30), RestartDecision::Ignore);
         assert_eq!(budget.restarts_in_window(30), 0);
 
         // 2. Trap #1 at t=100ms: `OutOfFuel` notifies ALL monitors, reclaims worker's slice RAM,
         //    and leaves `sibling`'s RAM, mailbox, and `ActorBlockVol` completely untouched!
         assert_eq!(rt.advance_clock_ms(100), 100);
-        let oof_1 = rt
-            .trap_actor(worker.raw_id(), ExitReason::OutOfFuel)
-            .expect("trap oof #1");
-        let expected_oof_1 = ActorExit {
-            actor: worker.raw_id(),
-            reason: ExitReason::OutOfFuel,
-            generation: 1,
-            at_ms: 100,
-        };
+        let oof_1 = rt.trap_actor(worker.raw_id(), ExitReason::OutOfFuel).expect("trap oof #1");
+        let expected_oof_1 =
+            ActorExit { actor: worker.raw_id(), reason: ExitReason::OutOfFuel, generation: 1, at_ms: 100 };
         assert_eq!(oof_1, expected_oof_1);
-        assert_eq!(
-            rt.actor_lifecycle(worker.raw_id()),
-            Ok(ActorLifecycle::Stopped(ExitReason::OutOfFuel))
-        );
+        assert_eq!(rt.actor_lifecycle(worker.raw_id()), Ok(ActorLifecycle::Stopped(ExitReason::OutOfFuel)));
         assert_eq!(rt.actor_slice_ram_bytes(worker.raw_id()), Ok(0));
         // Sibling actor is completely undisturbed.
         assert_eq!(rt.actor_lifecycle(sibling.raw_id()), Ok(ActorLifecycle::Running));
         assert_eq!(rt.actor_slice_ram_bytes(sibling.raw_id()), Ok(SIM_DEFAULT_SLICE_RAM_BYTES));
         assert_eq!(rt.mailbox_len(sibling.raw_id()), 1);
-        assert_eq!(
-            rt.actor_block_vol(sibling.raw_id()).expect("sibling vol").as_bytes(),
-            b"sibling-state-v1"
-        );
+        assert_eq!(rt.actor_block_vol(sibling.raw_id()).expect("sibling vol").as_bytes(), b"sibling-state-v1");
         // Both monitors received identical `ActorExit`.
         assert_eq!(rt.poll_exit(supervisor.raw_id()), Ok(Some(expected_oof_1)));
         assert_eq!(rt.poll_exit(secondary_watcher.raw_id()), Ok(Some(expected_oof_1)));
         // Sending to stopped worker fails loudly with `ActorStopped`.
-        assert_eq!(
-            rt.exec_send(worker.send(1)),
-            Err(ActorError::ActorStopped { actor: worker.raw_id() })
-        );
+        assert_eq!(rt.exec_send(worker.send(1)), Err(ActorError::ActorStopped { actor: worker.raw_id() }));
 
         // Supervisor evaluates exit -> Restart attempt 1, restarts worker (generation 1 -> 2),
         // re-establishes monitor.
@@ -6842,13 +6319,8 @@ mod tests {
         assert_eq!(rt.actor_generation(worker.raw_id()), Ok(2));
         assert_eq!(rt.actor_lifecycle(worker.raw_id()), Ok(ActorLifecycle::Running));
         assert_eq!(rt.actor_slice_ram_bytes(worker.raw_id()), Ok(SIM_DEFAULT_SLICE_RAM_BYTES));
-        assert_eq!(
-            rt.actor_block_vol(worker.raw_id()).expect("worker vol").as_bytes(),
-            b"worker-state-v1"
-        );
-        let _ = rt
-            .exec_monitor(supervisor.raw_id(), actors.monitor(worker))
-            .expect("re-monitor gen 2");
+        assert_eq!(rt.actor_block_vol(worker.raw_id()).expect("worker vol").as_bytes(), b"worker-state-v1");
+        let _ = rt.exec_monitor(supervisor.raw_id(), actors.monitor(worker)).expect("re-monitor gen 2");
 
         // 3. Kill #2 at t=400ms via `Handler<KillReq>`: notifies monitor with gen=2, triggers
         //    Restart attempt 2.
@@ -6863,28 +6335,16 @@ mod tests {
             .expect("infallible")
             .expect("kill worker")
         };
-        assert_eq!(
-            kill_2,
-            ActorExit {
-                actor: worker.raw_id(),
-                reason: ExitReason::Killed,
-                generation: 2,
-                at_ms: 400,
-            }
-        );
+        assert_eq!(kill_2, ActorExit { actor: worker.raw_id(), reason: ExitReason::Killed, generation: 2, at_ms: 400 });
         assert_eq!(rt.poll_exit(supervisor.raw_id()), Ok(Some(kill_2)));
         assert_eq!(budget.on_exit(kill_2), RestartDecision::Restart { attempt: 2 });
         assert_eq!(rt.restart_actor(worker.raw_id()), Ok(3));
-        let _ = rt
-            .exec_monitor(supervisor.raw_id(), actors.monitor(worker))
-            .expect("re-monitor gen 3");
+        let _ = rt.exec_monitor(supervisor.raw_id(), actors.monitor(worker)).expect("re-monitor gen 3");
 
         // 4. Trap #3 at t=800ms (still inside 1000ms window from t=100ms): budget exceeded ->
         //    `RestartDecision::Escalate`!
         assert_eq!(rt.advance_clock_ms(400), 800);
-        let oof_3 = rt
-            .trap_actor(worker.raw_id(), ExitReason::OutOfFuel)
-            .expect("trap oof #3");
+        let oof_3 = rt.trap_actor(worker.raw_id(), ExitReason::OutOfFuel).expect("trap oof #3");
         assert_eq!(rt.poll_exit(supervisor.raw_id()), Ok(Some(oof_3)));
         assert_eq!(budget.restarts_in_window(800), 2);
         assert_eq!(budget.on_exit(oof_3), RestartDecision::Escalate);
@@ -6893,39 +6353,20 @@ mod tests {
         //    the 1000ms sliding window, leaving only crash #2 (t=400ms) active -> restart allowed!
         assert_eq!(rt.advance_clock_ms(400), 1200);
         assert_eq!(budget.restarts_in_window(1200), 1);
-        assert_eq!(
-            budget.record_exit(ExitReason::Panicked, 1200),
-            RestartDecision::Restart { attempt: 2 }
-        );
+        assert_eq!(budget.record_exit(ExitReason::Panicked, 1200), RestartDecision::Restart { attempt: 2 });
 
         // Verify `RestartPolicy::Never` and `RestartPolicy::Permanent` semantics too.
         let mut never_budget: SupervisorBudget = SupervisorBudget::new(RestartPolicy::Never);
-        assert_eq!(
-            never_budget.record_exit(ExitReason::Killed, 100),
-            RestartDecision::Ignore
-        );
-        let mut perm_budget: SupervisorBudget = SupervisorBudget::new(RestartPolicy::Permanent {
-            max_restarts: 1,
-            window_ms: 500,
-        });
-        assert_eq!(
-            perm_budget.record_exit(ExitReason::Normal, 100),
-            RestartDecision::Restart { attempt: 1 }
-        );
-        assert_eq!(
-            perm_budget.record_exit(ExitReason::Stopped, 200),
-            RestartDecision::Escalate
-        );
-        assert_eq!(
-            perm_budget.record_exit(ExitReason::Hibernated, 250),
-            RestartDecision::Ignore
-        );
+        assert_eq!(never_budget.record_exit(ExitReason::Killed, 100), RestartDecision::Ignore);
+        let mut perm_budget: SupervisorBudget =
+            SupervisorBudget::new(RestartPolicy::Permanent { max_restarts: 1, window_ms: 500 });
+        assert_eq!(perm_budget.record_exit(ExitReason::Normal, 100), RestartDecision::Restart { attempt: 1 });
+        assert_eq!(perm_budget.record_exit(ExitReason::Stopped, 200), RestartDecision::Escalate);
+        assert_eq!(perm_budget.record_exit(ExitReason::Hibernated, 250), RestartDecision::Ignore);
 
         // 6. Hibernate `sibling` via `Handler<HibernateReq>`: notifies monitor, reclaims RAM to 0,
         //    preserves `ActorBlockVol` byte-for-byte, keeps monitor armed, and wakes cleanly!
-        let _ = rt
-            .exec_monitor(supervisor.raw_id(), actors.monitor(sibling))
-            .expect("monitor sibling");
+        let _ = rt.exec_monitor(supervisor.raw_id(), actors.monitor(sibling)).expect("monitor sibling");
         let hib_exit = {
             let mut sctx = rt.context_for(supervisor.raw_id());
             let req: HibernateReq = actors.hibernate(sibling);
@@ -6938,20 +6379,12 @@ mod tests {
         };
         assert_eq!(
             hib_exit,
-            ActorExit {
-                actor: sibling.raw_id(),
-                reason: ExitReason::Hibernated,
-                generation: 1,
-                at_ms: 1200,
-            }
+            ActorExit { actor: sibling.raw_id(), reason: ExitReason::Hibernated, generation: 1, at_ms: 1200 }
         );
         assert_eq!(rt.poll_exit(supervisor.raw_id()), Ok(Some(hib_exit)));
         assert_eq!(rt.actor_lifecycle(sibling.raw_id()), Ok(ActorLifecycle::Hibernated));
         assert_eq!(rt.actor_slice_ram_bytes(sibling.raw_id()), Ok(0));
-        assert_eq!(
-            rt.actor_block_vol(sibling.raw_id()).expect("hibernated vol").as_bytes(),
-            b"sibling-state-v1"
-        );
+        assert_eq!(rt.actor_block_vol(sibling.raw_id()).expect("hibernated vol").as_bytes(), b"sibling-state-v1");
         assert_eq!(rt.actor_block_vol(sibling.raw_id()).expect("hibernated vol").len(), 16);
 
         // Explicit wake restores Running + slice RAM + identical `ActorBlockVol`.
@@ -7000,15 +6433,8 @@ mod tests {
 
         // Helper taking a `#[blaze::linear]` `ReplyOnce` and consuming it along BOTH ok and err
         // branches (forgetting to reply on either branch is a compile error under Blaze).
-        fn handle_lookup(
-            key: u64,
-            #[blaze::consumes] reply: ReplyOnce<u64, LookupErr>,
-        ) -> Reply<u64, LookupErr> {
-            if key == 42 {
-                reply.ok(9001)
-            } else {
-                reply.err(LookupErr::NotFound(key))
-            }
+        fn handle_lookup(key: u64, #[blaze::consumes] reply: ReplyOnce<u64, LookupErr>) -> Reply<u64, LookupErr> {
+            if key == 42 { reply.ok(9001) } else { reply.err(LookupErr::NotFound(key)) }
         }
 
         let caller = ActorId::new(10, 1);
@@ -7029,10 +6455,7 @@ mod tests {
         let (mut err_slot, err_token): (ReplySlot<u64, LookupErr>, ReplyOnce<u64, LookupErr>) =
             ReplyOnce::pair(caller, 101);
         let wrong_corr = ReplyOnce::<u64, LookupErr>::new(caller, 999).ok(1);
-        assert_eq!(
-            err_slot.complete(wrong_corr),
-            Err(ReplyError::CorrelationMismatch { expected: 101, got: 999 })
-        );
+        assert_eq!(err_slot.complete(wrong_corr), Err(ReplyError::CorrelationMismatch { expected: 101, got: 999 }));
         let wrong_caller = ReplyOnce::<u64, LookupErr>::new(other_caller, 101).ok(1);
         assert_eq!(
             err_slot.complete(wrong_caller),
@@ -7048,8 +6471,7 @@ mod tests {
         // 3. Cross-actor `Reply::into_send_req()` delivery over `SimActorRuntime` with 0 heap allocs.
         let mut rt: SimActorRuntime<Reply<u64, LookupErr>, 4, 8, 2, 32> = SimActorRuntime::new(3);
         let actors = rt.actors();
-        let client: ActorRef<Reply<u64, LookupErr>> =
-            rt.register_actor(20).expect("register client");
+        let client: ActorRef<Reply<u64, LookupErr>> = rt.register_actor(20).expect("register client");
         let rt_reply = handle_lookup(42, ReplyOnce::new(client.raw_id(), 555));
         rt.exec_send(rt_reply.into_send_req()).expect("deliver reply into client mailbox");
         let received = rt.exec_recv(client, actors.recv()).expect("client recv reply");
@@ -7074,12 +6496,7 @@ mod tests {
         // Transfer #1: 300 coins from shard_a -> shard_b, rejected by wrong shard_c without
         // losing the ticket, then committed cleanly on shard_b.
         shard_a_coins -= 300;
-        let ticket_1 = HandoffTicket::new(
-            shard_a,
-            shard_b,
-            1,
-            ShardBalance { account_id: 9, coins: 300 },
-        );
+        let ticket_1 = HandoffTicket::new(shard_a, shard_b, 1, ShardBalance { account_id: 9, coins: 300 });
         assert_eq!(ticket_1.from, shard_a);
         assert_eq!(ticket_1.to, shard_b);
         assert_eq!(ticket_1.seq, 1);
@@ -7104,12 +6521,7 @@ mod tests {
 
         // Transfer #2: 400 coins from shard_a -> shard_b, rolled back cleanly to shard_a!
         shard_a_coins -= 400;
-        let ticket_2 = HandoffTicket::new(
-            shard_a,
-            shard_b,
-            2,
-            ShardBalance { account_id: 9, coins: 400 },
-        );
+        let ticket_2 = HandoffTicket::new(shard_a, shard_b, 2, ShardBalance { account_id: 9, coins: 400 });
         let ticket_2 = match ticket_2.rollback_for(shard_c) {
             Ok(_) => panic!("wrong source must not rollback"),
             Err(returned) => returned,
@@ -7210,9 +6622,8 @@ mod tests {
         // equal-power ties VIOLATES commutativity (proving our tie-breaker is load-bearing).
         let tie_a = SourcePower::new(15, 100);
         let tie_b = SourcePower::new(15, 200);
-        let buggy_join = |lhs: SourcePower, rhs: SourcePower| -> SourcePower {
-            if rhs.power > lhs.power { rhs } else { lhs }
-        };
+        let buggy_join =
+            |lhs: SourcePower, rhs: SourcePower| -> SourcePower { if rhs.power > lhs.power { rhs } else { lhs } };
         assert_ne!(
             buggy_join(tie_a, tie_b),
             buggy_join(tie_b, tie_a),
@@ -7231,10 +6642,7 @@ mod tests {
         // Entries stay canonically sorted by key regardless of insertion order (20 then 10).
         assert_eq!(
             tiny.as_slice(),
-            &[
-                LatticeEntry { key: 10, value: MaxU8(9) },
-                LatticeEntry { key: 20, value: MaxU8(3) },
-            ]
+            &[LatticeEntry { key: 10, value: MaxU8(9) }, LatticeEntry { key: 20, value: MaxU8(3) },]
         );
 
         let mut clock: SuperstepBudget = SuperstepClock::new(7, 3);
@@ -7244,10 +6652,7 @@ mod tests {
         assert_eq!(clock.advance_hop(), Ok(2));
         assert_eq!(clock.advance_hop(), Ok(3));
         assert!(clock.is_exhausted());
-        assert_eq!(
-            clock.advance_hop(),
-            Err(SuperstepBudgetExceeded { tick: 7, max_hops: 3 })
-        );
+        assert_eq!(clock.advance_hop(), Err(SuperstepBudgetExceeded { tick: 7, max_hops: 3 }));
         assert_eq!(clock.next_tick(), 8);
         assert_eq!(clock.hop, 0);
         assert_eq!(clock.remaining_hops(), 3);
@@ -7265,8 +6670,7 @@ mod tests {
             let i_u32 = u32::try_from(i).expect("i fits u32");
             let key = (i_u32.wrapping_mul(7).wrapping_add(3)) % KEY_SPACE;
             // Deliberately create colliding power values (0..=15) with distinct source_ids.
-            let power = u8::try_from((i_u32.wrapping_mul(5).wrapping_add(1)) % 16)
-                .expect("power < 16");
+            let power = u8::try_from((i_u32.wrapping_mul(5).wrapping_add(1)) % 16).expect("power < 16");
             let source_id = u64::from((i_u32.wrapping_mul(13) % 11) + 1) * 100 + u64::from(i_u32);
             *slot = (key, SourcePower::new(power, source_id));
         }
@@ -7333,10 +6737,7 @@ mod tests {
             }
 
             // Bit-for-bit identical canonical sorted `LatticeTable` across all 256 seeds!
-            assert_eq!(
-                converged, reference,
-                "seed {seed}: lattice convergence diverged from canonical reference"
-            );
+            assert_eq!(converged, reference, "seed {seed}: lattice convergence diverged from canonical reference");
             assert_eq!(
                 converged.as_slice(),
                 reference.as_slice(),
@@ -7367,9 +6768,8 @@ mod tests {
         let actors = rt.actors();
 
         // 1. Detached actor spawned via `actors.spawn` keeps its independent lifecycle untouched.
-        let detached: ActorRef<u32> = rt
-            .exec_spawn(actors.spawn_with(WORLD_COORDINATOR_PROGRAM, 10))
-            .expect("spawn detached actor");
+        let detached: ActorRef<u32> =
+            rt.exec_spawn(actors.spawn_with(WORLD_COORDINATOR_PROGRAM, 10)).expect("spawn detached actor");
         assert_eq!(rt.active_actor_count(), 1);
         assert_eq!(rt.actor_deadline(detached.raw_id()), Ok(None));
         assert_eq!(rt.actor_is_cancelled(detached.raw_id()), Ok(false));
@@ -7386,39 +6786,27 @@ mod tests {
             &mut rt,
             ActorScopeOpts { deadline: parent_deadline, cancel: parent_tok.clone() },
             |actor_scope| {
-                let w1: ActorRef<u32> = actor_scope
-                    .spawn(REGION_SHARD_PROGRAM)
-                    .expect("spawn scoped worker 1");
+                let w1: ActorRef<u32> = actor_scope.spawn(REGION_SHARD_PROGRAM).expect("spawn scoped worker 1");
                 let w2: ActorRef<u32> = actor_scope
                     .exec_spawn(actors.spawn_with(PLAYER_CONN_PROGRAM, 42))
                     .expect("spawn scoped worker 2 via actors.spawn_with");
 
                 assert_eq!(actor_scope.children(), &[w1.raw_id(), w2.raw_id()]);
                 assert_eq!(actor_scope.runtime().active_actor_count(), 3);
-                assert_eq!(
-                    actor_scope.runtime().actor_deadline(w1.raw_id()),
-                    Ok(Some(parent_deadline))
-                );
-                assert_eq!(
-                    actor_scope.runtime().actor_deadline(w2.raw_id()),
-                    Ok(Some(parent_deadline))
-                );
+                assert_eq!(actor_scope.runtime().actor_deadline(w1.raw_id()), Ok(Some(parent_deadline)));
+                assert_eq!(actor_scope.runtime().actor_deadline(w2.raw_id()), Ok(Some(parent_deadline)));
                 assert_eq!(actor_scope.runtime().actor_is_cancelled(w1.raw_id()), Ok(false));
                 assert_eq!(actor_scope.runtime().actor_should_stop(w1.raw_id()), Ok(None));
 
                 // Nested child scope asking for 900ms MUST clamp monotonically to parent 500ms!
                 let nested = actor_scope.child_scope(Deadline::at(Duration::from_millis(900)), |sub| {
-                    let sub_worker: ActorRef<u32> =
-                        sub.spawn(REGION_SHARD_PROGRAM).expect("spawn nested worker");
+                    let sub_worker: ActorRef<u32> = sub.spawn(REGION_SHARD_PROGRAM).expect("spawn nested worker");
                     assert_eq!(
                         sub.deadline(),
                         parent_deadline,
                         "child ActorScope must never widen past parent deadline"
                     );
-                    assert_eq!(
-                        sub.runtime().actor_deadline(sub_worker.raw_id()),
-                        Ok(Some(parent_deadline))
-                    );
+                    assert_eq!(sub.runtime().actor_deadline(sub_worker.raw_id()), Ok(Some(parent_deadline)));
                     sub_worker.raw_id()
                 });
                 assert_eq!(nested.report.spawned, 1);
@@ -7440,10 +6828,7 @@ mod tests {
                     Ok(true),
                     "child must observe cooperative cancel during drain"
                 );
-                assert_eq!(
-                    rt_drain.actor_should_stop(child_id),
-                    Ok(Some(ScopeShutdownReason::ScopeExit))
-                );
+                assert_eq!(rt_drain.actor_should_stop(child_id), Ok(Some(ScopeShutdownReason::ScopeExit)));
                 let _ = rt_drain.write_actor_block_vol(child_id, b"drained-clean");
                 let _ = drained_order.try_push(child_id);
             },
@@ -7471,14 +6856,8 @@ mod tests {
         assert_eq!(rt.actor_lifecycle(w2_id), Ok(ActorLifecycle::Stopped(ExitReason::Stopped)));
         assert_eq!(rt.actor_slice_ram_bytes(w1_id), Ok(0));
         assert_eq!(rt.actor_slice_ram_bytes(w2_id), Ok(0));
-        assert_eq!(
-            rt.actor_block_vol(w1_id).expect("w1 vol").as_bytes(),
-            b"drained-clean"
-        );
-        assert_eq!(
-            rt.actor_block_vol(w2_id).expect("w2 vol").as_bytes(),
-            b"drained-clean"
-        );
+        assert_eq!(rt.actor_block_vol(w1_id).expect("w1 vol").as_bytes(), b"drained-clean");
+        assert_eq!(rt.actor_block_vol(w2_id).expect("w2 vol").as_bytes(), b"drained-clean");
         // Detached actor is still Running untouched, and parent CancelToken was NOT mutated!
         assert_eq!(rt.actor_lifecycle(detached.raw_id()), Ok(ActorLifecycle::Running));
         assert!(!parent_tok.is_cancelled());
@@ -7489,8 +6868,7 @@ mod tests {
             &mut rt,
             ActorScopeOpts { deadline: Deadline::NEVER, cancel: parent_tok.clone() },
             |actor_scope| {
-                let live_child: ActorRef<u32> =
-                    actor_scope.spawn(REGION_SHARD_PROGRAM).expect("spawn before cancel");
+                let live_child: ActorRef<u32> = actor_scope.spawn(REGION_SHARD_PROGRAM).expect("spawn before cancel");
                 assert_eq!(actor_scope.runtime().actor_is_cancelled(live_child.raw_id()), Ok(false));
 
                 parent_src.cancel();
@@ -7500,10 +6878,7 @@ mod tests {
                     actor_scope.runtime().actor_should_stop(live_child.raw_id()),
                     Ok(Some(ScopeShutdownReason::Cancelled))
                 );
-                assert_eq!(
-                    actor_scope.spawn::<u32>(REGION_SHARD_PROGRAM),
-                    Err(ActorError::ScopeCancelled)
-                );
+                assert_eq!(actor_scope.spawn::<u32>(REGION_SHARD_PROGRAM), Err(ActorError::ScopeCancelled));
                 live_child.raw_id()
             },
         );
@@ -7515,13 +6890,9 @@ mod tests {
         //    `ScopeShutdownReason::Deadline`, and refuses new spawns with `ScopeDeadlinePassed`.
         let deadline_outcome = scope(
             &mut rt,
-            ActorScopeOpts {
-                deadline: Deadline::at(Duration::from_millis(250)),
-                cancel: CancelToken::never(),
-            },
+            ActorScopeOpts { deadline: Deadline::at(Duration::from_millis(250)), cancel: CancelToken::never() },
             |actor_scope| {
-                let timed: ActorRef<u32> =
-                    actor_scope.spawn(PLAYER_CONN_PROGRAM).expect("spawn before deadline");
+                let timed: ActorRef<u32> = actor_scope.spawn(PLAYER_CONN_PROGRAM).expect("spawn before deadline");
                 assert_eq!(actor_scope.runtime().actor_deadline_passed(timed.raw_id()), Ok(false));
 
                 let _ = actor_scope.runtime_mut().advance_clock_ms(250);
@@ -7538,10 +6909,7 @@ mod tests {
                 timed.raw_id()
             },
         );
-        assert_eq!(
-            deadline_outcome.report.shutdown_reason,
-            ScopeShutdownReason::Deadline { at_ms: 250 }
-        );
+        assert_eq!(deadline_outcome.report.shutdown_reason, ScopeShutdownReason::Deadline { at_ms: 250 });
         assert_eq!(deadline_outcome.report.stopped_on_exit, 1);
         assert_eq!(rt.active_actor_count(), 1, "zero leaked actors after deadline teardown");
         assert_eq!(rt.actor_lifecycle(detached.raw_id()), Ok(ActorLifecycle::Running));
@@ -7553,20 +6921,15 @@ mod tests {
                 &mut rt,
                 ActorScopeOpts { deadline: Deadline::NEVER, cancel: CancelToken::never() },
                 |actor_scope| {
-                    let _ephemeral: ActorRef<u32> = actor_scope
-                        .spawn(REGION_SHARD_PROGRAM)
-                        .expect("spawn before unwind");
+                    let _ephemeral: ActorRef<u32> =
+                        actor_scope.spawn(REGION_SHARD_PROGRAM).expect("spawn before unwind");
                     assert_eq!(actor_scope.runtime().active_actor_count(), 2);
                     panic!("simulated body unwind inside ActorScope");
                 },
             );
         }));
         assert!(unwind_res.is_err(), "body panic must propagate after scope teardown");
-        assert_eq!(
-            rt.active_actor_count(),
-            1,
-            "unwind teardown must leave zero leaked scoped actors"
-        );
+        assert_eq!(rt.active_actor_count(), 1, "unwind teardown must leave zero leaked scoped actors");
         assert_eq!(rt.actor_lifecycle(detached.raw_id()), Ok(ActorLifecycle::Running));
     }
 }

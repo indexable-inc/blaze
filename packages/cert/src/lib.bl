@@ -19,7 +19,6 @@
 #[cfg(test)]
 extern crate alloc;
 
-pub mod tv;
 pub mod backend_and_runtime_proofs;
 pub mod bv_lrat;
 pub mod check;
@@ -40,6 +39,7 @@ pub mod opt_gate;
 pub mod pcc;
 pub mod questions;
 mod report;
+pub mod tv;
 pub mod type_borrow_cert;
 
 #[cfg(test)]
@@ -57,8 +57,8 @@ pub use emit::{Count, Emitter, NotCertifiable};
 /// Owns the buffers returned in proof traces and verified axiom lists.
 pub use guarded::Guarded;
 pub use lean_auto::{
-    AutoConfig, AutoFailure, AutoOutcome, AutoProof, FailureReason, ProofStep, Strategy,
-    auto_prove, auto_prove_and_register, auto_prove_portfolio,
+    AutoConfig, AutoFailure, AutoOutcome, AutoProof, FailureReason, ProofStep, Strategy, auto_prove,
+    auto_prove_and_register, auto_prove_portfolio,
 };
 pub use questions::{Questions, StandError};
 

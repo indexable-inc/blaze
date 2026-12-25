@@ -8,8 +8,8 @@ use alloc::boxed::Box;
 use core::{marker::PhantomData, ptr::NonNull};
 
 use super::Shares;
-use blaze_cell::Token;
 use crate::reach::Acyclic;
+use blaze_cell::Token;
 
 impl<#[blaze::linear] T: Acyclic, K, const D: usize> Shares<T, K, D, D> {
     /// All `D` parts of `value`, of the kind of `token`, which is used up: a kind has one
@@ -37,10 +37,7 @@ impl<#[blaze::linear] T, K, const N: usize, const D: usize> Shares<T, K, N, D> {
         const { A >= 1 && B >= 1 && A + B == N },
     {
         let value = self.value;
-        (
-            Shares { value, kind: PhantomData, owns: PhantomData },
-            Shares { value, kind: PhantomData, owns: PhantomData },
-        )
+        (Shares { value, kind: PhantomData, owns: PhantomData }, Shares { value, kind: PhantomData, owns: PhantomData })
     }
 
     /// These `N` parts and `other`'s `M`, as one handle of `N + M`.

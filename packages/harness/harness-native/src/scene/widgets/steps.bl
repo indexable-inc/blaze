@@ -63,7 +63,13 @@ pub fn build(w: WorldRef<'_>) {
     let step_look = w
         .prefab("hn::StepLook")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: chat_line_word_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_line_word_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::FIT, h: Sizing::fixed(chat_tool_h) })
         .set(AlignSelf { align: Align::Start })
         .set(Padding { l: chat_line_pad, r: chat_line_pad, t: 0.0, b: 0.0 });
@@ -72,11 +78,13 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Symbol"))
         .set(tone_ink_muted)
         .set(Size { w: Sizing::fixed(chat_line_icon), h: Sizing::fixed(chat_line_icon) });
-    step_look
-        .child("words")
-        .is_a(w.lookup("ui::Lead"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_body, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
+    step_look.child("words").is_a(w.lookup("ui::Lead")).set(tone_ink_muted).set(TextStyle {
+        size: size_body,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let step_mark = w
         .prefab("hn::StepMark")
@@ -106,7 +114,13 @@ pub fn build(w: WorldRef<'_>) {
     let step_tally = w
         .prefab("hn::StepTally")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: chat_tally_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_tally_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::FIT, h: Sizing::FIT });
     step_tally
         .child("icon")
@@ -130,14 +144,26 @@ pub fn build(w: WorldRef<'_>) {
         .set(Shape { radius: radius_control, n: 4.0, border: 0.0, feather: 0.0 })
         .set(hover_of(tone_hover, 0.0, -1.0))
         .set(press_of(tone_press))
-        .set(Flex { axis: FlexAxis::Row, gap: chat_line_word_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_line_word_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::FIT, h: Sizing::fixed(chat_tool_h) })
         .set(AlignSelf { align: Align::Start })
         .set(Padding { l: chat_line_pad, r: chat_line_pad, t: 0.0, b: 0.0 });
     step_sum
         .child("items")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: chat_tally_between, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_tally_between,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::FIT, h: Sizing::FIT });
 
     let step_line = w
@@ -200,11 +226,13 @@ pub fn build(w: WorldRef<'_>) {
     let step_head_failed = w.prefab("hn::StepHeadFailed").is_a(step_out);
     let shf_line = step_head_failed.child("line").is_a(step_look);
     shf_line.child("mark").is_a(step_mark);
-    shf_line
-        .child("why")
-        .is_a(w.lookup("ui::Lead"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_body, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
+    shf_line.child("why").is_a(w.lookup("ui::Lead")).set(tone_ink_muted).set(TextStyle {
+        size: size_body,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let step_page = w.prefab("hn::StepPage").is_a(step_out);
     let sp_line = step_page.child("line").is_a(step_look);
@@ -216,11 +244,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(Cursor { shape: Pointer::Hand })
         .set(tone_accent)
         .set(TextStyle { size: size_body, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
-    sp_line
-        .child("path")
-        .is_a(w.lookup("ui::Lead"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    sp_line.child("path").is_a(w.lookup("ui::Lead")).set(tone_ink_muted).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let step_file = w.prefab("hn::StepFile").is_a(step_out);
     let sf_line = step_file.child("line").is_a(step_look);
@@ -243,48 +273,62 @@ pub fn build(w: WorldRef<'_>) {
         .set(Cursor { shape: Pointer::Hand })
         .set(tone_accent)
         .set(TextStyle { size: size_body, line: 18.0, role: 0, bold: 0, ..TextStyle::default() });
-    step_result
-        .child("host")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    step_result.child("host").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let step_results = w.prefab("hn::StepResults").is_a(step_out);
-    step_results
-        .child("list")
-        .is_a(w.lookup("ui::ResultList"))
-        .set(Flex { axis: FlexAxis::Column, gap: 4.0, align: Align::Stretch, justify: Justify::Start, wrap: false });
-    step_results
-        .child("foot")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    step_results.child("list").is_a(w.lookup("ui::ResultList")).set(Flex {
+        axis: FlexAxis::Column,
+        gap: 4.0,
+        align: Align::Stretch,
+        justify: Justify::Start,
+        wrap: false,
+    });
+    step_results.child("foot").is_a(w.lookup("ui::Line")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
-    let step_results_query = w
-        .prefab("hn::StepResultsQuery")
-        .is_a(step_out)
-        .set(Padding { l: chat_line_inset, r: 0.0, t: 4.0, b: 2.0 });
-    step_results_query
-        .child("query")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
-    step_results_query
-        .child("list")
-        .is_a(w.lookup("ui::ResultList"))
-        .set(Flex { axis: FlexAxis::Column, gap: 4.0, align: Align::Stretch, justify: Justify::Start, wrap: false });
-    step_results_query
-        .child("foot")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    let step_results_query =
+        w.prefab("hn::StepResultsQuery").is_a(step_out).set(Padding { l: chat_line_inset, r: 0.0, t: 4.0, b: 2.0 });
+    step_results_query.child("query").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
+    step_results_query.child("list").is_a(w.lookup("ui::ResultList")).set(Flex {
+        axis: FlexAxis::Column,
+        gap: 4.0,
+        align: Align::Stretch,
+        justify: Justify::Start,
+        wrap: false,
+    });
+    step_results_query.child("foot").is_a(w.lookup("ui::Line")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let step_text = w.prefab("hn::StepText").is_a(step_out);
-    step_text
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_body, line: 19.0, role: 0, bold: 0, ..TextStyle::default() });
+    step_text.child("text").is_a(w.lookup("ui::Words")).set(tone_ink).set(TextStyle {
+        size: size_body,
+        line: 19.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::StepCode").is_a(w.lookup("hn::ChatOutput"));
 
@@ -292,7 +336,13 @@ pub fn build(w: WorldRef<'_>) {
     let sv_head = step_value
         .child("head")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: chat_line_word_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_line_word_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::FIT, h: Sizing::fixed(chat_tool_h) })
         .set(AlignSelf { align: Align::Start })
         .set(Padding { l: chat_line_pad, r: chat_line_pad, t: 0.0, b: 0.0 })
@@ -303,11 +353,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(Shape { radius: radius_control, n: 4.0, border: 0.0, feather: 0.0 })
         .set(hover_of(tone_hover, 0.0, -1.0))
         .set(press_of(tone_press));
-    sv_head
-        .child("words")
-        .is_a(w.lookup("ui::Lead"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_body, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
+    sv_head.child("words").is_a(w.lookup("ui::Lead")).set(tone_ink_muted).set(TextStyle {
+        size: size_body,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     sv_head.child("chevron").is_a(step_chevron);
 
     w.prefab("hn::StepGrid").is_a(w.lookup("hn::ChatGrid"));
@@ -320,11 +372,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: chat_line_pad, r: 0.0, t: 2.0, b: 2.0 });
     fail_line.child("mark").is_a(step_mark);
-    fail_line
-        .child("why")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_body, line: 18.0, role: 0, bold: 0, ..TextStyle::default() });
+    fail_line.child("why").is_a(w.lookup("ui::Words")).set(tone_ink_muted).set(TextStyle {
+        size: size_body,
+        line: 18.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let step_note = w.prefab("hn::StepNote").is_a(step_out);
     step_note

@@ -1,9 +1,6 @@
 //! The driver: panics caught by place and message, the hook's depth, nesting, and the report.
 
-#![expect(
-    blaze::error_debug,
-    reason = "a test's failure message shows the values it compared as they are"
-)]
+#![expect(blaze::error_debug, reason = "a test's failure message shows the values it compared as they are")]
 
 use std::cell::Cell;
 use std::panic::Location;
@@ -106,14 +103,12 @@ fn check_passes_a_passing_body_and_returns_the_report_otherwise() {
         tape.below(2, "x");
     });
     assert_eq!(passed, Ok(()));
-    let Err(said) = check_given(
-        Config::cases(4).shrink_runs(0),
-        Given::NOTHING,
-        |tape: &Tape| -> Result<(), String> {
-            tape.below(2, "x");
-            Err("always".to_owned())
-        },
-    ) else { panic!("a failing check returns its report") };
+    let Err(said) = check_given(Config::cases(4).shrink_runs(0), Given::NOTHING, |tape: &Tape| -> Result<(), String> {
+        tape.below(2, "x");
+        Err("always".to_owned())
+    }) else {
+        panic!("a failing check returns its report")
+    };
     assert!(said.contains("failed at seed 0 (case 1 of 4): always"), "{said}");
 }
 
@@ -188,10 +183,7 @@ fn the_report_of_every_other_verdict_names_what_it_is() {
         let said = report(&verdict, at, Some("the_test"));
         assert!(said.starts_with("blaze-sim: `the_test`"), "{said}");
         for word in words {
-            assert!(
-                said.contains(word),
-                "the report of {verdict:?} does not say `{word}`:\n{said}"
-            );
+            assert!(said.contains(word), "the report of {verdict:?} does not say `{word}`:\n{said}");
         }
     };
     says(
@@ -205,13 +197,7 @@ fn the_report_of_every_other_verdict_names_what_it_is() {
             first: Failure { origin: Origin::Oracle, text: "the first".to_owned() },
             again: Ended::Passed,
         },
-        &[
-            "not a function of its tape",
-            "`the first`",
-            "passed",
-            "BLAZE_SIM_TAPE='2 0 1'",
-            "BLAZE_SIM_SEED=5",
-        ],
+        &["not a function of its tape", "`the first`", "passed", "BLAZE_SIM_TAPE='2 0 1'", "BLAZE_SIM_SEED=5"],
     );
     says(Verdict::DrewNothing { cases: 9 }, &["9 cases drew no choice"]);
     says(Verdict::AllDiscarded { cases: 9 }, &["all 9 cases were discarded"]);
@@ -226,8 +212,5 @@ fn the_report_of_every_other_verdict_names_what_it_is() {
     let mut given = golden_failed();
     given.seed = None;
     given.shrink_runs = 0;
-    says(
-        Verdict::Failed(given),
-        &["failed on the given tape", "as given", "replay: BLAZE_SIM_TAPE='3 0*2 1 0*2 2'"],
-    );
+    says(Verdict::Failed(given), &["failed on the given tape", "as given", "replay: BLAZE_SIM_TAPE='3 0*2 1 0*2 2'"]);
 }

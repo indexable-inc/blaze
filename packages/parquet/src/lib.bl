@@ -19,7 +19,7 @@ pub enum Type {
 impl Type {
     fn physical(self) -> u32 {
         match self {
-            Self::Utf8 => 6, // BYTE_ARRAY
+            Self::Utf8 => 6,                            // BYTE_ARRAY
             Self::Integer | Self::OptionalInteger => 2, // INT64
         }
     }
@@ -48,10 +48,14 @@ impl fmt::Display for Error {
 impl core::error::Error for Error {}
 
 impl From<AllocFailure> for Error {
-    fn from(e: AllocFailure) -> Self { Self::Allocation(e) }
+    fn from(e: AllocFailure) -> Self {
+        Self::Allocation(e)
+    }
 }
 impl From<ZstdError> for Error {
-    fn from(e: ZstdError) -> Self { Self::Compression(e) }
+    fn from(e: ZstdError) -> Self {
+        Self::Compression(e)
+    }
 }
 
 type Result<T> = core::result::Result<T, Error>;
@@ -126,8 +130,17 @@ impl<A: Allocator> Bytes<A> {
                 let run = (u64::from(bytes) << 1) | 1;
                 let width = 64u32.saturating_sub(run.leading_zeros()).div_ceil(7);
                 let levels = bytes.checked_add(width).ok_or(Error::TooLarge)?;
-                let header = usize::try_from(levels.checked_add(4).ok_or(Error::TooLarge)?).map_err(|_| Error::TooLarge)?;
-                size(values.iter().flatten().count().checked_mul(8).and_then(|n| n.checked_add(header)).ok_or(Error::TooLarge)?)?;
+                let header =
+                    usize::try_from(levels.checked_add(4).ok_or(Error::TooLarge)?).map_err(|_| Error::TooLarge)?;
+                size(
+                    values
+                        .iter()
+                        .flatten()
+                        .count()
+                        .checked_mul(8)
+                        .and_then(|n| n.checked_add(header))
+                        .ok_or(Error::TooLarge)?,
+                )?;
                 self.put(&levels.to_le_bytes())?;
                 self.unsigned(run)?;
                 for chunk in values.chunks(8) {
@@ -173,7 +186,9 @@ pub struct Writer<'a, A: Allocator + Copy> {
 
 impl<'a, A: Allocator + Copy> Writer<'a, A> {
     pub fn new_in(table: &'a str, fields: &'a [(&'a str, Type)], alloc: A) -> Result<Self> {
-        if table.is_empty() || fields.is_empty() { return Err(Error::InvalidSchema); }
+        if table.is_empty() || fields.is_empty() {
+            return Err(Error::InvalidSchema);
+        }
         size(fields.len().checked_add(1).ok_or(Error::TooLarge)?)?;
         for (i, &(name, _)) in fields.iter().enumerate() {
             if name.is_empty() || fields.iter().take(i).any(|f| f.0 == name) {
@@ -181,19 +196,28 @@ impl<'a, A: Allocator + Copy> Writer<'a, A> {
             }
         }
         Ok(Self {
-            table, fields, encoder: ZstdEncoder::try_new_in(alloc)?,
-            groups: Bytes(Vec::new_in(alloc)), count: 0, total: 0, offset: 4,
+            table,
+            fields,
+            encoder: ZstdEncoder::try_new_in(alloc)?,
+            groups: Bytes(Vec::new_in(alloc)),
+            count: 0,
+            total: 0,
+            offset: 4,
         })
     }
 
     /// Return bytes to append to the file. Failed groups leave the file position unchanged.
     pub fn group<S: AsRef<str>>(&mut self, columns: &[Column<'_, S>]) -> Result<Vec<u8, A>> {
-        if columns.len() != self.fields.len() { return Err(Error::WrongGroup); }
+        if columns.len() != self.fields.len() {
+            return Err(Error::WrongGroup);
+        }
         let alloc = *self.groups.0.allocator();
         let mut out = Bytes(Vec::new_in(alloc));
         let mut metadata = Bytes(Vec::new_in(alloc));
         let mut page = Bytes(Vec::new_in(alloc));
-        if self.count == 0 { out.put(b"PAR1")?; }
+        if self.count == 0 {
+            out.put(b"PAR1")?;
+        }
         let mut offset = self.offset;
         let mut raw = 0u64;
         let mut rows = 0u32;
@@ -248,7 +272,9 @@ impl<'a, A: Allocator + Copy> Writer<'a, A> {
     /// Emit file metadata and the trailer, including the header for an empty table.
     pub fn finish(self) -> Result<Vec<u8, A>> {
         let mut out = Bytes(Vec::new_in(*self.groups.0.allocator()));
-        if self.count == 0 { out.put(b"PAR1")?; }
+        if self.count == 0 {
+            out.put(b"PAR1")?;
+        }
         let start = out.0.len();
         out.int(1)?; // FileMetaData.version
         let n = size(self.fields.len())?;
@@ -290,22 +316,23 @@ mod tests {
         let values = [None, Some(5), None, None, None, None, None, None, Some(-1)];
         let col: Column<'_, &str> = Column::OptionalInteger(&values);
         page.page(&col).expect("page");
-        assert_eq!(page.0.as_slice(), &[
-            3, 0, 0, 0, 5, 2, 1, 5, 0, 0, 0, 0, 0, 0, 0,
-            255, 255, 255, 255, 255, 255, 255, 255,
-        ]);
+        assert_eq!(
+            page.0.as_slice(),
+            &[3, 0, 0, 0, 5, 2, 1, 5, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255,]
+        );
     }
 
     #[test]
     fn empty_table_keeps_schema() {
-        let file = Writer::new_in("t", &[("x", Type::Integer)], heap().alloc())
-            .expect("schema").finish().expect("footer");
-        assert_eq!(file.as_slice(), &[
-            80, 65, 82, 49, 0x15, 2, 0x19, 0x2c,
-            0x48, 1, b't', 0x15, 2, 0,
-            0x15, 4, 0x25, 0, 0x18, 1, b'x', 0,
-            0x16, 0, 0x19, 0x0c, 0, 23, 0, 0, 0, 80, 65, 82, 49,
-        ]);
+        let file =
+            Writer::new_in("t", &[("x", Type::Integer)], heap().alloc()).expect("schema").finish().expect("footer");
+        assert_eq!(
+            file.as_slice(),
+            &[
+                80, 65, 82, 49, 0x15, 2, 0x19, 0x2c, 0x48, 1, b't', 0x15, 2, 0, 0x15, 4, 0x25, 0, 0x18, 1, b'x', 0,
+                0x16, 0, 0x19, 0x0c, 0, 23, 0, 0, 0, 80, 65, 82, 49,
+            ]
+        );
     }
 
     #[test]

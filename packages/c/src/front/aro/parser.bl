@@ -1,16 +1,12 @@
 //! Depth-bounded C parser over preprocessed tokens. Allocation is explicit, and
 //! a failed parse restores the AST to its previous contents.
 
-
 use core::fmt;
 
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, DropWith, LinearGuard, Refused};
 
-use super::ast::{
-    Ast, AstError, BinaryOp, BuiltinTyKind, DeclFlags, MOST_DEPTH, NodeId, NodeKind, NodeRange,
-    UnaryOp,
-};
+use super::ast::{Ast, AstError, BinaryOp, BuiltinTyKind, DeclFlags, MOST_DEPTH, NodeId, NodeKind, NodeRange, UnaryOp};
 use super::lex::{Keyword as K, Lang, TokenKind as T};
 use super::pp::{PpError, PpToken, Preprocessor, Sym};
 use super::source::Span;
@@ -18,8 +14,8 @@ use crate::{CDialect, CSafetyMode, FrontState, NONE, at};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type ParseError {
-    PreprocessorIncomplete( state: FrontState ) |
-    Syntax( span: Span, expected: &'static str, found: T ) |
+    PreprocessorIncomplete(state: FrontState) |
+    Syntax(span: Span, expected: &'static str, found: T) |
     Ast(AstError)
 }
 
@@ -48,10 +44,7 @@ impl fmt::Display for ParseError {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub type FrontParseError {
-    Pp(PpError) |
-    Parse(ParseError)
-}
+pub type FrontParseError { Pp(PpError) | Parse(ParseError) }
 
 impl fmt::Display for FrontParseError {
     fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -64,29 +57,16 @@ impl fmt::Display for FrontParseError {
 
 /// Parses the completed preprocessor output, returning its translation unit and
 /// appending its declarations to [`Ast::roots`].
-pub fn parse_tokens(
-    pp: &Preprocessor,
-    ast: &mut Ast,
-) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+pub fn parse_tokens(pp: &Preprocessor, ast: &mut Ast) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
     if pp.state() != FrontState::Done {
         return Err(ParseError::PreprocessorIncomplete { state: pp.state() });
     }
     let checkpoint = ast.checkpoint()?;
-    let mut bindings = LinearGuard::new(
-        CompactVec::new(),
-        |v: CompactVec<Binding>| v.drop_with(alloc),
-    );
-    let mut visible = LinearGuard::new(
-        CompactVec::new(),
-        |v: CompactVec<Option<bool>>| v.drop_with(alloc),
-    );
-    let mut pack_markers = LinearGuard::new(
-        CompactVec::new(),
-        |v: CompactVec<NodeId>| v.drop_with(alloc),
-    );
-    let mut parser = Parser {
-        pp, ast, bindings: &mut bindings, visible: &mut visible, pack_markers: &mut pack_markers, pos: 0,
-    };
+    let mut bindings = LinearGuard::new(CompactVec::new(), |v: CompactVec<Binding>| v.drop_with(alloc));
+    let mut visible = LinearGuard::new(CompactVec::new(), |v: CompactVec<Option<bool>>| v.drop_with(alloc));
+    let mut pack_markers = LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
+    let mut parser =
+        Parser { pp, ast, bindings: &mut bindings, visible: &mut visible, pack_markers: &mut pack_markers, pos: 0 };
     let result = parser.translation_unit();
     if result.is_err() {
         ast.rollback(checkpoint);
@@ -95,10 +75,7 @@ pub fn parse_tokens(
 }
 
 #[derive(Clone, Copy)]
-type Binding(
-    name: Sym,
-    previous: Option<bool>,
-)
+type Binding(name: Sym, previous: Option<bool>)
 
 type Parser<'a>(
     pp: &'a Preprocessor,
@@ -151,13 +128,11 @@ pub(super) fn infix(move kind: T) -> Option<(BinaryOp, u8)> {
         T::Star => (B::Mul, 13),
         T::Slash => (B::Div, 13),
         T::Percent => (B::Rem, 13),
-        T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit
-        | T::U16StrLit | T::U32StrLit | T::WideStrLit | T::CharLit | T::U8CharLit
-        | T::U16CharLit | T::U32CharLit | T::WideCharLit | T::HeaderNameAngle
-        | T::HeaderNameQuote | T::LParen | T::RParen | T::LBracket | T::RBracket
-        | T::LBrace | T::RBrace | T::Dot | T::Ellipsis | T::Arrow | T::Semi
-        | T::Colon | T::Question | T::Tilde | T::Bang | T::PlusPlus | T::MinusMinus
-        | T::Hash | T::HashHash | T::ColonColon | T::ArrowStar | T::DotStar
+        T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit | T::U16StrLit | T::U32StrLit
+        | T::WideStrLit | T::CharLit | T::U8CharLit | T::U16CharLit | T::U32CharLit | T::WideCharLit
+        | T::HeaderNameAngle | T::HeaderNameQuote | T::LParen | T::RParen | T::LBracket | T::RBracket | T::LBrace
+        | T::RBrace | T::Dot | T::Ellipsis | T::Arrow | T::Semi | T::Colon | T::Question | T::Tilde | T::Bang
+        | T::PlusPlus | T::MinusMinus | T::Hash | T::HashHash | T::ColonColon | T::ArrowStar | T::DotStar
         | T::Spaceship | T::Invalid => return None,
     })
 }
@@ -175,17 +150,13 @@ type Specifiers(
 
 #[derive(Clone, Copy)]
 type Derived {
-    Pointer( quals: u8, span: Span ) |
-    Array( len: NodeId, span: Span ) |
-    Function( params: NodeRange, variadic: bool, span: Span )
+    Pointer(quals: u8, span: Span) |
+    Array(len: NodeId, span: Span) |
+    Function(params: NodeRange, variadic: bool, span: Span)
 }
 
 #[derive(Clone, Copy)]
-type DeclaratorMode {
-    Named |
-    Parameter |
-    Abstract
-}
+type DeclaratorMode { Named | Parameter | Abstract }
 
 // A parenthesized expression keeps several production frames live at
 // once. Keep this stack budget separate from the iterative AST walk.
@@ -210,35 +181,41 @@ fn qualifier(move word: K) -> Option<u16> {
         K::Const => Some(DeclFlags::CONST),
         K::Volatile => Some(DeclFlags::VOLATILE),
         K::Restrict => Some(DeclFlags::RESTRICT),
-        K::Auto | K::Break | K::Case | K::Char | K::Continue | K::Default | K::Do | K::Double
-        | K::Else | K::Enum | K::Extern | K::Float | K::For | K::Goto | K::If | K::Inline
-        | K::Int | K::Long | K::Register | K::Return | K::Short | K::Signed | K::Sizeof
-        | K::Static | K::Struct | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void
-        | K::While | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex | K::Generic
-        | K::Imaginary | K::Noreturn | K::StaticAssert | K::ThreadLocal | K::BitInt
-        | K::Constexpr | K::False | K::Nullptr | K::True | K::Typeof | K::TypeofUnqual
-        | K::Extension | K::Attribute | K::Asm | K::AutoType | K::Int128 | K::Float16
-        | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified | K::Class | K::Namespace
-        | K::Template | K::Typename | K::Public | K::Private | K::Protected | K::Virtual
-        | K::Override | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend
-        | K::Explicit | K::Mutable | K::New | K::Delete | K::This | K::Throw | K::Try | K::Catch
-        | K::Decltype | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast
-        | K::WcharT | K::Char8T | K::Char16T | K::Char32T => None,
+        K::Auto | K::Break | K::Case | K::Char | K::Continue | K::Default | K::Do | K::Double | K::Else | K::Enum
+        | K::Extern | K::Float | K::For | K::Goto | K::If | K::Inline | K::Int | K::Long | K::Register | K::Return
+        | K::Short | K::Signed | K::Sizeof | K::Static | K::Struct | K::Switch | K::Typedef | K::Union
+        | K::Unsigned | K::Void | K::While | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex
+        | K::Generic | K::Imaginary | K::Noreturn | K::StaticAssert | K::ThreadLocal | K::BitInt | K::Constexpr
+        | K::False | K::Nullptr | K::True | K::Typeof | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm
+        | K::AutoType | K::Int128 | K::Float16 | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified
+        | K::Class | K::Namespace | K::Template | K::Typename | K::Public | K::Private | K::Protected | K::Virtual
+        | K::Override | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit | K::Mutable
+        | K::New | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype | K::ConstCast | K::DynamicCast
+        | K::ReinterpretCast | K::StaticCast | K::WcharT | K::Char8T | K::Char16T | K::Char32T => None,
     }
 }
 
 #[derive(Default)]
-type BuiltinSpec(
-    base: Option<K>,
-    sign: Option<K>,
-    short: bool,
-    longs: u8,
-)
+type BuiltinSpec(base: Option<K>, sign: Option<K>, short: bool, longs: u8)
 
 impl BuiltinSpec {
     fn recognizes(move word: K) -> bool {
-        matches!(word, K::Void | K::Bool | K::Char | K::Int | K::Float | K::Double
-            | K::Signed | K::Unsigned | K::Short | K::Long | K::Int128 | K::Float16 | K::Float128)
+        matches!(
+            word,
+            K::Void
+                | K::Bool
+                | K::Char
+                | K::Int
+                | K::Float
+                | K::Double
+                | K::Signed
+                | K::Unsigned
+                | K::Short
+                | K::Long
+                | K::Int128
+                | K::Float16
+                | K::Float128
+        )
     }
 
     fn is_empty(self) -> bool {
@@ -250,23 +227,23 @@ impl BuiltinSpec {
             K::Signed | K::Unsigned if self.sign.is_none() => self.sign = Some(word),
             K::Short if !self.short && self.longs == 0 => self.short = true,
             K::Long if !self.short && self.longs < 2 => self.longs += 1,
-            K::Void | K::Bool | K::Char | K::Int | K::Float | K::Double
-            | K::Int128 | K::Float16 | K::Float128 if self.base.is_none() => self.base = Some(word),
-            K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default | K::Do
-            | K::Double | K::Else | K::Enum | K::Extern | K::Float | K::For | K::Goto | K::If
-            | K::Inline | K::Int | K::Long | K::Register | K::Restrict | K::Return | K::Short
-            | K::Signed | K::Sizeof | K::Static | K::Struct | K::Switch | K::Typedef | K::Union
-            | K::Unsigned | K::Void | K::Volatile | K::While | K::Alignas | K::Alignof
-            | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary | K::Noreturn
-            | K::StaticAssert | K::ThreadLocal | K::BitInt | K::Constexpr | K::False
-            | K::Nullptr | K::True | K::Typeof | K::TypeofUnqual | K::Extension | K::Attribute
-            | K::Asm | K::AutoType | K::Int128 | K::Float16 | K::Float128 | K::Nonnull
-            | K::Nullable | K::NullUnspecified | K::Class | K::Namespace | K::Template
-            | K::Typename | K::Public | K::Private | K::Protected | K::Virtual | K::Override
-            | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit
-            | K::Mutable | K::New | K::Delete | K::This | K::Throw | K::Try | K::Catch
-            | K::Decltype | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast
-            | K::WcharT | K::Char8T | K::Char16T | K::Char32T => return false,
+            K::Void | K::Bool | K::Char | K::Int | K::Float | K::Double | K::Int128 | K::Float16 | K::Float128
+                if self.base.is_none() =>
+            {
+                self.base = Some(word)
+            }
+            K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default | K::Do | K::Double
+            | K::Else | K::Enum | K::Extern | K::Float | K::For | K::Goto | K::If | K::Inline | K::Int | K::Long
+            | K::Register | K::Restrict | K::Return | K::Short | K::Signed | K::Sizeof | K::Static | K::Struct
+            | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void | K::Volatile | K::While | K::Alignas
+            | K::Alignof | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary | K::Noreturn
+            | K::StaticAssert | K::ThreadLocal | K::BitInt | K::Constexpr | K::False | K::Nullptr | K::True
+            | K::Typeof | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm | K::AutoType | K::Int128
+            | K::Float16 | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified | K::Class | K::Namespace
+            | K::Template | K::Typename | K::Public | K::Private | K::Protected | K::Virtual | K::Override
+            | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit | K::Mutable | K::New
+            | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype | K::ConstCast | K::DynamicCast
+            | K::ReinterpretCast | K::StaticCast | K::WcharT | K::Char8T | K::Char16T | K::Char32T => return false,
         }
         true
     }
@@ -282,23 +259,20 @@ impl BuiltinSpec {
             (K::Char, false, 0) => match self.sign {
                 Some(K::Unsigned) => B::UChar,
                 Some(K::Signed) => B::SChar,
-                None | Some(
-                    K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default
-                    | K::Do | K::Double | K::Else | K::Enum | K::Extern | K::Float | K::For
-                    | K::Goto | K::If | K::Inline | K::Int | K::Long | K::Register | K::Restrict
-                    | K::Return | K::Short | K::Sizeof | K::Static | K::Struct | K::Switch
-                    | K::Typedef | K::Union | K::Void | K::Volatile | K::While | K::Alignas
-                    | K::Alignof | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary
-                    | K::Noreturn | K::StaticAssert | K::ThreadLocal | K::BitInt | K::Constexpr
-                    | K::False | K::Nullptr | K::True | K::Typeof | K::TypeofUnqual
-                    | K::Extension | K::Attribute | K::Asm | K::AutoType | K::Int128
-                    | K::Float16 | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified
-                    | K::Class | K::Namespace | K::Template | K::Typename | K::Public
-                    | K::Private | K::Protected | K::Virtual | K::Override | K::Final | K::Using
-                    | K::Noexcept | K::Operator | K::Friend | K::Explicit | K::Mutable | K::New
-                    | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype
-                    | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast
-                    | K::WcharT | K::Char8T | K::Char16T | K::Char32T
+                None
+                | Some(
+                    K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default | K::Do | K::Double
+                    | K::Else | K::Enum | K::Extern | K::Float | K::For | K::Goto | K::If | K::Inline | K::Int
+                    | K::Long | K::Register | K::Restrict | K::Return | K::Short | K::Sizeof | K::Static | K::Struct
+                    | K::Switch | K::Typedef | K::Union | K::Void | K::Volatile | K::While | K::Alignas | K::Alignof
+                    | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary | K::Noreturn | K::StaticAssert
+                    | K::ThreadLocal | K::BitInt | K::Constexpr | K::False | K::Nullptr | K::True | K::Typeof
+                    | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm | K::AutoType | K::Int128 | K::Float16
+                    | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified | K::Class | K::Namespace
+                    | K::Template | K::Typename | K::Public | K::Private | K::Protected | K::Virtual | K::Override
+                    | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit | K::Mutable | K::New
+                    | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype | K::ConstCast | K::DynamicCast
+                    | K::ReinterpretCast | K::StaticCast | K::WcharT | K::Char8T | K::Char16T | K::Char32T,
                 ) => B::Char,
             },
             (K::Int128, false, 0) => if unsigned { B::UInt128 } else { B::Int128 },
@@ -311,42 +285,35 @@ impl BuiltinSpec {
                 (K::Float16, 0) => B::Float16,
                 (K::Float128, 0) => B::Float128,
                 (
-                    K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default
-                    | K::Do | K::Double | K::Else | K::Enum | K::Extern | K::Float | K::For
-                    | K::Goto | K::If | K::Inline | K::Int | K::Long | K::Register | K::Restrict
-                    | K::Return | K::Short | K::Signed | K::Sizeof | K::Static | K::Struct
-                    | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void | K::Volatile
-                    | K::While | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex
-                    | K::Generic | K::Imaginary | K::Noreturn | K::StaticAssert | K::ThreadLocal
-                    | K::BitInt | K::Constexpr | K::False | K::Nullptr | K::True | K::Typeof
-                    | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm | K::AutoType
-                    | K::Int128 | K::Float16 | K::Float128 | K::Nonnull | K::Nullable
-                    | K::NullUnspecified | K::Class | K::Namespace | K::Template | K::Typename
-                    | K::Public | K::Private | K::Protected | K::Virtual | K::Override
-                    | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit
-                    | K::Mutable | K::New | K::Delete | K::This | K::Throw | K::Try | K::Catch
-                    | K::Decltype | K::ConstCast | K::DynamicCast | K::ReinterpretCast
-                    | K::StaticCast | K::WcharT | K::Char8T | K::Char16T | K::Char32T,
+                    K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default | K::Do | K::Double
+                    | K::Else | K::Enum | K::Extern | K::Float | K::For | K::Goto | K::If | K::Inline | K::Int
+                    | K::Long | K::Register | K::Restrict | K::Return | K::Short | K::Signed | K::Sizeof | K::Static
+                    | K::Struct | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void | K::Volatile | K::While
+                    | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary
+                    | K::Noreturn | K::StaticAssert | K::ThreadLocal | K::BitInt | K::Constexpr | K::False | K::Nullptr
+                    | K::True | K::Typeof | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm | K::AutoType
+                    | K::Int128 | K::Float16 | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified | K::Class
+                    | K::Namespace | K::Template | K::Typename | K::Public | K::Private | K::Protected | K::Virtual
+                    | K::Override | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit
+                    | K::Mutable | K::New | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype
+                    | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast | K::WcharT | K::Char8T
+                    | K::Char16T | K::Char32T,
                     _,
                 ) => return None,
             },
             (
-                K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default
-                | K::Do | K::Double | K::Else | K::Enum | K::Extern | K::Float | K::For
-                | K::Goto | K::If | K::Inline | K::Int | K::Long | K::Register | K::Restrict
-                | K::Return | K::Short | K::Signed | K::Sizeof | K::Static | K::Struct
-                | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void | K::Volatile
-                | K::While | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex
-                | K::Generic | K::Imaginary | K::Noreturn | K::StaticAssert | K::ThreadLocal
-                | K::BitInt | K::Constexpr | K::False | K::Nullptr | K::True | K::Typeof
-                | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm | K::AutoType
-                | K::Int128 | K::Float16 | K::Float128 | K::Nonnull | K::Nullable
-                | K::NullUnspecified | K::Class | K::Namespace | K::Template | K::Typename
-                | K::Public | K::Private | K::Protected | K::Virtual | K::Override | K::Final
-                | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit | K::Mutable
-                | K::New | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype
-                | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast | K::WcharT
-                | K::Char8T | K::Char16T | K::Char32T,
+                K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default | K::Do | K::Double
+                | K::Else | K::Enum | K::Extern | K::Float | K::For | K::Goto | K::If | K::Inline | K::Int | K::Long
+                | K::Register | K::Restrict | K::Return | K::Short | K::Signed | K::Sizeof | K::Static | K::Struct
+                | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void | K::Volatile | K::While | K::Alignas
+                | K::Alignof | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary | K::Noreturn
+                | K::StaticAssert | K::ThreadLocal | K::BitInt | K::Constexpr | K::False | K::Nullptr | K::True
+                | K::Typeof | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm | K::AutoType | K::Int128
+                | K::Float16 | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified | K::Class | K::Namespace
+                | K::Template | K::Typename | K::Public | K::Private | K::Protected | K::Virtual | K::Override
+                | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit | K::Mutable | K::New
+                | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype | K::ConstCast | K::DynamicCast
+                | K::ReinterpretCast | K::StaticCast | K::WcharT | K::Char8T | K::Char16T | K::Char32T,
                 _,
                 _,
             ) => return None,
@@ -373,9 +340,12 @@ impl Parser<'_> {
 
     fn span(self) -> Span {
         self.token(0).map_or_else(
-            || self.pp.tokens().last().map_or(Span::SYNTHETIC, |token| {
-                Span::new(token.span.header, token.span.end(), 0)
-            }),
+            || {
+                self.pp
+                    .tokens()
+                    .last()
+                    .map_or(Span::SYNTHETIC, |token| Span::new(token.span.header, token.span.end(), 0))
+            },
             |token| token.span,
         )
     }
@@ -408,11 +378,7 @@ impl Parser<'_> {
     }
 
     fn require_token(mut self, move kind: T) -> Result<(), ParseError> {
-        if self.eat(kind) {
-            Ok(())
-        } else {
-            Err(self.expected(kind.punct_str().unwrap_or("token")))
-        }
+        if self.eat(kind) { Ok(()) } else { Err(self.expected(kind.punct_str().unwrap_or("token"))) }
     }
 
     fn is_name(self) -> bool {
@@ -436,27 +402,42 @@ impl Parser<'_> {
         if let Some(&Some(is_typedef)) = self.visible.get(at(token.sym.0)) {
             return is_typedef;
         }
-        matches!(self.bytes(token), b"int8_t" | b"uint8_t" | b"int16_t" | b"uint16_t"
-            | b"int32_t" | b"uint32_t" | b"int64_t" | b"uint64_t" | b"size_t" | b"ssize_t"
-            | b"ptrdiff_t" | b"intptr_t" | b"uintptr_t" | b"wchar_t" | b"intmax_t" | b"uintmax_t")
+        matches!(
+            self.bytes(token),
+            b"int8_t"
+                | b"uint8_t"
+                | b"int16_t"
+                | b"uint16_t"
+                | b"int32_t"
+                | b"uint32_t"
+                | b"int64_t"
+                | b"uint64_t"
+                | b"size_t"
+                | b"ssize_t"
+                | b"ptrdiff_t"
+                | b"intptr_t"
+                | b"uintptr_t"
+                | b"wchar_t"
+                | b"intmax_t"
+                | b"uintmax_t"
+        )
     }
 
     fn starts_type(self, offset: usize) -> bool {
-        self.keyword(offset).is_some_and(|word| BuiltinSpec::recognizes(word)
-            || qualifier(word).is_some() || matches!(word, K::Struct | K::Union))
-            || self.named_type(offset)
+        self.keyword(offset).is_some_and(|word| {
+            BuiltinSpec::recognizes(word) || qualifier(word).is_some() || matches!(word, K::Struct | K::Union)
+        }) || self.named_type(offset)
     }
 
     fn starts_declaration(self) -> bool {
-        self.starts_type(0) || matches!(self.keyword(0), Some(K::Typedef | K::Static
-            | K::Extern | K::Inline | K::Register | K::Auto | K::Attribute))
+        self.starts_type(0)
+            || matches!(
+                self.keyword(0),
+                Some(K::Typedef | K::Static | K::Extern | K::Inline | K::Register | K::Auto | K::Attribute)
+            )
     }
 
-    fn bind(
-        mut self,
-        move name: Sym,
-        is_typedef: bool,
-    ) -> Result<(), ParseError> using alloc: Alloc<'_> {
+    fn bind(mut self, move name: Sym, is_typedef: bool) -> Result<(), ParseError> using alloc: Alloc<'_> {
         if !name.is_none() {
             let index = at(name.0);
             while self.visible.len() <= index {
@@ -484,10 +465,7 @@ impl Parser<'_> {
 
     fn translation_unit(mut self) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let start = self.span();
-        let mut declarations = LinearGuard::new(
-            CompactVec::new(),
-            |v: CompactVec<NodeId>| v.drop_with(alloc),
-        );
+        let mut declarations = LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
         while self.kind(0) != T::Eof {
             if self.keyword(0) == Some(K::Asm) {
                 let span = self.asm(false)?;
@@ -515,14 +493,13 @@ impl Parser<'_> {
         while self.eat_word(K::Attribute) {
             self.require_token(T::LParen)?;
             self.require_token(T::LParen)?;
-            if !self.token(0).is_some_and(|token| {
-                token.kind == T::Ident && self.bytes(token) == b"blaze_safety"
-            }) {
+            if !self.token(0).is_some_and(|token| token.kind == T::Ident && self.bytes(token) == b"blaze_safety") {
                 return Err(self.expected("blaze_safety attribute"));
             }
             self.pos += 1;
             self.require_token(T::LParen)?;
-            let mode = self.token(0)
+            let mode = self
+                .token(0)
                 .filter(|token| token.kind == T::StrLit)
                 .and_then(|token| {
                     let text = self.pp.interner().get_str(token.sym)?;
@@ -540,10 +517,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn specifiers(
-        mut self,
-        depth: usize,
-    ) -> Result<Specifiers, ParseError> using alloc: Alloc<'_> {
+    fn specifiers(mut self, depth: usize) -> Result<Specifiers, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let span = self.span();
         let mut ty = NodeId::NONE;
@@ -564,25 +538,21 @@ impl Parser<'_> {
                         Some(K::Static) => DeclFlags::STATIC,
                         Some(K::Extern) => DeclFlags::EXTERN,
                         Some(K::Inline) => DeclFlags::INLINE,
-                        None | Some(
-                            K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue
-                            | K::Default | K::Do | K::Double | K::Else | K::Enum | K::Float
-                            | K::For | K::Goto | K::If | K::Int | K::Long | K::Register
-                            | K::Restrict | K::Return | K::Short | K::Signed | K::Sizeof
-                            | K::Struct | K::Switch | K::Typedef | K::Union | K::Unsigned
-                            | K::Void | K::Volatile | K::While | K::Alignas | K::Alignof
-                            | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary
-                            | K::Noreturn | K::StaticAssert | K::ThreadLocal | K::BitInt
-                            | K::Constexpr | K::False | K::Nullptr | K::True | K::Typeof
-                            | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm
-                            | K::AutoType | K::Int128 | K::Float16 | K::Float128 | K::Nonnull
-                            | K::Nullable | K::NullUnspecified | K::Class | K::Namespace
-                            | K::Template | K::Typename | K::Public | K::Private | K::Protected
-                            | K::Virtual | K::Override | K::Final | K::Using | K::Noexcept
-                            | K::Operator | K::Friend | K::Explicit | K::Mutable | K::New
-                            | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype
-                            | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast
-                            | K::WcharT | K::Char8T | K::Char16T | K::Char32T
+                        None
+                        | Some(
+                            K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default | K::Do
+                            | K::Double | K::Else | K::Enum | K::Float | K::For | K::Goto | K::If | K::Int | K::Long
+                            | K::Register | K::Restrict | K::Return | K::Short | K::Signed | K::Sizeof | K::Struct
+                            | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void | K::Volatile | K::While
+                            | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary
+                            | K::Noreturn | K::StaticAssert | K::ThreadLocal | K::BitInt | K::Constexpr | K::False
+                            | K::Nullptr | K::True | K::Typeof | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm
+                            | K::AutoType | K::Int128 | K::Float16 | K::Float128 | K::Nonnull | K::Nullable
+                            | K::NullUnspecified | K::Class | K::Namespace | K::Template | K::Typename | K::Public
+                            | K::Private | K::Protected | K::Virtual | K::Override | K::Final | K::Using | K::Noexcept
+                            | K::Operator | K::Friend | K::Explicit | K::Mutable | K::New | K::Delete | K::This
+                            | K::Throw | K::Try | K::Catch | K::Decltype | K::ConstCast | K::DynamicCast
+                            | K::ReinterpretCast | K::StaticCast | K::WcharT | K::Char8T | K::Char16T | K::Char32T,
                         ) => 0,
                     };
                     self.pos += 1;
@@ -608,23 +578,20 @@ impl Parser<'_> {
                     let name = self.name()?;
                     ty = self.ast.push_named_ty(name, at)?;
                 }
-                None | Some(
-                    K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default | K::Do
-                    | K::Double | K::Else | K::Enum | K::Float | K::For | K::Goto | K::If
-                    | K::Int | K::Long | K::Restrict | K::Return | K::Short | K::Signed
-                    | K::Sizeof | K::Struct | K::Switch | K::Union | K::Unsigned | K::Void
-                    | K::Volatile | K::While | K::Alignas | K::Alignof | K::Atomic | K::Bool
-                    | K::Complex | K::Generic | K::Imaginary | K::Noreturn | K::StaticAssert
-                    | K::ThreadLocal | K::BitInt | K::Constexpr | K::False | K::Nullptr
-                    | K::True | K::Typeof | K::TypeofUnqual | K::Extension | K::Asm
-                    | K::AutoType | K::Int128 | K::Float16 | K::Float128 | K::Nonnull
-                    | K::Nullable | K::NullUnspecified | K::Class | K::Namespace | K::Template
-                    | K::Typename | K::Public | K::Private | K::Protected | K::Virtual
-                    | K::Override | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend
-                    | K::Explicit | K::Mutable | K::New | K::Delete | K::This | K::Throw
-                    | K::Try | K::Catch | K::Decltype | K::ConstCast | K::DynamicCast
-                    | K::ReinterpretCast | K::StaticCast | K::WcharT | K::Char8T | K::Char16T
-                    | K::Char32T
+                None
+                | Some(
+                    K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default | K::Do | K::Double | K::Else
+                    | K::Enum | K::Float | K::For | K::Goto | K::If | K::Int | K::Long | K::Restrict | K::Return
+                    | K::Short | K::Signed | K::Sizeof | K::Struct | K::Switch | K::Union | K::Unsigned | K::Void
+                    | K::Volatile | K::While | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex | K::Generic
+                    | K::Imaginary | K::Noreturn | K::StaticAssert | K::ThreadLocal | K::BitInt | K::Constexpr
+                    | K::False | K::Nullptr | K::True | K::Typeof | K::TypeofUnqual | K::Extension | K::Asm
+                    | K::AutoType | K::Int128 | K::Float16 | K::Float128 | K::Nonnull | K::Nullable
+                    | K::NullUnspecified | K::Class | K::Namespace | K::Template | K::Typename | K::Public | K::Private
+                    | K::Protected | K::Virtual | K::Override | K::Final | K::Using | K::Noexcept | K::Operator
+                    | K::Friend | K::Explicit | K::Mutable | K::New | K::Delete | K::This | K::Throw | K::Try
+                    | K::Catch | K::Decltype | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast
+                    | K::WcharT | K::Char8T | K::Char16T | K::Char32T,
                 ) => break,
             }
         }
@@ -633,7 +600,9 @@ impl Parser<'_> {
         };
         let mut builtin_kind = None;
         if ty.is_none() {
-            let kind = (!builtin.is_empty()).then(|| builtin.kind()).flatten()
+            let kind = (!builtin.is_empty())
+                .then(|| builtin.kind())
+                .flatten()
                 .ok_or_else(|| self.expected("C type specifier"))?;
             ty = self.ast.push_builtin_ty(kind, quals, NONE, self.through_previous(span))?;
             builtin_kind = Some(kind);
@@ -644,8 +613,7 @@ impl Parser<'_> {
     }
 
     fn strict_c(self) -> bool {
-        self.pp.lang == Lang::C
-            && matches!(self.pp.dialect, CDialect::C11 | CDialect::C17 | CDialect::C23)
+        self.pp.lang == Lang::C && matches!(self.pp.dialect, CDialect::C11 | CDialect::C17 | CDialect::C23)
     }
 
     // Diagnose only literal bounds here. General constant expressions and
@@ -705,11 +673,8 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn record_type(
-        mut self,
-        move word: K,
-        depth: usize,
-    ) -> Result<(NodeId, NodeId), ParseError> using alloc: Alloc<'_> {
+    fn record_type(mut self, move word: K, depth: usize) -> Result<(NodeId, NodeId), ParseError> using alloc: Alloc<'_>
+    {
         check_depth(depth)?;
         let start_pos = self.pos;
         let start = self.span();
@@ -719,10 +684,7 @@ impl Parser<'_> {
         let mut decl = NodeId::NONE;
         if self.eat(T::LBrace) {
             let mut has_named_field = false;
-            let mut fields = LinearGuard::new(
-                CompactVec::new(),
-                |v: CompactVec<NodeId>| v.drop_with(alloc),
-            );
+            let mut fields = LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
             while !self.eat(T::RBrace) {
                 let spec = self.specifiers(depth + 1)?;
                 if spec.is_typedef || spec.safety.is_some() || spec.flags & !QUALIFIERS != 0 {
@@ -778,11 +740,11 @@ impl Parser<'_> {
     fn record_pack(self, start_pos: usize) -> Result<Option<u32>, ParseError> {
         let events = self.pp.pack_events();
         let start = events.partition_point(|event| at(event.token_index) <= start_pos);
-        let previous = start.checked_sub(1)
-            .and_then(|i| events.get(i))
-            .and_then(|event| event.pack);
+        let previous = start.checked_sub(1).and_then(|i| events.get(i)).and_then(|event| event.pack);
         // The AST can record one packing alignment per definition.
-        if events.iter().skip(start)
+        if events
+            .iter()
+            .skip(start)
             .take_while(|event| at(event.token_index) < self.pos)
             .any(|event| event.pack != previous)
         {
@@ -810,15 +772,13 @@ impl Parser<'_> {
         // In an abstract declarator, a parenthesis followed by a type starts
         // a parameter list. In a named declarator it groups the name and its operators.
         let name = if self.kind(0) == T::LParen
-            && (matches!(mode, DeclaratorMode::Named)
-                || !(self.kind(1) == T::RParen || self.starts_type(1)))
+            && (matches!(mode, DeclaratorMode::Named) || !(self.kind(1) == T::RParen || self.starts_type(1)))
         {
             self.pos += 1;
             let name = self.declarator(mode, ops, depth + 1)?;
             self.require_token(T::RParen)?;
             name
-        } else if matches!(mode, DeclaratorMode::Named)
-            || (matches!(mode, DeclaratorMode::Parameter) && self.is_name())
+        } else if matches!(mode, DeclaratorMode::Named) || (matches!(mode, DeclaratorMode::Parameter) && self.is_name())
         {
             self.name()?
         } else {
@@ -854,18 +814,15 @@ impl Parser<'_> {
                     let (params, variadic) = self.parameters(depth + 1)?;
                     Derived::Function { params, variadic, span: self.through_previous(span) }
                 }
-                T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit
-                | T::U16StrLit | T::U32StrLit | T::WideStrLit | T::CharLit | T::U8CharLit
-                | T::U16CharLit | T::U32CharLit | T::WideCharLit | T::HeaderNameAngle
-                | T::HeaderNameQuote | T::RParen | T::RBracket | T::LBrace | T::RBrace | T::Dot
-                | T::Ellipsis | T::Arrow | T::Comma | T::Semi | T::Colon | T::Question
-                | T::Tilde | T::Bang | T::BangEq | T::Plus | T::PlusPlus | T::PlusEq | T::Minus
-                | T::MinusMinus | T::MinusEq | T::Star | T::StarEq | T::Slash | T::SlashEq
-                | T::Percent | T::PercentEq | T::Amp | T::AmpAmp | T::AmpEq | T::Pipe
-                | T::PipePipe | T::PipeEq | T::Caret | T::CaretEq | T::Eq | T::EqEq | T::Lt
-                | T::LtEq | T::LtLt | T::LtLtEq | T::Gt | T::GtEq | T::GtGt | T::GtGtEq
-                | T::Hash | T::HashHash | T::ColonColon | T::ArrowStar | T::DotStar
-                | T::Spaceship | T::Invalid => break,
+                T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit | T::U16StrLit | T::U32StrLit
+                | T::WideStrLit | T::CharLit | T::U8CharLit | T::U16CharLit | T::U32CharLit | T::WideCharLit
+                | T::HeaderNameAngle | T::HeaderNameQuote | T::RParen | T::RBracket | T::LBrace | T::RBrace
+                | T::Dot | T::Ellipsis | T::Arrow | T::Comma | T::Semi | T::Colon | T::Question | T::Tilde
+                | T::Bang | T::BangEq | T::Plus | T::PlusPlus | T::PlusEq | T::Minus | T::MinusMinus | T::MinusEq
+                | T::Star | T::StarEq | T::Slash | T::SlashEq | T::Percent | T::PercentEq | T::Amp | T::AmpAmp
+                | T::AmpEq | T::Pipe | T::PipePipe | T::PipeEq | T::Caret | T::CaretEq | T::Eq | T::EqEq | T::Lt
+                | T::LtEq | T::LtLt | T::LtLtEq | T::Gt | T::GtEq | T::GtGt | T::GtGtEq | T::Hash | T::HashHash
+                | T::ColonColon | T::ArrowStar | T::DotStar | T::Spaceship | T::Invalid => break,
             };
             ops.try_push(op)?;
         }
@@ -901,19 +858,16 @@ impl Parser<'_> {
             let adjust = index == 0 && matches!(mode, DeclaratorMode::Parameter);
             ty = match *op {
                 Derived::Pointer { quals, span } => self.ast.push_pointer_ty(ty, quals, span)?,
-                Derived::Array { len, .. } if index != 0 && len.is_none()
-                    && matches!(ops.get(index - 1), Some(Derived::Array { .. })) => {
+                Derived::Array { len, .. }
+                    if index != 0 && len.is_none() && matches!(ops.get(index - 1), Some(Derived::Array { .. })) =>
+                {
                     return Err(self.expected("complete array element type"));
                 }
                 Derived::Array { span, .. } if adjust => self.ast.push_pointer_ty(ty, 0, span)?,
                 Derived::Array { len, span } => self.ast.push_array_ty(ty, len, span)?,
                 Derived::Function { params, variadic, span } => {
                     let function = self.ast.push_function_ty(ty, params, variadic, span)?;
-                    if adjust {
-                        self.ast.push_pointer_ty(function, 0, span)?
-                    } else {
-                        function
-                    }
+                    if adjust { self.ast.push_pointer_ty(function, 0, span)? } else { function }
                 }
             };
         }
@@ -926,19 +880,13 @@ impl Parser<'_> {
         move mode: DeclaratorMode,
         depth: usize,
     ) -> Result<(Sym, NodeId), ParseError> using alloc: Alloc<'_> {
-        let mut ops = LinearGuard::new(
-            CompactVec::new(),
-            |v: CompactVec<Derived>| v.drop_with(alloc),
-        );
+        let mut ops = LinearGuard::new(CompactVec::new(), |v: CompactVec<Derived>| v.drop_with(alloc));
         let name = self.declarator(mode, &mut ops, depth)?;
         let ty = self.apply_declarator(base, ops.as_slice(), mode)?;
         Ok((name, ty))
     }
 
-    fn parameters(
-        mut self,
-        depth: usize,
-    ) -> Result<(NodeRange, bool), ParseError> using alloc: Alloc<'_> {
+    fn parameters(mut self, depth: usize) -> Result<(NodeRange, bool), ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         if self.eat(T::RParen) {
             return Ok((NodeRange::EMPTY, false));
@@ -948,13 +896,11 @@ impl Parser<'_> {
             return Ok((NodeRange::EMPTY, false));
         }
         let scope = self.bindings.len();
-        let mut params = LinearGuard::new(
-            CompactVec::new(),
-            |v: CompactVec<NodeId>| v.drop_with(alloc),
-        );
+        let mut params = LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
         let variadic = loop {
             if self.kind(0) == T::Ellipsis {
-                if params.is_empty() && self.pp.lang == Lang::C
+                if params.is_empty()
+                    && self.pp.lang == Lang::C
                     && matches!(self.pp.dialect, CDialect::C11 | CDialect::C17)
                 {
                     return Err(self.expected("parameter before ellipsis"));
@@ -994,11 +940,8 @@ impl Parser<'_> {
         Ok(ty)
     }
 
-    fn declaration(
-        mut self,
-        out: &mut CompactVec<NodeId>,
-        depth: usize,
-    ) -> Result<(), ParseError> using alloc: Alloc<'_> {
+    fn declaration(mut self, out: &mut CompactVec<NodeId>, depth: usize) -> Result<(), ParseError>
+    using alloc: Alloc<'_> {
         let spec = self.specifiers(depth)?;
         if self.kind(0) == T::Semi && !spec.is_typedef && spec.safety.is_none() {
             let record = if spec.record.is_some() {
@@ -1016,10 +959,7 @@ impl Parser<'_> {
         if spec.record.is_some() {
             out.try_push(spec.record)?;
         }
-        let mut ops = LinearGuard::new(
-            CompactVec::new(),
-            |v: CompactVec<Derived>| v.drop_with(alloc),
-        );
+        let mut ops = LinearGuard::new(CompactVec::new(), |v: CompactVec<Derived>| v.drop_with(alloc));
         let mut first = true;
         loop {
             ops.clear();
@@ -1027,9 +967,7 @@ impl Parser<'_> {
             let mut safety = spec.safety;
             self.safety_attribute(&mut safety)?;
             self.bind(name, spec.is_typedef)?;
-            if let (false, [Derived::Function { params, .. }, ret_ops @ ..]) =
-                (spec.is_typedef, ops.as_slice())
-            {
+            if let (false, [Derived::Function { params, .. }, ret_ops @ ..]) = (spec.is_typedef, ops.as_slice()) {
                 let ret = self.apply_declarator(spec.ty, ret_ops, DeclaratorMode::Named)?;
                 let body = if self.kind(0) == T::LBrace {
                     if !first || depth != 1 {
@@ -1054,11 +992,7 @@ impl Parser<'_> {
                     let span = self.through_previous(spec.span);
                     self.ast.push_typedef_decl(name, ty, span)?
                 } else {
-                    let init = if self.eat(T::Eq) {
-                        self.initializer(depth + 1)?
-                    } else {
-                        NodeId::NONE
-                    };
+                    let init = if self.eat(T::Eq) { self.initializer(depth + 1)? } else { NodeId::NONE };
                     let span = self.through_previous(spec.span);
                     self.ast.push_var_decl(name, spec.flags, ty, init, span)?
                 };
@@ -1072,15 +1006,11 @@ impl Parser<'_> {
         self.require_token(T::Semi)
     }
 
-    fn function_body(
-        mut self,
-        move params: NodeRange,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn function_body(mut self, move params: NodeRange, depth: usize) -> Result<NodeId, ParseError>
+    using alloc: Alloc<'_> {
         let scope = self.bindings.len();
         for index in 0..at(params.len) {
-            let &param = self.ast.list(params).get(index)
-                .ok_or_else(|| self.expected("valid function parameter"))?;
+            let &param = self.ast.list(params).get(index).ok_or_else(|| self.expected("valid function parameter"))?;
             let row = self.ast.get(param).ok_or(AstError::InvalidNode { id: param })?;
             self.bind(Sym(row.lhs), false)?;
         }
@@ -1095,10 +1025,7 @@ impl Parser<'_> {
         if !self.eat(T::LBrace) {
             return self.expression(ASSIGNMENT, depth);
         }
-        let mut values = LinearGuard::new(
-            CompactVec::new(),
-            |v: CompactVec<NodeId>| v.drop_with(alloc),
-        );
+        let mut values = LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
         while self.kind(0) != T::RBrace {
             let value = self.initializer(depth + 1)?;
             values.try_push(value)?;
@@ -1116,10 +1043,7 @@ impl Parser<'_> {
         let start = self.span();
         self.require_token(T::LBrace)?;
         let scope = self.bindings.len();
-        let mut statements = LinearGuard::new(
-            CompactVec::new(),
-            |v: CompactVec<NodeId>| v.drop_with(alloc),
-        );
+        let mut statements = LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
         while !self.eat(T::RBrace) {
             if self.starts_declaration() {
                 self.declaration(&mut statements, depth + 1)?;
@@ -1133,43 +1057,25 @@ impl Parser<'_> {
         Ok(self.ast.push_compound_stmt(list, self.through_previous(start))?)
     }
 
-    fn optional_expression(
-        mut self,
-        move end: T,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
-        let expr = if self.kind(0) == end {
-            NodeId::NONE
-        } else {
-            self.expression(COMMA, depth)?
-        };
+    fn optional_expression(mut self, move end: T, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+        let expr = if self.kind(0) == end { NodeId::NONE } else { self.expression(COMMA, depth)? };
         self.require_token(end)?;
         Ok(expr)
     }
 
-    fn parenthesized_expression(
-        mut self,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn parenthesized_expression(mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         self.require_token(T::LParen)?;
         let expr = self.expression(COMMA, depth)?;
         self.require_token(T::RParen)?;
         Ok(expr)
     }
 
-    fn for_statement(
-        mut self,
-        move start: Span,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn for_statement(mut self, move start: Span, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         self.require_token(T::LParen)?;
         let scope = self.bindings.len();
         let init_start = self.span();
         let init = if self.starts_declaration() {
-            let mut declarations = LinearGuard::new(
-                CompactVec::new(),
-                |v: CompactVec<NodeId>| v.drop_with(alloc),
-            );
+            let mut declarations = LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
             self.declaration(&mut declarations, depth)?;
             match declarations.as_slice() {
                 [only] => *only,
@@ -1181,11 +1087,7 @@ impl Parser<'_> {
             }
         } else {
             let expr = self.optional_expression(T::Semi, depth)?;
-            if expr.is_none() {
-                expr
-            } else {
-                self.ast.push_expr_stmt(expr, self.through_previous(init_start))?
-            }
+            if expr.is_none() { expr } else { self.ast.push_expr_stmt(expr, self.through_previous(init_start))? }
         };
         let cond = self.optional_expression(T::Semi, depth)?;
         let step = self.optional_expression(T::RParen, depth)?;
@@ -1216,18 +1118,15 @@ impl Parser<'_> {
                 }
                 T::RParen => depth -= 1,
                 T::Eof => return Err(self.expected("closing parenthesis of assembly")),
-                T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit | T::U16StrLit
-                | T::U32StrLit | T::WideStrLit | T::CharLit | T::U8CharLit | T::U16CharLit
-                | T::U32CharLit | T::WideCharLit | T::HeaderNameAngle | T::HeaderNameQuote
-                | T::LBracket | T::RBracket | T::LBrace | T::RBrace | T::Dot | T::Ellipsis
-                | T::Arrow | T::Comma | T::Semi | T::Colon | T::Question | T::Tilde | T::Bang
-                | T::BangEq | T::Plus | T::PlusPlus | T::PlusEq | T::Minus | T::MinusMinus
-                | T::MinusEq | T::Star | T::StarEq | T::Slash | T::SlashEq | T::Percent
-                | T::PercentEq | T::Amp | T::AmpAmp | T::AmpEq | T::Pipe | T::PipePipe
-                | T::PipeEq | T::Caret | T::CaretEq | T::Eq | T::EqEq | T::Lt | T::LtEq
-                | T::LtLt | T::LtLtEq | T::Gt | T::GtEq | T::GtGt | T::GtGtEq | T::Hash
-                | T::HashHash | T::ColonColon | T::ArrowStar | T::DotStar | T::Spaceship
-                | T::Invalid => {}
+                T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit | T::U16StrLit | T::U32StrLit
+                | T::WideStrLit | T::CharLit | T::U8CharLit | T::U16CharLit | T::U32CharLit | T::WideCharLit
+                | T::HeaderNameAngle | T::HeaderNameQuote | T::LBracket | T::RBracket | T::LBrace | T::RBrace
+                | T::Dot | T::Ellipsis | T::Arrow | T::Comma | T::Semi | T::Colon | T::Question | T::Tilde
+                | T::Bang | T::BangEq | T::Plus | T::PlusPlus | T::PlusEq | T::Minus | T::MinusMinus | T::MinusEq
+                | T::Star | T::StarEq | T::Slash | T::SlashEq | T::Percent | T::PercentEq | T::Amp | T::AmpAmp
+                | T::AmpEq | T::Pipe | T::PipePipe | T::PipeEq | T::Caret | T::CaretEq | T::Eq | T::EqEq | T::Lt
+                | T::LtEq | T::LtLt | T::LtLtEq | T::Gt | T::GtEq | T::GtGt | T::GtGtEq | T::Hash | T::HashHash
+                | T::ColonColon | T::ArrowStar | T::DotStar | T::Spaceship | T::Invalid => {}
             }
             self.pos += 1;
         }
@@ -1250,11 +1149,7 @@ impl Parser<'_> {
                 self.pos += 1;
                 let cond = self.parenthesized_expression(child)?;
                 let then_stmt = self.statement(child)?;
-                let else_stmt = if self.eat_word(K::Else) {
-                    self.statement(child)?
-                } else {
-                    NodeId::NONE
-                };
+                let else_stmt = if self.eat_word(K::Else) { self.statement(child)? } else { NodeId::NONE };
                 self.ast.push_if_stmt(cond, then_stmt, else_stmt, self.through_previous(start))?
             }
             Some(K::While) => {
@@ -1286,32 +1181,25 @@ impl Parser<'_> {
                 self.pos += 1;
                 self.require_token(T::Semi)?;
                 let span = self.through_previous(start);
-                if word == K::Break {
-                    self.ast.push_break_stmt(span)?
-                } else {
-                    self.ast.push_continue_stmt(span)?
-                }
+                if word == K::Break { self.ast.push_break_stmt(span)? } else { self.ast.push_continue_stmt(span)? }
             }
             Some(K::Asm) => {
                 let span = self.asm(true)?;
                 self.ast.push_asm_stmt(span)?
             }
-            None | Some(
-                K::Auto | K::Case | K::Char | K::Const | K::Default | K::Double | K::Else
-                | K::Enum | K::Extern | K::Float | K::Goto | K::Inline | K::Int | K::Long
-                | K::Register | K::Restrict | K::Short | K::Signed | K::Sizeof | K::Static
-                | K::Struct | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void
-                | K::Volatile | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex
-                | K::Generic | K::Imaginary | K::Noreturn | K::StaticAssert | K::ThreadLocal
-                | K::BitInt | K::Constexpr | K::False | K::Nullptr | K::True | K::Typeof
-                | K::TypeofUnqual | K::Extension | K::Attribute | K::AutoType | K::Int128
-                | K::Float16 | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified
-                | K::Class | K::Namespace | K::Template | K::Typename | K::Public | K::Private
-                | K::Protected | K::Virtual | K::Override | K::Final | K::Using | K::Noexcept
-                | K::Operator | K::Friend | K::Explicit | K::Mutable | K::New | K::Delete
-                | K::This | K::Throw | K::Try | K::Catch | K::Decltype | K::ConstCast
-                | K::DynamicCast | K::ReinterpretCast | K::StaticCast | K::WcharT | K::Char8T
-                | K::Char16T | K::Char32T
+            None
+            | Some(
+                K::Auto | K::Case | K::Char | K::Const | K::Default | K::Double | K::Else | K::Enum | K::Extern
+                | K::Float | K::Goto | K::Inline | K::Int | K::Long | K::Register | K::Restrict | K::Short | K::Signed
+                | K::Sizeof | K::Static | K::Struct | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void
+                | K::Volatile | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary
+                | K::Noreturn | K::StaticAssert | K::ThreadLocal | K::BitInt | K::Constexpr | K::False | K::Nullptr
+                | K::True | K::Typeof | K::TypeofUnqual | K::Extension | K::Attribute | K::AutoType | K::Int128
+                | K::Float16 | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified | K::Class | K::Namespace
+                | K::Template | K::Typename | K::Public | K::Private | K::Protected | K::Virtual | K::Override
+                | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit | K::Mutable | K::New
+                | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype | K::ConstCast | K::DynamicCast
+                | K::ReinterpretCast | K::StaticCast | K::WcharT | K::Char8T | K::Char16T | K::Char32T,
             ) => {
                 let expr = self.expression(COMMA, child)?;
                 self.require_token(T::Semi)?;
@@ -1320,11 +1208,7 @@ impl Parser<'_> {
         })
     }
 
-    fn expression(
-        mut self,
-        minimum: u8,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn expression(mut self, minimum: u8, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let start = self.span();
         let mut lhs = self.prefix(depth)?;
@@ -1385,16 +1269,14 @@ impl Parser<'_> {
             T::PlusPlus => Some(UnaryOp::PreInc),
             T::MinusMinus => Some(UnaryOp::PreDec),
             T::Ident if self.keyword(0) == Some(K::Extension) => Some(UnaryOp::Extension),
-            T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit | T::U16StrLit
-            | T::U32StrLit | T::WideStrLit | T::CharLit | T::U8CharLit | T::U16CharLit
-            | T::U32CharLit | T::WideCharLit | T::HeaderNameAngle | T::HeaderNameQuote
-            | T::LParen | T::RParen | T::LBracket | T::RBracket | T::LBrace | T::RBrace | T::Dot
-            | T::Ellipsis | T::Arrow | T::Comma | T::Semi | T::Colon | T::Question | T::BangEq
-            | T::PlusEq | T::MinusEq | T::StarEq | T::Slash | T::SlashEq | T::Percent
-            | T::PercentEq | T::AmpAmp | T::AmpEq | T::Pipe | T::PipePipe | T::PipeEq | T::Caret
-            | T::CaretEq | T::Eq | T::EqEq | T::Lt | T::LtEq | T::LtLt | T::LtLtEq | T::Gt
-            | T::GtEq | T::GtGt | T::GtGtEq | T::Hash | T::HashHash | T::ColonColon
-            | T::ArrowStar | T::DotStar | T::Spaceship | T::Invalid => None,
+            T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit | T::U16StrLit | T::U32StrLit
+            | T::WideStrLit | T::CharLit | T::U8CharLit | T::U16CharLit | T::U32CharLit | T::WideCharLit
+            | T::HeaderNameAngle | T::HeaderNameQuote | T::LParen | T::RParen | T::LBracket | T::RBracket
+            | T::LBrace | T::RBrace | T::Dot | T::Ellipsis | T::Arrow | T::Comma | T::Semi | T::Colon | T::Question
+            | T::BangEq | T::PlusEq | T::MinusEq | T::StarEq | T::Slash | T::SlashEq | T::Percent | T::PercentEq
+            | T::AmpAmp | T::AmpEq | T::Pipe | T::PipePipe | T::PipeEq | T::Caret | T::CaretEq | T::Eq | T::EqEq
+            | T::Lt | T::LtEq | T::LtLt | T::LtLtEq | T::Gt | T::GtEq | T::GtGt | T::GtGtEq | T::Hash | T::HashHash
+            | T::ColonColon | T::ArrowStar | T::DotStar | T::Spaceship | T::Invalid => None,
         };
         if let Some(op) = op {
             self.pos += 1;
@@ -1412,10 +1294,7 @@ impl Parser<'_> {
             expr = match self.kind(0) {
                 T::LParen => {
                     self.pos += 1;
-                    let mut args = LinearGuard::new(
-                        CompactVec::new(),
-                        |v: CompactVec<NodeId>| v.drop_with(alloc),
-                    );
+                    let mut args = LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
                     if !self.eat(T::RParen) {
                         loop {
                             let arg = self.expression(ASSIGNMENT, depth + 1)?;
@@ -1445,16 +1324,14 @@ impl Parser<'_> {
                     let op = if kind == T::PlusPlus { UnaryOp::PostInc } else { UnaryOp::PostDec };
                     self.ast.push_unary(op, expr, self.through_previous(start))?
                 }
-                T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit
-                | T::U16StrLit | T::U32StrLit | T::WideStrLit | T::CharLit | T::U8CharLit
-                | T::U16CharLit | T::U32CharLit | T::WideCharLit | T::HeaderNameAngle
-                | T::HeaderNameQuote | T::RParen | T::RBracket | T::LBrace | T::RBrace
-                | T::Ellipsis | T::Comma | T::Semi | T::Colon | T::Question | T::Tilde | T::Bang
-                | T::BangEq | T::Plus | T::PlusEq | T::Minus | T::MinusEq | T::Star | T::StarEq
-                | T::Slash | T::SlashEq | T::Percent | T::PercentEq | T::Amp | T::AmpAmp
-                | T::AmpEq | T::Pipe | T::PipePipe | T::PipeEq | T::Caret | T::CaretEq | T::Eq
-                | T::EqEq | T::Lt | T::LtEq | T::LtLt | T::LtLtEq | T::Gt | T::GtEq | T::GtGt
-                | T::GtGtEq | T::Hash | T::HashHash | T::ColonColon | T::ArrowStar | T::DotStar
+                T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit | T::U16StrLit | T::U32StrLit
+                | T::WideStrLit | T::CharLit | T::U8CharLit | T::U16CharLit | T::U32CharLit | T::WideCharLit
+                | T::HeaderNameAngle | T::HeaderNameQuote | T::RParen | T::RBracket | T::LBrace | T::RBrace
+                | T::Ellipsis | T::Comma | T::Semi | T::Colon | T::Question | T::Tilde | T::Bang | T::BangEq
+                | T::Plus | T::PlusEq | T::Minus | T::MinusEq | T::Star | T::StarEq | T::Slash | T::SlashEq
+                | T::Percent | T::PercentEq | T::Amp | T::AmpAmp | T::AmpEq | T::Pipe | T::PipePipe | T::PipeEq
+                | T::Caret | T::CaretEq | T::Eq | T::EqEq | T::Lt | T::LtEq | T::LtLt | T::LtLtEq | T::Gt | T::GtEq
+                | T::GtGt | T::GtGtEq | T::Hash | T::HashHash | T::ColonColon | T::ArrowStar | T::DotStar
                 | T::Spaceship | T::Invalid => break,
             };
             chain += 1;
@@ -1470,14 +1347,13 @@ impl Parser<'_> {
             return self.parenthesized_expression(depth + 1);
         }
         let expr = if token.kind == T::Number {
-            let literal = self.pp.integer_literal(token)
-                .ok_or_else(|| self.expected("integer literal"))?;
-            let (unsigned, wide) = literal.ordinary_type(self.pp.long_is_64)
+            let literal = self.pp.integer_literal(token).ok_or_else(|| self.expected("integer literal"))?;
+            let (unsigned, wide) = literal
+                .ordinary_type(self.pp.long_is_64)
                 .ok_or_else(|| self.expected("representable C integer literal"))?;
             self.ast.push_typed_int_lit(literal.bits, unsigned, wide, span)?
         } else if token.kind.is_char_lit() {
-            let value = self.pp.char_literal(token)
-                .ok_or_else(|| self.expected("character literal"))?;
+            let value = self.pp.char_literal(token).ok_or_else(|| self.expected("character literal"))?;
             // The lexer returns a sign- or zero-extended 32-bit C value.
             // Store its bit pattern, including negative plain-char promotions.
             let (bits, _) = crate::model::split(u64::from_ne_bytes(value.to_ne_bytes()));

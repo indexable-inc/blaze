@@ -13,8 +13,8 @@ use core::simd::{Simd, ToBytes, num::SimdUint};
 
 use blaze_int::{Cast, Int};
 
-use super::plant::{self, Plant};
 use super::EncError;
+use super::plant::{self, Plant};
 
 /// Values in a block.
 pub const BLOCK: usize = 1024;
@@ -103,7 +103,12 @@ pub fn pack<A: core::alloc::Allocator>(
 }
 
 /// Packs directly into the reserved region of either kind of output buffer.
-pub(crate) fn pack_into(n: usize, w: u8, dst: &mut [u8], mut values: impl Iterator<Item = u64>) -> Result<(), EncError> {
+pub(crate) fn pack_into(
+    n: usize,
+    w: u8,
+    dst: &mut [u8],
+    mut values: impl Iterator<Item = u64>,
+) -> Result<(), EncError> {
     if w == 0 {
         return Ok(());
     }
@@ -117,7 +122,8 @@ pub(crate) fn pack_into(n: usize, w: u8, dst: &mut [u8], mut values: impl Iterat
         acc |= u128::from(v & keep) << held;
         held += u32::from(w);
         if held >= 64 {
-            dst.get_mut(at..at + 8).ok_or(EncError::Corrupt { what: "missing packed word", at })?
+            dst.get_mut(at..at + 8)
+                .ok_or(EncError::Corrupt { what: "missing packed word", at })?
                 .copy_from_slice(&acc.truncate_to::<u64>().to_le_bytes());
             acc >>= 64;
             held -= 64;
@@ -242,7 +248,8 @@ pub fn unpack(data: &[u8], w: u8, out: &mut [u64]) {
     let groups = (out.len() / GROUP).min(fit);
     if k.narrow {
         let keep = Simd::<u32, 4>::splat(mask(w).truncate_to::<u32>());
-        let shifts = [0, 1].map(|p| Simd::<u32, 4>::from_array(core::array::from_fn(|l| shift[4 * p + l].truncate_to::<u32>())));
+        let shifts =
+            [0, 1].map(|p| Simd::<u32, 4>::from_array(core::array::from_fn(|l| shift[4 * p + l].truncate_to::<u32>())));
         let shuffles = [Simd::from_array(k.shuffle[0]), Simd::from_array(k.shuffle[1])];
         for (g, chunk) in out.chunks_exact_mut(GROUP).take(groups).enumerate() {
             let base = g * wide;

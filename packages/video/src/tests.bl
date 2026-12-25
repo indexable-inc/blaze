@@ -16,13 +16,14 @@
 use blaze_own::{Alloc, Vec as OwnVec, testing::heap};
 use blaze_sim::{Config, Tape};
 
-use blaze_int::idx;
 use crate::{Colour, ContentLight, Layout, Mastering, MuxError, Muxer, Packet, Track};
+use blaze_int::idx;
 
 const TIMESCALE: u32 = 90_000;
 
 /// An `hvcC` the muxer accepts: version 1 and the 23-byte header, with one array byte after.
-const HVCC: [u8; 24] = [1, 1, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x5a, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f, 0, 0];
+const HVCC: [u8; 24] =
+    [1, 1, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x5a, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f, 0, 0];
 
 fn track(colour: Colour) -> Track<'static> {
     Track { width: 1920, height: 1080, timescale: TIMESCALE, hvcc: &HVCC, colour }
@@ -87,7 +88,8 @@ fn atoms(bytes: &[u8], base: usize) -> Result<Vec<Atom<'_>>, String> {
         let kind: [u8; 4] = bytes[i + 4..i + 8].try_into().expect("4 bytes");
         let (size, header) = match be32(bytes, i) {
             1 if bytes.len() - i >= 16 => {
-                let size = usize::try_from(be64(bytes, i + 8)).map_err(|_| format!("box size exceeds usize at byte {}", base + i))?;
+                let size = usize::try_from(be64(bytes, i + 8))
+                    .map_err(|_| format!("box size exceeds usize at byte {}", base + i))?;
                 (size, 16)
             }
             1 => return Err(format!("box {} at byte {} has a cut-short largesize", kind.escape_ascii(), base + i)),
@@ -311,7 +313,11 @@ fn muxed_boxes_read_back_as_the_packets() {
             Layout::Fragmented => read_fragmented(&file),
         };
         assert_eq!(got, expected(&packets), "the samples read back are the packets ({layout:?})");
-        assert_eq!(i64::try_from(start).expect("media time fits i64"), packets[0].pts - packets[0].dts, "the edit starts at the first presentation");
+        assert_eq!(
+            i64::try_from(start).expect("media time fits i64"),
+            packets[0].pts - packets[0].dts,
+            "the edit starts at the first presentation"
+        );
         let again = mux(&packets, layout, colour, !pieces).expect("valid packets mux");
         assert!(file == again, "the same packets give the same bytes, in pieces or whole ({layout:?})");
     });
@@ -350,7 +356,10 @@ fn the_track_holds_its_hvcc_and_hdr10_colour() {
     assert_eq!(inside[2].body, Mastering::P3_D65_1000.to_bytes());
     assert_eq!(
         inside[2].body,
-        [0x33, 0xc2, 0x86, 0xc4, 0x1d, 0x4c, 0x0b, 0xb8, 0x84, 0xd0, 0x3e, 0x80, 0x3d, 0x13, 0x40, 0x42, 0x00, 0x98, 0x96, 0x80, 0, 0, 0, 1],
+        [
+            0x33, 0xc2, 0x86, 0xc4, 0x1d, 0x4c, 0x0b, 0xb8, 0x84, 0xd0, 0x3e, 0x80, 0x3d, 0x13, 0x40, 0x42, 0x00, 0x98,
+            0x96, 0x80, 0, 0, 0, 1
+        ],
         "mdcv: G, B, R, white (0.00002), max and min luminance (0.0001 nits), as ST 2086 lays out"
     );
     assert_eq!(inside[3].body, [0x03, 0xe8, 0x01, 0x90], "clli: 1000 and 400 nits");

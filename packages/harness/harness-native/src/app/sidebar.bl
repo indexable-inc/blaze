@@ -71,9 +71,13 @@ impl App {
     /// A scroll: over the sidebar's tree it scrolls the tree, else it goes to the terminal under the pointer.
     pub fn scroll_wheel(&mut self, ev: Wheel, m: KeyMods) {
         // An overlay owns wheels even when its content has reached an edge; never scroll the chat underneath it.
-        if self.library_wheel(&ev) { return; }
+        if self.library_wheel(&ev) {
+            return;
+        }
         // Over a lesson's step: it scrolls (app/learn.bl).
-        if self.learn_wheel(&ev) { return; }
+        if self.learn_wheel(&ev) {
+            return;
+        }
         // Over a live browser page: the page scrolls (app/browser.bl).
         if self.browser_wheel(&ev, m) {
             return;
@@ -99,7 +103,11 @@ impl App {
             return;
         }
         let (gdx, gdy) = if ev.precise { (ev.dx / z, ev.dy / z) } else { (ev.dx * 12.0, ev.dy * 12.0) };
-        if self.table_wheel(&ev, z) || self.genui_common_wheel(gdx, gdy) || self.genui_wheel(gdx, gdy) || self.chat_wheel(&ev, z) {
+        if self.table_wheel(&ev, z)
+            || self.genui_common_wheel(gdx, gdy)
+            || self.genui_wheel(gdx, gdy)
+            || self.chat_wheel(&ev, z)
+        {
             return;
         }
         if self.archive_wheel(&ev, z) {
@@ -137,9 +145,9 @@ impl App {
         let sel = self.selected();
         if sel != self.tree.shown_sel {
             let name = sel.map(|e| format!("select:{e}"));
-            let row = kids.iter().find(|c| {
-                c.try_cloned::<&Action>().is_some_and(|a| Some(a.name.as_str()) == name.as_deref())
-            });
+            let row = kids
+                .iter()
+                .find(|c| c.try_cloned::<&Action>().is_some_and(|a| Some(a.name.as_str()) == name.as_deref()));
             match row.and_then(|r| r.try_cloned::<&Laid>()).filter(|r| r.h > 0.0) {
                 Some(r) => {
                     self.tree.shown_sel = sel;

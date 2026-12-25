@@ -8,9 +8,9 @@ use blaze_core::sim::{
     seeds::{self, Ended, Failed, Given, Name, Passed, Seeds, World},
 };
 
-use crate::{cx::Cx, io::Io, mem::TASK_FRAME, rt::catch_unwind, task::said};
 use crate::io::Exit;
 use crate::rt::BUDGET;
+use crate::{cx::Cx, io::Io, mem::TASK_FRAME, rt::catch_unwind, task::said};
 
 /// How a test's program ended, by what it returned.
 pub trait Outcome {

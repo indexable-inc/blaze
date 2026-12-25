@@ -89,12 +89,8 @@ pub struct ZipLimits {
 
 impl ZipLimits {
     /// Generous default bounds (65,536 entries, 64 MiB/entry, 256 MiB total, 4,096-byte names).
-    pub const USUAL: Self = Self {
-        most_entries: 65_536,
-        most_entry_bytes: 64 << 20,
-        most_total_bytes: 256 << 20,
-        most_name_bytes: 4_096,
-    };
+    pub const USUAL: Self =
+        Self { most_entries: 65_536, most_entry_bytes: 64 << 20, most_total_bytes: 256 << 20, most_name_bytes: 4_096 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -161,30 +157,16 @@ impl fmt::Display for ZipError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             ZipError::Truncated => f.write_str("zip: truncated archive or header"),
-            ZipError::MissingEocd => {
-                f.write_str("zip: missing End of Central Directory record")
-            }
+            ZipError::MissingEocd => f.write_str("zip: missing End of Central Directory record"),
             ZipError::BadSignature { expected, found } => {
-                write!(
-                    f,
-                    "zip: bad header signature 0x{found:08x} (expected 0x{expected:08x})"
-                )
+                write!(f, "zip: bad header signature 0x{found:08x} (expected 0x{expected:08x})")
             }
             ZipError::UnsupportedMethod { method } => {
-                write!(
-                    f,
-                    "zip: unsupported compression method {method} (only Store=0 and Deflate=8 supported)"
-                )
+                write!(f, "zip: unsupported compression method {method} (only Store=0 and Deflate=8 supported)")
             }
-            ZipError::UnsupportedEncrypted => {
-                f.write_str("zip: encrypted ZIP entries are not supported")
-            }
-            ZipError::UnsupportedZip64 => {
-                f.write_str("zip: Zip64 and multi-disk ZIP archives are not supported")
-            }
-            ZipError::UnsafePath => {
-                f.write_str("zip: unsafe or invalid archive entry path (zip-slip refused)")
-            }
+            ZipError::UnsupportedEncrypted => f.write_str("zip: encrypted ZIP entries are not supported"),
+            ZipError::UnsupportedZip64 => f.write_str("zip: Zip64 and multi-disk ZIP archives are not supported"),
+            ZipError::UnsafePath => f.write_str("zip: unsafe or invalid archive entry path (zip-slip refused)"),
             ZipError::InvalidUtf8 => f.write_str("zip: entry name is not valid UTF-8"),
             ZipError::TooManyEntries { count, limit } => {
                 write!(f, "zip: archive has {count} entries, exceeding limit {limit}")
@@ -193,25 +175,16 @@ impl fmt::Display for ZipError {
                 write!(f, "zip: entry size {bytes} bytes exceeds limit {limit}")
             }
             ZipError::TotalTooLarge { bytes, limit } => {
-                write!(
-                    f,
-                    "zip: total uncompressed size {bytes} bytes exceeds limit {limit}"
-                )
+                write!(f, "zip: total uncompressed size {bytes} bytes exceeds limit {limit}")
             }
             ZipError::EntryOutOfRange { index, len } => {
                 write!(f, "zip: entry index {index} out of range (archive has {len} entries)")
             }
             ZipError::CrcMismatch { expected, found } => {
-                write!(
-                    f,
-                    "zip: CRC-32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
-                )
+                write!(f, "zip: CRC-32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})")
             }
             ZipError::SizeMismatch { expected, found } => {
-                write!(
-                    f,
-                    "zip: payload size mismatch (expected {expected} bytes, found {found})"
-                )
+                write!(f, "zip: payload size mismatch (expected {expected} bytes, found {found})")
             }
             ZipError::Decompress(err) => write!(f, "zip: deflate decompression failed: {err}"),
             ZipError::Compress(err) => write!(f, "zip: deflate compression failed: {err}"),
@@ -247,9 +220,7 @@ impl<A: Allocator> fmt::Debug for ZipReader<'_, A> {
 
 impl<A: Allocator> PartialEq for ZipReader<'_, A> {
     fn eq(&self, other: &Self) -> bool {
-        self.bytes == other.bytes
-            && self.entries.as_slice() == other.entries.as_slice()
-            && self.limits == other.limits
+        self.bytes == other.bytes && self.entries.as_slice() == other.entries.as_slice() && self.limits == other.limits
     }
 }
 
@@ -290,10 +261,7 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
 
         let entry_count = usize::from(total_entries);
         if entry_count > limits.most_entries {
-            return Err(ZipError::TooManyEntries {
-                count: entry_count,
-                limit: limits.most_entries,
-            });
+            return Err(ZipError::TooManyEntries { count: entry_count, limit: limits.most_entries });
         }
 
         let cd_offset = blaze_int::idx(cd_offset_u32);
@@ -345,28 +313,19 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
             }
 
             if name_len > limits.most_name_bytes {
-                return Err(ZipError::EntryTooLarge {
-                    bytes: name_len,
-                    limit: limits.most_name_bytes,
-                });
+                return Err(ZipError::EntryTooLarge { bytes: name_len, limit: limits.most_name_bytes });
             }
 
             let uncomp_usize = blaze_int::idx(uncompressed_size);
             if uncomp_usize > limits.most_entry_bytes {
-                return Err(ZipError::EntryTooLarge {
-                    bytes: uncomp_usize,
-                    limit: limits.most_entry_bytes,
-                });
+                return Err(ZipError::EntryTooLarge { bytes: uncomp_usize, limit: limits.most_entry_bytes });
             }
 
-            total_uncompressed = total_uncompressed.checked_add(uncomp_usize).ok_or(
-                ZipError::TotalTooLarge { bytes: usize::MAX, limit: limits.most_total_bytes },
-            )?;
+            total_uncompressed = total_uncompressed
+                .checked_add(uncomp_usize)
+                .ok_or(ZipError::TotalTooLarge { bytes: usize::MAX, limit: limits.most_total_bytes })?;
             if total_uncompressed > limits.most_total_bytes {
-                return Err(ZipError::TotalTooLarge {
-                    bytes: total_uncompressed,
-                    limit: limits.most_total_bytes,
-                });
+                return Err(ZipError::TotalTooLarge { bytes: total_uncompressed, limit: limits.most_total_bytes });
             }
 
             let name_end = fixed_end.checked_add(name_len).ok_or(ZipError::Truncated)?;
@@ -388,14 +347,7 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
 
             entries
                 .try_push(CdEntry {
-                    meta: EntryMeta {
-                        name,
-                        compression,
-                        crc32,
-                        compressed_size,
-                        uncompressed_size,
-                        is_dir,
-                    },
+                    meta: EntryMeta { name, compression, crc32, compressed_size, uncompressed_size, is_dir },
                     local_header_offset,
                 })
                 .map_err(|refused| ZipError::Alloc(refused.why))?;
@@ -439,11 +391,7 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
 
     /// Extract, verify Local File Header, decompress (if Deflate), check exact length, and
     /// verify IEEE CRC-32 for entry `index` into `alloc`.
-    pub fn read_entry_in<B: Allocator + Copy>(
-        &self,
-        index: usize,
-        alloc: B,
-    ) -> Result<Vec<u8, B>, ZipError> {
+    pub fn read_entry_in<B: Allocator + Copy>(&self, index: usize, alloc: B) -> Result<Vec<u8, B>, ZipError> {
         self.read_entry_in_planted(index, alloc, false)
     }
 
@@ -453,10 +401,7 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
         alloc: B,
         plant_skip_crc: bool,
     ) -> Result<Vec<u8, B>, ZipError> {
-        let entry = self.entries.get(index).ok_or(ZipError::EntryOutOfRange {
-            index,
-            len: self.entries.len(),
-        })?;
+        let entry = self.entries.get(index).ok_or(ZipError::EntryOutOfRange { index, len: self.entries.len() })?;
 
         let off = entry.local_header_offset;
         let lfh_fixed_end = off.checked_add(LFH_FIXED_LEN).ok_or(ZipError::Truncated)?;
@@ -504,10 +449,7 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
         let lfh_name_len = usize::from(read_u16_le(self.bytes, off + 26)?);
         let lfh_extra_len = usize::from(read_u16_le(self.bytes, off + 28)?);
         let lfh_name_end = lfh_fixed_end.checked_add(lfh_name_len).ok_or(ZipError::Truncated)?;
-        let lfh_name_bytes = self
-            .bytes
-            .get(lfh_fixed_end..lfh_name_end)
-            .ok_or(ZipError::Truncated)?;
+        let lfh_name_bytes = self.bytes.get(lfh_fixed_end..lfh_name_end).ok_or(ZipError::Truncated)?;
         if lfh_name_bytes != entry.meta.name.as_bytes() {
             return Err(ZipError::UnsafePath);
         }
@@ -519,28 +461,20 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
 
         let expected_uncomp = blaze_int::idx(entry.meta.uncompressed_size);
         if expected_uncomp > self.limits.most_entry_bytes {
-            return Err(ZipError::EntryTooLarge {
-                bytes: expected_uncomp,
-                limit: self.limits.most_entry_bytes,
-            });
+            return Err(ZipError::EntryTooLarge { bytes: expected_uncomp, limit: self.limits.most_entry_bytes });
         }
 
         let out = match entry.meta.compression {
             Compression::Store => {
                 if payload.len() != expected_uncomp {
-                    return Err(ZipError::SizeMismatch {
-                        expected: expected_uncomp,
-                        found: payload.len(),
-                    });
+                    return Err(ZipError::SizeMismatch { expected: expected_uncomp, found: payload.len() });
                 }
-                let mut out =
-                    Vec::try_with_capacity_in(expected_uncomp, alloc).map_err(ZipError::Alloc)?;
+                let mut out = Vec::try_with_capacity_in(expected_uncomp, alloc).map_err(ZipError::Alloc)?;
                 out.try_extend_from_slice(payload).map_err(ZipError::Alloc)?;
                 out
             }
             Compression::Deflate => {
-                let mut out =
-                    Vec::try_with_capacity_in(expected_uncomp, alloc).map_err(ZipError::Alloc)?;
+                let mut out = Vec::try_with_capacity_in(expected_uncomp, alloc).map_err(ZipError::Alloc)?;
                 let inflate_limits = InflateLimits {
                     most_out: u64::try_from(self.limits.most_entry_bytes).unwrap_or(u64::MAX),
                     most_ratio: MAX_RATIO,
@@ -549,10 +483,7 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
                 blaze_deflate::inflate(payload, inflate_limits, alloc, &mut out)
                     .map_err(|err| map_inflate_err(err, self.limits.most_entry_bytes))?;
                 if out.len() != expected_uncomp {
-                    return Err(ZipError::SizeMismatch {
-                        expected: expected_uncomp,
-                        found: out.len(),
-                    });
+                    return Err(ZipError::SizeMismatch { expected: expected_uncomp, found: out.len() });
                 }
                 out
             }
@@ -563,10 +494,7 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
             hasher.update(out.as_slice());
             let computed = hasher.finish();
             if computed != entry.meta.crc32 {
-                return Err(ZipError::CrcMismatch {
-                    expected: entry.meta.crc32,
-                    found: computed,
-                });
+                return Err(ZipError::CrcMismatch { expected: entry.meta.crc32, found: computed });
             }
         }
 
@@ -617,12 +545,7 @@ impl<A: Allocator + Copy> ZipWriter<A> {
     /// Start an empty ZIP archive in `alloc`.
     #[must_use]
     pub fn new_in(alloc: A) -> Self {
-        Self {
-            alloc,
-            buf: Vec::new_in(alloc),
-            names: Vec::new_in(alloc),
-            entries: Vec::new_in(alloc),
-        }
+        Self { alloc, buf: Vec::new_in(alloc), names: Vec::new_in(alloc), entries: Vec::new_in(alloc) }
     }
 
     /// Number of entries written so far.
@@ -642,12 +565,7 @@ impl<A: Allocator + Copy> ZipWriter<A> {
     /// Add a file (or directory entry if `name` ends with `/` and `data` is empty) to the archive.
     ///
     /// Refuses unsafe paths (zip-slip) with [`ZipError::UnsafePath`].
-    pub fn add_file(
-        &mut self,
-        name: &str,
-        data: &[u8],
-        compression: Compression,
-    ) -> Result<(), ZipError> {
+    pub fn add_file(&mut self, name: &str, data: &[u8], compression: Compression) -> Result<(), ZipError> {
         validate_entry_name(name)?;
         let is_dir = name.ends_with('/');
         if is_dir && !data.is_empty() {
@@ -679,24 +597,18 @@ impl<A: Allocator + Copy> ZipWriter<A> {
         }
 
         let extra_slash: usize = if append_slash { 1 } else { 0 };
-        let full_name_len = name.len().checked_add(extra_slash).ok_or(ZipError::EntryTooLarge {
-            bytes: usize::MAX,
-            limit: usize::from(u16::MAX),
-        })?;
-        let name_len_u16 = u16::try_from(full_name_len).map_err(|_| ZipError::EntryTooLarge {
-            bytes: full_name_len,
-            limit: usize::from(u16::MAX),
-        })?;
+        let full_name_len = name
+            .len()
+            .checked_add(extra_slash)
+            .ok_or(ZipError::EntryTooLarge { bytes: usize::MAX, limit: usize::from(u16::MAX) })?;
+        let name_len_u16 = u16::try_from(full_name_len)
+            .map_err(|_| ZipError::EntryTooLarge { bytes: full_name_len, limit: usize::from(u16::MAX) })?;
 
-        let uncompressed_size = u32::try_from(data.len())
-            .ok()
-            .filter(|&n| n < u32::MAX)
-            .ok_or(ZipError::UnsupportedZip64)?;
+        let uncompressed_size =
+            u32::try_from(data.len()).ok().filter(|&n| n < u32::MAX).ok_or(ZipError::UnsupportedZip64)?;
 
-        let local_header_offset = u32::try_from(self.buf.len())
-            .ok()
-            .filter(|&n| n < u32::MAX)
-            .ok_or(ZipError::UnsupportedZip64)?;
+        let local_header_offset =
+            u32::try_from(self.buf.len()).ok().filter(|&n| n < u32::MAX).ok_or(ZipError::UnsupportedZip64)?;
 
         let mut hasher = Crc32::new();
         hasher.update(data);
@@ -706,16 +618,13 @@ impl<A: Allocator + Copy> ZipWriter<A> {
         let payload: &[u8] = match compression {
             Compression::Store => data,
             Compression::Deflate => {
-                blaze_deflate::deflate(data, Level::Default, self.alloc, &mut deflated)
-                    .map_err(map_deflate_err)?;
+                blaze_deflate::deflate(data, Level::Default, self.alloc, &mut deflated).map_err(map_deflate_err)?;
                 deflated.as_slice()
             }
         };
 
-        let compressed_size = u32::try_from(payload.len())
-            .ok()
-            .filter(|&n| n < u32::MAX)
-            .ok_or(ZipError::UnsupportedZip64)?;
+        let compressed_size =
+            u32::try_from(payload.len()).ok().filter(|&n| n < u32::MAX).ok_or(ZipError::UnsupportedZip64)?;
 
         let needed = LFH_FIXED_LEN
             .checked_add(full_name_len)
@@ -769,30 +678,17 @@ impl<A: Allocator + Copy> ZipWriter<A> {
     /// ZIP archive bytes.
     pub fn finish(mut self) -> Result<Vec<u8, A>, ZipError> {
         let cd_offset_usize = self.buf.len();
-        let cd_offset = u32::try_from(cd_offset_usize)
-            .ok()
-            .filter(|&n| n < u32::MAX)
-            .ok_or(ZipError::UnsupportedZip64)?;
+        let cd_offset =
+            u32::try_from(cd_offset_usize).ok().filter(|&n| n < u32::MAX).ok_or(ZipError::UnsupportedZip64)?;
 
-        let entry_count_u16 = u16::try_from(self.entries.len())
-            .ok()
-            .filter(|&n| n < u16::MAX)
-            .ok_or(ZipError::UnsupportedZip64)?;
+        let entry_count_u16 =
+            u16::try_from(self.entries.len()).ok().filter(|&n| n < u16::MAX).ok_or(ZipError::UnsupportedZip64)?;
 
         for entry in self.entries.as_slice() {
-            let name_end = entry
-                .name_offset
-                .checked_add(entry.name_len)
-                .ok_or(ZipError::Truncated)?;
-            let name_bytes = self
-                .names
-                .get(entry.name_offset..name_end)
-                .ok_or(ZipError::Truncated)?;
-            let name_len_u16 =
-                u16::try_from(entry.name_len).map_err(|_| ZipError::EntryTooLarge {
-                    bytes: entry.name_len,
-                    limit: usize::from(u16::MAX),
-                })?;
+            let name_end = entry.name_offset.checked_add(entry.name_len).ok_or(ZipError::Truncated)?;
+            let name_bytes = self.names.get(entry.name_offset..name_end).ok_or(ZipError::Truncated)?;
+            let name_len_u16 = u16::try_from(entry.name_len)
+                .map_err(|_| ZipError::EntryTooLarge { bytes: entry.name_len, limit: usize::from(u16::MAX) })?;
             let ext_attrs = if entry.is_dir { EXT_ATTR_DIR } else { EXT_ATTR_FILE };
 
             write_u32_le(&mut self.buf, CDH_SIG)?;
@@ -816,10 +712,7 @@ impl<A: Allocator + Copy> ZipWriter<A> {
         }
 
         let cd_size_usize = self.buf.len().saturating_sub(cd_offset_usize);
-        let cd_size = u32::try_from(cd_size_usize)
-            .ok()
-            .filter(|&n| n < u32::MAX)
-            .ok_or(ZipError::UnsupportedZip64)?;
+        let cd_size = u32::try_from(cd_size_usize).ok().filter(|&n| n < u32::MAX).ok_or(ZipError::UnsupportedZip64)?;
 
         write_u32_le(&mut self.buf, EOCD_SIG)?;
         write_u16_le(&mut self.buf, 0u16)?; // number of this disk
@@ -844,9 +737,7 @@ fn find_eocd(bytes: &[u8]) -> Result<usize, ZipError> {
     loop {
         if read_u32_le(bytes, pos)? == EOCD_SIG {
             let comment_len = usize::from(read_u16_le(bytes, pos + 20)?);
-            let expected_end = pos
-                .checked_add(EOCD_FIXED_LEN)
-                .and_then(|v| v.checked_add(comment_len));
+            let expected_end = pos.checked_add(EOCD_FIXED_LEN).and_then(|v| v.checked_add(comment_len));
             if expected_end == Some(bytes.len()) {
                 return Ok(pos);
             }
@@ -925,10 +816,9 @@ fn map_deflate_err(err: DeflateError) -> ZipError {
 
 fn map_inflate_err(err: blaze_deflate::Error, max_entry_bytes: usize) -> ZipError {
     match err.why {
-        InflateWhy::OutputOver { .. } | InflateWhy::RatioOver { .. } => ZipError::EntryTooLarge {
-            bytes: max_entry_bytes.saturating_add(1),
-            limit: max_entry_bytes,
-        },
+        InflateWhy::OutputOver { .. } | InflateWhy::RatioOver { .. } => {
+            ZipError::EntryTooLarge { bytes: max_entry_bytes.saturating_add(1), limit: max_entry_bytes }
+        }
         InflateWhy::Alloc(failure) => ZipError::Alloc(failure),
         InflateWhy::BlockType
         | InflateWhy::StoredLength { .. }
@@ -964,9 +854,7 @@ mod tests {
     use blaze_own::{String as OwnString, Vec as OwnVec, format_in, testing::heap};
     use blaze_sim::{Broke, Config, Tape};
 
-    use super::{
-        Compression, LFH_FIXED_LEN, ZipError, ZipLimits, ZipReader, ZipWriter, validate_entry_name,
-    };
+    use super::{Compression, LFH_FIXED_LEN, ZipError, ZipLimits, ZipReader, ZipWriter, validate_entry_name};
 
     #[test]
     fn zip_store_deflate_empty_and_dir_round_trip() {
@@ -976,20 +864,14 @@ mod tests {
         let mut writer = ZipWriter::new_in(alloc);
         writer.add_dir("docs/").expect("dir");
         writer.add_file("empty.txt", b"", Compression::Store).expect("empty store");
-        writer
-            .add_file("empty_deflate.txt", b"", Compression::Deflate)
-            .expect("empty deflate");
-        writer
-            .add_file("docs/hello.txt", b"hello from blaze_zip!", Compression::Store)
-            .expect("store file");
+        writer.add_file("empty_deflate.txt", b"", Compression::Deflate).expect("empty deflate");
+        writer.add_file("docs/hello.txt", b"hello from blaze_zip!", Compression::Store).expect("store file");
 
         let mut repeated = OwnVec::new_in(alloc);
         for _ in 0..256 {
             repeated.extend_from_slice(b"the quick brown fox jumps over the lazy dog\n");
         }
-        writer
-            .add_file("docs/fox.txt", repeated.as_slice(), Compression::Deflate)
-            .expect("deflate file");
+        writer.add_file("docs/fox.txt", repeated.as_slice(), Compression::Deflate).expect("deflate file");
 
         let archive = writer.finish().expect("finish");
         let reader = ZipReader::open_in(archive.as_slice(), ZipLimits::SHIPPED, alloc).expect("open");
@@ -1009,19 +891,13 @@ mod tests {
         assert_eq!(reader.read_entry_in(idx_ed, alloc).expect("read ed").as_slice(), b"");
 
         let idx_hello = reader.find("docs/hello.txt").expect("find hello");
-        assert_eq!(
-            reader.read_entry_in(idx_hello, alloc).expect("read hello").as_slice(),
-            b"hello from blaze_zip!"
-        );
+        assert_eq!(reader.read_entry_in(idx_hello, alloc).expect("read hello").as_slice(), b"hello from blaze_zip!");
 
         let idx_fox = reader.find("docs/fox.txt").expect("find fox");
         let meta_fox = reader.meta(idx_fox).expect("meta fox");
         assert_eq!(meta_fox.compression, Compression::Deflate);
         assert!(meta_fox.compressed_size < meta_fox.uncompressed_size);
-        assert_eq!(
-            reader.read_entry_in(idx_fox, alloc).expect("read fox").as_slice(),
-            repeated.as_slice()
-        );
+        assert_eq!(reader.read_entry_in(idx_fox, alloc).expect("read fox").as_slice(), repeated.as_slice());
     }
 
     #[test]
@@ -1030,24 +906,11 @@ mod tests {
         let alloc = h.alloc();
 
         for bad in [
-            "",
-            "/",
-            "/abs/path",
-            "../etc/passwd",
-            "a/../b",
-            "a/..",
-            "./rel",
-            "a\\b",
-            "a//b",
-            "a\0b",
-            "C:evil.txt",
+            "", "/", "/abs/path", "../etc/passwd", "a/../b", "a/..", "./rel", "a\\b", "a//b", "a\0b", "C:evil.txt",
         ] {
             assert_eq!(validate_entry_name(bad), Err(ZipError::UnsafePath));
             let mut w = ZipWriter::new_in(alloc);
-            assert_eq!(
-                w.add_file(bad, b"x", Compression::Store),
-                Err(ZipError::UnsafePath)
-            );
+            assert_eq!(w.add_file(bad, b"x", Compression::Store), Err(ZipError::UnsafePath));
         }
 
         // Craft a raw archive whose Central Directory contains "../evil.txt" (same length as
@@ -1068,10 +931,7 @@ mod tests {
                 i += 1;
             }
         }
-        assert_eq!(
-            ZipReader::open_in(raw.as_slice(), ZipLimits::SHIPPED, alloc),
-            Err(ZipError::UnsafePath)
-        );
+        assert_eq!(ZipReader::open_in(raw.as_slice(), ZipLimits::SHIPPED, alloc), Err(ZipError::UnsafePath));
     }
 
     #[test]
@@ -1088,10 +948,7 @@ mod tests {
             *byte ^= 0xFF;
         }
         let reader = ZipReader::open_in(raw.as_slice(), ZipLimits::SHIPPED, alloc).expect("open");
-        assert!(matches!(
-            reader.read_entry_in(0, alloc),
-            Err(ZipError::CrcMismatch { .. })
-        ));
+        assert!(matches!(reader.read_entry_in(0, alloc), Err(ZipError::CrcMismatch { .. })));
 
         // 2. Zip-bomb refusal via `most_entry_bytes` (both declared AND spoofed header).
         let mut bomb_plain = OwnVec::new_in(alloc);
@@ -1100,12 +957,8 @@ mod tests {
         wb.add_file("bomb.bin", bomb_plain.as_slice(), Compression::Deflate).expect("add bomb");
         let bomb_raw = wb.finish().expect("finish bomb");
 
-        let strict = ZipLimits {
-            most_entries: 16,
-            most_entry_bytes: 1_024,
-            most_total_bytes: 4_096,
-            most_name_bytes: 256,
-        };
+        let strict =
+            ZipLimits { most_entries: 16, most_entry_bytes: 1_024, most_total_bytes: 4_096, most_name_bytes: 256 };
         assert!(matches!(
             ZipReader::open_in(bomb_raw.as_slice(), strict, alloc),
             Err(ZipError::EntryTooLarge { bytes: 32_768, limit: 1_024 })
@@ -1124,25 +977,16 @@ mod tests {
         }
         // CDH uncompressed size is at cd_offset + 24..28.
         let eocd_pos = spoofed.len() - 22;
-        let cd_off = u32::from_le_bytes(
-            spoofed
-                .get(eocd_pos + 16..eocd_pos + 20)
-                .expect("cd_off")
-                .try_into()
-                .expect("arr"),
-        );
+        let cd_off =
+            u32::from_le_bytes(spoofed.get(eocd_pos + 16..eocd_pos + 20).expect("cd_off").try_into().expect("arr"));
         let cd_uncomp_pos = usize::try_from(cd_off).expect("usize") + 24;
         if let Some(dst) = spoofed.get_mut(cd_uncomp_pos..cd_uncomp_pos + 4) {
             assert_eq!(dst, orig_bytes.as_slice());
             dst.copy_from_slice(&fake_bytes);
         }
 
-        let reader_spoofed =
-            ZipReader::open_in(spoofed.as_slice(), strict, alloc).expect("open spoofed");
-        assert!(matches!(
-            reader_spoofed.read_entry_in(0, alloc),
-            Err(ZipError::EntryTooLarge { limit: 1_024, .. })
-        ));
+        let reader_spoofed = ZipReader::open_in(spoofed.as_slice(), strict, alloc).expect("open spoofed");
+        assert!(matches!(reader_spoofed.read_entry_in(0, alloc), Err(ZipError::EntryTooLarge { limit: 1_024, .. })));
     }
 
     struct DrawnFile<A: Allocator> {
@@ -1151,11 +995,7 @@ mod tests {
         compression: Compression,
     }
 
-    fn draw_files<A: Allocator + Copy>(
-        tape: &Tape,
-        force_nonempty_store: bool,
-        alloc: A,
-    ) -> OwnVec<DrawnFile<A>, A> {
+    fn draw_files<A: Allocator + Copy>(tape: &Tape, force_nonempty_store: bool, alloc: A) -> OwnVec<DrawnFile<A>, A> {
         let min_count = if force_nonempty_store { 1usize } else { 0usize };
         let count = tape.int_in(min_count..=6usize, "file_count");
         let mut out = OwnVec::new_in(alloc);
@@ -1205,9 +1045,8 @@ mod tests {
                     .add_file(file.name.as_str(), file.data.as_slice(), file.compression)
                     .map_err(|e| Broke::Oracle(format_in!(alloc, "add_file failed: {e}").as_str().into()))?;
             }
-            let archive = writer
-                .finish()
-                .map_err(|e| Broke::Oracle(format_in!(alloc, "finish failed: {e}").as_str().into()))?;
+            let archive =
+                writer.finish().map_err(|e| Broke::Oracle(format_in!(alloc, "finish failed: {e}").as_str().into()))?;
 
             let reader = ZipReader::open_in(archive.as_slice(), ZipLimits::SHIPPED, alloc)
                 .map_err(|e| Broke::Oracle(format_in!(alloc, "open failed: {e}").as_str().into()))?;
@@ -1215,15 +1054,13 @@ mod tests {
                 return Err(Broke::Oracle("entry count mismatch".into()));
             }
             for (idx, file) in files.as_slice().iter().enumerate() {
-                let meta = reader
-                    .meta(idx)
-                    .ok_or_else(|| Broke::Oracle("missing meta".into()))?;
+                let meta = reader.meta(idx).ok_or_else(|| Broke::Oracle("missing meta".into()))?;
                 if meta.name != file.name.as_str() || meta.compression != file.compression {
                     return Err(Broke::Oracle("meta mismatch".into()));
                 }
-                let extracted = reader.read_entry_in(idx, alloc).map_err(|e| {
-                    Broke::Oracle(format_in!(alloc, "read_entry failed: {e}").as_str().into())
-                })?;
+                let extracted = reader
+                    .read_entry_in(idx, alloc)
+                    .map_err(|e| Broke::Oracle(format_in!(alloc, "read_entry failed: {e}").as_str().into()))?;
                 if extracted.as_slice() != file.data.as_slice() {
                     return Err(Broke::Oracle("extracted payload mismatch".into()));
                 }
@@ -1242,12 +1079,8 @@ mod tests {
                     }
                 }
             }
-            let tiny_limits = ZipLimits {
-                most_entries: 16,
-                most_entry_bytes: 4_096,
-                most_total_bytes: 16_384,
-                most_name_bytes: 256,
-            };
+            let tiny_limits =
+                ZipLimits { most_entries: 16, most_entry_bytes: 4_096, most_total_bytes: 16_384, most_name_bytes: 256 };
             if let Ok(fuzz_reader) = ZipReader::open_in(hostile.as_slice(), tiny_limits, alloc) {
                 for idx in 0..fuzz_reader.len() {
                     drop(fuzz_reader.read_entry_in(idx, alloc));
@@ -1271,14 +1104,11 @@ mod tests {
                     .add_file(file.name.as_str(), file.data.as_slice(), file.compression)
                     .map_err(|e| Broke::Oracle(format_in!(alloc, "add_file failed: {e}").as_str().into()))?;
             }
-            let mut corrupted = writer
-                .finish()
-                .map_err(|e| Broke::Oracle(format_in!(alloc, "finish failed: {e}").as_str().into()))?;
+            let mut corrupted =
+                writer.finish().map_err(|e| Broke::Oracle(format_in!(alloc, "finish failed: {e}").as_str().into()))?;
 
             // Corrupt 1 byte inside entry 0's stored payload (header CRC remains untouched).
-            let first = files
-                .first()
-                .ok_or_else(|| Broke::Oracle("missing first file".into()))?;
+            let first = files.first().ok_or_else(|| Broke::Oracle("missing first file".into()))?;
             let byte_idx = tape.index(first.data.len(), "corrupt_offset");
             let xor = tape.int_in(1u8..=255u8, "corrupt_xor");
             let abs_off = LFH_FIXED_LEN + first.name.len() + byte_idx;
@@ -1291,9 +1121,9 @@ mod tests {
             match reader.read_entry_in_planted(0, alloc, plant) {
                 Err(ZipError::CrcMismatch { .. }) => Ok(()),
                 Ok(_) => Err(Broke::Oracle("corrupted payload was accepted without CrcMismatch".into())),
-                Err(other) => Err(Broke::Oracle(
-                    format_in!(alloc, "expected CrcMismatch, got {other}").as_str().into(),
-                )),
+                Err(other) => {
+                    Err(Broke::Oracle(format_in!(alloc, "expected CrcMismatch, got {other}").as_str().into()))
+                }
             }
         });
     }

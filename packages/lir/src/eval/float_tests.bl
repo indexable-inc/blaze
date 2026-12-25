@@ -19,8 +19,8 @@
 //! needs no other implementation of binary16 arithmetic. Its two conversions are written here
 //! independently of the code under test.
 
-use crate::tests::must_ok_msg;
 use crate::arith::float::{float_bin, float_convert, float_to_int, float_unary, int_to_float};
+use crate::tests::must_ok_msg;
 use crate::{Op, Ty};
 
 /// A seeded splitmix64: the same pairs on every run and machine.
@@ -40,19 +40,31 @@ const OPS: [Op; 5] = [Op::Fadd, Op::Fsub, Op::Fmul, Op::Fdiv, Op::Frem];
 
 /// Values random bits rarely reach: zeros, ones, the extremes, infinities, NaNs.
 const F32_EDGES: [u32; 12] = [
-    0x0000_0000, 0x8000_0000, 0x3F80_0000, 0xBF80_0000, 0x0000_0001, 0x8000_0001, 0x007F_FFFF,
-    0x0080_0000, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000,
+    0x0000_0000, 0x8000_0000, 0x3F80_0000, 0xBF80_0000, 0x0000_0001, 0x8000_0001, 0x007F_FFFF, 0x0080_0000,
+    0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000,
 ];
 const F64_EDGES: [u64; 12] = [
-    0, 1 << 63, 0x3FF0_0000_0000_0000, 0xBFF0_0000_0000_0000, 1, (1 << 63) | 1, 0x000F_FFFF_FFFF_FFFF,
-    0x0010_0000_0000_0000, 0x7FEF_FFFF_FFFF_FFFF, 0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000,
+    0,
+    1 << 63,
+    0x3FF0_0000_0000_0000,
+    0xBFF0_0000_0000_0000,
+    1,
+    (1 << 63) | 1,
+    0x000F_FFFF_FFFF_FFFF,
+    0x0010_0000_0000_0000,
+    0x7FEF_FFFF_FFFF_FFFF,
+    0x7FF0_0000_0000_0000,
+    0xFFF0_0000_0000_0000,
     0x7FF8_0000_0000_0000,
 ];
 
 fn host<T>(op: Op, a: T, b: T) -> T
 where
-    T: core::ops::Add<Output = T> + core::ops::Sub<Output = T> + core::ops::Mul<Output = T>
-        + core::ops::Div<Output = T> + core::ops::Rem<Output = T>,
+    T: core::ops::Add<Output = T>
+        + core::ops::Sub<Output = T>
+        + core::ops::Mul<Output = T>
+        + core::ops::Div<Output = T>
+        + core::ops::Rem<Output = T>,
 {
     if op == Op::Fadd {
         a + b
@@ -257,7 +269,10 @@ fn integer_endpoints_after_truncation() {
     assert_eq!(int_to_float(Op::UitoFp, 65520, 16, Ty::F16), Ok(0x7c00));
     assert_eq!(float_to_int(Op::FptoUi, Ty::F16, 0xbbff, 1), Ok((0, true)));
     assert_eq!(float_to_int(Op::FptoSi, Ty::F16, 0xfc00, 1), Ok((1, false)));
-    assert_eq!(float_to_int(Op::FptoSi, Ty::F64, 0x43e0_0000_0000_0000, 64), Ok((u128::from(i64::MAX.unsigned_abs()), false)));
+    assert_eq!(
+        float_to_int(Op::FptoSi, Ty::F64, 0x43e0_0000_0000_0000, 64),
+        Ok((u128::from(i64::MAX.unsigned_abs()), false))
+    );
 }
 
 #[test]
@@ -274,8 +289,11 @@ fn square_root_and_integral_rounding() {
         let x = f64::from_bits(bits);
         if !x.is_nan() {
             for (op, expected) in [
-                (Op::Floor, x.floor()), (Op::Ceil, x.ceil()), (Op::Ftrunc, x.trunc()),
-                (Op::Nearest, x.round_ties_even()), (Op::Fround, x.round()),
+                (Op::Floor, x.floor()),
+                (Op::Ceil, x.ceil()),
+                (Op::Ftrunc, x.trunc()),
+                (Op::Nearest, x.round_ties_even()),
+                (Op::Fround, x.round()),
             ] {
                 assert_eq!(float_unary(op, Ty::F64, u128::from(bits)), Ok(u128::from(expected.to_bits())));
             }

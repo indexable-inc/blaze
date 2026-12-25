@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use syntax::{Edition, SourceFile};
 
 use crate::{
-    Decisions, WorkspaceSnapshot, analyze_workspace, build_questions, compile_file_functions,
-    compile_struct_sm, convert_workspace, generate_comptime_scaffold,
+    Decisions, WorkspaceSnapshot, analyze_workspace, build_questions, compile_file_functions, compile_struct_sm,
+    convert_workspace, generate_comptime_scaffold,
     questions::AllocStrategy,
     rewrite::{SpanEdit, apply_span_edits, rewrite_manifest, rewrite_rust_source},
 };
@@ -69,11 +69,7 @@ pub fn load_and_write(prefix: &str, unused_later: u32) -> Result<String, String>
         ("sim_test_code", &sm.sim_test_code),
     ] {
         let parsed = SourceFile::parse(code, Edition::CURRENT);
-        assert!(
-            parsed.errors().is_empty(),
-            "{label} had parse errors: {:?}\n---\n{code}",
-            parsed.errors()
-        );
+        assert!(parsed.errors().is_empty(), "{label} had parse errors: {:?}\n---\n{code}", parsed.errors());
     }
 }
 
@@ -264,9 +260,13 @@ fn package_editions_are_local_and_repeatable() {
     let convert = |text: &str| rewrite_manifest(text, &[], &[], &BTreeMap::new(), None, heap());
     let workspace = "[workspace.package]\nedition = '2024'\n";
     assert_eq!(convert(workspace), workspace);
-    for edition in ["", "edition = '2021'", "edition.workspace = true", "edition = { workspace = true }",
-        "[package.edition]\nworkspace = true"]
-    {
+    for edition in [
+        "",
+        "edition = '2021'",
+        "edition.workspace = true",
+        "edition = { workspace = true }",
+        "[package.edition]\nworkspace = true",
+    ] {
         let src = format!("[package] # keep\nname = 'sample'\n{edition}\n{workspace}");
         let out = convert(&src);
         assert!(out.contains("edition = \"blaze-2026.11\""), "{out}");
@@ -279,11 +279,15 @@ fn package_editions_are_local_and_repeatable() {
 fn converted_library_uses_a_capability_vector_and_explicit_integer_conversion() {
     let mut snap = WorkspaceSnapshot::default();
     snap.files.insert("Cargo.toml".to_owned(), "[package]\nname = 'bytes'\nedition = '2024'\n".to_owned());
-    snap.files.insert("src/lib.rs".to_owned(), r#"//! Byte buffer
+    snap.files.insert(
+        "src/lib.rs".to_owned(),
+        r#"//! Byte buffer
 pub fn bytes(n: u32) -> Vec<u8> {
     Vec::with_capacity(n as usize)
 }
-"#.to_owned());
+"#
+        .to_owned(),
+    );
     let analysis = analyze_workspace(&snap, heap());
     let result = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
     assert!(result.files["Cargo.toml"].contains("edition = \"blaze-2026.11\""));
@@ -334,7 +338,8 @@ fn unsupported_conversions_preserve_the_snapshot() {
         snap.files.insert("Cargo.toml".to_owned(), "[package]\nname = 'demo'\n".to_owned());
         snap.files.insert("src/lib.rs".to_owned(), input.to_owned());
         let analysis = analyze_workspace(&snap, heap());
-        let result = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
+        let result =
+            convert_workspace(&snap, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
         assert!(result.crate_summaries.is_empty(), "{input}");
         assert_eq!(result.files, snap.files);
     }
@@ -343,8 +348,10 @@ fn unsupported_conversions_preserve_the_snapshot() {
 #[test]
 fn byte_reader_lifts_into_a_capability_vector() {
     let source = r#"pub fn load() -> Result<Vec<u8>, String> { std::fs::read("f") }"#;
-    let machines = with alloc = heap() { crate::compile_file_functions_opts(source, None, None, crate::SmAllocMode::ExplicitAlloc) }
-        .expect("byte reader lifts");
+    let machines = with alloc = heap() {
+        crate::compile_file_functions_opts(source, None, None, crate::SmAllocMode::ExplicitAlloc)
+    }
+    .expect("byte reader lifts");
     let machine = machines.first().expect("load");
     assert!(machine.sans_io_code.contains("blaze_own::cap::Vec<u8>"));
     assert!(machine.runtime_driver_code.contains("blaze_own::cap::Vec::try_from_slice(b.as_slice())"));
@@ -355,9 +362,7 @@ fn byte_reader_lifts_into_a_capability_vector() {
 fn manifest_additions_converge_on_the_first_pass() {
     let src = "[package]\nname = 'sample'\n";
     let dependencies = BTreeMap::from([("blaze-entry".to_owned(), ["requests".to_owned()].into())]);
-    let convert = |text: &str| {
-        rewrite_manifest(text, &[], &[], &dependencies, None, heap())
-    };
+    let convert = |text: &str| rewrite_manifest(text, &[], &[], &dependencies, None, heap());
     let out = convert(src);
     assert!(out.contains("features = [\"requests\"]"), "{out}");
     assert_eq!(convert(&out), out);
@@ -380,16 +385,16 @@ sample = "unchanged"
 "#;
     let bin = "[[bin]]\nname = \"demo\"\n";
     let src = format!("{package}[dependencies] # keep this comment\nrsa = \"1\"\n{bin}");
-    let out = rewrite_manifest(&src, &[], &[], &BTreeMap::from([("blaze-own".to_owned(), Default::default())]), None, heap());
+    let out =
+        rewrite_manifest(&src, &[], &[], &BTreeMap::from([("blaze-own".to_owned(), Default::default())]), None, heap());
     let expected = package.replacen("[package]\n", "[package]\nedition = \"blaze-2026.11\"\n", 1);
     assert!(out.starts_with(expected.as_str()), "{out}");
     assert!(out.contains("# keep this comment"), "{out}");
     assert!(out.ends_with(bin), "{out}");
     let added = blaze_toml::Document::with_parsed(&out, blaze_toml::Limits::CARGO, heap(), |doc| {
-        doc.root().get("dependencies").is_some_and(|deps| {
-            deps.get("blaze-own").is_some() && deps.get("rsa").is_some()
-        })
-    }).expect("rewritten manifest parses");
+        doc.root().get("dependencies").is_some_and(|deps| deps.get("blaze-own").is_some() && deps.get("rsa").is_some())
+    })
+    .expect("rewritten manifest parses");
     assert!(added, "{out}");
 }
 
@@ -435,11 +440,8 @@ fn f(alloc: blaze_own::Alloc<'_>) {
     let _ = (m, v, hash(b"hi"), swap::<u32>);
 }
 "#;
-    let (rewritten, count, rem_std) = rewrite_rust_source(
-        rs,
-        &[("blake3::hash", "blaze_ids::b3::hash")],
-        AllocStrategy::ExplicitAllocHandle,
-    );
+    let (rewritten, count, rem_std) =
+        rewrite_rust_source(rs, &[("blake3::hash", "blaze_ids::b3::hash")], AllocStrategy::ExplicitAllocHandle);
     assert!(count >= 4, "expected >=4 AST edits, got {count}:\n{rewritten}");
     assert!(!rem_std);
     assert!(rewritten.contains("use core::mem::swap;"));
@@ -447,7 +449,10 @@ fn f(alloc: blaze_own::Alloc<'_>) {
     assert!(rewritten.contains("blaze_ids::b3::hash"));
     assert!(rewritten.contains("blaze_own::cap::Vec::new()"));
     assert!(rewritten.contains("blaze_hash::MapOpts"));
-    assert!(rewritten.contains("m: blaze_hash::Map<u32, u32, blaze_hash::FixedState, blaze_own::Alloc<'_>>"), "{rewritten}");
+    assert!(
+        rewritten.contains("m: blaze_hash::Map<u32, u32, blaze_hash::FixedState, blaze_own::Alloc<'_>>"),
+        "{rewritten}"
+    );
 
     let parsed = SourceFile::parse(&rewritten, Edition::CURRENT);
     assert!(parsed.errors().is_empty(), "rewritten rust had parse errors: {:?}", parsed.errors());
@@ -482,11 +487,7 @@ fn compile_and_run_generated(tag: &str, harness: &str) {
     std::fs::write(src_dir.join("main.rs"), harness).expect("write main.rs");
 
     let blaze = std::env::var("BLAZE_BIN").unwrap_or_else(|_| "blaze".to_owned());
-    let run = std::process::Command::new(&blaze)
-        .arg("run")
-        .current_dir(&project_dir)
-        .output()
-        .expect("run blaze");
+    let run = std::process::Command::new(&blaze).arg("run").current_dir(&project_dir).output().expect("run blaze");
     std::fs::remove_dir_all(&tmp_dir).expect("remove harness directory");
     assert!(
         run.status.success(),
@@ -572,10 +573,7 @@ pub fn record_metric(label: &str) -> u64 {
     assert!(rewritten.contains("clock.now()"), "Instant::now rewritten to clock.now():\n{rewritten}");
     assert!(rewritten.contains("clock.now().since_start().saturating_sub(now.since_start())"), "{rewritten}");
     assert!(rewritten.contains("blaze_own::format_in!(alloc,"), "format! rewritten to format_in!:\n{rewritten}");
-    assert!(
-        rewritten.contains("blaze_own::cap::Vec::with_capacity(8)"),
-        "Vec::with_capacity rewritten:\n{rewritten}"
-    );
+    assert!(rewritten.contains("blaze_own::cap::Vec::with_capacity(8)"), "Vec::with_capacity rewritten:\n{rewritten}");
     let parsed = SourceFile::parse(&rewritten, Edition::CURRENT);
     assert!(parsed.errors().is_empty(), "rewritten file parse errors: {:?}\n{rewritten}", parsed.errors());
 
@@ -597,12 +595,32 @@ pub fn sync_item(key: &str) -> Result<String, String> {
     .expect("the explicit-alloc reader lifts");
     assert_eq!(machines.len(), 1);
     let sm = &machines[0];
-    assert!(sm.sans_io_code.contains("alloc: blaze_own::Alloc<'a>"), "machine holds explicit Alloc:\n{}", sm.sans_io_code);
-    assert!(sm.sans_io_code.contains("blaze_own::String<blaze_own::Alloc<'a>>"), "uses blaze_own String:\n{}", sm.sans_io_code);
+    assert!(
+        sm.sans_io_code.contains("alloc: blaze_own::Alloc<'a>"),
+        "machine holds explicit Alloc:\n{}",
+        sm.sans_io_code
+    );
+    assert!(
+        sm.sans_io_code.contains("blaze_own::String<blaze_own::Alloc<'a>>"),
+        "uses blaze_own String:\n{}",
+        sm.sans_io_code
+    );
     assert!(sm.sans_io_code.contains("blaze_own::format_in!(alloc,"), "uses format_in!:\n{}", sm.sans_io_code);
-    assert!(sm.runtime_driver_code.contains("alloc: blaze_own::Alloc<'a>"), "driver threads explicit Alloc:\n{}", sm.runtime_driver_code);
-    assert!(sm.runtime_driver_code.contains("fs: &blaze_file_system::Dir<blaze_file_system::ReadOnly>"), "driver narrows Dir<ReadOnly>:\n{}", sm.runtime_driver_code);
-    assert!(sm.runtime_driver_code.contains("env: &blaze_env::Env"), "driver takes Env capability:\n{}", sm.runtime_driver_code);
+    assert!(
+        sm.runtime_driver_code.contains("alloc: blaze_own::Alloc<'a>"),
+        "driver threads explicit Alloc:\n{}",
+        sm.runtime_driver_code
+    );
+    assert!(
+        sm.runtime_driver_code.contains("fs: &blaze_file_system::Dir<blaze_file_system::ReadOnly>"),
+        "driver narrows Dir<ReadOnly>:\n{}",
+        sm.runtime_driver_code
+    );
+    assert!(
+        sm.runtime_driver_code.contains("env: &blaze_env::Env"),
+        "driver takes Env capability:\n{}",
+        sm.runtime_driver_code
+    );
 
     for (lbl, code) in [
         ("runtime_sans_io", &sm.sans_io_code),
@@ -756,10 +774,7 @@ mod ffi {
     }
 
     // Check C migration scaffold & Cargo.toml.
-    let c_mig = converted
-        .files
-        .get("crates/zstd-wrapper/src/c_interop_migration.rs")
-        .expect("C migration scaffold");
+    let c_mig = converted.files.get("crates/zstd-wrapper/src/c_interop_migration.rs").expect("C migration scaffold");
     assert!(c_mig.contains("blaze::c::import! {"), "C macro:\n{c_mig}");
     assert!(c_mig.contains("header \"vendor/zstd/include/zstd.h\";"), "header extracted:\n{c_mig}");
     assert!(c_mig.contains("include \"vendor/zstd/include\";"), "include extracted:\n{c_mig}");
@@ -779,10 +794,7 @@ mod ffi {
     );
 
     // Check C++ migration scaffold & Cargo.toml.
-    let cpp_mig = converted
-        .files
-        .get("crates/rocks-cpp/src/c_interop_migration.rs")
-        .expect("C++ migration scaffold");
+    let cpp_mig = converted.files.get("crates/rocks-cpp/src/c_interop_migration.rs").expect("C++ migration scaffold");
     assert!(cpp_mig.contains("blaze::cpp::import! {"), "C++ macro:\n{cpp_mig}");
     assert!(cpp_mig.contains("header \"rocksdb/db.h\";"), "C++ header extracted:\n{cpp_mig}");
     assert!(cpp_mig.contains("std \"c++20\";"), "C++20 std extracted:\n{cpp_mig}");
@@ -868,7 +880,9 @@ fn smoke_root_boundary() {
 
     // 1. Leaf function gets `'a`, `alloc: blaze_own::Alloc<'a>`, and explicit-alloc `String` return type.
     assert!(
-        fmt_rs.contains("pub fn format_label<'a>(id: u32, alloc: blaze_own::Alloc<'a>) -> blaze_own::String<blaze_own::Alloc<'a>>"),
+        fmt_rs.contains(
+            "pub fn format_label<'a>(id: u32, alloc: blaze_own::Alloc<'a>) -> blaze_own::String<blaze_own::Alloc<'a>>"
+        ),
         "format_label signature:\n{fmt_rs}"
     );
     // 2. Same-file caller `make_boxed` gets explicit `Box<String>` return type AND forwards `alloc` to `format_label(id, alloc)`.
@@ -902,10 +916,7 @@ fn smoke_root_boundary() {
     assert!(lib_rs.contains("env: &blaze_env::Env"), "env param threaded:\n{lib_rs}");
 
     // 6. Root `#[test]` boundary passes `blaze_own::Alloc::global()` instead of adding a parameter.
-    assert!(
-        lib_rs.contains("fn smoke_root_boundary()"),
-        "test fn signature kept:\n{lib_rs}"
-    );
+    assert!(lib_rs.contains("fn smoke_root_boundary()"), "test fn signature kept:\n{lib_rs}");
     assert!(
         lib_rs.contains("format::format_label(7, blaze_own::Alloc::global())"),
         "test root passes Alloc::global():\n{lib_rs}"
@@ -1001,7 +1012,9 @@ pub fn make_qualified(n: u32) -> String {
     let app_rs = converted.files.get("crates/app/src/lib.rs").expect("app/src/lib.rs");
 
     assert!(
-        core_rs.contains("pub fn make_id<'a>(n: u32, alloc: blaze_own::Alloc<'a>) -> blaze_own::String<blaze_own::Alloc<'a>>"),
+        core_rs.contains(
+            "pub fn make_id<'a>(n: u32, alloc: blaze_own::Alloc<'a>) -> blaze_own::String<blaze_own::Alloc<'a>>"
+        ),
         "core-fmt::make_id rewritten:\n{core_rs}"
     );
     assert!(!app_rs.contains("CollectIn"), "{app_rs}");
@@ -1019,7 +1032,9 @@ pub fn make_qualified(n: u32) -> String {
     assert!(app_rs.contains("make_id(i, alloc)"), "imported cross-crate call forwarded:\n{app_rs}");
     assert!(app_rs.contains(".fold(blaze_own::cap::Vec::new()"), "{app_rs}");
     assert!(
-        app_rs.contains("pub fn make_qualified<'a>(n: u32, alloc: blaze_own::Alloc<'a>) -> blaze_own::String<blaze_own::Alloc<'a>>"),
+        app_rs.contains(
+            "pub fn make_qualified<'a>(n: u32, alloc: blaze_own::Alloc<'a>) -> blaze_own::String<blaze_own::Alloc<'a>>"
+        ),
         "cross-crate caller signature propagated:\n{app_rs}"
     );
     assert!(app_rs.contains("core_fmt::make_id(n, alloc)"), "qualified cross-crate call forwarded:\n{app_rs}");
@@ -1068,10 +1083,7 @@ edition = "2024"
     );
 
     let questions = build_questions(&analysis);
-    let q = questions
-        .iter()
-        .find(|q| q.id == "newtype:promote_primitives")
-        .expect("newtype promotion question");
+    let q = questions.iter().find(|q| q.id == "newtype:promote_primitives").expect("newtype promotion question");
     assert_eq!(q.default_key(), "emit_newtypes_module");
 
     let decisions = Decisions::from_recommended(&questions);
@@ -1094,7 +1106,9 @@ edition = "2024"
 #[test]
 fn conversion_respects_existing_modules_and_unresolved_dependencies() {
     let mut snap = WorkspaceSnapshot::default();
-    snap.files.insert("Cargo.toml".to_owned(), r#"[package]
+    snap.files.insert(
+        "Cargo.toml".to_owned(),
+        r#"[package]
 name = "demo"
 [dependencies]
 renamed = { package = "bytes", version = "1" }
@@ -1102,14 +1116,20 @@ serde_json = { version = "1", optional = true }
 blake3 = "1"
 [features]
 json = ["dep:serde_json"]
-"#.to_owned());
-    snap.files.insert("src/lib.rs".to_owned(), r#"
+"#
+        .to_owned(),
+    );
+    snap.files.insert(
+        "src/lib.rs".to_owned(),
+        r#"
 pub struct Connection {
     socket: std::net::TcpStream,
     joined: bool,
 }
 macro_rules! hash { () => { blake3::hash(b"data") } }
-"#.to_owned());
+"#
+        .to_owned(),
+    );
     let existing = "src/sans_io_machines.rs";
     snap.files.insert(existing.to_owned(), "// handwritten\n".to_owned());
     let analysis = analyze_workspace(&snap, heap());
@@ -1126,10 +1146,17 @@ macro_rules! hash { () => { blake3::hash(b"data") } }
 #[test]
 fn manifest_features_round_trip_without_reinterpreting_text() {
     let src = "[dependencies.blaze-runtime]\nworkspace = true\nfeatures = [\"old\"] # keep\n[dependencies]\n";
-    let out = rewrite_manifest(src, &[], &[], &BTreeMap::from([
-        ("blaze-runtime".to_owned(), ["new".to_owned()].into()),
-        ("extra".to_owned(), Default::default()),
-    ]), None, heap());
+    let out = rewrite_manifest(
+        src,
+        &[],
+        &[],
+        &BTreeMap::from([
+            ("blaze-runtime".to_owned(), ["new".to_owned()].into()),
+            ("extra".to_owned(), Default::default()),
+        ]),
+        None,
+        heap(),
+    );
     assert!(out.contains("features = [\"new\", \"old\"] # keep"), "{out}");
     assert!(out.contains("[dependencies]\nextra ="), "{out}");
 }
@@ -1299,8 +1326,10 @@ fn qualified_alloc_macros_and_std_only_apis_are_distinguished() {
 #[test]
 fn incompatible_third_party_paths_keep_their_dependency() {
     let mut snap = WorkspaceSnapshot::default();
-    snap.files.insert("Cargo.toml".to_owned(),
-        "[package]\nname = \"buf\"\nversion = \"0.1.0\"\n[dependencies]\nbytes = \"1\"\n".to_owned());
+    snap.files.insert(
+        "Cargo.toml".to_owned(),
+        "[package]\nname = \"buf\"\nversion = \"0.1.0\"\n[dependencies]\nbytes = \"1\"\n".to_owned(),
+    );
     let src = "pub fn make() -> bytes::BytesMut { bytes::BytesMut::new() }";
     snap.files.insert("src/lib.rs".to_owned(), src.to_owned());
     let analysis = analyze_workspace(&snap, heap());
@@ -1313,15 +1342,22 @@ fn incompatible_third_party_paths_keep_their_dependency() {
 #[test]
 fn automatic_rewrites_preserve_api_specific_results() {
     let mut snap = WorkspaceSnapshot::default();
-    snap.files.insert("Cargo.toml".to_owned(),
-        "[package]\nname = \"digest\"\nversion = \"0.1.0\"\n[dependencies]\nblake3 = \"1\"\nmemchr = \"2\"\n".to_owned());
-    snap.files.insert("src/lib.rs".to_owned(), r#"
+    snap.files.insert(
+        "Cargo.toml".to_owned(),
+        "[package]\nname = \"digest\"\nversion = \"0.1.0\"\n[dependencies]\nblake3 = \"1\"\nmemchr = \"2\"\n"
+            .to_owned(),
+    );
+    snap.files.insert(
+        "src/lib.rs".to_owned(),
+        r#"
 pub fn inspect(b: &[u8]) {
     let _ = blake3::hash(b).to_hex();
     let _ = *blake3::hash(b).as_bytes();
     let _ = memchr::Memchr::new(0, b);
 }
-"#.to_owned());
+"#
+        .to_owned(),
+    );
     let analysis = analyze_workspace(&snap, heap());
     let out = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
     let code = &out.files["src/lib.rs"];
@@ -1335,23 +1371,29 @@ pub fn inspect(b: &[u8]) {
 #[test]
 fn plain_alloc_lifts_get_one_module_prelude() {
     let mut snap = WorkspaceSnapshot::default();
-    snap.files.insert("Cargo.toml".to_owned(),
-        "[package]\nname = \"reader\"\nversion = \"0.1.0\"\n".to_owned());
-    snap.files.insert("src/lib.rs".to_owned(), r#"
+    snap.files.insert("Cargo.toml".to_owned(), "[package]\nname = \"reader\"\nversion = \"0.1.0\"\n".to_owned());
+    snap.files.insert(
+        "src/lib.rs".to_owned(),
+        r#"
 pub fn read(path: &str) -> Result<String, String> {
     println!("reading");
     let text = std::fs::read_to_string(path)?;
     Ok(text)
 }
-"#.to_owned());
+"#
+        .to_owned(),
+    );
     let mut decisions = Decisions::default();
     decisions.answers.insert("alloc:strategy".to_owned(), "keep_alloc_for_now".to_owned());
     let analysis = analyze_workspace(&snap, heap());
     let out = convert_workspace(&snap, &analysis, &decisions, None, heap()).expect("workspace scratch");
     let code = &out.files["src/sans_io_machines.rs"];
-    for line in ["extern crate alloc;", "use self::alloc::string::String;",
-        "use self::alloc::string::ToString;", "use self::alloc::format;"]
-    {
+    for line in [
+        "extern crate alloc;",
+        "use self::alloc::string::String;",
+        "use self::alloc::string::ToString;",
+        "use self::alloc::format;",
+    ] {
         assert_eq!(code.matches(line).count(), 1, "{code}");
     }
     assert!(SourceFile::parse(code, Edition::CURRENT).errors_with_bodies().is_empty(), "{code}");
@@ -1448,17 +1490,23 @@ fn save(root: &std::path::Path) {
     assert_eq!(krate.advisories.len(), expected.len(), "{:?}", krate.advisories);
     assert_eq!(rows.len(), expected.len(), "{json}");
     for (rule, line, guidance) in expected {
-        let site = krate.advisories.iter().find(|site| site.rule == rule && site.line == line)
+        let site = krate
+            .advisories
+            .iter()
+            .find(|site| site.rule == rule && site.line == line)
             .unwrap_or_else(|| panic!("no {rule} at line {line}: {:?}", krate.advisories));
         assert_eq!(site.file, "src/lib.rs");
         assert!(site.detail.contains(guidance), "{}", site.detail);
         assert!(markdown.contains(guidance), "{markdown}");
-        assert!(rows.iter().any(|row| {
-            row.get("rule").and_then(|v| v.as_str()) == Some(rule)
-                && row.get("line").and_then(|v| v.as_u64()) == Some(u64::try_from(line).expect("fixture line"))
-                && row.get("file").and_then(|v| v.as_str()) == Some("src/lib.rs")
-                && row.get("detail").and_then(|v| v.as_str()) == Some(site.detail)
-        }), "{json}");
+        assert!(
+            rows.iter().any(|row| {
+                row.get("rule").and_then(|v| v.as_str()) == Some(rule)
+                    && row.get("line").and_then(|v| v.as_u64()) == Some(u64::try_from(line).expect("fixture line"))
+                    && row.get("file").and_then(|v| v.as_str()) == Some("src/lib.rs")
+                    && row.get("detail").and_then(|v| v.as_str()) == Some(site.detail)
+            }),
+            "{json}"
+        );
     }
     assert!(markdown.contains("inline for") && markdown.contains("join_under"), "{markdown}");
     for name in ["Serialize", "Deserialize"] {
@@ -1473,7 +1521,8 @@ fn save(root: &std::path::Path) {
 
 #[test]
 fn vector_advice_uses_type_paths_and_top_level_argument_count() {
-    let analysis = analyze_idioms(r#"type A = UnmanagedVec<u8>;
+    let analysis = analyze_idioms(
+        r#"type A = UnmanagedVec<u8>;
 type B = FrameVec<u8>;
 type C = RegionVec<u8>;
 type D = Vec<(u8, u16), Alloc<'static>,>;
@@ -1484,7 +1533,8 @@ type Other = foreign::Vec<u8, A>;
 type Many = Vec<u8, A, B>;
 type Modern = blaze_own::cap::Vec<u8>;
 type Branded<'id> = blaze_own::cap::BrandedVec<'id, u8>;
-"#);
+"#,
+    );
     let sites = &analysis.crates.first().expect("idioms crate").advisories;
     assert!(sites.iter().all(|site| site.rule == "legacy-vector"));
     assert_eq!(sites.iter().map(|site| site.line).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
@@ -1538,7 +1588,8 @@ fn other(handle: Handle) {
 
 #[test]
 fn advisory_matching_respects_shadowing_and_call_arity() {
-    let analysis = analyze_idioms(r#"struct Vec<T, A>(T, A);
+    let analysis = analyze_idioms(
+        r#"struct Vec<T, A>(T, A);
 type Local = Vec<u8, Tag>;
 fn join(root: &std::path::Path) {
     { let root = ["a", "b"]; root.join("/"); }
@@ -1547,13 +1598,15 @@ fn join(root: &std::path::Path) {
     std::fs::write("missing data");
 }
 fn unrelated(root: Other) { root.join("other"); }
-"#);
+"#,
+    );
     let sites = &analysis.crates.first().expect("idioms crate").advisories;
     assert_eq!(sites.len(), 1, "{sites:?}");
     let site = sites.first().expect("unshadowed root");
     assert_eq!((site.rule, site.line), ("safe-join", 5));
 
-    let analysis = analyze_idioms(r#"fn visit(root: &std::path::Path) {
+    let analysis = analyze_idioms(
+        r#"fn visit(root: &std::path::Path) {
     if let Some(root) = children(root.join("if")) {
         root.join("/");
     } else {
@@ -1567,7 +1620,8 @@ fn unrelated(root: Other) { root.join("other"); }
     }
     root.join("after");
 }
-"#);
+"#,
+    );
     let sites = &analysis.crates.first().expect("idioms crate").advisories;
     assert!(sites.iter().all(|site| site.rule == "safe-join"));
     assert_eq!(sites.iter().map(|site| site.line).collect::<Vec<_>>(), [2, 5, 7, 10, 13]);
@@ -1575,17 +1629,21 @@ fn unrelated(root: Other) { root.join("other"); }
 
 #[test]
 fn a_path_binding_survives_closures_and_its_own_shadowing_initializer() {
-    let analysis = analyze_idioms(r#"use blaze_own::Vec;
+    let analysis = analyze_idioms(
+        r#"use blaze_own::Vec;
 type Bytes<'a> = Vec<u8, blaze_own::Alloc<'a>>;
 fn f(root: &Path) {
     let callback = |root: Other| root.join("opaque");
     let root = root.join("first");
     let _ = callback;
 }
-"#);
+"#,
+    );
     let sites = &analysis.crates.first().expect("idioms crate").advisories;
-    assert_eq!(sites.iter().map(|site| (site.rule, site.line)).collect::<Vec<_>>(),
-        [("legacy-vector", 2), ("safe-join", 5)]);
+    assert_eq!(
+        sites.iter().map(|site| (site.rule, site.line)).collect::<Vec<_>>(),
+        [("legacy-vector", 2), ("safe-join", 5)]
+    );
 }
 
 #[test]
@@ -1607,7 +1665,8 @@ fn vector_factories_move_the_handle_to_growth_and_keep_the_element() {
         snapshot.files.insert("Cargo.toml".to_owned(), "[package]\nname='buffer'\nedition='2024'\n".to_owned());
         snapshot.files.insert("src/lib.rs".to_owned(), src);
         let analysis = analyze_workspace(&snapshot, heap());
-        let result = convert_workspace(&snapshot, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
+        let result =
+            convert_workspace(&snapshot, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
         let manifest = result.files.get("Cargo.toml").expect("converted manifest");
         assert!(manifest.contains("blaze-2026.11") && manifest.contains("blaze-own"), "{manifest}");
         assert!(result.files.get("src/lib.rs").is_some_and(|text| text.contains(&code)));

@@ -1,7 +1,10 @@
-use std::{sync::atomic::Ordering, time::Duration};
 use super::{path, root, world};
-use blaze_runtime::{Plant, mem::{Bytes, Frame, Tag, TASK_FRAME}};
 use crate::{Content, FsKind, Unsynced};
+use blaze_runtime::{
+    Plant,
+    mem::{Bytes, Frame, TASK_FRAME, Tag},
+};
+use std::{sync::atomic::Ordering, time::Duration};
 
 #[test]
 fn fs_txn_group_commits_with_one_dir_sync_and_survives_crash() {
@@ -28,7 +31,10 @@ fn fs_txn_group_commits_with_one_dir_sync_and_survives_crash() {
 
     // Before commit, none of the targets are visible yet.
     let mut probe = cx.bytes();
-    assert_eq!(dir.read_all(&cx, &path("f0"), &mut probe).expect_err("not visible before commit").kind, FsKind::NotFound);
+    assert_eq!(
+        dir.read_all(&cx, &path("f0"), &mut probe).expect_err("not visible before commit").kind,
+        FsKind::NotFound
+    );
 
     let committed = txn.commit_synced(&cx).expect("commit_synced");
     assert_eq!(committed.published, 5);
@@ -51,7 +57,10 @@ fn fs_txn_group_commits_with_one_dir_sync_and_survives_crash() {
         assert_eq!(got.as_slice(), want, "file {name} mismatch after crash");
     }
     let mut gone = cx.bytes();
-    assert_eq!(dir.read_all(&cx, &path("doomed"), &mut gone).expect_err("removed survives crash").kind, FsKind::NotFound);
+    assert_eq!(
+        dir.read_all(&cx, &path("doomed"), &mut gone).expect_err("removed survives crash").kind,
+        FsKind::NotFound
+    );
 
     // Verify `commit_barrier` syncs the directory once.
     let mut btxn = dir.txn();
@@ -75,7 +84,10 @@ fn fs_txn_group_commits_with_one_dir_sync_and_survives_crash() {
     atxn.publish(&cx, &path("never"), Content::bytes(b"aborted")).expect("stage aborted");
     atxn.abort(&cx).expect("abort");
     let mut check = cx.bytes();
-    assert_eq!(dir.read_all(&cx, &path("never"), &mut check).expect_err("aborted target absent").kind, FsKind::NotFound);
+    assert_eq!(
+        dir.read_all(&cx, &path("never"), &mut check).expect_err("aborted target absent").kind,
+        FsKind::NotFound
+    );
 }
 
 #[test]
@@ -229,7 +241,10 @@ fn native_readonly_inline_calls_and_quiet_spans_take_zero_world_locks() {
     drop((root_dir, cx, io));
     let _ = std::fs::remove_dir_all(&dir);
 
-    assert_eq!(locks_taken, 0, "native read-only inline calls + quiet spans must take 0 global world locks (took {locks_taken})");
+    assert_eq!(
+        locks_taken, 0,
+        "native read-only inline calls + quiet spans must take 0 global world locks (took {locks_taken})"
+    );
     assert!(inline_done >= 40, "expected >= 40 inline read ops, got {inline_done}");
 }
 
@@ -270,11 +285,17 @@ fn dir_read_all_confined_blocks_leaf_and_intermediate_symlink_escapes() {
 
     // Both leaf symlink and intermediate directory symlink MUST be refused by the kernel (ELOOP).
     let mut leak1 = cx.bytes();
-    assert!(dir.read_all_confined(&cx, &path("leaf_escape"), &mut leak1).is_err(), "leaf symlink escape must be refused");
+    assert!(
+        dir.read_all_confined(&cx, &path("leaf_escape"), &mut leak1).is_err(),
+        "leaf symlink escape must be refused"
+    );
     assert!(leak1.as_slice().is_empty());
 
     let mut leak2 = cx.bytes();
-    assert!(dir.read_all_confined(&cx, &path("dir_escape/secret.txt"), &mut leak2).is_err(), "dir symlink escape must be refused");
+    assert!(
+        dir.read_all_confined(&cx, &path("dir_escape/secret.txt"), &mut leak2).is_err(),
+        "dir symlink escape must be refused"
+    );
     assert!(leak2.as_slice().is_empty());
 
     // Confined range read succeeds on regular inside file and refuses both symlink escapes.
@@ -283,10 +304,16 @@ fn dir_read_all_confined_blocks_leaf_and_intermediate_symlink_escapes() {
     assert_eq!(rn, 4);
     assert_eq!(range_good.as_slice(), b"side");
     let mut range_leak1 = cx.bytes();
-    assert!(dir.read_range_confined(&cx, &path("leaf_escape"), 0, 4, &mut range_leak1).is_err(), "leaf symlink range escape must be refused");
+    assert!(
+        dir.read_range_confined(&cx, &path("leaf_escape"), 0, 4, &mut range_leak1).is_err(),
+        "leaf symlink range escape must be refused"
+    );
     assert!(range_leak1.as_slice().is_empty());
     let mut range_leak2 = cx.bytes();
-    assert!(dir.read_range_confined(&cx, &path("dir_escape/secret.txt"), 0, 4, &mut range_leak2).is_err(), "dir symlink range escape must be refused");
+    assert!(
+        dir.read_range_confined(&cx, &path("dir_escape/secret.txt"), 0, 4, &mut range_leak2).is_err(),
+        "dir symlink range escape must be refused"
+    );
     assert!(range_leak2.as_slice().is_empty());
 
     // Confined directory listing succeeds on real subdir, returns None when absent, and refuses symlinked dir.
@@ -304,8 +331,8 @@ fn dir_read_all_confined_blocks_leaf_and_intermediate_symlink_escapes() {
 #[test]
 fn flat_dir_capability_narrows_and_rejects_nested_leaf() {
     use crate::{Content, Flat, Leaf, LeafError, ReadOnly, ReadWrite, Scope, Subtree};
-    use blaze_runtime::io::{Io, Limits, SimWorld};
     use blaze_path::Path;
+    use blaze_runtime::io::{Io, Limits, SimWorld};
 
     assert!(Subtree::RECURSIVE);
     assert!(!Flat::RECURSIVE);

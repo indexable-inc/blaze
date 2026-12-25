@@ -1,16 +1,15 @@
 //! What a simulated world hands its program, each once: the command line, the host's facts
 //! and its exit, and the trace its contexts record (not a global's).
 
-use std::{
-    num::NonZero,
-    sync::Arc,
-    time::Duration,
-};
+use std::{num::NonZero, sync::Arc, time::Duration};
 
 use super::root;
 use blaze_clock::Born;
 use blaze_process::host::HostFacts;
-use blaze_runtime::{io::{Io, Limits, SimWorld}, trace::RecordKind};
+use blaze_runtime::{
+    io::{Io, Limits, SimWorld},
+    trace::RecordKind,
+};
 
 #[test]
 fn args_and_host_are_the_worlds() {
@@ -57,11 +56,17 @@ fn a_write_is_stamped_on_the_wall_clock() {
     dir.publish(&cx, &super::path("a"), Content::bytes(b"one"), Durable::No).expect("the write");
     let after = clock.wall();
     let first = stamp_of();
-    assert!(before.as_ns() <= first.modified_ns && first.modified_ns <= after.as_ns(), "{before:?} {first:?} {after:?}");
+    assert!(
+        before.as_ns() <= first.modified_ns && first.modified_ns <= after.as_ns(),
+        "{before:?} {first:?} {after:?}"
+    );
     clock.sleep(&cx, Duration::from_millis(20)).expect("the sleep");
     let later = clock.wall();
     assert!(later.as_ns() > first.modified_ns.max(first.changed_ns) + 10_000_000, "{later:?} {first:?}");
-    assert_eq!((later.secs(), later.subsec_nanos()), (later.as_ns() / 1_000_000_000, u32::try_from(later.as_ns() % 1_000_000_000).expect("subsecond nanos")));
+    assert_eq!(
+        (later.secs(), later.subsec_nanos()),
+        (later.as_ns() / 1_000_000_000, u32::try_from(later.as_ns() % 1_000_000_000).expect("subsecond nanos"))
+    );
     dir.publish(&cx, &super::path("a"), Content::bytes(b"two"), Durable::No).expect("the second write");
     let second = stamp_of();
     assert!(second.modified_ns >= later.as_ns() && second != first, "{first:?} then {second:?}");

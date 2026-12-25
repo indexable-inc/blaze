@@ -86,29 +86,11 @@ pub enum BoundExpr<'a, 's, A: Allocator> {
 
 /// Concrete physical access plan referencing AST expressions for bound evaluation.
 pub enum PhysicalAccess<'a, 's, A: Allocator> {
-    PkPointGet {
-        table_idx: usize,
-        key_expr: &'a Expr<'s, A>,
-    },
-    PkRangeScan {
-        table_idx: usize,
-        lower: BoundExpr<'a, 's, A>,
-        upper: BoundExpr<'a, 's, A>,
-    },
-    IndexPointGet {
-        table_idx: usize,
-        index_idx: usize,
-        key_expr: &'a Expr<'s, A>,
-    },
-    IndexRangeScan {
-        table_idx: usize,
-        index_idx: usize,
-        lower: BoundExpr<'a, 's, A>,
-        upper: BoundExpr<'a, 's, A>,
-    },
-    SeqScan {
-        table_idx: usize,
-    },
+    PkPointGet { table_idx: usize, key_expr: &'a Expr<'s, A> },
+    PkRangeScan { table_idx: usize, lower: BoundExpr<'a, 's, A>, upper: BoundExpr<'a, 's, A> },
+    IndexPointGet { table_idx: usize, index_idx: usize, key_expr: &'a Expr<'s, A> },
+    IndexRangeScan { table_idx: usize, index_idx: usize, lower: BoundExpr<'a, 's, A>, upper: BoundExpr<'a, 's, A> },
+    SeqScan { table_idx: usize },
 }
 
 impl<'a, 's, A: Allocator> PhysicalAccess<'a, 's, A> {
@@ -203,22 +185,15 @@ pub fn plan_table_access<'a, 's, A: Allocator, B: Allocator + Copy>(
         // Keep PK range candidate in case no secondary index offers an exact point get.
         if bounds.has_range() {
             // Check if a secondary index has an exact equality predicate (cost 2 < PK range cost 3).
-            if let Some((idx_id, key_expr)) =
-                find_best_index_eq(catalog, table, alias, filter_expr)
-            {
+            if let Some((idx_id, key_expr)) = find_best_index_eq(catalog, table, alias, filter_expr) {
                 return PhysicalAccess::IndexPointGet { table_idx, index_idx: idx_id, key_expr };
             }
-            return PhysicalAccess::PkRangeScan {
-                table_idx,
-                lower: bounds.lower,
-                upper: bounds.upper,
-            };
+            return PhysicalAccess::PkRangeScan { table_idx, lower: bounds.lower, upper: bounds.upper };
         }
     }
 
     // 2. Check secondary indexes for exact equality lookup (cost 2).
-    if let Some((idx_id, key_expr)) = find_best_index_eq(catalog, table, alias, filter_expr)
-    {
+    if let Some((idx_id, key_expr)) = find_best_index_eq(catalog, table, alias, filter_expr) {
         return PhysicalAccess::IndexPointGet { table_idx, index_idx: idx_id, key_expr };
     }
 
@@ -356,13 +331,9 @@ fn extract_bounds_for_col<'a, 's, A: Allocator, B: Allocator>(
     let equality = find_conjunct(filter, &mut |expr| {
         match &expr.kind {
             ExprKind::Compare { op, left, right } => {
-                if is_target_column(left, table_qual, col_name)
-                    && !expr_references_any_column(right)
-                {
+                if is_target_column(left, table_qual, col_name) && !expr_references_any_column(right) {
                     apply_compare_bound(&mut bounds, *op, right);
-                } else if is_target_column(right, table_qual, col_name)
-                    && !expr_references_any_column(left)
-                {
+                } else if is_target_column(right, table_qual, col_name) && !expr_references_any_column(left) {
                     if let Some(flipped) = flip_compare_op(*op) {
                         apply_compare_bound(&mut bounds, flipped, left);
                     }
@@ -407,11 +378,7 @@ fn extract_bounds_for_col<'a, 's, A: Allocator, B: Allocator>(
     bounds
 }
 
-fn apply_compare_bound<'a, 's, A: Allocator>(
-    bounds: &mut ColBounds<'a, 's, A>,
-    op: CompareOp,
-    rhs: &'a Expr<'s, A>,
-) {
+fn apply_compare_bound<'a, 's, A: Allocator>(bounds: &mut ColBounds<'a, 's, A>, op: CompareOp, rhs: &'a Expr<'s, A>) {
     match op {
         CompareOp::Eq => {
             if bounds.eq.is_none() {
@@ -453,11 +420,7 @@ fn flip_compare_op(op: CompareOp) -> Option<CompareOp> {
     }
 }
 
-fn is_target_column<A: Allocator>(
-    expr: &Expr<'_, A>,
-    qual_name: &str,
-    col_name: &str,
-) -> bool {
+fn is_target_column<A: Allocator>(expr: &Expr<'_, A>, qual_name: &str, col_name: &str) -> bool {
     match &expr.kind {
         ExprKind::Column { table, column } => {
             if !column.text.eq_ignore_ascii_case(col_name) {
@@ -506,29 +469,21 @@ pub fn expr_references_any_column<A: Allocator>(expr: &Expr<'_, A>) -> bool {
         | ExprKind::InParam { operand, .. }
         | ExprKind::Cast { operand, .. } => expr_references_any_column(operand),
         ExprKind::Chain { first, rest } => {
-            expr_references_any_column(first)
-                || rest.iter().any(|l| expr_references_any_column(&l.operand))
+            expr_references_any_column(first) || rest.iter().any(|l| expr_references_any_column(&l.operand))
         }
-        ExprKind::Compare { left, right, .. } => {
-            expr_references_any_column(left) || expr_references_any_column(right)
-        }
+        ExprKind::Compare { left, right, .. } => expr_references_any_column(left) || expr_references_any_column(right),
         ExprKind::InList { operand, list, .. } => {
-            expr_references_any_column(operand)
-                || list.iter().any(expr_references_any_column)
+            expr_references_any_column(operand) || list.iter().any(expr_references_any_column)
         }
         ExprKind::Between { operand, low, high, .. } => {
-            expr_references_any_column(operand)
-                || expr_references_any_column(low)
-                || expr_references_any_column(high)
+            expr_references_any_column(operand) || expr_references_any_column(low) || expr_references_any_column(high)
         }
         ExprKind::Like { operand, pattern, .. } => {
             expr_references_any_column(operand) || expr_references_any_column(pattern)
         }
         ExprKind::Case { operand, arms, otherwise } => {
             operand.as_deref().is_some_and(expr_references_any_column)
-                || arms.iter().any(|a| {
-                    expr_references_any_column(&a.when) || expr_references_any_column(&a.then)
-                })
+                || arms.iter().any(|a| expr_references_any_column(&a.when) || expr_references_any_column(&a.then))
                 || otherwise.as_deref().is_some_and(expr_references_any_column)
         }
         ExprKind::Call { args, .. } => match args {
@@ -539,10 +494,7 @@ pub fn expr_references_any_column<A: Allocator>(expr: &Expr<'_, A>) -> bool {
     }
 }
 
-fn expr_uses_only_tables<A: Allocator>(
-    expr: &Expr<'_, A>,
-    allowed: &impl Fn(Option<&str>, &str) -> bool,
-) -> bool {
+fn expr_uses_only_tables<A: Allocator>(expr: &Expr<'_, A>, allowed: &impl Fn(Option<&str>, &str) -> bool) -> bool {
     match &expr.kind {
         ExprKind::Null
         | ExprKind::Boolean(_)
@@ -557,15 +509,13 @@ fn expr_uses_only_tables<A: Allocator>(
         | ExprKind::InParam { operand, .. }
         | ExprKind::Cast { operand, .. } => expr_uses_only_tables(operand, allowed),
         ExprKind::Chain { first, rest } => {
-            expr_uses_only_tables(first, allowed)
-                && rest.iter().all(|l| expr_uses_only_tables(&l.operand, allowed))
+            expr_uses_only_tables(first, allowed) && rest.iter().all(|l| expr_uses_only_tables(&l.operand, allowed))
         }
         ExprKind::Compare { left, right, .. } => {
             expr_uses_only_tables(left, allowed) && expr_uses_only_tables(right, allowed)
         }
         ExprKind::InList { operand, list, .. } => {
-            expr_uses_only_tables(operand, allowed)
-                && list.iter().all(|e| expr_uses_only_tables(e, allowed))
+            expr_uses_only_tables(operand, allowed) && list.iter().all(|e| expr_uses_only_tables(e, allowed))
         }
         ExprKind::Between { operand, low, high, .. } => {
             expr_uses_only_tables(operand, allowed)
@@ -577,10 +527,9 @@ fn expr_uses_only_tables<A: Allocator>(
         }
         ExprKind::Case { operand, arms, otherwise } => {
             operand.as_deref().map_or(true, |e| expr_uses_only_tables(e, allowed))
-                && arms.iter().all(|a| {
-                    expr_uses_only_tables(&a.when, allowed)
-                        && expr_uses_only_tables(&a.then, allowed)
-                })
+                && arms
+                    .iter()
+                    .all(|a| expr_uses_only_tables(&a.when, allowed) && expr_uses_only_tables(&a.then, allowed))
                 && otherwise.as_deref().map_or(true, |e| expr_uses_only_tables(e, allowed))
         }
         ExprKind::Call { args, .. } => match args {

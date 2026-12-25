@@ -57,11 +57,7 @@ fn qualified_paths_keep_their_trait() {
 
 #[test]
 fn imports_are_sorted_and_self_renames_dropped() {
-    formats_as(
-        "use foo::bar::baz as baz;\nuse a::{c, b};\n",
-        &[],
-        "use a::{b, c};\nuse foo::bar::baz;\n",
-    );
+    formats_as("use foo::bar::baz as baz;\nuse a::{c, b};\n", &[], "use a::{b, c};\nuse foo::bar::baz;\n");
 }
 
 #[test]
@@ -149,9 +145,7 @@ fn nested_postfix_match_headers_stay_on_the_arm_line() {
 #[test]
 fn wrapped_match_arms_respect_trailing_comma_never() {
     for blocks in ["match_arm_blocks=false", "match_arm_blocks=true"] {
-        let options = [
-            blocks, "match_block_trailing_comma=true", "trailing_comma=Never", "max_width=40",
-        ];
+        let options = [blocks, "match_block_trailing_comma=true", "trailing_comma=Never", "max_width=40"];
         for src in [
             "fn f(){x.match{LongPatternName=>long_result_name,}}\n",
             "fn f(){x.match{_=>// keep\nlong_result_name,}}\n",
@@ -181,11 +175,7 @@ fn what_rustc_rejects_is_refused() {
 }
 
 /// The one layout of blaze's own code.
-const BLAZE_STYLE: &[&str] = &[
-    "edition=2024",
-    "style_edition=2024",
-    "use_small_heuristics=Max",
-];
+const BLAZE_STYLE: &[&str] = &["edition=2024", "style_edition=2024", "use_small_heuristics=Max"];
 
 /// `src` formats as `want`, and `want` formats as itself: a second run changes nothing.
 fn formats_as_fixpoint(src: &str, options: &[&str], want: &str) {
@@ -211,11 +201,7 @@ fn named_arguments_keep_attributes_before_the_label() {
 fn deeply_nested_named_arguments_keep_multiline_values() {
     let depth = 20;
     for suffix in [")", ", y: z)"] {
-        let src = format!(
-            "fn g(){{{}{{ a(); b() }}{};}}",
-            "f(x:".repeat(depth),
-            suffix.repeat(depth),
-        );
+        let src = format!("fn g(){{{}{{ a(); b() }}{};}}", "f(x:".repeat(depth), suffix.repeat(depth),);
         let (out, refused) = format(&src, BLAZE_STYLE);
         assert!(!refused, "{out}");
         assert_eq!(out.matches("x:").count(), depth, "{out}");
@@ -362,16 +348,8 @@ fn canonical_slash_stays_on_the_outer_callable() {
         BLAZE_STYLE,
         "fn f() -> (unsafe<> Fn()) / Io {\n    loop {}\n}\n",
     );
-    formats_as_fixpoint(
-        "fn f() -> Fn() !Io { loop {} }\n",
-        BLAZE_STYLE,
-        "fn f() -> (Fn()) / Io {\n    loop {}\n}\n",
-    );
-    formats_as_fixpoint(
-        "type F = fn() -> Fn() !Io;\n",
-        BLAZE_STYLE,
-        "type F = fn() -> (Fn()) / Io;\n",
-    );
+    formats_as_fixpoint("fn f() -> Fn() !Io { loop {} }\n", BLAZE_STYLE, "fn f() -> (Fn()) / Io {\n    loop {}\n}\n");
+    formats_as_fixpoint("type F = fn() -> Fn() !Io;\n", BLAZE_STYLE, "type F = fn() -> (Fn()) / Io;\n");
     formats_as_fixpoint(
         "fn f() { let f = || -> Fn() !Io { loop {} }; }\n",
         BLAZE_STYLE,
@@ -399,10 +377,7 @@ fn nested_effect_row_indents_after_line_comments() {
 fn multiline_effect_rows_fit_one_line_at_a_time() {
     let options = ["edition=2024", "style_edition=2024", "max_width=60"];
     let row = "/{Alloc, // allocate a buffer\nFs, // read the file into it\nNet}";
-    for src in [
-        format!("type F=fn(){row};\n"),
-        format!("fn f(){{let g=||{row} {{}};}}\n"),
-    ] {
+    for src in [format!("type F=fn(){row};\n"), format!("fn f(){{let g=||{row} {{}};}}\n")] {
         let (out, refused) = format(&src, &options);
         assert!(!refused, "{src}");
         assert!(out.contains("/ {Alloc, // allocate a buffer\n"), "{out}");
@@ -446,11 +421,7 @@ fn named_arguments_preserve_borrowed_uniq_calls() {
 
 #[test]
 fn named_arguments_after_tuple_access_and_division() {
-    formats_as_fixpoint(
-        "fn f(){foo(pair.0.0,len:n);}\n",
-        BLAZE_STYLE,
-        "fn f() {\n    foo(pair.0.0, len: n);\n}\n",
-    );
+    formats_as_fixpoint("fn f(){foo(pair.0.0,len:n);}\n", BLAZE_STYLE, "fn f() {\n    foo(pair.0.0, len: n);\n}\n");
     formats_as_fixpoint(
         "fn f() { let _ = g as fn() / divisor; h(x: y); }\n",
         BLAZE_STYLE,

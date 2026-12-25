@@ -95,10 +95,7 @@ pub mod base32 {
                     write!(f, "otp::base32: invalid Base32 symbol count {len}")
                 }
                 Base32Error::NonZeroTrailingBits { offset } => {
-                    write!(
-                        f,
-                        "otp::base32: non-zero trailing bits at offset {offset} (non-canonical)"
-                    )
+                    write!(f, "otp::base32: non-zero trailing bits at offset {offset} (non-canonical)")
                 }
                 Base32Error::Alloc(err) => {
                     write!(f, "otp::base32: allocation failed ({err})")
@@ -119,34 +116,10 @@ pub mod base32 {
         let full = (len / 5).saturating_mul(8);
         let tail = match len % 5 {
             0 => 0,
-            1 => {
-                if pad {
-                    8
-                } else {
-                    2
-                }
-            }
-            2 => {
-                if pad {
-                    8
-                } else {
-                    4
-                }
-            }
-            3 => {
-                if pad {
-                    8
-                } else {
-                    5
-                }
-            }
-            _ => {
-                if pad {
-                    8
-                } else {
-                    7
-                }
-            }
+            1 => if pad { 8 } else { 2 },
+            2 => if pad { 8 } else { 4 },
+            3 => if pad { 8 } else { 5 },
+            _ => if pad { 8 } else { 7 },
         };
         full.saturating_add(tail)
     }
@@ -307,11 +280,7 @@ pub mod base32 {
                 if (v4 & 0x01) != 0 {
                     return Err(Base32Error::NonZeroTrailingBits { offset: last_offset });
                 }
-                let decoded = [
-                    (v0 << 3) | (v1 >> 2),
-                    (v1 << 6) | (v2 << 1) | (v3 >> 4),
-                    (v3 << 4) | (v4 >> 1),
-                ];
+                let decoded = [(v0 << 3) | (v1 >> 2), (v1 << 6) | (v2 << 1) | (v3 >> 4), (v3 << 4) | (v4 >> 1)];
                 out.try_extend_from_slice(&decoded).map_err(Base32Error::Alloc)
             }
             7 => {
@@ -344,10 +313,7 @@ pub mod base32 {
     ///
     /// Strictly rejects invalid characters, misplaced or wrong-length `=` padding, invalid symbol
     /// counts, and non-zero trailing bits.
-    pub fn decode_rfc4648_in<A: Allocator + Copy>(
-        input: &str,
-        alloc: A,
-    ) -> Result<Vec<u8, A>, Base32Error> {
+    pub fn decode_rfc4648_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<Vec<u8, A>, Base32Error> {
         let bytes = input.as_bytes();
         let data = if let Some(pad_pos) = bytes.iter().position(|&b| b == b'=') {
             if let Some(tail) = bytes.get(pad_pos..) {
@@ -414,10 +380,7 @@ pub mod base32 {
     }
 
     /// Encode `bytes` with Douglas Crockford's Base32 alphabet (unpadded, uppercase).
-    pub fn encode_crockford_in<A: Allocator + Copy>(
-        bytes: &[u8],
-        alloc: A,
-    ) -> Result<String<A>, AllocFailure> {
+    pub fn encode_crockford_in<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<String<A>, AllocFailure> {
         encode_with_alphabet_in(bytes, CROCKFORD_ALPHABET, false, alloc)
     }
 
@@ -426,10 +389,7 @@ pub mod base32 {
     /// Ignores `-` separator hyphens, accepts both cases, maps `I`/`L` -> `1` and `O` -> `0`, and
     /// strictly rejects invalid symbols (including `U`), invalid lengths, and non-zero trailing
     /// bits.
-    pub fn decode_crockford_in<A: Allocator + Copy>(
-        input: &str,
-        alloc: A,
-    ) -> Result<Vec<u8, A>, Base32Error> {
+    pub fn decode_crockford_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<Vec<u8, A>, Base32Error> {
         let max_out = (input.len() / 8).saturating_mul(5).saturating_add(5);
         let mut out = Vec::try_with_capacity_in(max_out, alloc)?;
 
@@ -487,10 +447,7 @@ pub mod pem {
 
     impl<A: Allocator> fmt::Debug for PemBlock<A> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("PemBlock")
-                .field("label", &self.label.as_str())
-                .field("der_len", &self.der.len())
-                .finish()
+            f.debug_struct("PemBlock").field("label", &self.label.as_str()).field("der_len", &self.der.len()).finish()
         }
     }
 
@@ -531,9 +488,7 @@ pub mod pem {
                 PemError::InputTooLarge { bytes, limit } => {
                     write!(f, "otp::pem: input size {bytes} bytes exceeds limit {limit}")
                 }
-                PemError::InvalidLabel => {
-                    f.write_str("otp::pem: label violates RFC 7468 label charset")
-                }
+                PemError::InvalidLabel => f.write_str("otp::pem: label violates RFC 7468 label charset"),
                 PemError::UnexpectedEnd { line } => {
                     write!(f, "otp::pem: unexpected END boundary at line {line}")
                 }
@@ -637,9 +592,7 @@ pub mod pem {
                         .decode_into(b64_buf.as_slice(), der.as_mut_slice())
                         .map_err(|error| PemError::InvalidBase64 { line: line_no, error })?;
                     der.truncate(n);
-                    blocks
-                        .try_push(PemBlock { label: open_label, der })
-                        .map_err(|r| PemError::Alloc(r.why))?;
+                    blocks.try_push(PemBlock { label: open_label, der }).map_err(|r| PemError::Alloc(r.why))?;
                     b64_buf.clear();
                 } else if parse_begin_label(line).is_some() {
                     return Err(PemError::UnterminatedBlock { start_line });
@@ -671,11 +624,7 @@ pub mod pem {
     }
 
     /// Encode `der` with RFC 7468 PEM armor wrapped at 64 Base64 characters per line into `out`.
-    pub fn encode_pem_into<W: fmt::Write>(
-        label: &str,
-        der: &[u8],
-        out: &mut W,
-    ) -> Result<(), PemError> {
+    pub fn encode_pem_into<W: fmt::Write>(label: &str, der: &[u8], out: &mut W) -> Result<(), PemError> {
         if !is_valid_label(label) {
             return Err(PemError::InvalidLabel);
         }
@@ -702,22 +651,12 @@ pub mod pem {
     }
 
     /// Encode `der` with RFC 7468 PEM armor into a newly allocated [`String`] in `alloc`.
-    pub fn encode_pem_in<A: Allocator + Copy>(
-        label: &str,
-        der: &[u8],
-        alloc: A,
-    ) -> Result<String<A>, PemError> {
+    pub fn encode_pem_in<A: Allocator + Copy>(label: &str, der: &[u8], alloc: A) -> Result<String<A>, PemError> {
         let mut out = String::new_in(alloc);
         let mut writer = super::TryStringWriter { out: &mut out, err: None };
         match encode_pem_into(label, der, &mut writer) {
             Ok(()) => Ok(out),
-            Err(err) => {
-                if let Some(alloc_err) = writer.err {
-                    Err(PemError::Alloc(alloc_err))
-                } else {
-                    Err(err)
-                }
-            }
+            Err(err) => if let Some(alloc_err) = writer.err { Err(PemError::Alloc(alloc_err)) } else { Err(err) },
         }
     }
 }
@@ -759,18 +698,10 @@ pub struct TotpConfig {
 
 impl TotpConfig {
     /// Standard 6-digit, 30-second SHA-1 TOTP configuration.
-    pub const SHA1_6_30: Self = Self {
-        algorithm: OtpAlgorithm::Sha1,
-        digits: 6,
-        period_secs: 30,
-    };
+    pub const SHA1_6_30: Self = Self { algorithm: OtpAlgorithm::Sha1, digits: 6, period_secs: 30 };
 
     /// Standard 6-digit, 30-second SHA-256 TOTP configuration.
-    pub const SHA256_6_30: Self = Self {
-        algorithm: OtpAlgorithm::Sha256,
-        digits: 6,
-        period_secs: 30,
-    };
+    pub const SHA256_6_30: Self = Self { algorithm: OtpAlgorithm::Sha256, digits: 6, period_secs: 30 };
 
     const fn validate(self) -> Result<(), OtpError> {
         if self.digits < 6 || self.digits > 8 {
@@ -868,12 +799,7 @@ fn hotp_planted(
 }
 
 /// Compute an RFC 4226 HOTP code (`digits` in `6..=8`) for `counter` under `secret`.
-pub fn hotp(
-    secret: &[u8],
-    counter: u64,
-    algorithm: OtpAlgorithm,
-    digits: u8,
-) -> Result<u32, OtpError> {
+pub fn hotp(secret: &[u8], counter: u64, algorithm: OtpAlgorithm, digits: u8) -> Result<u32, OtpError> {
     hotp_planted(secret, counter, algorithm, digits, false)
 }
 
@@ -1000,10 +926,8 @@ mod tests {
     #[test]
     fn rfc4226_appendix_d_hotp_vectors() {
         let secret = b"12345678901234567890";
-        let expected: [u32; 10] = [
-            755_224, 287_082, 359_152, 969_429, 338_314, 254_676, 287_922, 162_583, 399_871,
-            520_489,
-        ];
+        let expected: [u32; 10] =
+            [755_224, 287_082, 359_152, 969_429, 338_314, 254_676, 287_922, 162_583, 399_871, 520_489];
         for (counter, &want) in expected.iter().enumerate() {
             let ctr = u64::try_from(counter).unwrap_or(0);
             let got = hotp(secret, ctr, OtpAlgorithm::Sha1, 6);
@@ -1015,16 +939,8 @@ mod tests {
     fn rfc6238_appendix_b_totp_vectors() {
         let sha1_secret = b"12345678901234567890";
         let sha256_secret = b"12345678901234567890123456789012";
-        let cfg_sha1 = TotpConfig {
-            algorithm: OtpAlgorithm::Sha1,
-            digits: 8,
-            period_secs: 30,
-        };
-        let cfg_sha256 = TotpConfig {
-            algorithm: OtpAlgorithm::Sha256,
-            digits: 8,
-            period_secs: 30,
-        };
+        let cfg_sha1 = TotpConfig { algorithm: OtpAlgorithm::Sha1, digits: 8, period_secs: 30 };
+        let cfg_sha256 = TotpConfig { algorithm: OtpAlgorithm::Sha256, digits: 8, period_secs: 30 };
 
         let cases: [(u64, u32, u32); 6] = [
             (59, 94_287_082, 46_119_246),
@@ -1072,11 +988,7 @@ mod tests {
         assert_eq!(hotp(secret, 0, OtpAlgorithm::Sha1, 5), Err(OtpError::InvalidDigits { digits: 5 }));
         assert_eq!(hotp(secret, 0, OtpAlgorithm::Sha1, 9), Err(OtpError::InvalidDigits { digits: 9 }));
         assert_eq!(
-            totp(
-                secret,
-                0,
-                TotpConfig { algorithm: OtpAlgorithm::Sha1, digits: 6, period_secs: 0 }
-            ),
+            totp(secret, 0, TotpConfig { algorithm: OtpAlgorithm::Sha1, digits: 6, period_secs: 0 }),
             Err(OtpError::ZeroPeriod)
         );
         assert_eq!(
@@ -1090,13 +1002,7 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         let secret = b"12345678901234567890";
-        let uri = format_otpauth_uri_in(
-            "Acme Corp",
-            "alice@example.com",
-            secret,
-            TotpConfig::SHA256_6_30,
-            alloc,
-        );
+        let uri = format_otpauth_uri_in("Acme Corp", "alice@example.com", secret, TotpConfig::SHA256_6_30, alloc);
         assert!(uri.is_ok());
         if let Ok(u) = uri {
             assert_eq!(
@@ -1159,10 +1065,7 @@ mod tests {
             base32::decode_rfc4648_in("MZ======", alloc),
             Err(base32::Base32Error::NonZeroTrailingBits { offset: 1 })
         ));
-        assert!(matches!(
-            base32::decode_rfc4648_in("M", alloc),
-            Err(base32::Base32Error::InvalidLength { len: 1 })
-        ));
+        assert!(matches!(base32::decode_rfc4648_in("M", alloc), Err(base32::Base32Error::InvalidLength { len: 1 })));
 
         // Crockford Base32: hyphens and ambiguous I/L/O mapping.
         let c_enc = base32::encode_crockford_in(b"foobar", alloc);
@@ -1267,9 +1170,7 @@ mod tests {
             let rfc_dec = base32::decode_rfc4648_in(rfc_enc.as_str(), alloc)
                 .map_err(|e| Broke::Oracle(format_in!(alloc, "rfc decode: {e}").as_str().into()))?;
             if rfc_dec.as_slice() != raw.as_slice() {
-                return Err(Broke::Oracle(
-                    format_in!(alloc, "RFC 4648 Base32 round-trip mismatch").as_str().into(),
-                ));
+                return Err(Broke::Oracle(format_in!(alloc, "RFC 4648 Base32 round-trip mismatch").as_str().into()));
             }
 
             let crk_enc = base32::encode_crockford_in(raw.as_slice(), alloc)
@@ -1277,9 +1178,7 @@ mod tests {
             let crk_dec = base32::decode_crockford_in(crk_enc.as_str(), alloc)
                 .map_err(|e| Broke::Oracle(format_in!(alloc, "crockford decode: {e}").as_str().into()))?;
             if crk_dec.as_slice() != raw.as_slice() {
-                return Err(Broke::Oracle(
-                    format_in!(alloc, "Crockford Base32 round-trip mismatch").as_str().into(),
-                ));
+                return Err(Broke::Oracle(format_in!(alloc, "Crockford Base32 round-trip mismatch").as_str().into()));
             }
             Ok(())
         });
@@ -1289,13 +1188,7 @@ mod tests {
     #[test]
     fn property_pem_round_trip() {
         let h = heap();
-        const LABELS: &[&str] = &[
-            "CERTIFICATE",
-            "RSA PRIVATE KEY",
-            "PUBLIC KEY",
-            "X509 CRL",
-            "BLAZE-TEST TOKEN",
-        ];
+        const LABELS: &[&str] = &["CERTIFICATE", "RSA PRIVATE KEY", "PUBLIC KEY", "X509 CRL", "BLAZE-TEST TOKEN"];
         blaze_sim::check(Config::cases(256), |tape| {
             let alloc = h.alloc();
             let label = tape.pick(LABELS, "label").copied().unwrap_or("CERTIFICATE");
@@ -1307,15 +1200,11 @@ mod tests {
                 .map_err(|e| Broke::Oracle(format_in!(alloc, "pem parse: {e}").as_str().into()))?;
 
             if blocks.len() != 1 {
-                return Err(Broke::Oracle(
-                    format_in!(alloc, "expected 1 block, got {}", blocks.len()).as_str().into(),
-                ));
+                return Err(Broke::Oracle(format_in!(alloc, "expected 1 block, got {}", blocks.len()).as_str().into()));
             }
             if let Some(blk) = blocks.first() {
                 if blk.label.as_str() != label || blk.der.as_slice() != der.as_slice() {
-                    return Err(Broke::Oracle(
-                        format_in!(alloc, "PEM block content mismatch").as_str().into(),
-                    ));
+                    return Err(Broke::Oracle(format_in!(alloc, "PEM block content mismatch").as_str().into()));
                 }
             }
             Ok(())
@@ -1329,11 +1218,7 @@ mod tests {
         blaze_sim::check(Config::cases(256), |tape| {
             let alloc = h.alloc();
             let secret = draw_bytes(tape, 10, 40, alloc);
-            let alg = if tape.coin("sha256") {
-                OtpAlgorithm::Sha256
-            } else {
-                OtpAlgorithm::Sha1
-            };
+            let alg = if tape.coin("sha256") { OtpAlgorithm::Sha256 } else { OtpAlgorithm::Sha1 };
             let digits = tape.int_in(6u8..=8u8, "digits");
             let period_secs = tape.int_in(15u64..=60u64, "period");
             let skew = tape.int_in(0u64..=3u64, "skew");
@@ -1344,8 +1229,7 @@ mod tests {
             let code = totp(secret.as_slice(), gen_time, cfg)
                 .map_err(|e| Broke::Oracle(format_in!(alloc, "totp: {e}").as_str().into()))?;
             let formatted = format_otp_digits(code, digits);
-            let code_str = core::str::from_utf8(formatted.get(..usize::from(digits)).unwrap_or(&[]))
-                .unwrap_or("");
+            let code_str = core::str::from_utf8(formatted.get(..usize::from(digits)).unwrap_or(&[])).unwrap_or("");
 
             let delta_steps = tape.int_in(0u64..=skew, "delta_steps");
             let verify_time = if tape.coin("forward") {
@@ -1372,30 +1256,22 @@ mod tests {
             let alloc = h.alloc();
             let secret = draw_bytes(tape, 16, 32, alloc);
             let counter = tape.int_in(0u64..=100_000u64, "counter");
-            let alg = if tape.coin("sha256") {
-                OtpAlgorithm::Sha256
-            } else {
-                OtpAlgorithm::Sha1
-            };
+            let alg = if tape.coin("sha256") { OtpAlgorithm::Sha256 } else { OtpAlgorithm::Sha1 };
             let digits = tape.int_in(6u8..=8u8, "digits");
             let cfg = TotpConfig { algorithm: alg, digits, period_secs: 30 };
 
             let code = hotp_planted(secret.as_slice(), counter, alg, digits, plant)
                 .map_err(|e| Broke::Oracle(format_in!(alloc, "hotp: {e}").as_str().into()))?;
             let formatted = format_otp_digits(code, digits);
-            let code_str = core::str::from_utf8(formatted.get(..usize::from(digits)).unwrap_or(&[]))
-                .unwrap_or("");
+            let code_str = core::str::from_utf8(formatted.get(..usize::from(digits)).unwrap_or(&[])).unwrap_or("");
 
             let verified = verify_totp(secret.as_slice(), code_str, counter * 30, 0, cfg)
                 .map_err(|e| Broke::Oracle(format_in!(alloc, "verify: {e}").as_str().into()))?;
             if !verified {
                 return Err(Broke::Oracle(
-                    format_in!(
-                        alloc,
-                        "HOTP dynamic truncation code {code_str} failed RFC 4226 verification"
-                    )
-                    .as_str()
-                    .into(),
+                    format_in!(alloc, "HOTP dynamic truncation code {code_str} failed RFC 4226 verification")
+                        .as_str()
+                        .into(),
                 ));
             }
             Ok(())

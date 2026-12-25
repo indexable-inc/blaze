@@ -55,11 +55,10 @@ impl ExprPrecedence {
             // We need to wrap all binary like things, thats everything below prefix except for
             // jumps (as those are prefix operations as well)
             ExprPrecedence::Prefix => ExprPrecedence::Jump < self && self < ExprPrecedence::Prefix,
-            ExprPrecedence::Jump | ExprPrecedence::Assign | ExprPrecedence::Range
-            | ExprPrecedence::LOr | ExprPrecedence::LAnd
-            | ExprPrecedence::Compare | ExprPrecedence::Coalesce | ExprPrecedence::BitOr
-            | ExprPrecedence::BitXor | ExprPrecedence::BitAnd | ExprPrecedence::Shift
-            | ExprPrecedence::Sum | ExprPrecedence::Product | ExprPrecedence::Cast => self <= other,
+            ExprPrecedence::Jump | ExprPrecedence::Assign | ExprPrecedence::Range | ExprPrecedence::LOr
+            | ExprPrecedence::LAnd | ExprPrecedence::Compare | ExprPrecedence::Coalesce | ExprPrecedence::BitOr
+            | ExprPrecedence::BitXor | ExprPrecedence::BitAnd | ExprPrecedence::Shift | ExprPrecedence::Sum
+            | ExprPrecedence::Product | ExprPrecedence::Cast => self <= other,
         }
     }
 }
@@ -78,12 +77,12 @@ pub(crate) const COMPARISON: (ExprPrecedence, (u8, u8)) = (ExprPrecedence::Compa
 
 // A single row per binary operator keeps its precedence and Pratt powers in sync.
 pub(crate) fn binary_precedence(op: Option<BinaryOp>) -> (ExprPrecedence, (u8, u8)) {
+    use ExprPrecedence as P;
     use ast::{
         ArithOp::{Add, BitAnd, BitOr, BitXor, Div, Mul, Rem, Shl, Shr, Sub},
         BinaryOp::{ArithOp, Assignment, CmpOp, Coalesce, LogicOp},
         LogicOp::{And, Or},
     };
-    use ExprPrecedence as P;
 
     match op {
         None => (P::Unambiguous, (0, 0)),

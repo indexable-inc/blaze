@@ -186,9 +186,8 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
             return Err(fail(WriteWhy::Order));
         };
         let mut full = cap::Vec::new();
-        let verified = normalize(
-            path.as_bytes(), u32::MAX, &mut full, self.plant, WriteWhy::Path, WriteWhy::Alloc,
-        ).map_err(fail)?;
+        let verified =
+            normalize(path.as_bytes(), u32::MAX, &mut full, self.plant, WriteWhy::Path, WriteWhy::Alloc).map_err(fail)?;
         if verified.bytes().is_empty() {
             return Err(fail(WriteWhy::Path(PathWhy::Empty)));
         }
@@ -201,7 +200,8 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         let target = match make {
             Make::Symlink { target } => {
                 VerifiedLinkTarget::check(target.as_bytes(), u32::MAX, WriteWhy::Target, |_| Ok(()))
-                    .map_err(fail)?.bytes()
+                    .map_err(fail)?
+                    .bytes()
             }
             Make::File { .. } | Make::Dir => b"",
         };
@@ -213,9 +213,9 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         let long_link = target.len() > 100;
         let big = size > OCTAL_MOST;
         let add = |len: usize, additional: usize| {
-            len.checked_add(additional).ok_or_else(|| fail(WriteWhy::Alloc(
-                AllocFailure::CapacityOverflow { what: "tar output", len, additional },
-            )))
+            len.checked_add(additional).ok_or_else(|| {
+                fail(WriteWhy::Alloc(AllocFailure::CapacityOverflow { what: "tar output", len, additional }))
+            })
         };
         let reserve = match &payload {
             Payload::Stream(_) => BLOCK,
@@ -237,7 +237,8 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         };
         let block = header(prefix, name_part, kind, mode, field_size.min(OCTAL_MOST), link).map_err(fail)?;
         let advance = |offset, len| {
-            VerifiedExtent::new(offset, len).map(|extent| extent.next())
+            VerifiedExtent::new(offset, len)
+                .map(|extent| extent.next())
                 .ok_or_else(|| fail(WriteWhy::Size { declared: len, written: 0 }))
         };
         let next = if split.is_none() || long_link || big {
@@ -290,10 +291,9 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
             return Err(WriteError { name: Name::NONE, why: WriteWhy::Order });
         };
         let len = bytes.len().widen_to::<u64>();
-        let now = written.checked_add(len).ok_or(WriteError {
-            name: *name,
-            why: WriteWhy::Size { declared: *size, written: u64::MAX },
-        })?;
+        let now = written
+            .checked_add(len)
+            .ok_or(WriteError { name: *name, why: WriteWhy::Size { declared: *size, written: u64::MAX } })?;
         if now > *size {
             return Err(WriteError { name: *name, why: WriteWhy::Size { declared: *size, written: now } });
         }

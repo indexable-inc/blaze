@@ -97,7 +97,9 @@ fn grow_arena(st: &mut ArenaState, size: usize, align: usize) -> Option<usize> {
     // the actual aligned end before irreversibly consuming any pages.
     let old_pages = core::arch::wasm32::memory_size::<0>();
     let base = old_pages.checked_mul(WASM_PAGE_BYTES)?;
-    if base == 0 || base < st.bump_end { return None; }
+    if base == 0 || base < st.bump_end {
+        return None;
+    }
     let cursor = if base == st.bump_end { st.bump_ptr } else { base };
     let start = align_up(cursor, align)?;
     let end = start.checked_add(size)?;
@@ -140,20 +142,12 @@ fn new_arena() -> Option<*mut Registry> {
         unsafe {
             let state = &raw mut (*root).state;
             let erased = &raw mut (*root).erased;
-            state.write(ArenaState {
-                free_lists: [ptr::null_mut(); NUM_CLASSES],
-                bump_ptr: root_end,
-                bump_end: end,
-            });
+            state.write(ArenaState { free_lists: [ptr::null_mut(); NUM_CLASSES], bump_ptr: root_end, bump_end: end });
             let alloc = WasmAlloc(state);
             erased.write(Erased::new(alloc));
             let provider: &'static Erased<WasmAlloc> = &*erased;
             let registry = &raw mut (*root).registry;
-            registry.write(Registry {
-                capability: provider.handle(),
-                slots: Vec::new(),
-                vacant: None,
-            });
+            registry.write(Registry { capability: provider.handle(), slots: Vec::new(), vacant: None });
             Some(registry)
         }
     }
@@ -171,8 +165,7 @@ unsafe impl Allocator for WasmAlloc {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if layout.size() == 0 {
             // A dangling u8 alone would only guarantee byte alignment.
-            let dangling = NonNull::new(ptr::without_provenance_mut(layout.align()))
-                .ok_or(AllocError)?;
+            let dangling = NonNull::new(ptr::without_provenance_mut(layout.align())).ok_or(AllocError)?;
             return Ok(NonNull::slice_from_raw_parts(dangling, 0));
         }
         if self.0.is_null() {
@@ -300,7 +293,9 @@ impl Registry {
     fn slot(&mut self, token: *const Handle) -> Option<&mut Slot> {
         // This is an integer token. Odd slot numbers are valid, and no
         // address, alignment or provenance is ever taken from the host.
-        if token.is_null() { return None; }
+        if token.is_null() {
+            return None;
+        }
         let bits = token.addr();
         let slot = self.slots.as_mut_slice().get_mut(bits & 0xffff)?;
         if usize::from(slot.generation) != bits >> 16 {
@@ -407,7 +402,9 @@ impl DropWith<Alloc<'static>> for Handle {
 fn input_bytes(inputs: &[Input], ptr: *const u8, len: usize) -> Option<&[u8]> {
     let buffer = inputs.iter().find(|b| b.as_slice().as_ptr() == ptr)?;
     let bytes = buffer.as_slice().get(..len)?;
-    if core::str::from_utf8(bytes).is_err() { return None; }
+    if core::str::from_utf8(bytes).is_err() {
+        return None;
+    }
     Some(bytes)
 }
 
@@ -421,12 +418,7 @@ pub extern "C" fn explorer_new() -> *mut Handle {
         return ptr::null_mut();
     };
     let boxed = with alloc = capability {
-        Box::try_new(Handle {
-            app,
-            wgsl_buf: String::new(),
-            out_ptr: ptr::null(),
-            inputs: Vec::new(),
-        })
+        Box::try_new(Handle { app, wgsl_buf: String::new(), out_ptr: ptr::null(), inputs: Vec::new() })
     };
     match boxed {
         Ok(b) => registry.insert(b),
@@ -478,9 +470,8 @@ pub unsafe extern "C" fn explorer_alloc(h: *mut Handle, len: usize) -> *mut u8 {
 pub unsafe extern "C" fn explorer_free(h: *mut Handle, ptr: *mut u8, len: usize) {
     let Some(mut access) = Access::acquire(false) else { return };
     let Some((handle, capability)) = access.handle_in(h) else { return };
-    let index = handle.inputs.as_slice().iter().position(|b| {
-        b.as_slice().as_ptr() == ptr.cast_const() && b.len() == len
-    });
+    let index =
+        handle.inputs.as_slice().iter().position(|b| b.as_slice().as_ptr() == ptr.cast_const() && b.len() == len);
     if let Some(index) = index {
         handle.inputs.remove_swap(index).drop_with(capability);
     }
@@ -667,7 +658,9 @@ pub unsafe extern "C" fn explorer_out_ptr(h: *const Handle) -> *const u8 {
 pub unsafe extern "C" fn explorer_graph_step(h: *mut Handle, dt: f32) {
     let Some(mut access) = Access::acquire(false) else { return };
     let Some((handle, capability)) = access.handle_in(h) else { return };
-    if !dt.is_finite() || dt < 0.0 { return; }
+    if !dt.is_finite() || dt < 0.0 {
+        return;
+    }
     with alloc = capability {
         handle.app.step_graph(dt);
     }
@@ -782,13 +775,7 @@ pub unsafe extern "C" fn explorer_graph_pick_slot(h: *const Handle, wx: f32, wy:
 /// # Safety
 /// `h` from `explorer_new`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn explorer_graph_drag(
-    h: *mut Handle,
-    slot: u32,
-    wx: f32,
-    wy: f32,
-    active: i32,
-) {
+pub unsafe extern "C" fn explorer_graph_drag(h: *mut Handle, slot: u32, wx: f32, wy: f32, active: i32) {
     let Some(mut access) = Access::acquire(false) else { return };
     let Some(handle) = access.handle(h) else { return };
     if active == 0 || valid_position(wx, wy) {
@@ -865,11 +852,7 @@ mod tests {
             aligned.write(FreeNode { next: ptr::null_mut() });
             head.write(FreeNode { next: aligned });
         }
-        let mut state = ArenaState {
-            free_lists: [ptr::null_mut(); NUM_CLASSES],
-            bump_ptr: 0,
-            bump_end: 0,
-        };
+        let mut state = ArenaState { free_lists: [ptr::null_mut(); NUM_CLASSES], bump_ptr: 0, bump_end: 0 };
         state.free_lists[0] = head;
         let alloc = WasmAlloc(&raw mut state);
         for (align, expected) in [(32, aligned), (16, head)] {
@@ -893,8 +876,8 @@ mod tests {
     #[test]
     fn input_views_require_owned_utf8_prefixes_and_exclusive_access() {
         use super::{
-            Access, LinearGuard, explorer_alloc, explorer_drop, explorer_free, explorer_new,
-            explorer_wgsl_edge, explorer_wgsl_node, input_bytes,
+            Access, LinearGuard, explorer_alloc, explorer_drop, explorer_free, explorer_new, explorer_wgsl_edge,
+            explorer_wgsl_node, input_bytes,
         };
 
         let token = explorer_new();

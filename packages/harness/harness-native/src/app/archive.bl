@@ -8,8 +8,8 @@
 //! pane with `(Back, archive)` on the pane, which cmd+[ or the title bar's chevron follows back.
 use super::*;
 use crate::pane::Back;
-use std::collections::HashSet;
 use harness_native_scroll_physics::{Engine, Input, Mutation, Phase, Vec2};
+use std::collections::HashSet;
 
 /// The Archive list's scroll: its engine (AppKit's physics, as the tree's) and the origin it last showed.
 pub struct ListScroll {
@@ -22,7 +22,12 @@ pub struct ListScroll {
 
 impl Default for ListScroll {
     fn default() -> Self {
-        Self { engine: Engine::new(sidebar::config(0.0, 0.0, 0.0, 0.0, 0, 0.5), Mutation::None), clock: std::time::Instant::now(), y: 0.0, rev: 0 }
+        Self {
+            engine: Engine::new(sidebar::config(0.0, 0.0, 0.0, 0.0, 0, 0.5), Mutation::None),
+            clock: std::time::Instant::now(),
+            y: 0.0,
+            rev: 0,
+        }
     }
 }
 
@@ -61,11 +66,7 @@ pub const BACK_ICON: &str = "\u{EAB5}";
 enum ARow {
     Section(&'static str),
     /// An archived object at `depth`, with `kids` archived runs under it (shown when it is open).
-    Item {
-        e: u64,
-        depth: usize,
-        kids: usize,
-    },
+    Item { e: u64, depth: usize, kids: usize },
     More,
 }
 
@@ -80,8 +81,7 @@ fn midnight(now: u64) -> u64 {
         eprintln!("harness-native: archive: local midnight unavailable for {now} ms, using UTC");
         return now - now % DAY;
     };
-    let into = u64::try_from(tm.hour * 3600 + tm.min * 60 + tm.sec).unwrap_or(0) * 1000
-        + now % 1000;
+    let into = u64::try_from(tm.hour * 3600 + tm.min * 60 + tm.sec).unwrap_or(0) * 1000 + now % 1000;
     now.saturating_sub(into)
 }
 
@@ -107,8 +107,7 @@ fn fmt_when(ms: u64, today: u64) -> String {
     }
     let Some(tm) = local_time(ms / 1000) else { return "Unknown time".to_owned() };
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] =
-        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let hm = format!("{:02}:{:02}", tm.hour, tm.min);
     match section(ms, today) {
         "Today" => hm,
@@ -125,10 +124,7 @@ impl App {
     }
 
     fn archive_chip(&self) -> u8 {
-        self.world
-            .entity_from_id(self.archive_view())
-            .try_cloned::<&ArchiveFilter>()
-            .map_or(0, |f| f.chip)
+        self.world.entity_from_id(self.archive_view()).try_cloned::<&ArchiveFilter>().map_or(0, |f| f.chip)
     }
 
     fn archive_query(&self) -> String {
@@ -202,12 +198,8 @@ impl App {
     /// The pane showing the Archive (the focused one first), if any.
     fn archive_pane(&self) -> Option<u64> {
         let w = self.world.world_ref();
-        let shows = |p: u64| {
-            model::shows(w, p).is_some_and(|o| model::pane_kind(o) == model::PaneKind::Archive)
-        };
-        self.focused_pane()
-            .filter(|&p| shows(p))
-            .or_else(|| self.panes().into_iter().find(|&p| shows(p)))
+        let shows = |p: u64| model::shows(w, p).is_some_and(|o| model::pane_kind(o) == model::PaneKind::Archive);
+        self.focused_pane().filter(|&p| shows(p)).or_else(|| self.panes().into_iter().find(|&p| shows(p)))
     }
 
     /// The Archive's list node (the scroll), when a pane shows it.
@@ -218,11 +210,7 @@ impl App {
     /// Whether `e` failed: killed, lost, or a nonzero exit.
     fn failed(&self, e: u64) -> bool {
         matches!(self.status_of(e), "killed" | "lost")
-            || self
-                .world
-                .entity_from_id(e)
-                .try_cloned::<&model::ExitCode>()
-                .is_some_and(|c| c.code != 0)
+            || self.world.entity_from_id(e).try_cloned::<&model::ExitCode>().is_some_and(|c| c.code != 0)
     }
 
     fn name_of(&self, e: u64) -> String {
@@ -275,10 +263,7 @@ impl App {
                     || self.session_of(e).map(|s| format!("s{s}")).unwrap_or_default(),
                     |(n, _)| format!("r{n}"),
                 );
-                let cwd = o
-                    .try_cloned::<&model::Cwd>()
-                    .map(|c| c.s.as_str().to_lowercase())
-                    .unwrap_or_default();
+                let cwd = o.try_cloned::<&model::Cwd>().map(|c| c.s.as_str().to_lowercase()).unwrap_or_default();
                 self.name_of(e).to_lowercase().contains(q) || id == q || cwd.contains(q)
             }
         };
@@ -303,27 +288,22 @@ impl App {
                 out.push((format!("sec:{sec}"), "hn.ArchSection", ARow::Section(sec)));
             }
             let under = kids.get(&e).map(Vec::as_slice).unwrap_or_default();
-            out.push((
-                format!("a{e}"),
-                "hn.ArchRow",
-                ARow::Item { e, depth: 0, kids: under.len() },
-            ));
+            out.push((format!("a{e}"), "hn.ArchRow", ARow::Item { e, depth: 0, kids: under.len() }));
             if w.entity_from_id(e).has(ArchiveOpen::id()) {
                 for &k in under {
-                    out.push((
-                        format!("a{k}"),
-                        "hn.ArchRow",
-                        ARow::Item { e: k, depth: 1, kids: 0 },
-                    ));
+                    out.push((format!("a{k}"), "hn.ArchRow", ARow::Item { e: k, depth: 1, kids: 0 }));
                 }
             }
         }
-        let exhausted = w.try_get::<&model::History>(|h| {
-            matches!(h.0, model::Paging::Recent(None) | model::Paging::Exhausted)
-        }).unwrap_or(false);
+        let exhausted = w
+            .try_get::<&model::History>(|h| matches!(h.0, model::Paging::Recent(None) | model::Paging::Exhausted))
+            .unwrap_or(false);
         // "Nothing archived yet" only once every older page is in: before that the foot's "Load older runs" is the truth.
-        let note = (out.is_empty() && (exhausted || !items.is_empty()))
-            .then_some(if items.is_empty() { "Nothing archived yet" } else { NOTHING_MATCHES });
+        let note = (out.is_empty() && (exhausted || !items.is_empty())).then_some(if items.is_empty() {
+            "Nothing archived yet"
+        } else {
+            NOTHING_MATCHES
+        });
         if !exhausted && chip != 1 {
             out.push(("more".into(), "hn.ArchMore", ARow::More));
         }
@@ -421,9 +401,7 @@ impl App {
                         let laid = row.entity().try_cloned::<&Laid>();
                         foot_seen = matches!((laid, list_rect), (Some(r), Some(l)) if r.h > 0.0 && r.y < l.y + l.h);
                     }
-                    ARow::Item { e, depth, kids } => {
-                        self.fill_arch_row(row, e, (depth, kids), &looks, step, today)
-                    }
+                    ARow::Item { e, depth, kids } => self.fill_arch_row(row, e, (depth, kids), &looks, step, today),
                 }
             },
         );
@@ -508,9 +486,7 @@ impl App {
             let code = o.try_cloned::<&model::ExitCode>().map(|c| c.code);
             let (text, ink, wash) = match (self.status_of(e), code) {
                 // Closed (cmd+W) but its process is alive in the daemon: say so, not a bare "running".
-                ("running", _) if o.has(model::Object::id()) => {
-                    ("still running".to_owned(), looks.accent, looks.clear)
-                }
+                ("running", _) if o.has(model::Object::id()) => ("still running".to_owned(), looks.accent, looks.clear),
                 ("running", _) => ("running".to_owned(), looks.accent, looks.clear),
                 // How it ended is said in quiet words, never a badge: stopped by hand or lost with its daemon is not a
                 // failure, so it is faint; only an exit that failed is in the error ink, and on no plate. An ordinary
@@ -518,9 +494,7 @@ impl App {
                 ("killed", _) => ("stopped".to_owned(), looks.faint, looks.clear),
                 ("lost", _) => ("lost".to_owned(), looks.faint, looks.clear),
                 (_, Some(c)) if c != 0 => (format!("exit {c}"), looks.failed, looks.clear),
-                ("pending" | "skipped", _) => {
-                    (self.status_of(e).to_owned(), looks.faint, looks.clear)
-                }
+                ("pending" | "skipped", _) => (self.status_of(e).to_owned(), looks.faint, looks.clear),
                 (_, Some(_) | None) => (String::new(), looks.faint, looks.clear),
             };
             if let Some(t) = b.part("code") {
@@ -528,9 +502,7 @@ impl App {
                 set_if(t, ink);
             }
             set_if(b, wash);
-            if b.entity().try_cloned::<&harness_native_ui_layout_api::Padding>()
-                != Some(looks.badge_on)
-            {
+            if b.entity().try_cloned::<&harness_native_ui_layout_api::Padding>() != Some(looks.badge_on) {
                 b.set(looks.badge_on);
             }
         }
@@ -554,10 +526,12 @@ impl App {
         if chip == 0 && self.archive_query().trim().is_empty() {
             return all;
         }
-        let shown =
-            self.archive_rows().0.iter().filter(|(_, _, r)| matches!(r, ARow::Item { .. })).count();
-        let what =
-            if chip == 0 { "matching".to_owned() } else { CHIPS.get(usize::from(chip)).copied().unwrap_or("matching").to_lowercase() };
+        let shown = self.archive_rows().0.iter().filter(|(_, _, r)| matches!(r, ARow::Item { .. })).count();
+        let what = if chip == 0 {
+            "matching".to_owned()
+        } else {
+            CHIPS.get(usize::from(chip)).copied().unwrap_or("matching").to_lowercase()
+        };
         format!("{all}  \u{00B7}  {shown} {what}")
     }
 
@@ -624,7 +598,14 @@ impl App {
             self.arch_scroll.rev += 1;
         }
         let t = self.arch_scroll.clock.elapsed().as_secs_f64();
-        self.arch_scroll.engine.configure(sidebar::config(r.w, r.h, content, self.arch_scroll.y, self.arch_scroll.rev, 1.0 / f64::from(self.grid.scale.max(0.5))));
+        self.arch_scroll.engine.configure(sidebar::config(
+            r.w,
+            r.h,
+            content,
+            self.arch_scroll.y,
+            self.arch_scroll.rev,
+            1.0 / f64::from(self.grid.scale.max(0.5)),
+        ));
         self.arch_scroll.engine.advance(t);
         let y = super::scalar(self.arch_scroll.engine.report().y);
         self.arch_scroll.y = y;
@@ -651,10 +632,8 @@ impl App {
                 q.pop();
             }
             SearchEdit::Type(text) => {
-                let typed: String = text
-                    .chars()
-                    .filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c))
-                    .collect();
+                let typed: String =
+                    text.chars().filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c)).collect();
                 if typed.is_empty() {
                     return;
                 }

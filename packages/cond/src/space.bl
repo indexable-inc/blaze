@@ -241,9 +241,7 @@ impl<'a> SpaceBuilder<'a> {
         let pool = builder.pool.as_slice();
         let entries = builder.entries.as_mut_slice();
         // Keep declaration numbers on the rows, so sorting and compacting need no index table.
-        entries.sort_unstable_by(|a, b| {
-            a.name.bytes(pool).cmp(&b.name.bytes(pool)).then(a.original.cmp(&b.original))
-        });
+        entries.sort_unstable_by(|a, b| a.name.bytes(pool).cmp(&b.name.bytes(pool)).then(a.original.cmp(&b.original)));
         let var_of = arena.try_put_iter(core::iter::repeat_n(0u16, entries.len()))?;
         let mut count = 0usize;
         let mut previous: Option<(&[u8], VarKind)> = None;
@@ -283,7 +281,9 @@ impl<'a> SpaceBuilder<'a> {
         let order = arena.try_put_iter(0..targets.len())?;
         let target_name = |i: usize| targets.get(i).and_then(|(span, _)| span.bytes(pool));
         order.sort_unstable_by(|&a, &b| target_name(a).cmp(&target_name(b)).then(a.cmp(&b)));
-        if let Some(at) = order.iter().zip(order.iter().skip(1))
+        if let Some(at) = order
+            .iter()
+            .zip(order.iter().skip(1))
             .filter_map(|(&a, &b)| (target_name(a) == target_name(b)).then_some(b))
             .min()
         {
@@ -412,7 +412,11 @@ impl Space<'_> {
     /// The configurations the request allows, in `bdd`: one of its targets (each a full cube
     /// over the target atoms), every implication between features. `TRUE` with no targets and
     /// no implications.
-    pub fn valid_in<'b>(&self, arena: Arena<'b>, bdd: &mut PlantedBdd<'b, impl Planted<CondPlant>>) -> Result<Cond, CondError> {
+    pub fn valid_in<'b>(
+        &self,
+        arena: Arena<'b>,
+        bdd: &mut PlantedBdd<'b, impl Planted<CondPlant>>,
+    ) -> Result<Cond, CondError> {
         let alloc = arena.alloc();
         let mut atoms = LinearGuard::new(CompactVec::<u16>::new(), move |v: CompactVec<u16>| v.drop_with(alloc));
         with alloc = alloc {
@@ -424,8 +428,8 @@ impl Space<'_> {
         }
         let mut targets = if self.targets.is_empty() { Cond::TRUE } else { Cond::FALSE };
         for (_, set) in self.targets.iter() {
-            let set = self.cubes.get(idx(set.start)..idx(set.end))
-                .ok_or(CondError::MalformedExpr { at: idx(set.start) })?;
+            let set =
+                self.cubes.get(idx(set.start)..idx(set.end)).ok_or(CondError::MalformedExpr { at: idx(set.start) })?;
             // The cube from the last variable up: one node per target atom.
             let mut cube = Cond::TRUE;
             for &v in atoms.iter().rev() {
@@ -480,9 +484,10 @@ impl Space<'_> {
         }
         self.targets.iter().find_map(|(name, atoms)| {
             let atoms = self.cubes.get(idx(atoms.start)..idx(atoms.end))?;
-            let matches = atoms.len() == count && atoms.iter().all(|&v| {
-                set.get(usize::from(v / 64)).is_some_and(|&word| word & (1u64 << (v % 64)) != 0)
-            });
+            let matches = atoms.len() == count
+                && atoms
+                    .iter()
+                    .all(|&v| set.get(usize::from(v / 64)).is_some_and(|&word| word & (1u64 << (v % 64)) != 0));
             if !matches {
                 return None;
             }

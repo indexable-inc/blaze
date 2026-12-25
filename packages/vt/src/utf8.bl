@@ -40,14 +40,22 @@ impl Decoder {
                     code = u32::from(b & 0x1F);
                 }
                 0xE0..=0xEF => {
-                    if b == 0xE0 { lower = 0xA0; }
-                    if b == 0xED { upper = 0x9F; }
+                    if b == 0xE0 {
+                        lower = 0xA0;
+                    }
+                    if b == 0xED {
+                        upper = 0x9F;
+                    }
                     needed = 2;
                     code = u32::from(b & 0x0F);
                 }
                 0xF0..=0xF4 => {
-                    if b == 0xF0 { lower = 0x90; }
-                    if b == 0xF4 { upper = 0x8F; }
+                    if b == 0xF0 {
+                        lower = 0x90;
+                    }
+                    if b == 0xF4 {
+                        upper = 0x8F;
+                    }
                     needed = 3;
                     code = u32::from(b & 0x07);
                 }

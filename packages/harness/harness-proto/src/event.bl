@@ -5,9 +5,9 @@
 
 use core::alloc::Allocator;
 
+use crate::OwnedVec;
 use blaze_data::{Cursor, FromValue, Map, ShapeError, Sink, Tell, Value};
 use blaze_own::{DefaultIn, String};
-use crate::OwnedVec;
 use blaze_text::{Writes, text_in};
 
 use crate::wire::{self, Out, float, float_opt, named, or_default, record, tag, unknown_tag, value_or_null};
@@ -455,7 +455,9 @@ impl<A: Allocator + Clone> Event<A> {
             }
             "choice" => Body::Choice { model: maybe("model"), effort: maybe("effort") },
             // The NDJSON of before schema 1 had no split and no parts.
-            "context" => Body::Context(ContextUse::new_in(o.u64("used").unwrap_or(0), o.u64("window").unwrap_or(0), a())),
+            "context" => {
+                Body::Context(ContextUse::new_in(o.u64("used").unwrap_or(0), o.u64("window").unwrap_or(0), a()))
+            }
             "user" => Body::User { text: s("text"), images: OwnedVec::new_in(a()) },
             "busy" => Body::Busy { busy: o.bool("busy") },
             "block_start" => Body::BlockStart { block: block(), kind: kind() },
@@ -649,7 +651,9 @@ impl<A: Allocator> Body<A> {
             Self::Block { block, kind, text } => _ = o.field("block", block).field("kind", kind).field("text", text),
             Self::ToolStart { block, name } => _ = o.field("block", block).field("name", name),
             Self::ToolDelta { block, json } => _ = o.field("block", block).field("json", json),
-            Self::ToolCall { block, name, input } => _ = o.field("block", block).field("name", name).field("input", input),
+            Self::ToolCall { block, name, input } => {
+                _ = o.field("block", block).field("name", name).field("input", input)
+            }
             Self::ToolResult { block, text, error } => {
                 o.field("block", block).field("text", text).field("error", error);
             }
@@ -677,7 +681,10 @@ impl<A: Allocator> Tell for Body<A> {
 
 impl<A: Allocator> ContextUse<A> {
     fn put<S: Sink>(&self, o: &mut Out<'_, S>) {
-        o.field("used", &self.used).field("window", &self.window).some("last", &self.last).list_unless_empty("parts", self.parts.as_slice());
+        o.field("used", &self.used)
+            .field("window", &self.window)
+            .some("last", &self.last)
+            .list_unless_empty("parts", self.parts.as_slice());
     }
 }
 

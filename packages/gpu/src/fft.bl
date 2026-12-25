@@ -89,11 +89,7 @@ pub fn fft128_radix2_cpu(re: &mut [f32; 128], im: &mut [f32; 128], inverse: bool
 /// Uses the same unnormalized sign convention as [`fft128_radix2_cpu`]:
 /// $X[n] = \sum_{k=0}^{127} x[k] \, e^{\pm i \frac{2\pi}{128} k n}$ (`+` when `inverse == true`,
 /// `-` when `inverse == false`).
-pub fn dft128_reference_cpu(
-    re: &[f32; 128],
-    im: &[f32; 128],
-    inverse: bool,
-) -> ([f32; 128], [f32; 128]) {
+pub fn dft128_reference_cpu(re: &[f32; 128], im: &[f32; 128], inverse: bool) -> ([f32; 128], [f32; 128]) {
     let mut out_re = [0.0f32; 128];
     let mut out_im = [0.0f32; 128];
     let sign: f32 = if inverse { 1.0 } else { -1.0 };

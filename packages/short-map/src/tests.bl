@@ -18,7 +18,7 @@ fn a_text_comes_back() {
 
 #[test]
 fn every_length_of_zero_bytes_survives_table_growth() {
-    let data = [0u8;16];
+    let data = [0u8; 16];
     let mut counts = ShortMap::with_capacity(0);
     for len in 0..=Short::MOST {
         let key = Short::new(&data[..len]).unwrap();

@@ -42,8 +42,11 @@ pub fn export<'a>(
     out.clear();
     bdd.post_order(arena, cond)?;
     let rows = bdd.order.len();
-    let bytes = rows.checked_mul(ROW).and_then(|n| n.checked_add(HEADER))
-        .ok_or(AllocFailure::CapacityOverflow { what: "portable condition", len: rows, additional: HEADER })?;
+    let bytes = rows.checked_mul(ROW).and_then(|n| n.checked_add(HEADER)).ok_or(AllocFailure::CapacityOverflow {
+        what: "portable condition",
+        len: rows,
+        additional: HEADER,
+    })?;
     out.try_reserve_exact(bytes)?;
     out.try_extend_from_slice(&bdd.slot_ref(cond)?.to_le_bytes())?;
     out.try_extend_from_slice(&rows.narrow_or_stop::<u32>().to_le_bytes())?;
@@ -90,7 +93,9 @@ pub fn import<'a>(
     // Avoid allocating for an entire record before checking its first row.
     let alloc = arena.alloc();
     let mut made = LinearGuard::new(
-        with alloc = alloc { CompactVec::<(Cond, u16)>::try_with_capacity(rows.min(256) + 1).map_err(CondError::from)? },
+        with alloc = alloc {
+            CompactVec::<(Cond, u16)>::try_with_capacity(rows.min(256) + 1).map_err(CondError::from)?
+        },
         move |v: CompactVec<(Cond, u16)>| v.drop_with(alloc),
     );
     with alloc = alloc { made.try_push((Cond::TRUE, u16::MAX)).map_err(|r| CondError::Alloc(r.why))? };

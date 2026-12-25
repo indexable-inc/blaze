@@ -9,8 +9,8 @@ use blaze_core::{Done, Effect};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, path, root, world, write_synced};
-use blaze_path::Path;
 use crate::Plant;
+use blaze_path::Path;
 
 const PARTS: [&str; 7] = ["a", "b", "..", ".", "", "c.d", "..."];
 
@@ -60,7 +60,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
                 Ok(made) => {
                     let text = made.as_str();
                     if text != raw || text.starts_with('/') || text.split('/').any(|it| matches!(it, "" | "." | "..")) {
-                        return Err(Broke::Oracle(format!("Path::new took {raw:?} as {text:?}: not plain and relative")));
+                        return Err(Broke::Oracle(format!(
+                            "Path::new took {raw:?} as {text:?}: not plain and relative"
+                        )));
                     }
                     let clash = clashes(&written, text);
                     match (clash, write_synced(&cx, &jail, &made, b"x")) {
@@ -68,7 +70,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
                         (true, Err(_)) => {}
                         (false, Err(error)) => return Err(Broke::Harness(error.to_string())),
                         (true, Ok(())) => {
-                            return Err(Broke::Harness(format!("{text} was written though a file written before clashes with it")));
+                            return Err(Broke::Harness(format!(
+                                "{text} was written though a file written before clashes with it"
+                            )));
                         }
                     }
                 }

@@ -60,13 +60,17 @@ fn program(case: Case) -> Func<TestHeap> {
     // The straight-line load reads four bytes. The compare-only paths
     // also exercise zero-length copies and bypasses.
     let min = match case {
-        Case::EmptyJoin | Case::NullableEmptyJoin | Case::NullableCompare | Case::NullJoin
-        | Case::NonemptyBypass | Case::NonemptyCompare => 0,
+        Case::EmptyJoin
+        | Case::NullableEmptyJoin
+        | Case::NullableCompare
+        | Case::NullJoin
+        | Case::NonemptyBypass
+        | Case::NonemptyCompare => 0,
         Case::ShortCopy => 3,
         Case::Plain | Case::ShortSource | Case::UnstableSource | Case::DisjointStore | Case::SourceStore
-        | Case::PossibleAlias | Case::BranchStore | Case::OpaqueCall | Case::DestinationStore
-        | Case::EscapeCall | Case::EscapeStore | Case::EscapeReturn | Case::DifferentLength
-        | Case::VolatileLoad | Case::VolatileCopy | Case::EarlyRead => 4,
+        | Case::PossibleAlias | Case::BranchStore | Case::OpaqueCall | Case::DestinationStore | Case::EscapeCall
+        | Case::EscapeStore | Case::EscapeReturn | Case::DifferentLength | Case::VolatileLoad | Case::VolatileCopy
+        | Case::EarlyRead => 4,
     };
     length.facts.range = Some((min, 8));
     let sig = b.sig(Conv::C, Variadic::No, &[source, PTR, length], &[result]);
@@ -91,16 +95,14 @@ fn program(case: Case) -> Func<TestHeap> {
     let zero = b.iconst(Ty::I64, 0);
     let bypass_len = if case == Case::NonemptyBypass { align } else { zero };
     let bypass = b.icmp(IntCond::Eq, len, bypass_len);
-    let join = if matches!(case, Case::EmptyJoin | Case::NullableEmptyJoin | Case::NullJoin
-        | Case::NonemptyBypass | Case::NonemptyCompare)
-    {
+    let join = if matches!(
+        case,
+        Case::EmptyJoin | Case::NullableEmptyJoin | Case::NullJoin | Case::NonemptyBypass | Case::NonemptyCompare
+    ) {
         let copy = b.create_block(BlockKind::Normal);
         let join = b.create_block(BlockKind::Normal);
-        let alternate = if case == Case::NullJoin {
-            b.null()
-        } else {
-            b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, align)
-        };
+        let alternate =
+            if case == Case::NullJoin { b.null() } else { b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, align) };
         b.br(Flags::NONE, bypass, (join, &[alternate]), (copy, &[]));
         b.begin(copy);
         Some(join)
@@ -167,11 +169,10 @@ fn program(case: Case) -> Func<TestHeap> {
         Case::OpaqueCall => {
             b.call(Flags::NONE, opaque, opaque_sig, &[src]);
         }
-        Case::Plain | Case::ShortSource | Case::UnstableSource | Case::ShortCopy
-        | Case::EmptyJoin | Case::NullableEmptyJoin | Case::NullableCompare
-        | Case::NullJoin | Case::NonemptyBypass | Case::NonemptyCompare
-        | Case::EscapeCall | Case::EscapeStore
-        | Case::EscapeReturn | Case::DifferentLength | Case::VolatileLoad | Case::VolatileCopy | Case::EarlyRead => {}
+        Case::Plain | Case::ShortSource | Case::UnstableSource | Case::ShortCopy | Case::EmptyJoin
+        | Case::NullableEmptyJoin | Case::NullableCompare | Case::NullJoin | Case::NonemptyBypass
+        | Case::NonemptyCompare | Case::EscapeCall | Case::EscapeStore | Case::EscapeReturn | Case::DifferentLength
+        | Case::VolatileLoad | Case::VolatileCopy | Case::EarlyRead => {}
     }
 
     let flags = if case == Case::VolatileLoad { Flags::VOLATILE } else { Flags::INBOUNDS };

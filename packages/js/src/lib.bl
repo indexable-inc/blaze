@@ -36,17 +36,14 @@ use blaze_text::{Put, Show, Writes};
 use parser::SyntaxKind;
 
 /// Keep scratch buffers and partial results alive until the pass exits, including on error.
-fn scoped<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] value: T,
-) -> LinearGuard<T, impl FnOnce(T)> using alloc: Alloc<'a> {
+fn scoped<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] value: T) -> LinearGuard<T, impl FnOnce(T)>
+using alloc: Alloc<'a> {
     LinearGuard::new(value, move |value| value.drop_with(alloc))
 }
 
 /// A refused insertion returns ownership of the nested buffers to the caller.
-fn push_owned<'a, T: DropWith<Alloc<'a>>>(
-    dst: &mut Vec<T>,
-    #[blaze::consumes] value: T,
-) -> Result<(), JsEmitError> using alloc: Alloc<'a> {
+fn push_owned<'a, T: DropWith<Alloc<'a>>>(dst: &mut Vec<T>, #[blaze::consumes] value: T) -> Result<(), JsEmitError>
+using alloc: Alloc<'a> {
     if let Err(refused) = dst.try_push(value) {
         refused.value.drop_with(alloc);
         return Err(JsEmitError::Allocation(refused.why));
@@ -66,11 +63,7 @@ impl<'s, 'a> TextSink<'s, 'a> {
         Self { text, alloc, status: Ok(()) }
     }
 
-    fn write(
-        text: &'s mut String,
-        alloc: Alloc<'a>,
-        emit: impl FnOnce(&mut Self),
-    ) -> Result<(), AllocFailure> {
+    fn write(text: &'s mut String, alloc: Alloc<'a>, emit: impl FnOnce(&mut Self)) -> Result<(), AllocFailure> {
         let mut sink = Self::new(text, alloc);
         emit(&mut sink);
         sink.status
@@ -176,15 +169,11 @@ pub struct JsCompileOpts {
 }
 
 impl JsCompileOpts {
-    pub const CLOUDFLARE_WORKER: JsCompileOpts = JsCompileOpts {
-        target: JsTarget::CloudflareWorker,
-        limits: JsCompileLimits::DEFAULT,
-    };
+    pub const CLOUDFLARE_WORKER: JsCompileOpts =
+        JsCompileOpts { target: JsTarget::CloudflareWorker, limits: JsCompileLimits::DEFAULT };
 
-    pub const ES2024_MODULE: JsCompileOpts = JsCompileOpts {
-        target: JsTarget::Es2024Module,
-        limits: JsCompileLimits::DEFAULT,
-    };
+    pub const ES2024_MODULE: JsCompileOpts =
+        JsCompileOpts { target: JsTarget::Es2024Module, limits: JsCompileLimits::DEFAULT };
 }
 
 /// Deterministic output of compiling Blaze Rust source into ES2024 JS + TypeScript `.d.ts`.
@@ -239,43 +228,26 @@ impl Show for JsEmitError {
                 let _ = out.str("blaze-js: allocation failed for ").str(why.what());
             }
             JsEmitError::SourceTooLarge { len, limit } => {
-                let _ = out
-                    .str("blaze-js: source length ")
-                    .int(len)
-                    .str(" exceeds limit ")
-                    .int(limit);
+                let _ = out.str("blaze-js: source length ").int(len).str(" exceeds limit ").int(limit);
             }
             JsEmitError::NodeLimitExceeded { nodes, limit } => {
-                let _ = out
-                    .str("blaze-js: CST node count ")
-                    .int(nodes)
-                    .str(" exceeds limit ")
-                    .int(limit);
+                let _ = out.str("blaze-js: CST node count ").int(nodes).str(" exceeds limit ").int(limit);
             }
             JsEmitError::DepthExceeded { depth, limit } => {
-                let _ = out
-                    .str("blaze-js: nesting depth ")
-                    .int(depth)
-                    .str(" exceeds limit ")
-                    .int(limit);
+                let _ = out.str("blaze-js: nesting depth ").int(depth).str(" exceeds limit ").int(limit);
             }
             JsEmitError::OutputLimitExceeded { limit } => {
-                let _ = out
-                    .str("blaze-js: emitted output exceeds byte limit ")
-                    .int(limit);
+                let _ = out.str("blaze-js: emitted output exceeds byte limit ").int(limit);
             }
             JsEmitError::ParseError { byte_offset } => {
-                let _ = out
-                    .str("blaze-js: syntax error at byte offset ")
-                    .int(byte_offset);
+                let _ = out.str("blaze-js: syntax error at byte offset ").int(byte_offset);
             }
             JsEmitError::InvalidChar { byte_offset, cause } => {
-                let _ = out.str("blaze-js: invalid character at byte offset ")
-                    .int(byte_offset).str(": ").debug(&cause);
+                let _ = out.str("blaze-js: invalid character at byte offset ").int(byte_offset).str(": ").debug(&cause);
             }
             JsEmitError::IntegerOverflow { byte_offset, radix } => {
-                let _ = out.str("blaze-js: base ").int(radix)
-                    .str(" integer exceeds u128 at byte offset ").int(byte_offset);
+                let _ =
+                    out.str("blaze-js: base ").int(radix).str(" integer exceeds u128 at byte offset ").int(byte_offset);
             }
             JsEmitError::UnsupportedUnsafe { byte_offset } => {
                 let _ = out
@@ -284,7 +256,9 @@ impl Show for JsEmitError {
             }
             JsEmitError::RawPointerNotAllowedInJs { byte_offset } => {
                 let _ = out
-                    .str("blaze-js: raw pointer type/cast (`*const`/`*mut`) is not allowed in JS target at byte offset ")
+                    .str(
+                        "blaze-js: raw pointer type/cast (`*const`/`*mut`) is not allowed in JS target at byte offset ",
+                    )
                     .int(byte_offset);
             }
             JsEmitError::InlineAsmNotAllowedInJs { byte_offset } => {
@@ -293,9 +267,8 @@ impl Show for JsEmitError {
                     .int(byte_offset);
             }
             JsEmitError::UntaggedUnionNotAllowedInJs { byte_offset } => {
-                let _ = out
-                    .str("blaze-js: untagged `union` is not allowed in JS target at byte offset ")
-                    .int(byte_offset);
+                let _ =
+                    out.str("blaze-js: untagged `union` is not allowed in JS target at byte offset ").int(byte_offset);
             }
             JsEmitError::ExternBlockNotAllowedInJs { byte_offset } => {
                 let _ = out
@@ -303,11 +276,8 @@ impl Show for JsEmitError {
                     .int(byte_offset);
             }
             JsEmitError::UnsupportedSyntax { kind, byte_offset } => {
-                let _ = out
-                    .str("blaze-js: unsupported syntax node ")
-                    .debug(&kind)
-                    .str(" at byte offset ")
-                    .int(byte_offset);
+                let _ =
+                    out.str("blaze-js: unsupported syntax node ").debug(&kind).str(" at byte offset ").int(byte_offset);
             }
         }
     }
@@ -316,10 +286,8 @@ impl Show for JsEmitError {
 /// Compiles Blaze Rust source code into clean, deterministic ES2024 JavaScript + TypeScript
 /// `.d.ts` declarations using Blaze's own parser. Consume the returned output with
 /// `output.drop_with(alloc)` using the same allocator that compiled it.
-pub fn compile_source_to_js(
-    source: &str,
-    opts: JsCompileOpts,
-) -> Result<JsEmitOutput, JsEmitError> using alloc: Alloc<'_> {
+pub fn compile_source_to_js(source: &str, opts: JsCompileOpts) -> Result<JsEmitOutput, JsEmitError>
+using alloc: Alloc<'_> {
     // The parser can build long chains iteratively, but lowering uses the native stack.
     let mut limits = opts.limits;
     limits.max_depth = limits.max_depth.min(JsCompileLimits::DEFAULT.max_depth);

@@ -66,8 +66,7 @@ impl WordSet {
     }
 
     fn fill<W: AsRef<[u8]>>(mut self, words: [W], mut queue: own::cap::Vec<(u32, u32)>) -> Result<(), WordsError>
-    using alloc: Alloc<'_>
-    {
+    using alloc: Alloc<'_> {
         self.add_row()?;
         self.also.try_reserve(words.len()).map_err(WordsError::Alloc)?;
         for (n, word) in words.iter().enumerate() {
@@ -186,7 +185,9 @@ impl WordSet {
         for (at, &byte) in text.iter().enumerate() {
             let entry = int::idx(row) + usize::from(self.columns[usize::from(byte)]);
             // Every entry names a row, so there is always one.
-            if entry >= rows.len() { return }
+            if entry >= rows.len() {
+                return
+            }
             row = rows[entry];
             if row & FOUND != 0 {
                 row &= !FOUND;
@@ -228,11 +229,8 @@ mod tests {
     fn slow(words: &[&[u8]], text: [u8]) -> std::vec::Vec<Found> {
         let mut found = std::vec::Vec::new();
         for end in 1..=text.len() {
-            let mut here: std::vec::Vec<u32> = (0_u32..)
-                .zip(words)
-                .filter(|(_, word)| text[..end].ends_with(word))
-                .map(|(n, _)| n)
-                .collect();
+            let mut here: std::vec::Vec<u32> =
+                (0_u32..).zip(words).filter(|(_, word)| text[..end].ends_with(word)).map(|(n, _)| n).collect();
             here.sort_by_key(|&n| core::cmp::Reverse(words.get(int::idx(n)).map(|word| word.len())));
             found.extend(here.into_iter().map(|word| Found { word, end }));
         }
@@ -281,7 +279,10 @@ mod tests {
     #[test]
     fn every_set_of_short_words_over_two_letters() {
         let words: std::vec::Vec<std::vec::Vec<u8>> = (1_u32..=3)
-            .flat_map(|len| (0..1_u32 << len).map(move |bits| (0..len).map(|i| if bits >> i & 1 == 0 { b'a' } else { b'b' }).collect()))
+            .flat_map(|len| {
+                (0..1_u32 << len)
+                    .map(move |bits| (0..len).map(|i| if bits >> i & 1 == 0 { b'a' } else { b'b' }).collect())
+            })
             .collect();
         for chosen in 0_u32..1 << words.len() {
             let set: std::vec::Vec<&[u8]> =

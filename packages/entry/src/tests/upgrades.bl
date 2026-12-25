@@ -17,15 +17,15 @@ use std::{
 };
 
 use super::{path, root, world};
-use blaze_stop::Stopped;
+use blaze_file_system::{Content, Unsynced};
+use blaze_net::{Addr, HostPort};
 use blaze_runtime::{
     Plant,
     io::{Io, Limits, SimWorld},
     mem::{Bytes, TASK_FRAME},
     sync::{Lock, RwLock, read_lock, write_lock},
 };
-use blaze_net::{Addr, HostPort};
-use blaze_file_system::{Content, Unsynced};
+use blaze_stop::Stopped;
 
 #[test]
 fn quiet_limits_and_full_trace_gate_count_drops_without_losing_accuracy() {
@@ -313,7 +313,3 @@ fn pending_wait_set_multiplexes_n_ops_and_conn_recv_skips_zero_fill() {
     let _ = server.finish(&cx);
     let _ = listener.close(&cx);
 }
-
-
-
-

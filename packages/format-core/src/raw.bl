@@ -9,8 +9,8 @@
 //! never viewed until the compiler has checked its declaration against the type itself.
 #![blaze::limit(io)]
 
-use core::mem::{MaybeUninit, size_of, size_of_val};
 use blaze_own::{Alloc, AllocFailure, cap::Vec as CapVec};
+use core::mem::{MaybeUninit, size_of, size_of_val};
 
 use crate::declared::{ByteEnum, FromByte, Layout};
 use crate::writer::Block;
@@ -45,15 +45,12 @@ pub(super) struct AlignedProof<'a, T> {
     of: core::marker::PhantomData<T>,
 }
 
-pub(super) fn fits<'a, T>(
-    bytes: &'a [u8], len: usize, buffer: &[u8],
-) -> Result<AlignedProof<'a, T>, FormatError> {
+pub(super) fn fits<'a, T>(bytes: &'a [u8], len: usize, buffer: &[u8]) -> Result<AlignedProof<'a, T>, FormatError> {
     match prefix::<T>(bytes, len) {
         Some(layout) if layout.bytes.len() == bytes.len() => Ok(layout),
-        Some(_) | None => Err(FormatError::Invalid {
-            at: offset_in(bytes, buffer),
-            what: "a record of the wrong size or alignment",
-        }),
+        Some(_) | None => {
+            Err(FormatError::Invalid { at: offset_in(bytes, buffer), what: "a record of the wrong size or alignment" })
+        }
     }
 }
 
@@ -80,7 +77,8 @@ pub(crate) fn bytes_of<T: Record>(values: &[T]) -> &[u8] {
 /// (with all they reach: what [`crate::open`] runs), else [`Record::check_shallow`] (which
 /// a [`Record::SHALLOW_PLAIN`] `T` needs none of).
 pub(super) fn view<'a, T: Record, const DEEP: bool>(
-    layout: &AlignedProof<'a, T>, buffer: &[u8],
+    layout: &AlignedProof<'a, T>,
+    buffer: &[u8],
 ) -> Result<&'a T, FormatError> {
     const { T::VERIFIED };
     let bytes = layout.bytes;
@@ -102,7 +100,8 @@ pub(super) fn view<'a, T: Record, const DEEP: bool>(
 /// (or at once for a [`Record::PLAIN`] `T`, or one [`Record::SHALLOW_PLAIN`] when not `DEEP`,
 /// which any bytes are).
 pub(super) fn view_slice<'a, T: Record, const DEEP: bool>(
-    layout: &AlignedProof<'a, T>, buffer: &[u8],
+    layout: &AlignedProof<'a, T>,
+    buffer: &[u8],
 ) -> Result<&'a [T], FormatError> {
     check_slice::<T, DEEP>(layout, buffer)?;
     let (bytes, len) = (layout.bytes, layout.len);
@@ -113,7 +112,8 @@ pub(super) fn view_slice<'a, T: Record, const DEEP: bool>(
 
 /// Arrays and slices validate the same sequence of element ranges.
 pub(super) fn check_slice<T: Record, const DEEP: bool>(
-    layout: &AlignedProof<'_, T>, buffer: &[u8],
+    layout: &AlignedProof<'_, T>,
+    buffer: &[u8],
 ) -> Result<(), FormatError> {
     const { T::VERIFIED };
     if layout.len == 0 || T::PLAIN || (!DEEP && T::SHALLOW_PLAIN) {
@@ -142,10 +142,7 @@ impl<'a, T> AlignedProof<'a, T> {
 }
 
 /// `bytes`, a part of `buffer`, as an `H`, which any bytes of its size are.
-pub(crate) fn in_place<'a, H: AnyBits>(
-    bytes: &'a [u8],
-    buffer: &[u8],
-) -> Result<&'a H, FormatError> {
+pub(crate) fn in_place<'a, H: AnyBits>(bytes: &'a [u8], buffer: &[u8]) -> Result<&'a H, FormatError> {
     let layout = fits::<H>(bytes, 1, buffer)?;
     // SAFETY: `fits` checked size and alignment, and `AnyBits` makes every such bytes an `H`.
     Ok(unsafe { &*layout.bytes.as_ptr().cast::<H>() })
@@ -175,15 +172,11 @@ fn block_count(len: usize) -> usize {
     len / crate::ALIGN + usize::from(len % crate::ALIGN != 0)
 }
 
-fn try_block_storage(len: usize) -> Result<CapVec<MaybeUninit<Block>>, AllocFailure>
-using alloc: Alloc<'_>
-{
+fn try_block_storage(len: usize) -> Result<CapVec<MaybeUninit<Block>>, AllocFailure> using alloc: Alloc<'_> {
     CapVec::try_from_elem(MaybeUninit::uninit(), block_count(len))
 }
 
-pub(crate) fn try_copy_into_blocks(bytes: &[u8]) -> Result<CapVec<Block>, AllocFailure>
-using alloc: Alloc<'_>
-{
+pub(crate) fn try_copy_into_blocks(bytes: &[u8]) -> Result<CapVec<Block>, AllocFailure> using alloc: Alloc<'_> {
     let slots = try_block_storage(bytes.len())?;
     // SAFETY: try_block_storage rounded the source length up to whole blocks.
     Ok(unsafe { initialize_blocks(bytes, slots) })
@@ -201,10 +194,7 @@ pub(crate) fn copy_into_blocks(bytes: &[u8]) -> CapVec<Block> using alloc: Alloc
 ///
 /// # Safety
 /// `slots.len()` must be `block_count(bytes.len())`.
-unsafe fn initialize_blocks(
-    bytes: &[u8],
-    #[blaze::consumes] mut slots: CapVec<MaybeUninit<Block>>,
-) -> CapVec<Block> {
+unsafe fn initialize_blocks(bytes: &[u8], #[blaze::consumes] mut slots: CapVec<MaybeUninit<Block>>) -> CapVec<Block> {
     if !slots.is_empty() {
         let total = size_of_val(slots.as_slice());
         let tail = total - bytes.len();
@@ -233,7 +223,9 @@ mod tests {
     }
 
     fn view_slice<'a, T: Record, const DEEP: bool>(
-        bytes: &'a [u8], count: usize, buffer: &[u8],
+        bytes: &'a [u8],
+        count: usize,
+        buffer: &[u8],
     ) -> Result<&'a [T], FormatError> {
         super::view_slice::<T, DEEP>(&super::fits(bytes, count, buffer)?, buffer)
     }
@@ -251,18 +243,14 @@ mod tests {
 
     #[test]
     fn views_read_the_words_stored_in_little_endian_order() {
-        let values: [u32; 16] = core::array::from_fn(|n| {
-            must_ok(u32::try_from(n), "16 words").wrapping_mul(2_654_435_761)
-        });
+        let values: [u32; 16] =
+            core::array::from_fn(|n| must_ok(u32::try_from(n), "16 words").wrapping_mul(2_654_435_761));
         let bytes = bytes_of(&values);
         assert!(bytes.iter().copied().eq(values.iter().flat_map(|it| it.to_le_bytes())));
         let buffer = Buffer::of(bytes);
         let buffer = &buffer.0[..];
         for len in [0, 1, 7, 16] {
-            assert_eq!(
-                must_ok(view_slice::<u32, true>(&buffer[..4 * len], len, buffer), "deep view"),
-                &values[..len]
-            );
+            assert_eq!(must_ok(view_slice::<u32, true>(&buffer[..4 * len], len, buffer), "deep view"), &values[..len]);
             assert_eq!(
                 must_ok(view_slice::<u32, false>(&buffer[..4 * len], len, buffer), "shallow view"),
                 &values[..len]
@@ -292,10 +280,7 @@ mod tests {
         assert!(view_slice::<u32, true>(&buffer[0..8], 3, buffer).is_err());
         assert!(view_slice::<u32, false>(&buffer[2..10], 2, buffer).is_err());
         assert!(view_slice::<u32, false>(&buffer[0..8], usize::MAX, buffer).is_err());
-        assert!(
-            view_slice::<Slice<u32>, false>(&buffer[2..10], 1, buffer).is_err(),
-            "a Slice off its alignment"
-        );
+        assert!(view_slice::<Slice<u32>, false>(&buffer[2..10], 1, buffer).is_err(), "a Slice off its alignment");
         assert!(in_place::<Rel<u32>>(&buffer[2..6], buffer).is_err());
         let two = Buffer::of(&[2]);
         let two = &two.0[..1];

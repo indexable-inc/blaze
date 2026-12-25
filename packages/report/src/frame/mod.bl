@@ -58,8 +58,8 @@ use blaze_text::Writes;
 
 use crate::Severity;
 pub use crate::witness::{PatchEdit, PatchRef, WitnessChain, WitnessKind, WitnessStep, WitnessStepRef};
-use text::{Ink, Pen, Plant, Sink, Style};
 pub use text::{Buffer, Output};
+use text::{Ink, Pen, Plant, Sink, Style};
 
 // Frame positions and display widths saturate at the u32 wire limit.
 fn frame_size(n: usize) -> u32 {
@@ -222,7 +222,8 @@ pub fn detect<'v>(var: &dyn Fn(&str) -> Option<&'v str>, terminal: bool, width: 
     let unicode = known
         || locale.is_some_and(|it| {
             let it = it.as_bytes();
-            it.windows(5).any(|w| w.eq_ignore_ascii_case(b"utf-8")) || it.windows(4).any(|w| w.eq_ignore_ascii_case(b"utf8"))
+            it.windows(5).any(|w| w.eq_ignore_ascii_case(b"utf-8"))
+                || it.windows(4).any(|w| w.eq_ignore_ascii_case(b"utf8"))
         });
     Caps {
         form: Form::Frames,
@@ -334,10 +335,9 @@ impl core::fmt::Display for FrameError {
             FrameError::NoSource { finding, file, sources } => {
                 write!(f, "blaze_report::frame: finding {finding} names file {file}, and {sources} were given")
             }
-            FrameError::OutOfRange { finding, start, end, len } => write!(
-                f,
-                "blaze_report::frame: finding {finding} marks bytes {start}..{end} of a file of {len} bytes"
-            ),
+            FrameError::OutOfRange { finding, start, end, len } => {
+                write!(f, "blaze_report::frame: finding {finding} marks bytes {start}..{end} of a file of {len} bytes")
+            }
         }
     }
 }
@@ -391,7 +391,12 @@ pub fn render(out: &mut String, input: &Input<'_>, caps: Caps) -> Result<(), Fra
 }
 
 /// [`render`] for a caller-supplied text sink.
-pub fn render_into(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, alloc: Alloc<'_>) -> Result<(), FrameError> {
+pub fn render_into(
+    out: &mut dyn Output<'_>,
+    input: &Input<'_>,
+    caps: Caps,
+    alloc: Alloc<'_>,
+) -> Result<(), FrameError> {
     render_planted(out, input, caps, alloc, Plant::Clean)
 }
 
@@ -698,7 +703,9 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
     // A stage missing: never `ok`, and each list said (the first word `incomplete`).
     let joined = |items: &[&str]| {
         items.iter().enumerate().fold(0u32, |cols, (i, item)| {
-            cols.saturating_add(if i == 0 { 0 } else { 2 }).saturating_add(text::safe_width(item, caps.unicode)).min(width)
+            cols.saturating_add(if i == 0 { 0 } else { 2 })
+                .saturating_add(text::safe_width(item, caps.unicode))
+                .min(width)
         })
     };
     let list = |pen: &mut Pen<'_, '_>, lead: &str, items: &[&str]| {
@@ -716,11 +723,18 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
             // What was NOT checked comes first: a narrow line drops the tail, and the tail must
             // never be the stages a reader would take as passed.
             if clean {
-                part(&mut pen, 10, &|pen| pen.put(Style { bold: true, ..Style { fg: Ink::Warning.colour(), ..Style::PLAIN } }, "incomplete", 10));
+                part(&mut pen, 10, &|pen| {
+                    pen.put(
+                        Style { bold: true, ..Style { fg: Ink::Warning.colour(), ..Style::PLAIN } },
+                        "incomplete",
+                        10,
+                    )
+                });
             }
             fits = fits && part(&mut pen, 13 + joined(coverage.not), &|pen| list(pen, "NOT checked: ", coverage.not));
             if clean && !coverage.ran.is_empty() {
-                fits = fits && part(&mut pen, 14 + joined(coverage.ran), &|pen| list(pen, "no errors in: ", coverage.ran));
+                fits =
+                    fits && part(&mut pen, 14 + joined(coverage.ran), &|pen| list(pen, "no errors in: ", coverage.ran));
             }
         }
         None if clean => {
@@ -730,7 +744,8 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
     }
     // A fix is claimed only where this command can apply it.
     if counts.fixable > 0 && closing.fixes == Fixes::Command && fits {
-        let with = text::safe_width(closing.fix_with, caps.unicode).min(width) + u32::from(!closing.fix_with.is_empty());
+        let with =
+            text::safe_width(closing.fix_with, caps.unicode).min(width) + u32::from(!closing.fix_with.is_empty());
         fits = part(&mut pen, digits(counts.fixable) + 27 + with, &|pen| {
             pen.style(Style::DIM);
             pen.out.int(counts.fixable);
@@ -823,7 +838,8 @@ pub(crate) fn note_into(out: &mut dyn Output<'_>, words: &str, caps: Caps) {
 /// error: no attested prebuilt of `ripgrep`
 ///   Run without `--require-attested` to build from source.
 /// ```
-pub fn message(out: &mut String, severity: Severity, headline: &str, details: &[&str], caps: Caps) using alloc: Alloc<'_> {
+pub fn message(out: &mut String, severity: Severity, headline: &str, details: &[&str], caps: Caps)
+using alloc: Alloc<'_> {
     message_into(&mut Sink(out, alloc), severity, headline, details, caps)
 }
 
@@ -860,12 +876,19 @@ pub enum HelpError {
 /// 1 - fn add(a: u32, b: u32) -> u32 { a + c }
 /// 1 + fn add(a: u32, b: u32) -> u32 { a + b }
 /// ```
-pub fn help(out: &mut String, words: &str, text: &[u8], fix: Option<Edit<'_>>, caps: Caps) -> Result<(), HelpError> using alloc: Alloc<'_> {
+pub fn help(out: &mut String, words: &str, text: &[u8], fix: Option<Edit<'_>>, caps: Caps) -> Result<(), HelpError>
+using alloc: Alloc<'_> {
     help_into(&mut Sink(out, alloc), words, text, fix, caps)
 }
 
 /// [`help`] for a caller-supplied text sink.
-pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix: Option<Edit<'_>>, caps: Caps) -> Result<(), HelpError> {
+pub(crate) fn help_into(
+    out: &mut dyn Output<'_>,
+    words: &str,
+    text: &[u8],
+    fix: Option<Edit<'_>>,
+    caps: Caps,
+) -> Result<(), HelpError> {
     let caps = if caps.form == Form::Lines { Caps::LINES } else { caps };
     // The lines first, so nothing is drawn for a fix that does not fit.
     let mut lines = None;
@@ -879,11 +902,8 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
         let first = prefix.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         let last = text.get(x..).ok_or(bad)?.iter().position(|&b| b == b'\n').map_or(text.len(), |i| x + i);
         // A CR is part of the line ending only when immediately followed by LF.
-        let last = if last < text.len() && last > first && text.get(last - 1) == Some(&b'\r') {
-            last - 1
-        } else {
-            last
-        };
+        let last =
+            if last < text.len() && last > first && text.get(last - 1) == Some(&b'\r') { last - 1 } else { last };
         if x > last {
             return Err(bad);
         }
@@ -1060,9 +1080,7 @@ pub const fn lint_fix_box(rule: &str) -> Option<FixBox<'static>> {
             label: "Mark an irreducible FFI/hardware trust boundary explicitly for `blaze prove --tcb-audit`",
             file_hint: "",
             command: "blaze prove --tcb-audit",
-            code_lines: &[
-                "#[blaze::trust(unsafe, reason = \"describe the irreducible hardware/FFI invariant\")]",
-            ],
+            code_lines: &["#[blaze::trust(unsafe, reason = \"describe the irreducible hardware/FFI invariant\")]"],
         },
     ];
     match rule.as_bytes() {

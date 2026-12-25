@@ -1,8 +1,8 @@
 //! Exercise the test attribute from a program outside the driver.
 
-use core::time::Duration;
-use blaze_runtime::Cx;
 use blaze_clock::{Clock, SleepError};
+use blaze_runtime::Cx;
+use core::time::Duration;
 
 /// A simulation test that takes a clock: every default seed, with the one fault kind a clock
 /// can meet (late completions) on.

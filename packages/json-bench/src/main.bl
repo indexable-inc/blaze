@@ -16,7 +16,7 @@ mod types;
 use std::{alloc::Global, hint::black_box, io::Write, process::ExitCode, time::Instant};
 
 use blaze_data::Tell;
-use blaze_json::{BytesAs, Document, KeyOrder, Limits, Style, StreamError, WriteOptions, Writer, from_slice};
+use blaze_json::{BytesAs, Document, KeyOrder, Limits, StreamError, Style, WriteOptions, Writer, from_slice};
 use blaze_typed::Take;
 
 use crate::types::{Canada, CitmCatalog, Twitter};
@@ -110,11 +110,20 @@ fn speed(bytes: usize, nanoseconds: u128) -> String {
 }
 
 fn row<T: Take + Tell>(name: &str, bytes: [u8], trials: usize) -> Result<String, String> {
-    let read_dom = best(trials, &mut || { black_box(&dom(bytes)?); Ok(()) })?;
+    let read_dom = best(trials, &mut || {
+        black_box(&dom(bytes)?);
+        Ok(())
+    })?;
     let value = dom(bytes)?;
     let dom_len = write_dom(value)?.len();
-    let written_dom = best(trials, &mut || { black_box(&write_dom(value)?); Ok(()) })?;
-    let read_typed = best(trials, &mut || { black_box(&typed::<T>(bytes)?); Ok(()) })?;
+    let written_dom = best(trials, &mut || {
+        black_box(&write_dom(value)?);
+        Ok(())
+    })?;
+    let read_typed = best(trials, &mut || {
+        black_box(&typed::<T>(bytes)?);
+        Ok(())
+    })?;
     let value = typed::<T>(bytes)?;
     let mut text = Text::new_in(Global);
     let written_typed = best(trials, &mut || {
@@ -157,7 +166,11 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         [folder] => table(folder, 256)?,
         [folder, trials] => table(folder, number(trials)?)?,
-        _ => return Err("usage: json-bench DIR [TRIALS] | once MODE FILE | loop MODE FILE TIMES | emit KIND FILE".to_string()),
+        _ => {
+            return Err(
+                "usage: json-bench DIR [TRIALS] | once MODE FILE | loop MODE FILE TIMES | emit KIND FILE".to_string()
+            )
+        }
     }
     Ok(())
 }

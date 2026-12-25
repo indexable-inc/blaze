@@ -60,8 +60,7 @@ pub struct BackoffLimits {
 
 impl BackoffLimits {
     /// The values shipped: [`SPIN_STEPS`] and [`SPIN_BOUND`].
-    pub const SHIPPED: BackoffLimits =
-        BackoffLimits { spin_steps: SPIN_STEPS, most_rounds: SPIN_BOUND };
+    pub const SHIPPED: BackoffLimits = BackoffLimits { spin_steps: SPIN_STEPS, most_rounds: SPIN_BOUND };
 }
 
 /// A wait that went past its bound: the cell it was on and how long it waited.
@@ -130,8 +129,7 @@ impl Backoff {
     #[inline]
     pub fn snooze(&mut self) {
         self.rounds = self.rounds.saturating_add(1);
-        if self.rounds <= u64::from(self.limits.spin_steps) && self.rounds < self.limits.most_rounds
-        {
+        if self.rounds <= u64::from(self.limits.spin_steps) && self.rounds < self.limits.most_rounds {
             for _ in 0..1_u32 << (self.rounds - 1) {
                 spin_loop();
             }
@@ -294,12 +292,7 @@ mod own {
             loop {
                 // Acquire on success: a claim after a panicked one sees its `EMPTY`; on
                 // failure, a `READY` seen here orders the value before our read of it.
-                match self.state.compare_exchange_weak(
-                    EMPTY,
-                    WRITING,
-                    Ordering::Acquire,
-                    Ordering::Acquire,
-                ) {
+                match self.state.compare_exchange_weak(EMPTY, WRITING, Ordering::Acquire, Ordering::Acquire) {
                     Ok(_) => return Ok(Claim { cell: self }),
                     Err(READY) => {
                         // SAFETY: the failed exchange acquired READY from the sole writer,
@@ -535,8 +528,7 @@ mod tests {
                 for _ in 1..most_rounds {
                     backoff.snooze();
                 }
-                let hang =
-                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| backoff.snooze()));
+                let hang = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| backoff.snooze()));
                 let message = hang.expect_err("the round at the bound: a hang");
                 let message = message.downcast_ref::<std::string::String>().expect("a message");
                 assert!(message.contains("swiss.test.bound"), "{message}");

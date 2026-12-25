@@ -7,10 +7,10 @@
 //! resize: with DECAWM the soft-wrapped lines must come through the reflow whole; without, each
 //! row cut to the new width.
 
-use core::fmt;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec as StdVec;
+use core::fmt;
 
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
@@ -53,16 +53,10 @@ impl fmt::Display for VtBroken {
                 write!(f, "after op {op}: cursor (x, y, pending) {got:?}, wanted {want:?}")
             }
             VtBroken::StyleRefs { id, refs, named } => {
-                write!(
-                    f,
-                    "style {id} holds {refs} references but {named} cells and cursors name it"
-                )
+                write!(f, "style {id} holds {refs} references but {named} cells and cursors name it")
             }
             VtBroken::Resized { reflow, line, want, got } => {
-                write!(
-                    f,
-                    "after the resize (reflow {reflow}), line {line}: got {got:?}, wanted {want:?}"
-                )
+                write!(f, "after the resize (reflow {reflow}), line {line}: got {got:?}, wanted {want:?}")
             }
         }
     }
@@ -105,10 +99,7 @@ fn rows_of<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> StdVec<MRow> {
 /// The terminal's rows as they read after a reflow: every row is written, a blank row is a
 /// blank line, and the cursor adds nothing.
 fn plain_rows_of<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> StdVec<LineRow> {
-    rows_of(t)
-        .into_iter()
-        .map(|r| LineRow { text: r.padded(), wrap: r.wrap, cursor: None })
-        .collect()
+    rows_of(t).into_iter().map(|r| LineRow { text: r.padded(), wrap: r.wrap, cursor: None }).collect()
 }
 
 fn style_refs<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> Result<(), Broken<VtBroken>> {
@@ -140,11 +131,7 @@ fn style_refs<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> Result<(), Broken<VtB
     Ok(())
 }
 
-fn compare<P: Planted<VtPlant>>(
-    op: usize,
-    m: &Model,
-    t: &Terminal<'_, P>,
-) -> Result<(), Broken<VtBroken>> {
+fn compare<P: Planted<VtPlant>>(op: usize, m: &Model, t: &Terminal<'_, P>) -> Result<(), Broken<VtBroken>> {
     let got = rows_of(t);
     let history = t.screen().pages.active_top();
     if history != m.history.len() || got.len() != m.history.len() + m.rows {
@@ -193,11 +180,7 @@ fn against_the_model(tape: &Tape, plant: impl Planted<VtPlant>) -> Result<(), Br
     let reflow = m.autowrap;
     let want = if reflow && to.0 == cols {
         // The width kept: no reflow, the rows as they are.
-        let plain = m.all_rows().map(|r| LineRow {
-            text: r.padded(),
-            wrap: r.wrap,
-            cursor: None,
-        });
+        let plain = m.all_rows().map(|r| LineRow { text: r.padded(), wrap: r.wrap, cursor: None });
         logical_lines(plain)
     } else if reflow {
         logical_lines(m.line_rows().into_iter())
@@ -244,7 +227,7 @@ fn direct_row_edits_are_cleared_even_beyond_the_terminals_column_limit() {
     let mut pages = PageList::new(cols, 2, 2, 0, heap(), NoPlant).unwrap();
     let ink = Cell::new(97, 1, Wide::Narrow);
     pages.cells_mut(0).fill(ink);
-    pages.row_and_cells_mut(1).1[cols-1] = ink;
+    pages.row_and_cells_mut(1).1[cols - 1] = ink;
     let mut count = 0;
     for i in 0..2 {
         pages.fill(i, 0..cols, Cell::BLANK, |_, n| count += n);
@@ -256,10 +239,53 @@ fn direct_row_edits_are_cleared_even_beyond_the_terminals_column_limit() {
 /// What a session is drawn from beside runs of ASCII and numbered sequences: wide characters, marks and joined ones, and
 /// what the state of the terminal makes of the runs between them.
 const FRAGMENTS: [&str; 47] = [
-    "橋", "界x", "e\u{301}", "\u{1F469}\u{200D}\u{1F680}", "─", "\u{301}", "\u{FE0F}", "\u{10EEEE}", "\r", "\r\n", "\n", "\x08", "\t", "\x1bM",
-    "\x1b[K", "\x1b[1K", "\x1b[2K", "\x1b[J", "\x1b[1J", "\x1b[2J", "\x1b[3J", "\x1b[?K", "\x1b[0m", "\x1b[1m", "\x1b[31m", "\x1b[41m",
-    "\x1b[44m", "\x1b[49m", "\x1b[4h", "\x1b[4l", "\x1b[?7h", "\x1b[?7l", "\x1b[?6h", "\x1b[?6l", "\x1b[?2027h", "\x1b(0", "\x1b(B", "\x1b*0", "\x1bN",
-    "\x1b[1\"q", "\x1b[0\"q", "\x1b]8;id=a;http://a/\x07", "\x1b]8;;http://b/\x07", "\x1b]8;;\x07", "\x1b]133;A\x07", "\x1b]133;C\x07", "\x1b#8",
+    "橋",
+    "界x",
+    "e\u{301}",
+    "\u{1F469}\u{200D}\u{1F680}",
+    "─",
+    "\u{301}",
+    "\u{FE0F}",
+    "\u{10EEEE}",
+    "\r",
+    "\r\n",
+    "\n",
+    "\x08",
+    "\t",
+    "\x1bM",
+    "\x1b[K",
+    "\x1b[1K",
+    "\x1b[2K",
+    "\x1b[J",
+    "\x1b[1J",
+    "\x1b[2J",
+    "\x1b[3J",
+    "\x1b[?K",
+    "\x1b[0m",
+    "\x1b[1m",
+    "\x1b[31m",
+    "\x1b[41m",
+    "\x1b[44m",
+    "\x1b[49m",
+    "\x1b[4h",
+    "\x1b[4l",
+    "\x1b[?7h",
+    "\x1b[?7l",
+    "\x1b[?6h",
+    "\x1b[?6l",
+    "\x1b[?2027h",
+    "\x1b(0",
+    "\x1b(B",
+    "\x1b*0",
+    "\x1bN",
+    "\x1b[1\"q",
+    "\x1b[0\"q",
+    "\x1b]8;id=a;http://a/\x07",
+    "\x1b]8;;http://b/\x07",
+    "\x1b]8;;\x07",
+    "\x1b]133;A\x07",
+    "\x1b]133;C\x07",
+    "\x1b#8",
 ];
 
 /// A run written at once leaves the state that its characters leave one by one.
@@ -275,7 +301,8 @@ fn a_run_is_its_characters() {
         for op in 0..tape.int_in(0..=30usize, "ops") {
             let text: String = match tape.int_in(0..=7u8, "op") {
                 0..=1 => {
-                    let run: StdVec<u8> = (0..tape.int_in(1..=30u8, "length")).map(|_| tape.int_in(0x20..=0x7Eu8, "char")).collect();
+                    let run: StdVec<u8> =
+                        (0..tape.int_in(1..=30u8, "length")).map(|_| tape.int_in(0x20..=0x7Eu8, "char")).collect();
                     whole.feed(&run);
                     for &byte in &run {
                         crate::Sink::print(&mut single, char::from(byte));
@@ -283,8 +310,11 @@ fn a_run_is_its_characters() {
                     String::new()
                 }
                 2 => {
-                    let choices = ['α', 'я', 'É', 'ы', 'A', ' ', '猫', '界', '🦊', '\u{301}', '\u{200D}', '\u{FE0F}', '\u{10EEEE}'];
-                    let run: String = (0..tape.int_in(1..=80u8, "length")).map(|_| *tape.pick(&choices, "char").unwrap()).collect();
+                    let choices = [
+                        'α', 'я', 'É', 'ы', 'A', ' ', '猫', '界', '🦊', '\u{301}', '\u{200D}', '\u{FE0F}', '\u{10EEEE}',
+                    ];
+                    let run: String =
+                        (0..tape.int_in(1..=80u8, "length")).map(|_| *tape.pick(&choices, "char").unwrap()).collect();
                     whole.feed(run.as_bytes());
                     for c in run.chars() {
                         crate::Sink::print(&mut single, c);

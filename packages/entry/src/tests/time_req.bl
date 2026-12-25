@@ -8,11 +8,11 @@ use blaze_core::{
 };
 use blaze_own::{testing::heap, with_brand};
 
-use blaze_time::req::sleep;
 use blaze_runtime::{
     io::{Io, Limits, SimWorld},
     mem::TASK_FRAME,
 };
+use blaze_time::req::sleep;
 
 #[test]
 fn cx_run_sleep_over_sim_handler_advances_time_and_reclaims_cleanly() {

@@ -29,7 +29,8 @@ pub mod test {
         seeds::{Broke, Counts, Ended, Failed, Fault, Given, Passed, Plan, Replay, Run, Seeds},
     };
 
-    pub use blaze_runtime::rt::BUDGET;
+    /// The drawn half (D109).
+    pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
     /// `#[blaze_sim_test::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
     /// the test entry, and its one-block report.
     pub use crate::simtest::granted::{
@@ -37,11 +38,8 @@ pub mod test {
         one_seed, reach, report, simulated, spec_of,
     };
     /// What makes each parameter of a `#[blaze_sim_test::test]` (D109): a capability or a drawn value.
-    pub use crate::simtest::param::{
-        Draws, DrawnReport, From, Making, Param, Slot, drawn, grant_count, grants, slot,
-    };
-    /// The drawn half (D109).
-    pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
+    pub use crate::simtest::param::{DrawnReport, Draws, From, Making, Param, Slot, drawn, grant_count, grants, slot};
+    pub use blaze_runtime::rt::BUDGET;
     pub use blaze_sim::{Any, AnyIn};
 }
 

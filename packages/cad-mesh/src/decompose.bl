@@ -33,7 +33,6 @@
 
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
-use crate::{MeshLimits, item, slot};
 use crate::check::Verified;
 use crate::geom::{Aabb, D3, P3, add, cross, dot, narrow, narrow_f32, scale, sub, tri_normal, trunc_i64, wide};
 use crate::hull::{Hull, HullError, HullOpts, convex_hull};
@@ -41,6 +40,7 @@ use crate::ids::{TriId, VertexId};
 use crate::measure::{bounds, mass_properties};
 use crate::mesh::MeshView;
 use crate::vecs::{TreeSpan, V, at, counting, len32, push};
+use crate::{MeshLimits, item, slot};
 
 #[blaze::args]
 #[derive(Clone, Copy, Debug)]
@@ -296,20 +296,19 @@ impl<'s> SpatialIndex<'s> {
             };
             let mid = ids.len() / 2;
             // All IDs were resolved above against the same immutable view.
-            ids.sort_unstable_by(|&i, &j| {
-                match (bounds(i), bounds(j)) {
-                    (Some(a), Some(b)) => coordinate(a.centre()).total_cmp(&coordinate(b.centre())).then(i.cmp(&j)),
-                    (None, Some(_)) => core::cmp::Ordering::Less,
-                    (Some(_), None) => core::cmp::Ordering::Greater,
-                    (None, None) => i.cmp(&j),
-                }
+            ids.sort_unstable_by(|&i, &j| match (bounds(i), bounds(j)) {
+                (Some(a), Some(b)) => coordinate(a.centre()).total_cmp(&coordinate(b.centre())).then(i.cmp(&j)),
+                (None, Some(_)) => core::cmp::Ordering::Less,
+                (Some(_), None) => core::cmp::Ordering::Greater,
+                (None, None) => i.cmp(&j),
             });
             let (left, right) = ids.split_at_mut(mid);
             Self::build(nodes, left, first, whole, bounds, depth + 1)?;
             Self::build(nodes, right, first + mid, whole, bounds, depth + 1)?;
             // Each split leaves at least eight IDs per child, so nodes never outnumber IDs.
             let after = u32::try_from(nodes.len()).map_err(|_| DecomposeError::InvalidHull { cell })?;
-            nodes.as_mut_slice().get_mut(root).ok_or(DecomposeError::InvalidHull { cell })?.span = TreeSpan::branch(after);
+            nodes.as_mut_slice().get_mut(root).ok_or(DecomposeError::InvalidHull { cell })?.span =
+                TreeSpan::branch(after);
         }
         Ok(())
     }
@@ -470,9 +469,9 @@ impl Ctx<'_, '_, '_> {
         let points = cell_points(self, &cell, self.scratch)?;
         match convex_hull(points.as_slice(), HullOpts { limits: self.limits, alloc, scratch: self.scratch }) {
             Ok(hull) => {
-                let Some(concavity) = hull.checked_volume().and_then(|volume| {
-                    self.grid.volume(&cell).map(|inside| volume - inside)
-                }) else {
+                let Some(concavity) =
+                    hull.checked_volume().and_then(|volume| self.grid.volume(&cell).map(|inside| volume - inside))
+                else {
                     hull.drop_with(alloc);
                     return Err(DecomposeError::InvalidHull { cell });
                 };
@@ -522,11 +521,7 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
     })?;
     let ctx = Ctx { view, vertices, triangles, grid: &grid, limits: opts.limits, scratch: s };
     let volume = mass_properties(mesh).volume.as_m3();
-    let allowed = if volume > 1.0 && opts.concavity > f64::MAX / volume {
-        f64::MAX
-    } else {
-        opts.concavity * volume
-    };
+    let allowed = if volume > 1.0 && opts.concavity > f64::MAX / volume { f64::MAX } else { opts.concavity * volume };
     let mut done = crate::vecs::guard(Decomposition { pieces: Vec::new() }, opts.alloc);
     let mut stack = V::new_in(s);
     let root = ctx.piece(whole, opts.alloc)?.ok_or(DecomposeError::InvalidHull { cell: whole })?;
@@ -538,7 +533,11 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
             return Err(DecomposeError::NoPieceCapacity);
         }
         remaining -= 1;
-        let room = done.pieces.len().checked_add(stack.len()).and_then(|n| n.checked_add(2))
+        let room = done
+            .pieces
+            .len()
+            .checked_add(stack.len())
+            .and_then(|n| n.checked_add(2))
             .is_some_and(|n| n <= at(opts.limits.most_pieces));
         if current.concavity <= allowed || depth >= opts.limits.most_split_depth || !room {
             done.keep(LinearGuard::dismiss(current), opts.alloc)?;

@@ -54,8 +54,7 @@ pub fn handle_request<'a>(
     method: &str,
     path: &str,
     body: &[u8],
-) -> Result<ExplorerResponse, AllocFailure>
-using alloc: Alloc<'a> {
+) -> Result<ExplorerResponse, AllocFailure> using alloc: Alloc<'a> {
     handle_request_with_wasm(world, method, path, body, None)
 }
 
@@ -67,14 +66,9 @@ pub fn handle_request_with_wasm<'a>(
     path: &str,
     body: &[u8],
     wasm: Option<&[u8]>,
-) -> Result<ExplorerResponse, AllocFailure>
-using alloc: Alloc<'a> {
+) -> Result<ExplorerResponse, AllocFailure> using alloc: Alloc<'a> {
     if method == "OPTIONS" {
-        return Ok(ExplorerResponse {
-            status: 204,
-            content_type: CT_TEXT,
-            body: CapVec::new(),
-        });
+        return Ok(ExplorerResponse { status: 204, content_type: CT_TEXT, body: CapVec::new() });
     }
 
     let (route_path, query_str) = path.split_once('?').unwrap_or((path, ""));
@@ -121,10 +115,7 @@ using alloc: Alloc<'a> {
 
 /// Parse a raw HTTP/1.1 request, dispatch it through [`handle_request`], and serialize a full
 /// HTTP/1.1 response with CORS and `Content-Length` headers.
-pub fn handle_http_request<'a>(
-    world: &mut World<'a>,
-    raw_http: &[u8],
-) -> Result<CapVec<u8>, AllocFailure>
+pub fn handle_http_request<'a>(world: &mut World<'a>, raw_http: &[u8]) -> Result<CapVec<u8>, AllocFailure>
 using alloc: Alloc<'a> {
     let response = guard(
         match parse_http_request(raw_http) {
@@ -155,7 +146,9 @@ using alloc: Alloc<'a> {
         );
         w.finish()?;
         if formatted.is_err() {
-            return CapVec::try_from_slice(b"HTTP/1.1 500 Header Formatting Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return CapVec::try_from_slice(
+                b"HTTP/1.1 500 Header Formatting Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
         }
     }
 
@@ -177,8 +170,7 @@ fn route_entity(world: &World<'_>, key: &str) -> Result<Option<Entity>, core::nu
         Some((slot, generation)) => (slot, Some(generation.parse::<u32>()?)),
         None => (key, None),
     };
-    Ok(world.entity_by_slot(slot.parse::<u32>()?)
-        .filter(|e| generation.map_or(true, |g| e.generation() == g)))
+    Ok(world.entity_by_slot(slot.parse::<u32>()?).filter(|e| generation.map_or(true, |g| e.generation() == g)))
 }
 
 fn handle_entity_subroute<'a>(
@@ -186,8 +178,7 @@ fn handle_entity_subroute<'a>(
     method: &str,
     rest: &str,
     body: &[u8],
-) -> Result<ExplorerResponse, AllocFailure>
-using alloc: Alloc<'a> {
+) -> Result<ExplorerResponse, AllocFailure> using alloc: Alloc<'a> {
     let mut parts = rest.split('/');
     let Some(slot_str) = parts.next() else {
         return json_error(404, "not found");
@@ -336,8 +327,7 @@ using alloc: Alloc<'a> {
     }
 }
 
-fn add_named_tag<'a>(world: &mut World<'a>, entity: Entity, name: &str) -> Result<(), EcsError>
-using alloc: Alloc<'a> {
+fn add_named_tag<'a>(world: &mut World<'a>, entity: Entity, name: &str) -> Result<(), EcsError> using alloc: Alloc<'a> {
     let tag = match world.entity_by_name(name) {
         Some(existing) => existing,
         None => world.spawn_named(name)?,
@@ -345,18 +335,19 @@ using alloc: Alloc<'a> {
     world.add_tag(entity, tag)
 }
 
-fn handle_post_entity<'a>(
-    world: &mut World<'a>,
-    body: &[u8],
-) -> Result<ExplorerResponse, AllocFailure>
+fn handle_post_entity<'a>(world: &mut World<'a>, body: &[u8]) -> Result<ExplorerResponse, AllocFailure>
 using alloc: Alloc<'a> {
     let mut trimmed = body;
     while let Some((first, rest)) = trimmed.split_first() {
-        if !first.is_ascii_whitespace() { break; }
+        if !first.is_ascii_whitespace() {
+            break;
+        }
         trimmed = rest;
     }
     while let Some((last, rest)) = trimmed.split_last() {
-        if !last.is_ascii_whitespace() { break; }
+        if !last.is_ascii_whitespace() {
+            break;
+        }
         trimmed = rest;
     }
     let parsed_doc = if trimmed.is_empty() {
@@ -391,10 +382,22 @@ using alloc: Alloc<'a> {
     let mut parent_opt = None;
     let mut prefab_opt = None;
     for (key, gen_key, dst, invalid, overflow, missing) in [
-        ("parent", "parent_gen", &mut parent_opt, "field `parent` must be a non-negative integer slot",
-            "parent slot out of range", "parent entity not found"),
-        ("prefab", "prefab_gen", &mut prefab_opt, "field `prefab` must be a non-negative integer slot",
-            "prefab slot out of range", "prefab entity not found"),
+        (
+            "parent",
+            "parent_gen",
+            &mut parent_opt,
+            "field `parent` must be a non-negative integer slot",
+            "parent slot out of range",
+            "parent entity not found",
+        ),
+        (
+            "prefab",
+            "prefab_gen",
+            &mut prefab_opt,
+            "field `prefab` must be a non-negative integer slot",
+            "prefab slot out of range",
+            "prefab entity not found",
+        ),
     ] {
         let Some(value) = map.get(key).filter(|v| !v.is_null()) else { continue };
         let Some(slot) = value.as_u64() else { return json_error(400, invalid) };
@@ -502,11 +505,8 @@ using alloc: Alloc<'a> {
     entity_json_response(world, 201, entity)
 }
 
-fn handle_query<'a>(
-    world: &World<'a>,
-    query_str: &str,
-) -> Result<ExplorerResponse, AllocFailure>
-using alloc: Alloc<'a> {
+fn handle_query<'a>(world: &World<'a>, query_str: &str) -> Result<ExplorerResponse, AllocFailure> using alloc: Alloc<'a>
+{
     let mut with_raw: Option<&str> = None;
     let mut without_raw: Option<&str> = None;
     let mut include_prefabs = false;
@@ -595,10 +595,7 @@ using alloc: Alloc<'a> {
         OwnString::try_from_str_in("count", alloc)?,
         Value::Int(Int::from_u64(u64::try_from(count).unwrap_or(u64::MAX))),
     );
-    let _: Option<_> = out_map.insert(
-        OwnString::try_from_str_in("entities", alloc)?,
-        Value::List(entities),
-    );
+    let _: Option<_> = out_map.insert(OwnString::try_from_str_in("entities", alloc)?, Value::List(entities));
     json_value_response(200, &Value::Map(out_map))
 }
 
@@ -684,9 +681,7 @@ fn percent_decode(input: &str) -> Result<Option<CapString>, AllocFailure> using 
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
         if b == b'%' {
-            if let (Some(&h), Some(&l)) =
-                (bytes.get(i.saturating_add(1)), bytes.get(i.saturating_add(2)))
-            {
+            if let (Some(&h), Some(&l)) = (bytes.get(i.saturating_add(1)), bytes.get(i.saturating_add(2))) {
                 if let (Some(hi), Some(lo)) = (blaze_hex::nibble(h), blaze_hex::nibble(l)) {
                     raw.0.try_push((hi << 4) | lo).map_err(|r| r.why)?;
                     i = i.saturating_add(3);
@@ -704,11 +699,7 @@ fn percent_decode(input: &str) -> Result<Option<CapString>, AllocFailure> using 
     }
 }
 
-fn entity_json_response<'a>(
-    world: &World<'a>,
-    status: u16,
-    entity: Entity,
-) -> Result<ExplorerResponse, AllocFailure>
+fn entity_json_response<'a>(world: &World<'a>, status: u16, entity: Entity) -> Result<ExplorerResponse, AllocFailure>
 using alloc: Alloc<'a> {
     match world.entity_to_value(entity) {
         Ok(val) => json_value_response(status, &val),
@@ -716,21 +707,14 @@ using alloc: Alloc<'a> {
     }
 }
 
-fn bytes_response(
-    status: u16,
-    content_type: &'static str,
-    bytes: &[u8],
-) -> Result<ExplorerResponse, AllocFailure>
+fn bytes_response(status: u16, content_type: &'static str, bytes: &[u8]) -> Result<ExplorerResponse, AllocFailure>
 using alloc: Alloc<'_> {
     let mut body = guard(CapVec::<u8>::new(), alloc);
     body.0.try_extend_from_slice(bytes)?;
     Ok(ExplorerResponse { status, content_type, body: dismiss(body) })
 }
 
-fn json_value_response<'a>(
-    status: u16,
-    val: &Value<Alloc<'a>>,
-) -> Result<ExplorerResponse, AllocFailure>
+fn json_value_response<'a>(status: u16, val: &Value<Alloc<'a>>) -> Result<ExplorerResponse, AllocFailure>
 using alloc: Alloc<'a> {
     match blaze_json::to_string_in(val, JsonWriteOptions::COMPACT, alloc) {
         Ok(s) => bytes_response(status, CT_JSON, s.as_str().as_bytes()),
@@ -738,13 +722,10 @@ using alloc: Alloc<'a> {
     }
 }
 
-fn json_error(status: u16, msg: &str) -> Result<ExplorerResponse, AllocFailure>
-using alloc: Alloc<'_> {
+fn json_error(status: u16, msg: &str) -> Result<ExplorerResponse, AllocFailure> using alloc: Alloc<'_> {
     let mut map = Map::new_in(alloc);
-    let _: Option<_> = map.insert(
-        OwnString::try_from_str_in("error", alloc)?,
-        Value::Text(OwnString::try_from_str_in(msg, alloc)?),
-    );
+    let _: Option<_> =
+        map.insert(OwnString::try_from_str_in("error", alloc)?, Value::Text(OwnString::try_from_str_in(msg, alloc)?));
     match blaze_json::to_string_in(&Value::Map(map), JsonWriteOptions::COMPACT, alloc) {
         Ok(s) => bytes_response(status, CT_JSON, s.as_str().as_bytes()),
         // Do not recurse into the failed JSON encoder to report its own error.
@@ -761,13 +742,10 @@ using alloc: Alloc<'_> {
     }
 }
 
-fn reflect_error_response(err: ReflectError) -> Result<ExplorerResponse, AllocFailure>
-using alloc: Alloc<'_> {
+fn reflect_error_response(err: ReflectError) -> Result<ExplorerResponse, AllocFailure> using alloc: Alloc<'_> {
     let status = match err {
         ReflectError::Alloc(a) => return Err(a),
-        ReflectError::EntityNotFound(_)
-        | ReflectError::ComponentNotFound
-        | ReflectError::MissingComponent(_) => 404,
+        ReflectError::EntityNotFound(_) | ReflectError::ComponentNotFound | ReflectError::MissingComponent(_) => 404,
         ReflectError::Shape(_)
         | ReflectError::NotReflected(_)
         | ReflectError::InvalidJson(_)
@@ -777,8 +755,7 @@ using alloc: Alloc<'_> {
     formatted_error(status, err)
 }
 
-fn ecs_error_response(err: EcsError) -> Result<ExplorerResponse, AllocFailure>
-using alloc: Alloc<'_> {
+fn ecs_error_response(err: EcsError) -> Result<ExplorerResponse, AllocFailure> using alloc: Alloc<'_> {
     let status = match err {
         EcsError::Alloc(a) => return Err(a),
         EcsError::DeadEntity(_)

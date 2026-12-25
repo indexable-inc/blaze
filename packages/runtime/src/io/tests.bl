@@ -18,12 +18,7 @@
 
 #[cfg(target_os = "macos")]
 use std::string::String;
-use std::{
-    format, println,
-    time::Duration,
-    vec,
-    vec::Vec,
-};
+use std::{format, println, time::Duration, vec, vec::Vec};
 
 use core::sync::atomic::Ordering;
 
@@ -31,8 +26,8 @@ use blaze_core::{Done, Effect, FileName, Tag, wait::Deadline};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{Io, Limits, NativeWorld, Reach, fast::Time};
-use blaze_stop::Stopped;
 use crate::{cx::Cx, mem::TASK_FRAME};
+use blaze_stop::Stopped;
 
 /// The reads `native_now_takes_no_lock` makes.
 const READS: u64 = 1_000_000;
@@ -42,16 +37,19 @@ const BUDGET: Duration = Duration::from_secs(600);
 
 /// A native world over `root`, with two file threads.
 fn native(root: &std::path::Path) -> Io {
-    Io::native_in(blaze_core::testing::os(), NativeWorld {
-        root,
-        threads: 2,
-        env: super::Vars::given(Vec::new()),
-        args: super::ArgList::given(Vec::new()),
-        host_name: alloc::sync::Arc::from(""),
-        seed: Some(7),
-        above: 0,
-        limits: Limits::USUAL,
-    })
+    Io::native_in(
+        blaze_core::testing::os(),
+        NativeWorld {
+            root,
+            threads: 2,
+            env: super::Vars::given(Vec::new()),
+            args: super::ArgList::given(Vec::new()),
+            host_name: alloc::sync::Arc::from(""),
+            seed: Some(7),
+            above: 0,
+            limits: Limits::USUAL,
+        },
+    )
     .expect("a native world over a test's directory")
 }
 
@@ -300,9 +298,7 @@ fn raw_requests_respect_stream_and_ancestor_grants() {
     io.record();
     let tag = io.submit(|tag| Effect::Ancestors { most: 1, tag });
     assert!(matches!(io.wait(&cx, tag, super::Ends::Once), Ok(Done::Failed(_))));
-    let denied = io.call(&cx, |tag| Effect::WriteOut {
-        stream: blaze_core::Stream::Stderr, bytes: vec![1], tag,
-    });
+    let denied = io.call(&cx, |tag| Effect::WriteOut { stream: blaze_core::Stream::Stderr, bytes: vec![1], tag });
     assert!(matches!(denied, Ok(Done::Failed(_))));
     assert!(io.asked().is_empty());
 }

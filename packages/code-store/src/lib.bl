@@ -14,41 +14,18 @@ pub type Value {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Row(
-    pub id: Id,
-    pub value: Option<Value>,
-)
+pub type Row(pub id: Id, pub value: Option<Value>)
 
 #[derive(Clone, Copy)]
-pub type Edit {
-    Put(Value) |
-    Rename(Digest) |
-    Move(owner: Digest, place: u64) |
-    Remove
-}
+pub type Edit { Put(Value) | Rename(Digest) | Move(owner: Digest, place: u64) | Remove }
 
 #[derive(Clone, Copy)]
-pub type Change(
-    pub id: Id,
-    pub edit: Edit,
-)
+pub type Change(pub id: Id, pub edit: Edit)
 
-pub type Transaction<'a>(
-    pub read: Root,
-    pub changes: &'a [Change],
-    pub author: Digest,
-    pub message: Digest,
-)
+pub type Transaction<'a>(pub read: Root, pub changes: &'a [Change], pub author: Digest, pub message: Digest)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Error {
-    Conflict(Id) |
-    Missing(Id) |
-    WholeFile(Id) |
-    Scratch |
-    Unrelated |
-    MixedFile
-}
+pub type Error { Conflict(Id) | Missing(Id) | WholeFile(Id) | Scratch | Unrelated | MixedFile }
 
 fn apply(id: Id, old: Option<Value>, edit: Edit) -> Result<Option<Value>, Error> {
     match edit {
@@ -58,13 +35,15 @@ fn apply(id: Id, old: Option<Value>, edit: Edit) -> Result<Option<Value>, Error>
             Ok(None)
         }
         Edit::Rename(label) => Ok(Some(match old.ok_or(Error::Missing(id))? {
-            Value::Definition { owner, place, syntax, mode, .. } =>
-                Value::Definition { name: label, owner, place, syntax, mode },
+            Value::Definition { owner, place, syntax, mode, .. } => {
+                Value::Definition { name: label, owner, place, syntax, mode }
+            }
             Value::File { bytes, mode, .. } => Value::File { path: label, bytes, mode },
         })),
         Edit::Move { owner, place } => match old.ok_or(Error::Missing(id))? {
-            Value::Definition { name, syntax, mode, .. } =>
-                Ok(Some(Value::Definition { name, owner, place, syntax, mode })),
+            Value::Definition { name, syntax, mode, .. } => {
+                Ok(Some(Value::Definition { name, owner, place, syntax, mode }))
+            }
             Value::File { .. } => Err(Error::WholeFile(id)),
         },
     }
@@ -72,12 +51,7 @@ fn apply(id: Id, old: Option<Value>, edit: Edit) -> Result<Option<Value>, Error>
 
 /// Newest row per identity, including deletions. The prefix of length
 /// concurrent is exactly the identities written after the transaction read.
-pub type Snapshot<'a>(
-    pub head: Root,
-    pub read: Root,
-    pub rows: &'a [Row],
-    pub concurrent: usize,
-)
+pub type Snapshot<'a>(pub head: Root, pub read: Root, pub rows: &'a [Row], pub concurrent: usize)
 
 impl Snapshot<'_> {
     /// Fold repeated operations in input order. Only the returned prefix
@@ -96,19 +70,16 @@ impl Snapshot<'_> {
             }
             // Imports arrive in allocation order. Keep that path linear
             // while allowing edits in arbitrary order for small batches.
-            let previous = if n == 0 || id > largest {
-                None
-            } else {
-                scratch[..n].iter().position(|r| r.id == id)
-            };
+            let previous = if n == 0 || id > largest { None } else { scratch[..n].iter().position(|r| r.id == id) };
             if let Some(index) = previous {
                 let row = scratch.get_mut(index).ok_or(Error::Scratch)?;
                 row.value = apply(id, row.value, change.edit)?;
             } else {
                 let old = match change.edit {
                     Edit::Put(_) => None,
-                    Edit::Remove | Edit::Move { .. } | Edit::Rename(_) =>
-                        self.rows.iter().find(|r| r.id == id).and_then(|r| r.value),
+                    Edit::Remove | Edit::Move { .. } | Edit::Rename(_) => {
+                        self.rows.iter().find(|r| r.id == id).and_then(|r| r.value)
+                    }
                 };
                 let value = apply(id, old, change.edit)?;
                 *scratch.get_mut(n).ok_or(Error::Scratch)? = Row { id, value };
@@ -151,10 +122,7 @@ impl Snapshot<'_> {
 
 /// Supply the union of old and proposed dependency edges, including
 /// removed edges. A changed callee reaches its callers.
-pub type Edge(
-    pub dependency: Id,
-    pub caller: Id,
-)
+pub type Edge(pub dependency: Id, pub caller: Id)
 
 fn reach(seeds: &[Row], edges: &[Edge], out: &mut [Id]) -> Result<usize, Error> {
     let mut n = 0;
@@ -185,8 +153,12 @@ pub type Proposal<'a>(
 
 impl Snapshot<'_> {
     pub fn propose<'a>(
-        self, tx: &'a Transaction<'a>, edges: &[Edge], rows: &'a mut [Row],
-        ours: &'a mut [Id], theirs: &mut [Id],
+        self,
+        tx: &'a Transaction<'a>,
+        edges: &[Edge],
+        rows: &'a mut [Row],
+        ours: &'a mut [Id],
+        theirs: &mut [Id],
     ) -> Result<Proposal<'a>, Error> {
         let delta = self.prepare(tx, mut rows)?;
         let mut count = 0;
@@ -209,16 +181,9 @@ impl Snapshot<'_> {
 /// A verdict belongs to this proposal alone. A lost comparison requires a
 /// new proposal and a new verdict, even if the changed identities agree.
 #[derive(Clone, Copy)]
-pub type Verdict {
-    Passed |
-    Open |
-    Reject
-}
+pub type Verdict { Passed | Open | Reject }
 
-pub type Append<'a>(
-    pub proposal: &'a Proposal<'a>,
-    pub open: bool,
-)
+pub type Append<'a>(pub proposal: &'a Proposal<'a>, pub open: bool)
 
 impl<'a> Proposal<'a> {
     pub fn verdict(self, event: Verdict) -> Option<Append<'_>> {
@@ -231,10 +196,7 @@ impl<'a> Proposal<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Landing {
-    Published(Digest) |
-    Retry(Root)
-}
+pub type Landing { Published(Digest) | Retry(Root) }
 
 pub mod disk;
 
@@ -245,10 +207,7 @@ pub mod measure;
 
 /// Edges are those resolved at the supplied head. Keep the head with
 /// every answer so a caller can detect stale results across branches.
-pub type Calls<'a>(
-    pub head: Digest,
-    pub edges: &'a [Edge],
-)
+pub type Calls<'a>(pub head: Digest, pub edges: &'a [Edge])
 
 impl Calls<'_> {
     /// Include the changed definition and every known transitive caller once.
@@ -262,7 +221,9 @@ impl Calls<'_> {
 pub fn callers(branches: &[Calls<'_>], id: Id, move mut emit: impl FnMut(Digest, Id)) {
     for branch in branches {
         for edge in branch.edges {
-            if edge.dependency == id { emit(branch.head, edge.caller); }
+            if edge.dependency == id {
+                emit(branch.head, edge.caller);
+            }
         }
     }
 }
@@ -281,11 +242,7 @@ pub fn relocate(id: Id, owner: Digest, place: u64) -> Change {
 pub type Right { Read | Write }
 
 #[derive(Clone, Copy)]
-pub type Grant(
-    pub actor: Digest,
-    pub part: Id,
-    pub right: Right,
-)
+pub type Grant(pub actor: Digest, pub part: Id, pub right: Right)
 
 pub type Name<'a>(
     pub owner: Digest,
@@ -296,14 +253,19 @@ pub type Name<'a>(
 
 impl Name<'_> {
     pub fn allows(self, actor: Digest, part: Id, right: Right) -> bool {
-        self.owner == actor || self.grants.iter().flatten().any(|g| {
-            g.actor == actor && g.part == part && (g.right == Right::Write || right == Right::Read)
-        })
+        self.owner == actor
+            || self
+                .grants
+                .iter()
+                .flatten()
+                .any(|g| g.actor == actor && g.part == part && (g.right == Right::Write || right == Right::Read))
     }
 
     pub fn revoke(mut self, actor: Digest, part: Id) {
         for slot in self.grants.iter_mut() {
-            if slot.is_some_and(|g| g.actor == actor && g.part == part) { *slot = None; }
+            if slot.is_some_and(|g| g.actor == actor && g.part == part) {
+                *slot = None;
+            }
         }
     }
 

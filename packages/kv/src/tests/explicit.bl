@@ -1,8 +1,11 @@
 use super::{path, root};
-use crate::{Key, Kv, blobs::{Blobs, BlobsKind}};
-use blaze_runtime::{Cx, io::Io};
+use crate::{
+    Key, Kv,
+    blobs::{Blobs, BlobsKind},
+};
 use blaze_file_system::test::disk;
 use blaze_file_system::{Dir, Fs, ReadWrite, Unsynced};
+use blaze_runtime::{Cx, io::Io};
 
 fn data(io: &Io) -> (Cx, Dir<ReadWrite>) using fs: &Fs {
     let cx = root(io);
@@ -21,7 +24,11 @@ fn unsynced_stores_do_not_wait_for_the_device() {
     let id = blobs.put_unsynced(&cx, b"blob", Unsynced::No).expect("a put");
     blobs.delete_unsynced(&cx, &id, Unsynced::No).expect("a delete");
     let counts = io.disk().expect("a simulated disk");
-    assert_eq!((counts.device_waits, counts.flushes, counts.name_syncs), (0, 0, 0), "an _unsynced call asked the device");
+    assert_eq!(
+        (counts.device_waits, counts.flushes, counts.name_syncs),
+        (0, 0, 0),
+        "an _unsynced call asked the device"
+    );
 }
 
 #[test]

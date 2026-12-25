@@ -35,12 +35,11 @@
 //! which is identity, not soundness: a wrong one refuses buffers, it never misreads one.
 
 use core::any::TypeId;
-use core::mem::{align_of, size_of};
 use core::mem::type_info::{self, Type, TypeKind};
+use core::mem::{align_of, size_of};
 
 use crate::{
-    ColumnError, FormatError, Record, SchemaHash, WordTables, check_field, check_field_shallow,
-    field_columns, raw,
+    ColumnError, FormatError, Record, SchemaHash, WordTables, check_field, check_field_shallow, field_columns, raw,
 };
 
 /// A record declared in safe code: its schema, and its layout, which the format checks against
@@ -168,9 +167,7 @@ pub unsafe trait Layout<S>: sealed::Sealed<S> {
     const VERIFIED: ();
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
-    fn columns<O: WordTables + ?Sized>(
-        bytes: &[u8], buffer: &[u8], out: &mut O,
-    ) -> Result<(), ColumnError>;
+    fn columns<O: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut O) -> Result<(), ColumnError>;
 }
 
 /// A struct's layout: its fields' types, in order, as a list `(F0, (F1, (.. , ())))`, which
@@ -195,9 +192,7 @@ pub unsafe trait FieldList<S>: sealed::List<S> {
     const VERIFIED: ();
     fn check(record: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
     fn check_shallow(record: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
-    fn columns<O: WordTables + ?Sized>(
-        record: &[u8], buffer: &[u8], out: &mut O,
-    ) -> Result<(), ColumnError>;
+    fn columns<O: WordTables + ?Sized>(record: &[u8], buffer: &[u8], out: &mut O) -> Result<(), ColumnError>;
 }
 
 impl<S> sealed::List<S> for () {}
@@ -260,16 +255,12 @@ unsafe impl<S: 'static, F: Record, R: FieldList<S>> FieldList<S> for (F, R) {
     const SHALLOW_PLAIN: bool = F::SHALLOW_PLAIN && R::SHALLOW_PLAIN;
     const COLUMNS: bool = F::COLUMNS || R::COLUMNS;
     const TYPES: bool = match index_of::<S>(R::LEN) {
-        Some(index) => {
-            TypeId::of::<S>().field(0, index).type_id() == type_info::of::<F>() && R::TYPES
-        }
+        Some(index) => TypeId::of::<S>().field(0, index).type_id() == type_info::of::<F>() && R::TYPES,
         None => false,
     };
     const ALIGNED: bool = match index_of::<S>(R::LEN) {
         Some(_) => {
-            align_of::<S>() >= align_of::<F>()
-                && <Self as FieldOf<S>>::OFFSET % align_of::<F>() == 0
-                && R::ALIGNED
+            align_of::<S>() >= align_of::<F>() && <Self as FieldOf<S>>::OFFSET % align_of::<F>() == 0 && R::ALIGNED
         }
         None => false,
     };
@@ -289,9 +280,7 @@ unsafe impl<S: 'static, F: Record, R: FieldList<S>> FieldList<S> for (F, R) {
         R::check_shallow(record, buffer)
     }
     #[inline]
-    fn columns<O: WordTables + ?Sized>(
-        record: &[u8], buffer: &[u8], out: &mut O,
-    ) -> Result<(), ColumnError> {
+    fn columns<O: WordTables + ?Sized>(record: &[u8], buffer: &[u8], out: &mut O) -> Result<(), ColumnError> {
         if !<Self as FieldList<S>>::COLUMNS {
             return Ok(());
         }
@@ -340,9 +329,7 @@ unsafe impl<S: 'static, L: FieldList<S>> Layout<S> for Fields<L> {
         L::check_shallow(bytes, buffer)
     }
     #[inline]
-    fn columns<O: WordTables + ?Sized>(
-        bytes: &[u8], buffer: &[u8], out: &mut O,
-    ) -> Result<(), ColumnError> {
+    fn columns<O: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut O) -> Result<(), ColumnError> {
         L::columns(bytes, buffer, out)
     }
 }
@@ -385,24 +372,15 @@ unsafe impl<S: FromByte> Layout<S> for ByteEnum {
     const SHALLOW_PLAIN: bool = false;
     const COLUMNS: bool = false;
     const VERDICT: Verdict = if let TypeKind::Enum = Type::of::<S>().kind {
-        if size_of::<S>() == 1 && Fieldless::<S>::FIELDLESS {
-            Verdict::Sound
-        } else {
-            Verdict::NotAByteEnum
-        }
+        if size_of::<S>() == 1 && Fieldless::<S>::FIELDLESS { Verdict::Sound } else { Verdict::NotAByteEnum }
     } else {
         Verdict::NotAByteEnum
     };
     const VERIFIED: () = <Self as Layout<S>>::VERDICT.assert();
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         match bytes {
-            [byte] if S::from_byte(*byte).is_some_and(|value| raw::enum_byte(&value) == *byte) => {
-                Ok(())
-            }
-            _ => Err(FormatError::Invalid {
-                at: crate::raw::offset_in(bytes, buffer),
-                what: S::WHAT,
-            }),
+            [byte] if S::from_byte(*byte).is_some_and(|value| raw::enum_byte(&value) == *byte) => Ok(()),
+            _ => Err(FormatError::Invalid { at: crate::raw::offset_in(bytes, buffer), what: S::WHAT }),
         }
     }
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
@@ -443,9 +421,7 @@ unsafe impl<T: Declared> Record for T {
     }
 
     #[inline]
-    fn columns<O: WordTables + ?Sized>(
-        bytes: &[u8], buffer: &[u8], out: &mut O,
-    ) -> Result<(), ColumnError> {
+    fn columns<O: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut O) -> Result<(), ColumnError> {
         if !<T as Record>::COLUMNS {
             return Ok(());
         }

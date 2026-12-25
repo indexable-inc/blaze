@@ -11,17 +11,12 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
 
 /// Block counts of a chunk to test: under Miri the first two and the last, else every one.
 fn block_counts(from: usize) -> Vec<usize> {
-    if cfg!(miri) {
-        vec![from, from + 1, CHUNK_LEN / BLOCK_LEN - 1]
-    } else {
-        (from..CHUNK_LEN / BLOCK_LEN).collect()
-    }
+    if cfg!(miri) { vec![from, from + 1, CHUNK_LEN / BLOCK_LEN - 1] } else { (from..CHUNK_LEN / BLOCK_LEN).collect() }
 }
 
 /// Inputs and member counts: under Miri each side of 8 and 16 lanes, else up to 37.
 const INPUTS: usize = if cfg!(miri) { 17 } else { 37 };
-const COUNTS: &[usize] =
-    if cfg!(miri) { &[0, 1, 8, 9, 16, 17] } else { &[0, 1, 7, 8, 9, 15, 16, 17, 37] };
+const COUNTS: &[usize] = if cfg!(miri) { &[0, 1, 8, 9, 16, 17] } else { &[0, 1, 7, 8, 9, 15, 16, 17, 37] };
 
 #[test]
 fn leading_blocks_are_alike_at_every_width() {
@@ -86,11 +81,9 @@ fn back_transposes_are_the_scalar_one() {
         let sixteen: [[u32; 16]; 8] =
             std::array::from_fn(|_| std::array::from_fn(|_| rng.next_u64().truncate_to::<u32>()));
         assert_eq!(rows_of(&sixteen), scalar(&sixteen));
-        let eight: [[u32; 8]; 8] =
-            std::array::from_fn(|word| std::array::from_fn(|lane| sixteen[word][lane]));
+        let eight: [[u32; 8]; 8] = std::array::from_fn(|word| std::array::from_fn(|lane| sixteen[word][lane]));
         assert_eq!(rows_of(&eight), scalar(&eight));
-        let four: [[u32; 4]; 8] =
-            std::array::from_fn(|word| std::array::from_fn(|lane| sixteen[word][lane]));
+        let four: [[u32; 4]; 8] = std::array::from_fn(|word| std::array::from_fn(|lane| sixteen[word][lane]));
         assert_eq!(rows_of(&four), scalar(&four));
         let one: [[u32; 1]; 8] = std::array::from_fn(|word| [sixteen[word][0]]);
         assert_eq!(rows_of(&one), scalar(&one));
@@ -131,10 +124,8 @@ fn last_blocks_are_alike_at_every_width_and_on_every_path() {
             (0..INPUTS).map(|_| std::array::from_fn(|_| rng.next_u64().truncate_to::<u32>())).collect();
         for &count in COUNTS {
             let members: Vec<u32> = (0..count.narrow_or_stop::<u32>()).rev().collect();
-            let starts: [(Start<'_>, &str); 2] = [
-                (Start::Key(&key), "from the key"),
-                (Start::After(&after[..count]), "after leading blocks"),
-            ];
+            let starts: [(Start<'_>, &str); 2] =
+                [(Start::Key(&key), "from the key"), (Start::After(&after[..count]), "after leading blocks")];
             for (start, from) in starts {
                 let cv_of = |n: usize| match start {
                     Start::Key(key) => *key,
@@ -168,14 +159,11 @@ fn last_blocks_are_alike_at_every_width_and_on_every_path() {
                 #[cfg(target_arch = "x86_64")]
                 {
                     if std::arch::is_x86_feature_detected!("avx512f") {
-                        let wide = run(&|out| {
-                            x86::last_blocks_avx512(&inputs, &members, start, group, out)
-                        });
+                        let wide = run(&|out| x86::last_blocks_avx512(&inputs, &members, start, group, out));
                         assert_eq!(wide, expected, "{what}, AVX-512");
                     }
                     if std::arch::is_x86_feature_detected!("avx2") {
-                        let narrow =
-                            run(&|out| x86::last_blocks_avx2(&inputs, &members, start, group, out));
+                        let narrow = run(&|out| x86::last_blocks_avx2(&inputs, &members, start, group, out));
                         assert_eq!(narrow, expected, "{what}, AVX2");
                     }
                 }
@@ -192,10 +180,6 @@ fn one_lane_from_the_key_is_blake3() {
         let input = noise(len, len.widen_to::<u64>());
         let mut expected = blaze_blake3::Hasher::new_derive_key("blaze v2 many lanes 1");
         expected.update(&input);
-        assert_eq!(
-            last_block_alone(&input, &key, 0),
-            ContentId(expected.finalize()),
-            "{len} bytes"
-        );
+        assert_eq!(last_block_alone(&input, &key, 0), ContentId(expected.finalize()), "{len} bytes");
     }
 }

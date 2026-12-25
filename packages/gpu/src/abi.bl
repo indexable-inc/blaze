@@ -5,21 +5,20 @@
 #![forbid(unsafe_code)]
 
 pub use blaze_silicon::abi::{
-    BarrierCmd, BlendFactor, BlendOp, BlendState, CmdError, CompareOp, CullMode, DepthFormat,
-    DepthStencilState, DescriptorHeap, DynamicDrawState, FrameAllocError, GpuAddr, GpuFrameAlloc,
-    HazardFlags, HazardTracker, HeapOutOfBounds, MAX_COLOR_ATTACHMENTS, PipelineKey, PixelFormat,
-    RasterState, RootPtr, ScissorRect, StageFlags, StageReadKind, StageWriteKind, TexDesc256,
-    TexId, ThinRasterDesc, TimelineSignal, UnifiedCmd, UnifiedCmdBuf, Viewport,
+    BarrierCmd, BlendFactor, BlendOp, BlendState, CmdError, CompareOp, CullMode, DepthFormat, DepthStencilState,
+    DescriptorHeap, DynamicDrawState, FrameAllocError, GpuAddr, GpuFrameAlloc, HazardFlags, HazardTracker,
+    HeapOutOfBounds, MAX_COLOR_ATTACHMENTS, PipelineKey, PixelFormat, RasterState, RootPtr, ScissorRect, StageFlags,
+    StageReadKind, StageWriteKind, TexDesc256, TexId, ThinRasterDesc, TimelineSignal, UnifiedCmd, UnifiedCmdBuf,
+    Viewport,
 };
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BarrierCmd, BlendState, CmdError, CompareOp, CullMode, DepthFormat, DepthStencilState,
-        DescriptorHeap, DynamicDrawState, FrameAllocError, GpuAddr, GpuFrameAlloc, HazardFlags,
-        HazardTracker, HeapOutOfBounds, PipelineKey, PixelFormat, RasterState, RootPtr,
-        ScissorRect, StageFlags, StageReadKind, StageWriteKind, TexDesc256, TexId, ThinRasterDesc,
-        TimelineSignal, UnifiedCmd, UnifiedCmdBuf, Viewport,
+        BarrierCmd, BlendState, CmdError, CompareOp, CullMode, DepthFormat, DepthStencilState, DescriptorHeap,
+        DynamicDrawState, FrameAllocError, GpuAddr, GpuFrameAlloc, HazardFlags, HazardTracker, HeapOutOfBounds,
+        PipelineKey, PixelFormat, RasterState, RootPtr, ScissorRect, StageFlags, StageReadKind, StageWriteKind,
+        TexDesc256, TexId, ThinRasterDesc, TimelineSignal, UnifiedCmd, UnifiedCmdBuf, Viewport,
     };
     use crate::entry::Pod;
     use crate::vec::{Vec4, vec4};
@@ -137,11 +136,7 @@ mod tests {
         let b_compute = tracker.synthesize_barrier(StageFlags::COMPUTE, StageReadKind::ComputeBuffer);
         assert_eq!(
             b_compute,
-            Some(BarrierCmd {
-                before: StageFlags::COMPUTE,
-                after: StageFlags::COMPUTE,
-                hazards: HazardFlags::NONE,
-            })
+            Some(BarrierCmd { before: StageFlags::COMPUTE, after: StageFlags::COMPUTE, hazards: HazardFlags::NONE })
         );
         assert_eq!(tracker.synthesize_barrier(StageFlags::COMPUTE, StageReadKind::ComputeBuffer), None);
 
@@ -252,12 +247,8 @@ mod tests {
         mutated.dynamic.viewport = Viewport::new(3840.0, 2160.0);
         mutated.dynamic.scissor = ScissorRect { x: 10, y: 20, width: 640, height: 480 };
         mutated.dynamic.stencil_ref = 0xFF;
-        mutated.depth_stencil = DepthStencilState {
-            depth_test: true,
-            depth_write: false,
-            compare: CompareOp::Less,
-            stencil_enable: true,
-        };
+        mutated.depth_stencil =
+            DepthStencilState { depth_test: true, depth_write: false, compare: CompareOp::Less, stencil_enable: true };
         mutated.blend = BlendState::ALPHA_OVER;
         assert_eq!(mutated.pipeline_key(), base_key);
 
@@ -319,26 +310,17 @@ mod tests {
             ]
         );
 
-        assert_eq!(
-            cmd.dispatch(kernel, root, [0, 1, 1]),
-            Err(CmdError::ZeroDispatchGrid { groups: [0, 1, 1] })
-        );
+        assert_eq!(cmd.dispatch(kernel, root, [0, 1, 1]), Err(CmdError::ZeroDispatchGrid { groups: [0, 1, 1] }));
         assert_eq!(
             cmd.kick_meshlets(kernel, root, 0, 128),
             Err(CmdError::InvalidMeshletKick { meshlet_count: 0, max_prims: 128 })
         );
         assert_eq!(cmd.draw_indirect(kernel, root, GpuAddr::NULL), Err(CmdError::NullGpuAddr));
-        assert_eq!(
-            cmd.signal_after(StageFlags::COMPUTE, GpuAddr::NULL, 1),
-            Err(CmdError::NullGpuAddr)
-        );
+        assert_eq!(cmd.signal_after(StageFlags::COMPUTE, GpuAddr::NULL, 1), Err(CmdError::NullGpuAddr));
 
         let mut tiny: UnifiedCmdBuf<'_, 1> = UnifiedCmdBuf::for_frame(&alloc);
         assert_eq!(tiny.dispatch(kernel, root, [4, 1, 1]), Ok(()));
-        assert_eq!(
-            tiny.dispatch(kernel, root, [4, 1, 1]),
-            Err(CmdError::BufferFull { capacity: 1 })
-        );
+        assert_eq!(tiny.dispatch(kernel, root, [4, 1, 1]), Err(CmdError::BufferFull { capacity: 1 }));
         Ok(())
     }
 
@@ -366,19 +348,11 @@ mod tests {
 
         assert_eq!(
             cmd.auto_barrier(StageFlags::VERTEX, StageReadKind::IndirectArgs),
-            Ok(Some(BarrierCmd::new(
-                StageFlags::COMPUTE,
-                StageFlags::VERTEX,
-                HazardFlags::INDIRECT_ARG
-            )))
+            Ok(Some(BarrierCmd::new(StageFlags::COMPUTE, StageFlags::VERTEX, HazardFlags::INDIRECT_ARG)))
         );
         assert_eq!(
             cmd.auto_barrier(StageFlags::FRAGMENT, StageReadKind::DescriptorHeap),
-            Ok(Some(BarrierCmd::new(
-                StageFlags::COMPUTE,
-                StageFlags::FRAGMENT,
-                HazardFlags::DESCRIPTOR
-            )))
+            Ok(Some(BarrierCmd::new(StageFlags::COMPUTE, StageFlags::FRAGMENT, HazardFlags::DESCRIPTOR)))
         );
 
         assert_eq!(cmd.wait_before(StageFlags::VERTEX, counter_addr, 42), Ok(()));
@@ -398,19 +372,11 @@ mod tests {
         assert_eq!(cmd.len(), 10);
         assert_eq!(
             cmd.commands()[1],
-            UnifiedCmd::SignalAfter(TimelineSignal::signal_after(
-                StageFlags::COMPUTE,
-                counter_addr,
-                42
-            ))
+            UnifiedCmd::SignalAfter(TimelineSignal::signal_after(StageFlags::COMPUTE, counter_addr, 42))
         );
         assert_eq!(
             cmd.commands()[4],
-            UnifiedCmd::WaitBefore(TimelineSignal::wait_before(
-                StageFlags::VERTEX,
-                counter_addr,
-                42
-            ))
+            UnifiedCmd::WaitBefore(TimelineSignal::wait_before(StageFlags::VERTEX, counter_addr, 42))
         );
         assert_eq!(
             cmd.commands()[9],

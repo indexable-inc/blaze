@@ -129,22 +129,15 @@ pub fn while_busy<T>(mut start: impl FnMut() -> io::Result<T>) -> io::Result<T> 
             return Err(io::Error::new(
                 error.kind(),
                 // alloc: an error path.
-                format!(
-                    "still open for writing after {} ms of tries: {error}",
-                    MOST_NS / 1_000_000
-                ),
+                format!("still open for writing after {} ms of tries: {error}", MOST_NS / 1_000_000),
             ));
         };
         // A driver's thread or a spawn's caller, never the launcher (which follows the
         // schedule with [`wait`]): the deadline wait, a ring timeout on Linux.
         let clock = crate::wait::Monotonic::new();
         let until = crate::wait::Deadline::after(clock.now(), core::time::Duration::from_nanos(ns));
-        crate::wait::sleep_until(
-            "an exec's file to be let go by its writer (ETXTBSY)",
-            until,
-            &clock,
-        )
-        .map_err(io::Error::from)?;
+        crate::wait::sleep_until("an exec's file to be let go by its writer (ETXTBSY)", until, &clock)
+            .map_err(io::Error::from)?;
         tried += 1;
         waited += ns;
     }
@@ -153,8 +146,7 @@ pub fn while_busy<T>(mut start: impl FnMut() -> io::Result<T>) -> io::Result<T> 
 #[cfg(test)]
 mod tests {
     use super::{
-        CAP_NS, FIRST_NS, MOST_NS, bounded, doubling, next, next_is_bounded,
-        next_is_the_doubling_schedule, same,
+        CAP_NS, FIRST_NS, MOST_NS, bounded, doubling, next, next_is_bounded, next_is_the_doubling_schedule, same,
     };
 
     /// A wait that runs past the bound, where the schedule cuts its last wait to end on it:

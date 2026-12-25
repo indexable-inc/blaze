@@ -65,10 +65,7 @@ mod threads {
     const THREADS: usize = 8;
     const EACH: usize = 5_000;
 
-    fn spawn<R: Send + 'static>(
-        name: &str,
-        work: impl FnOnce() -> R + Send + 'static,
-    ) -> thread::JoinHandle<R> {
+    fn spawn<R: Send + 'static>(name: &str, work: impl FnOnce() -> R + Send + 'static) -> thread::JoinHandle<R> {
         match thread::Builder::new().name(name.into()).spawn(work) {
             Ok(handle) => handle,
             Err(error) => panic!("cannot spawn {name}: {error}"),
@@ -199,12 +196,8 @@ mod threads {
 
         blaze_sim::check(Config::cases(if cfg!(miri) { 16 } else { 128 }), |tape| {
             let room = if tape.coin("reserve") { Some(tape.index(2_000, "capacity")) } else { None };
-            let new: SharedMap<u64, u64, Global> = SharedMap::new(SharedMapOpts {
-                name: "test.new",
-                hasher: FixedState,
-                alloc: Global,
-                capacity: room,
-            });
+            let new: SharedMap<u64, u64, Global> =
+                SharedMap::new(SharedMapOpts { name: "test.new", hasher: FixedState, alloc: Global, capacity: room });
             let made_now = new.shards.iter().all(|shard| !shard.table.load(Ordering::Relaxed).is_null());
             let none_now = new.shards.iter().all(|shard| shard.table.load(Ordering::Relaxed).is_null());
             match room {
@@ -256,8 +249,7 @@ mod threads {
                     pinned_set.insert(key);
                 }
             }
-            let mut asked: Vec<u64> =
-                (0..1 + tape.index(40, "asked")).map(|_| tape.below(2 * range, "ask")).collect();
+            let mut asked: Vec<u64> = (0..1 + tape.index(40, "asked")).map(|_| tape.below(2 * range, "ask")).collect();
             let to = tape.index(asked.len(), "duplicate to");
             asked[to] = asked[tape.index(asked.len(), "duplicate from")];
 
@@ -340,10 +332,13 @@ mod threads {
         }
         let pinned = map.pin();
         assert_eq!(map.len(), THREADS * EACH / 2);
-        let mut seen: Vec<usize> = pinned.iter().map(|(key, value)| {
-            assert_eq!(*value, key * 2);
-            *key
-        }).collect();
+        let mut seen: Vec<usize> = pinned
+            .iter()
+            .map(|(key, value)| {
+                assert_eq!(*value, key * 2);
+                *key
+            })
+            .collect();
         seen.sort_unstable();
         let want: Vec<usize> = (0..THREADS * EACH).filter(|key| key % EACH % 2 == 1).collect();
         assert_eq!(seen, want);
@@ -383,10 +378,13 @@ mod threads {
                 spawn("shared map test racer", move || *map.pin().get_or_insert(7, t))
             })
             .collect();
-        let got: Vec<usize> = workers.into_iter().map(|it| match it.join() {
-            Ok(value) => value,
-            Err(payload) => std::panic::resume_unwind(payload),
-        }).collect();
+        let got: Vec<usize> = workers
+            .into_iter()
+            .map(|it| match it.join() {
+                Ok(value) => value,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect();
         assert!(got.iter().all(|it| *it == got[0]), "{got:?}");
         assert_eq!(map.pin().get(&7), Some(&got[0]));
     }

@@ -46,26 +46,24 @@
 use core::alloc::{AllocError, Allocator, AllocatorClone, Layout, StaticAllocator};
 use core::ptr::NonNull;
 
-pub use blaze_own::{
-    Alloc, Brand, BrandedAlloc, BrandedBump, Bump, BumpAlloc, CloneIn, DefaultIn, DropWith,
-    Erased, FromIn, FromStrIn, IntoIn, LinearGuard, LocalShare, ParseIn, PatchSlot, Provide,
-    ScratchBuf, ScratchFull, Share, SharedAlloc, SliceWriter, ToOwnedIn, replace_linear,
-    swap_linear, take_option, with_alloc, with_brand,
+pub use blaze_mem::Arena as RequestArena;
+pub use blaze_mem::{
+    AppendVec, ArenaLocal, Block, Built, Cache, Column, Frame, FromUtf8Error, HUGE_PAGE, Handle, Kept, Marker,
+    MemError, Pool, Pooled, Region, Revisions, SharedBump, Slab, String, Tag, format_in, page_size,
 };
 /// blaze-own's arena handle, the one the `Frame*` containers take first (`v.push(&arena, x)`),
 /// named so beside runtime's own [`Arena`] (a named arena with a limit, whose handle it is:
 /// [`Arena::as_arena`]), as [`RequestArena`] is.
 pub use blaze_own::Arena as FrameArena;
 pub use blaze_own::pod::{
-    self, AnyBitPattern, BitValid, CastError, CheckedBitPattern, NoUninit, Pod, PodCastError,
-    TransparentWrapper, Zeroable,
+    self, AnyBitPattern, BitValid, CastError, CheckedBitPattern, NoUninit, Pod, PodCastError, TransparentWrapper,
+    Zeroable,
 };
-pub use blaze_mem::{
-    AppendVec, ArenaLocal, Block, Built, Cache, Column, Frame, FromUtf8Error, HUGE_PAGE, Handle,
-    Kept, Marker, MemError, Pool, Pooled, Region, Revisions, SharedBump, Slab, String,
-    Tag, format_in, page_size,
+pub use blaze_own::{
+    Alloc, Brand, BrandedAlloc, BrandedBump, Bump, BumpAlloc, CloneIn, DefaultIn, DropWith, Erased, FromIn, FromStrIn,
+    IntoIn, LinearGuard, LocalShare, ParseIn, PatchSlot, Provide, ScratchBuf, ScratchFull, Share, SharedAlloc,
+    SliceWriter, ToOwnedIn, replace_linear, swap_linear, take_option, with_alloc, with_brand,
 };
-pub use blaze_mem::Arena as RequestArena;
 
 /// Make a scratch [`Frame`] with a byte reserve of `limit` for callers without a task context.
 #[blaze::bound_root = "A host supplies the byte limit for a scratch frame outside a task."]
@@ -77,13 +75,12 @@ pub fn scratch_frame(limit: usize) -> Result<Frame, MemError> {
 
 pub mod fast;
 pub use fast::{
-    KindSet, interp_search_by_prefix, simd_count_byte, simd_find_byte_any4,
-    simd_mismatch, simd_prefix_sum_u32,
+    KindSet, interp_search_by_prefix, simd_count_byte, simd_find_byte_any4, simd_mismatch, simd_prefix_sum_u32,
 };
 
+use crate::{Plant, io::Io};
 use blaze_own::{AllocFailure, Vec};
 use blaze_stop::Stopped;
-use crate::{Plant, io::Io};
 
 pub(crate) use blaze_own::allocation_bytes;
 
@@ -258,8 +255,14 @@ impl<'a> Bytes<'a> {
     }
 
     /// `more` added at the end, or [`Stopped::OutOfMemory`] with the bytes as they were.
-    #[blaze::limit(alloc, trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)")]
-    #[blaze::limit(block, trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
+    #[blaze::limit(
+        alloc,
+        trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)"
+    )]
+    #[blaze::limit(
+        block,
+        trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O"
+    )]
     pub fn try_extend(&mut self, more: &[u8]) -> Result<(), Stopped> {
         self.try_reserve(more.len())?;
         self.bytes.extend_from_slice(more);
@@ -267,19 +270,29 @@ impl<'a> Bytes<'a> {
     }
 
     /// Room for `more` bytes past the end, or [`Stopped::OutOfMemory`].
-    #[blaze::limit(alloc, trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)")]
-    #[blaze::limit(block, trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
+    #[blaze::limit(
+        alloc,
+        trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)"
+    )]
+    #[blaze::limit(
+        block,
+        trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O"
+    )]
     pub fn try_reserve(&mut self, more: usize) -> Result<(), Stopped> {
-        self.bytes
-            .try_reserve(more)
-            .map_err(|error| scratch_oom(error, self.arena))
+        self.bytes.try_reserve(more).map_err(|error| scratch_oom(error, self.arena))
     }
 
     /// `more` zero bytes added at the end, lent back to be filled (by a
     /// [`crate::pending::Pending`] read), or [`Stopped::OutOfMemory`] with the bytes as they
     /// were.
-    #[blaze::limit(alloc, trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)")]
-    #[blaze::limit(block, trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
+    #[blaze::limit(
+        alloc,
+        trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)"
+    )]
+    #[blaze::limit(
+        block,
+        trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O"
+    )]
     pub fn grow_zeroed(&mut self, more: usize) -> Result<&mut [u8], Stopped> {
         self.try_reserve(more)?;
         let at = self.bytes.len();
@@ -294,7 +307,14 @@ impl<'a> Bytes<'a> {
         self.bytes.truncate(len);
     }
 
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "borrows the backing byte slice via from_raw_parts without mutating ambient state")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "borrows the backing byte slice via from_raw_parts without mutating ambient state"
+    )]
     #[blaze::limit(panic, alloc, block)]
     pub fn as_slice(&self) -> &[u8] {
         &self.bytes
@@ -345,10 +365,14 @@ impl Mem {
     pub fn arena(&self, name: &'static str, limit: usize) -> Result<Arena, Stopped> {
         let reserve = match self.io.plant() {
             Plant::ArenaUnlimited => TASK_FRAME,
-            Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => limit,
+            Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel
+            | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce
+            | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => {
+                limit
+            }
         };
-        let frame = Frame::with_reserve(reserve, Tag::Other)
-            .map_err(|_| Stopped::OutOfMemory { arena: name, asked: limit })?;
+        let frame =
+            Frame::with_reserve(reserve, Tag::Other).map_err(|_| Stopped::OutOfMemory { arena: name, asked: limit })?;
         Ok(Arena { name, limit, frame })
     }
 }
@@ -410,7 +434,10 @@ impl Arena {
 
     /// Copies `text` into this arena, returning the frame's error if allocation fails.
     #[expect(unsafe_code, reason = "an exact copy of str bytes preserves UTF-8")]
-    #[blaze::limit(block, trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
+    #[blaze::limit(
+        block,
+        trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O"
+    )]
     pub fn try_alloc_str(&self, text: &str) -> Result<&mut str, MemError> {
         let bytes = self.try_alloc_slice_copy(text.as_bytes())?;
         // SAFETY: the fresh bytes are identical to the UTF-8 bytes of `text`.
@@ -418,14 +445,20 @@ impl Arena {
     }
 
     /// Copies `text` into this arena, returning a `&mut str` reclaimed when the arena drops.
-    #[blaze::limit(block, trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
+    #[blaze::limit(
+        block,
+        trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O"
+    )]
     pub fn alloc_str(&self, text: &str) -> &mut str {
         self.frame.alloc_str(text)
     }
 
     /// Copies `values` into this arena, returning the frame's error if allocation fails.
     #[expect(unsafe_code, reason = "initialize a fresh frame allocation with disjoint Copy values")]
-    #[blaze::limit(block, trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
+    #[blaze::limit(
+        block,
+        trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O"
+    )]
     pub fn try_alloc_slice_copy<T: Copy>(&self, values: &[T]) -> Result<&mut [T], MemError> {
         let dst = self.frame.try_alloc_layout(Layout::for_value(values))?.cast::<T>();
         // SAFETY: the frame supplies fresh, disjoint storage with the slice's exact layout,
@@ -438,7 +471,10 @@ impl Arena {
     }
 
     /// Copies `values` into this arena, returning a `&mut [T]` reclaimed when the arena drops.
-    #[blaze::limit(block, trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
+    #[blaze::limit(
+        block,
+        trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O"
+    )]
     pub fn alloc_slice_copy<T: Copy>(&self, values: &[T]) -> &mut [T] {
         self.frame.alloc_slice_copy(values)
     }
@@ -478,11 +514,7 @@ mod tests;
 #[cfg(all(test, not(blaze_stage0_rustc)))]
 #[test]
 fn arena_fallible_copies_share_the_frame_limit() {
-    let arena = Arena {
-        name: "copies",
-        limit: 4,
-        frame: Frame::with_reserve(4, Tag::Other).expect("small frame"),
-    };
+    let arena = Arena { name: "copies", limit: 4, frame: Frame::with_reserve(4, Tag::Other).expect("small frame") };
     let text = arena.try_alloc_str("é").expect("two UTF-8 bytes");
     let bytes = arena.try_alloc_slice_copy(&[1u8, 2]).expect("remaining bytes");
     assert!(matches!(arena.try_alloc_str("x"), Err(MemError::Exhausted { .. })));

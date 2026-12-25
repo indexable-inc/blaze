@@ -13,7 +13,13 @@ pub(in crate::app) fn view_id(v: &Value) -> Option<u64> {
     let n = match v {
         Value::Int(n) => n.as_u64()?,
         Value::Text(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
-        Value::Null | Value::Bool(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => return None,
+        Value::Null
+        | Value::Bool(_)
+        | Value::Float(_)
+        | Value::Text(_)
+        | Value::Bytes(_)
+        | Value::List(_)
+        | Value::Map(_) => return None,
     };
     (n > 0).then_some(n)
 }
@@ -23,24 +29,34 @@ pub(in crate::app) fn view_id(v: &Value) -> Option<u64> {
 pub(super) fn check(node: &Value) -> Option<String> {
     let src_ok = |s: &str| s.starts_with("https://") || s.starts_with("http://");
     match (prop(node, "view"), prop(node, "src")) {
-        (Value::Null, Value::Null) => {
-            Some("<Browser> needs view={page.view} (a harness browser view) or src=\"https://…\" (a page to open)".into())
-        }
+        (Value::Null, Value::Null) => Some(
+            "<Browser> needs view={page.view} (a harness browser view) or src=\"https://…\" (a page to open)".into(),
+        ),
         (v, Value::Null) => match view_id(v) {
             Some(_) => None,
-            None => Some(format!("<Browser> view is {v:?}, not a harness browser view id (page.view, a whole number above 0)")),
+            None => Some(format!(
+                "<Browser> view is {v:?}, not a harness browser view id (page.view, a whole number above 0)"
+            )),
         },
         (Value::Null, Value::Text(s)) if src_ok(s.as_str()) => None,
         (Value::Null, Value::Text(s)) => {
             let said: String = s.chars().take(48).collect();
             Some(format!("<Browser> src \u{201C}{said}\u{201D} is not an http(s) URL"))
         }
-        (Value::Null, Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_)) => {
-            Some("<Browser> src is not a string: src=\"https://…\"".into())
-        }
-        (Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_), _) => {
-            Some("<Browser> takes view or src, not both".into())
-        }
+        (
+            Value::Null,
+            Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_),
+        ) => Some("<Browser> src is not a string: src=\"https://…\"".into()),
+        (
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Map(_),
+            _,
+        ) => Some("<Browser> takes view or src, not both".into()),
     }
 }
 

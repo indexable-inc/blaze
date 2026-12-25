@@ -3,9 +3,7 @@
 
 use blaze_own::planted::Planted;
 
-use super::{
-    Effect, Mode, MouseEvents, MouseFormat, Region, StatusDisplay, TAB_INTERVAL, Terminal, Which,
-};
+use super::{Effect, Mode, MouseEvents, MouseFormat, Region, StatusDisplay, TAB_INTERVAL, Terminal, Which};
 use crate::page::{Cell, RowPrompt, SemanticContent, Wide};
 use crate::plant::VtPlant;
 use crate::screen::{Charsets, ProtectedMode, Resize, SavedCursor, Screen, Slot};
@@ -728,15 +726,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     fn switch_screen(&mut self, to: Which, save: bool) -> bool {
         let charset = self.scr().charset;
         if to == Which::Alternate && self.alternate.is_none() {
-            match Screen::new(
-                self.cols,
-                self.rows,
-                self.opts.page_rows.max(1),
-                0,
-                true,
-                self.alloc,
-                self.plant,
-            ) {
+            match Screen::new(self.cols, self.rows, self.opts.page_rows.max(1), 0, true, self.alloc, self.plant) {
                 Ok(alt) => self.alternate = Some(alt),
                 Err(f) => {
                     self.primary.note(crate::screen::Refused::Alloc(f));
@@ -840,16 +830,13 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             return;
         }
         if cols != self.cols {
-            with alloc = self.alloc { self.tabstops.resize(cols, false); };
+            with alloc = self.alloc {
+                self.tabstops.resize(cols, false);
+            };
             self.tab_reset();
         }
         if let Some(alt) = self.alternate.as_mut() {
-            alt.resize(Resize {
-                cols,
-                rows,
-                reflow: false,
-                prompt_redraw: crate::screen::PromptRedraw::False,
-            });
+            alt.resize(Resize { cols, rows, reflow: false, prompt_redraw: crate::screen::PromptRedraw::False });
             if alt.cols() != cols || alt.rows() != rows {
                 // The primary must remain usable even if the alternate cannot
                 // follow. Keep its refusal in the cumulative screen statistics.
@@ -926,57 +913,22 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             }
             Mode::InBandSizeReports if on => self.report_in_band_size(),
             Mode::ReportColorScheme if on => self.report_color_scheme(),
-            Mode::MouseX10 => {
-                self.flags.mouse_event = if on { MouseEvents::X10 } else { MouseEvents::None }
-            }
-            Mode::MouseNormal => {
-                self.flags.mouse_event = if on { MouseEvents::Normal } else { MouseEvents::None }
-            }
-            Mode::MouseButton => {
-                self.flags.mouse_event = if on { MouseEvents::Button } else { MouseEvents::None }
-            }
-            Mode::MouseAny => {
-                self.flags.mouse_event = if on { MouseEvents::Any } else { MouseEvents::None }
-            }
-            Mode::MouseUtf8 => {
-                self.flags.mouse_format = if on { MouseFormat::Utf8 } else { MouseFormat::X10 }
-            }
-            Mode::MouseSgr => {
-                self.flags.mouse_format = if on { MouseFormat::Sgr } else { MouseFormat::X10 }
-            }
-            Mode::MouseUrxvt => {
-                self.flags.mouse_format = if on { MouseFormat::Urxvt } else { MouseFormat::X10 }
-            }
+            Mode::MouseX10 => self.flags.mouse_event = if on { MouseEvents::X10 } else { MouseEvents::None },
+            Mode::MouseNormal => self.flags.mouse_event = if on { MouseEvents::Normal } else { MouseEvents::None },
+            Mode::MouseButton => self.flags.mouse_event = if on { MouseEvents::Button } else { MouseEvents::None },
+            Mode::MouseAny => self.flags.mouse_event = if on { MouseEvents::Any } else { MouseEvents::None },
+            Mode::MouseUtf8 => self.flags.mouse_format = if on { MouseFormat::Utf8 } else { MouseFormat::X10 },
+            Mode::MouseSgr => self.flags.mouse_format = if on { MouseFormat::Sgr } else { MouseFormat::X10 },
+            Mode::MouseUrxvt => self.flags.mouse_format = if on { MouseFormat::Urxvt } else { MouseFormat::X10 },
             Mode::MouseSgrPixels => {
-                self.flags.mouse_format =
-                    if on { MouseFormat::SgrPixels } else { MouseFormat::X10 };
+                self.flags.mouse_format = if on { MouseFormat::SgrPixels } else { MouseFormat::X10 };
             }
-            Mode::DisableKeyboard
-            | Mode::Insert
-            | Mode::SendReceive
-            | Mode::Linefeed
-            | Mode::CursorKeys
-            | Mode::SlowScroll
-            | Mode::ReverseColors
-            | Mode::Wraparound
-            | Mode::Autorepeat
-            | Mode::CursorBlinking
-            | Mode::CursorVisible
-            | Mode::EnableMode3
-            | Mode::ReverseWrap
-            | Mode::KeypadKeys
-            | Mode::BackarrowKey
-            | Mode::EnableLeftRightMargin
-            | Mode::FocusEvent
-            | Mode::MouseAlternateScroll
-            | Mode::IgnoreKeypadWithNumlock
-            | Mode::AltEscPrefix
-            | Mode::AltSendsEscape
-            | Mode::ReverseWrapExtended
-            | Mode::BracketedPaste
-            | Mode::GraphemeCluster
-            | Mode::ReportColorScheme
-            | Mode::InBandSizeReports => {}
+            Mode::DisableKeyboard | Mode::Insert | Mode::SendReceive | Mode::Linefeed | Mode::CursorKeys
+            | Mode::SlowScroll | Mode::ReverseColors | Mode::Wraparound | Mode::Autorepeat | Mode::CursorBlinking
+            | Mode::CursorVisible | Mode::EnableMode3 | Mode::ReverseWrap | Mode::KeypadKeys | Mode::BackarrowKey
+            | Mode::EnableLeftRightMargin | Mode::FocusEvent | Mode::MouseAlternateScroll
+            | Mode::IgnoreKeypadWithNumlock | Mode::AltEscPrefix | Mode::AltSendsEscape | Mode::ReverseWrapExtended
+            | Mode::BracketedPaste | Mode::GraphemeCluster | Mode::ReportColorScheme | Mode::InBandSizeReports => {}
         }
     }
 

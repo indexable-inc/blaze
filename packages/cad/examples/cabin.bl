@@ -62,16 +62,12 @@ fn build_cabin(model: &mut Model<'_>) -> Result<(), ModelError> {
 
     // 3) Pitched beveled gabled roof (two pitched slopes joined at the ridge, overhanging eaves).
     let slope_len = 2550.0;
-    let slope_raw = g.cuboid(BoxOpts { size: mm3(5500.0, slope_len, 220.0), round: mm(28.0), name: Some("roof slope") })?;
+    let slope_raw =
+        g.cuboid(BoxOpts { size: mm3(5500.0, slope_len, 220.0), round: mm(28.0), name: Some("roof slope") })?;
     let pitch = Angle::degrees(28.0);
-    let slope_front = g.place(
-        slope_raw,
-        shift(0.0, -1020.0, 3240.0).then_after(&Placement::rotation(Axis::X, pitch)),
-    )?;
-    let slope_back = g.place(
-        slope_raw,
-        shift(0.0, 1020.0, 3240.0).then_after(&Placement::rotation(Axis::X, Angle::degrees(-28.0))),
-    )?;
+    let slope_front = g.place(slope_raw, shift(0.0, -1020.0, 3240.0).then_after(&Placement::rotation(Axis::X, pitch)))?;
+    let slope_back = g
+        .place(slope_raw, shift(0.0, 1020.0, 3240.0).then_after(&Placement::rotation(Axis::X, Angle::degrees(-28.0))))?;
     let ridge = g.cuboid(BoxOpts { size: mm3(5550.0, 320.0, 260.0), round: mm(30.0), name: Some("ridge cap") })?;
     let ridge = g.place(ridge, shift(0.0, 0.0, 3810.0))?;
     let roof = union_all(g, &[slope_front, slope_back, ridge])?;
@@ -133,7 +129,10 @@ fn build_cabin(model: &mut Model<'_>) -> Result<(), ModelError> {
 fn main() -> Result<(), String> {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let dir = std::env::args_os().nth(1).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("target/cabin"));
+    let dir = std::env::args_os()
+        .nth(1)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("target/cabin"));
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
 
     let write_out = |name: &str, bytes: &[u8]| {
@@ -160,7 +159,8 @@ fn main() -> Result<(), String> {
             ..
         },
         Some(&mut cache),
-    ).map_err(|e| format!("build asset: {e:?}"))?;
+    )
+    .map_err(|e| format!("build asset: {e:?}"))?;
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     println!("=== Blaze CAD Game-Asset Cabin Report ({build_ms:.1} ms) ===");
@@ -187,37 +187,39 @@ fn main() -> Result<(), String> {
             scratch: alloc,
         })
     };
-    let mesh_pic = asset.preview(
-        &MATERIALS,
-        view,
-        MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. },
-    ).map_err(|e| format!("render mesh: {e:?}"))?;
+    let mesh_pic = asset
+        .preview(&MATERIALS, view, MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. })
+        .map_err(|e| format!("render mesh: {e:?}"))?;
     let mesh_png = png(&mesh_pic).map_err(|e| format!("encode mesh PNG: {e:?}"))?;
     write_out("cabin_mesh.png", mesh_png.as_slice())?;
 
-    let wire_pic = asset.preview(
-        &MATERIALS,
-        view,
-        MeshPictureOpts {
-            alloc,
-            scratch: alloc,
-            wireframe: Wireframe::Overlay { width_px: 1.0, colour: [22, 26, 34] },
-            supersample: 2,
-            ..
-        },
-    ).map_err(|e| format!("render wireframe: {e:?}"))?;
+    let wire_pic = asset
+        .preview(
+            &MATERIALS,
+            view,
+            MeshPictureOpts {
+                alloc,
+                scratch: alloc,
+                wireframe: Wireframe::Overlay { width_px: 1.0, colour: [22, 26, 34] },
+                supersample: 2,
+                ..
+            },
+        )
+        .map_err(|e| format!("render wireframe: {e:?}"))?;
     let wire_png = png(&wire_pic).map_err(|e| format!("encode wireframe PNG: {e:?}"))?;
     write_out("cabin_wireframe.png", wire_png.as_slice())?;
 
-    let parts_pic = asset.preview_part_colors(
-        view,
-        MeshPictureOpts {
-            alloc,
-            scratch: alloc,
-            wireframe: Wireframe::Overlay { width_px: 0.9, colour: [30, 32, 38] },
-            ..
-        },
-    ).map_err(|e| format!("render parts: {e:?}"))?;
+    let parts_pic = asset
+        .preview_part_colors(
+            view,
+            MeshPictureOpts {
+                alloc,
+                scratch: alloc,
+                wireframe: Wireframe::Overlay { width_px: 0.9, colour: [30, 32, 38] },
+                ..
+            },
+        )
+        .map_err(|e| format!("render parts: {e:?}"))?;
     let parts_png = png(&parts_pic).map_err(|e| format!("encode parts PNG: {e:?}"))?;
     write_out("cabin_parts.png", parts_png.as_slice())?;
     let preview_ms = t1.elapsed().as_secs_f64() * 1e3;

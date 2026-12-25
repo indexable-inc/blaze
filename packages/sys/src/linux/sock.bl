@@ -30,7 +30,13 @@ pub fn socketpair(domain: i32, kind: i32, protocol: i32) -> Result<[OwnedFd; 2],
     let mut ends: [i32; 2] = [-1, -1];
     // SAFETY: `ends` is two live `int`s the kernel writes (`int sv[2]`) and does not keep.
     raw::check(unsafe {
-        raw::syscall4(nr::SOCKETPAIR, raw::signed(domain), raw::signed(kind), raw::signed(protocol), ends.as_mut_ptr().expose_provenance())
+        raw::syscall4(
+            nr::SOCKETPAIR,
+            raw::signed(domain),
+            raw::signed(kind),
+            raw::signed(protocol),
+            ends.as_mut_ptr().expose_provenance(),
+        )
     })?;
     let [a, b] = ends;
     // SAFETY: the call succeeded, so the kernel wrote two new descriptors, this call's alone.
@@ -74,7 +80,14 @@ pub unsafe fn setsockopt_raw(socket: Fd, level: i32, name: i32, value: *const u8
     }
     // SAFETY: the byte count fits Linux's int and the caller guarantees synchronous reads.
     raw::check(unsafe {
-        raw::syscall5(nr::SETSOCKOPT, arg(socket), raw::signed(level), raw::signed(name), value.expose_provenance(), raw::unsigned(len))
+        raw::syscall5(
+            nr::SETSOCKOPT,
+            arg(socket),
+            raw::signed(level),
+            raw::signed(name),
+            value.expose_provenance(),
+            raw::unsigned(len),
+        )
     })
     .map(|_| ())
 }
@@ -125,7 +138,12 @@ pub unsafe fn sendmsg_header(socket: Fd, message: &msghdr, flags: MsgFlags) -> R
     // SAFETY: the ABI header and caller-provided nested inputs are readable through
     // return. Rejecting MSG_ZEROCOPY prevents deferred payload reads.
     raw::check(unsafe {
-        raw::syscall3(nr::SENDMSG, arg(socket), core::ptr::from_ref(message).expose_provenance(), raw::unsigned(flags.bits()))
+        raw::syscall3(
+            nr::SENDMSG,
+            arg(socket),
+            core::ptr::from_ref(message).expose_provenance(),
+            raw::unsigned(flags.bits()),
+        )
     })
 }
 
@@ -145,7 +163,12 @@ pub unsafe fn recvmsg_header(socket: Fd, message: &mut msghdr, flags: MsgFlags) 
     // SAFETY: `message` is a live `struct user_msghdr` held exclusively, whose lengths and
     // flags the kernel writes; the caller's for its pointers; nothing is kept.
     raw::check(unsafe {
-        raw::syscall3(nr::RECVMSG, arg(socket), core::ptr::from_mut(message).expose_provenance(), raw::unsigned(flags.bits()))
+        raw::syscall3(
+            nr::RECVMSG,
+            arg(socket),
+            core::ptr::from_mut(message).expose_provenance(),
+            raw::unsigned(flags.bits()),
+        )
     })
 }
 
@@ -170,7 +193,13 @@ pub unsafe fn sendmmsg(socket: Fd, messages: &mut [mmsghdr], flags: MsgFlags) ->
     // kernel writes only the `msg_len`s. Caller-provided inputs live through the send
     // and MSG_ZEROCOPY is excluded, so the kernel cannot retain their payloads.
     raw::check(unsafe {
-        raw::syscall4(nr::SENDMMSG, arg(socket), messages.as_mut_ptr().expose_provenance(), raw::unsigned(count), raw::unsigned(flags.bits()))
+        raw::syscall4(
+            nr::SENDMMSG,
+            arg(socket),
+            messages.as_mut_ptr().expose_provenance(),
+            raw::unsigned(count),
+            raw::unsigned(flags.bits()),
+        )
     })
 }
 

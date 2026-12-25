@@ -73,10 +73,7 @@
 //! pair buffer's allocation and the gather are fixed costs); [`sort_in`] on 8-digit keys at
 //! 4096 (0.96x u64), the price of the varying-digit pass in front of [`lsd_from`].
 
-#![expect(
-    unsafe_code,
-    reason = "radix scatters, permutation, merge and SIMD reads carry local safety proofs"
-)]
+#![expect(unsafe_code, reason = "radix scatters, permutation, merge and SIMD reads carry local safety proofs")]
 #![no_std]
 // `#![blaze::limit(io)]` on each module and `#![blaze::trust]` below name blaze's tool; inert
 // under rustc.
@@ -103,6 +100,6 @@ pub use compare::{cmp, dedup, eq, is_sorted, max, min};
 pub use key::RadixKey;
 pub use search::{binary_search, contains, lower_bound, position};
 pub use sort::{
-    LSD_FROM, TINY, kernels, lsd_from, sort, sort_by_key_in, sort_in, sort_stable_by_in, sort_stable_in, sort_text_in, sort_unstable,
-    sort_unstable_by,
+    LSD_FROM, TINY, kernels, lsd_from, sort, sort_by_key_in, sort_in, sort_stable_by_in, sort_stable_in, sort_text_in,
+    sort_unstable, sort_unstable_by,
 };

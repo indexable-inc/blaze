@@ -51,15 +51,15 @@ use blaze_machine::{Handler, Perform, Request};
 use blaze_own::{
     DropWith, Vec as OwnVec,
     pod::{
-        CastError, Pod, bytes_of, bytes_of_slice, bytes_of_slice_mut, try_cast_slice,
-        try_cast_slice_mut, try_pod_read_unaligned,
+        CastError, Pod, bytes_of, bytes_of_slice, bytes_of_slice_mut, try_cast_slice, try_cast_slice_mut,
+        try_pod_read_unaligned,
     },
 };
 
 use blaze_int::{self as int, Cast};
+use blaze_reach::Capability;
 use blaze_stop::Stopped;
 use blaze_stop::Unfinished;
-use blaze_reach::Capability;
 
 /// Which provider backs a [`Gpu`] capability.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,11 +115,15 @@ pub struct GpuBufId(u64);
 impl GpuBufId {
     /// Constructs a [`GpuBufId`] from a backend-assigned non-zero identifier.
     #[inline]
-    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
 
     /// Underlying backend identifier.
     #[inline]
-    pub const fn raw(self) -> u64 { self.0 }
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
 }
 
 /// Unique identifier for a live hardware BVH / acceleration structure ([`AccelStruct`]).
@@ -129,11 +133,15 @@ pub struct AccelStructId(u64);
 impl AccelStructId {
     /// Constructs an [`AccelStructId`] from a backend-assigned identifier.
     #[inline]
-    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
 
     /// Underlying backend identifier.
     #[inline]
-    pub const fn raw(self) -> u64 { self.0 }
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
 }
 
 /// Unique identifier for an in-flight GPU submission ([`GpuSubmission`]).
@@ -143,11 +151,15 @@ pub struct SubmissionId(u64);
 impl SubmissionId {
     /// Constructs a [`SubmissionId`] from a backend-assigned identifier.
     #[inline]
-    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
 
     /// Underlying backend identifier.
     #[inline]
-    pub const fn raw(self) -> u64 { self.0 }
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
 }
 
 /// Device and tenant execution limits carried by a [`Gpu`] capability.
@@ -331,9 +343,7 @@ impl fmt::Display for GpuError {
             GpuError::UniformTooLarge { max, actual } => {
                 write!(f, "gpu uniform block too large: {actual} bytes exceeds max {max} bytes")
             }
-            GpuError::DuplicateUniformBinding => {
-                f.write_str("gpu dispatch refused: uniform block was already bound")
-            }
+            GpuError::DuplicateUniformBinding => f.write_str("gpu dispatch refused: uniform block was already bound"),
             GpuError::MissingUniform { expected_schema_hash } => {
                 write!(f, "gpu dispatch refused: missing required uniform block (schema {expected_schema_hash:#x})")
             }
@@ -417,11 +427,7 @@ impl BudgetNode {
     #[blaze::limit(block)]
     fn new(limit: Option<u64>, outer: Option<Arc<BudgetNode>>) -> Arc<BudgetNode> {
         // alloc: once per `Gpu` root or `Gpu::with_budget` narrowing.
-        Arc::new(BudgetNode {
-            limit,
-            used: AtomicU64::new(0),
-            outer,
-        })
+        Arc::new(BudgetNode { limit, used: AtomicU64::new(0), outer })
     }
 
     #[blaze::limit(alloc, block)]
@@ -439,18 +445,9 @@ impl BudgetNode {
                 });
             };
             if let Some(limit) = self.limit.filter(|&limit| next > limit) {
-                return Err(GpuError::BudgetExceeded {
-                    limit,
-                    used: current,
-                    asked: bytes,
-                });
+                return Err(GpuError::BudgetExceeded { limit, used: current, asked: bytes });
             }
-            match self.used.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self.used.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return Ok(()),
                 Err(observed) => current = observed,
             }
@@ -515,10 +512,7 @@ impl BudgetLease {
     #[blaze::limit(alloc, block)]
     fn acquire(node: &Arc<BudgetNode>, bytes: u64) -> Result<BudgetLease, GpuError> {
         node.try_reserve(bytes)?;
-        Ok(BudgetLease {
-            node: Arc::clone(node),
-            bytes,
-        })
+        Ok(BudgetLease { node: Arc::clone(node), bytes })
     }
 
     #[blaze::limit(panic, alloc, block)]
@@ -540,7 +534,9 @@ fn check_stop(check: &dyn Fn() -> Result<(), Stopped>) -> Result<(), GpuError> {
         Ok(()) => Ok(()),
         Err(Stopped::Cancelled { .. }) => Err(GpuError::Cancelled),
         Err(Stopped::Deadline { .. }) => Err(GpuError::Deadline),
-        Err(Stopped::OutOfMemory { asked, .. }) => Err(GpuError::OutOfMemory { asked: Cast::<usize, u64>::widen(asked) }),
+        Err(Stopped::OutOfMemory { asked, .. }) => {
+            Err(GpuError::OutOfMemory { asked: Cast::<usize, u64>::widen(asked) })
+        }
         Err(Stopped::Stalled { .. }) => Err(GpuError::Cancelled),
     }
 }
@@ -549,9 +545,7 @@ fn check_stop(check: &dyn Fn() -> Result<(), Stopped>) -> Result<(), GpuError> {
 #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
 fn checked_byte_len<T>(len: usize) -> Result<u64, GpuError> {
     let elem = size_of::<T>();
-    let total = len
-        .checked_mul(elem)
-        .ok_or(GpuError::OutOfMemory { asked: u64::MAX })?;
+    let total = len.checked_mul(elem).ok_or(GpuError::OutOfMemory { asked: u64::MAX })?;
     Ok(Cast::<usize, u64>::widen(total))
 }
 
@@ -605,10 +599,7 @@ pub struct GpuUnifiedMemory {
 impl Capability for GpuUnifiedMemory {}
 
 const _: () = {
-    assert!(
-        size_of::<GpuUnifiedMemory>() == 0,
-        "GpuUnifiedMemory must be a 0-byte Copy proof token"
-    );
+    assert!(size_of::<GpuUnifiedMemory>() == 0, "GpuUnifiedMemory must be a 0-byte Copy proof token");
     const fn is_copy_send_sync<T: Copy + Send + Sync>() {}
     is_copy_send_sync::<GpuUnifiedMemory>();
 };
@@ -666,11 +657,7 @@ impl Gpu {
     #[blaze::limit(block)]
     pub fn offered(native: bool) -> Option<Gpu> {
         if native && cfg!(target_os = "macos") {
-            let memory_kind = if cfg!(target_arch = "aarch64") {
-                MemoryKind::Unified
-            } else {
-                MemoryKind::Discrete
-            };
+            let memory_kind = if cfg!(target_arch = "aarch64") { MemoryKind::Unified } else { MemoryKind::Discrete };
             Some(Gpu {
                 backend: Backend::Metal,
                 memory_kind,
@@ -686,18 +673,9 @@ impl Gpu {
     ///
     /// Rejects invalid limits (`GpuError::InvalidLimits`) loudly.
     #[blaze::limit(block)]
-    pub fn grant_for_host(
-        backend: Backend,
-        memory_kind: MemoryKind,
-        limits: GpuLimits,
-    ) -> Result<Gpu, GpuError> {
+    pub fn grant_for_host(backend: Backend, memory_kind: MemoryKind, limits: GpuLimits) -> Result<Gpu, GpuError> {
         limits.validate()?;
-        Ok(Gpu {
-            backend,
-            memory_kind,
-            limits,
-            budget: BudgetNode::new(Some(limits.max_buffer_bytes), None),
-        })
+        Ok(Gpu { backend, memory_kind, limits, budget: BudgetNode::new(Some(limits.max_buffer_bytes), None) })
     }
 
     /// Always-available deterministic CPU compute/render provider with [`MemoryKind::Unified`]
@@ -754,11 +732,7 @@ impl Gpu {
     /// `None` otherwise — zero silent software fallback (Rule 3 `no-fallback`).
     #[blaze::limit(panic, alloc, block)]
     pub fn ray_tracing(&self) -> Option<GpuRayTracing> {
-        if self.limits.supports_hw_ray_tracing {
-            Some(GpuRayTracing { _private: () })
-        } else {
-            None
-        }
+        if self.limits.supports_hw_ray_tracing { Some(GpuRayTracing { _private: () }) } else { None }
     }
 
     /// Explicitly probes unified CPU/GPU memory support on this [`Gpu`] capability.
@@ -790,33 +764,20 @@ impl Gpu {
         } else {
             Arc::clone(&self.budget)
         };
-        Ok(Gpu {
-            backend: self.backend,
-            memory_kind: self.memory_kind,
-            limits,
-            budget,
-        })
+        Ok(Gpu { backend: self.backend, memory_kind: self.memory_kind, limits, budget })
     }
 
     /// Allocates a zero-initialized linear [`GpuBuf<T>`] (`T: Pod`) on `backend`, enforcing this
     /// capability's limits and VRAM quota.
     #[track_caller]
-    pub fn alloc_buf<T: Pod, B: GpuBackend>(
-        &self,
-        backend: &B,
-        len: usize,
-    ) -> Result<GpuBuf<T>, GpuError> {
+    pub fn alloc_buf<T: Pod, B: GpuBackend>(&self, backend: &B, len: usize) -> Result<GpuBuf<T>, GpuError> {
         GpuBuf::alloc_zeroed(self, backend, len)
     }
 
     /// Allocates a linear [`GpuBuf<T>`] (`T: Pod`) initialized from `src` on `backend`, enforcing
     /// this capability's limits and VRAM quota.
     #[track_caller]
-    pub fn alloc_buf_from_slice<T: Pod, B: GpuBackend>(
-        &self,
-        backend: &B,
-        src: &[T],
-    ) -> Result<GpuBuf<T>, GpuError> {
+    pub fn alloc_buf_from_slice<T: Pod, B: GpuBackend>(&self, backend: &B, src: &[T]) -> Result<GpuBuf<T>, GpuError> {
         GpuBuf::alloc_from_slice(self, backend, src)
     }
 
@@ -848,10 +809,7 @@ impl Gpu {
     #[blaze::limit(block)]
     pub fn with_budget(&self, max_bytes: u64) -> Result<Gpu, GpuError> {
         if let Some(current) = self.budget.limit.filter(|&current| max_bytes > current) {
-            return Err(GpuError::BudgetWidened {
-                current,
-                requested: max_bytes,
-            });
+            return Err(GpuError::BudgetWidened { current, requested: max_bytes });
         }
         Ok(Gpu {
             backend: self.backend,
@@ -866,7 +824,7 @@ mod buffer;
 pub use buffer::{Buffer, DeviceBuffer};
 
 mod compute;
-pub use compute::{Grid, ThreadId, DispatchStats, GpuScope};
+pub use compute::{DispatchStats, GpuScope, Grid, ThreadId};
 
 mod render;
 pub use render::RenderTarget;
@@ -907,11 +865,7 @@ impl<T: Pod> GpuBuf<T> {
     /// Rejects zero-sized types (`GpuError::ZeroSizedElement`) and allocations exceeding either
     /// `gpu.limits().max_buffer_bytes` or `backend`'s VRAM quota (`GpuError::BufferQuotaExceeded`).
     #[track_caller]
-    pub fn alloc_zeroed<B: GpuBackend>(
-        gpu: &Gpu,
-        backend: &B,
-        len: usize,
-    ) -> Result<Self, GpuError> {
+    pub fn alloc_zeroed<B: GpuBackend>(gpu: &Gpu, backend: &B, len: usize) -> Result<Self, GpuError> {
         let elem = size_of::<T>();
         if elem == 0 {
             return Err(GpuError::ZeroSizedElement);
@@ -924,11 +878,7 @@ impl<T: Pod> GpuBuf<T> {
         })?;
         let byte_len = Cast::<usize, u64>::widen(total_usize);
         if byte_len > max_bytes {
-            return Err(GpuError::BufferQuotaExceeded {
-                limit: max_bytes,
-                used: backend.vram_bytes(),
-                asked: byte_len,
-            });
+            return Err(GpuError::BufferQuotaExceeded { limit: max_bytes, used: backend.vram_bytes(), asked: byte_len });
         }
         let id = backend.alloc_vram(byte_len, max_bytes)?;
         Ok(Self {
@@ -942,11 +892,7 @@ impl<T: Pod> GpuBuf<T> {
 
     /// Allocates a linear VRAM buffer initialized with a safe byte copy of `src: &[T]`.
     #[track_caller]
-    pub fn alloc_from_slice<B: GpuBackend>(
-        gpu: &Gpu,
-        backend: &B,
-        src: &[T],
-    ) -> Result<Self, GpuError> {
+    pub fn alloc_from_slice<B: GpuBackend>(gpu: &Gpu, backend: &B, src: &[T]) -> Result<Self, GpuError> {
         let elem = size_of::<T>();
         if elem == 0 {
             return Err(GpuError::ZeroSizedElement);
@@ -955,11 +901,7 @@ impl<T: Pod> GpuBuf<T> {
         let bytes = bytes_of_slice(src);
         let byte_len = Cast::<usize, u64>::widen(bytes.len());
         if byte_len > max_bytes {
-            return Err(GpuError::BufferQuotaExceeded {
-                limit: max_bytes,
-                used: backend.vram_bytes(),
-                asked: byte_len,
-            });
+            return Err(GpuError::BufferQuotaExceeded { limit: max_bytes, used: backend.vram_bytes(), asked: byte_len });
         }
         let id = backend.alloc_vram(byte_len, max_bytes)?;
         if let Err(err) = backend.write_vram(id, bytes) {
@@ -1009,18 +951,10 @@ impl<T: Pod> GpuBuf<T> {
     ///
     /// Takes `&mut self`, so Rust's borrow checker statically prevents CPU overwrites while any
     /// [`GpuSubmission`] holds a shared or exclusive borrow of this buffer.
-    pub fn upload<B: GpuBackend>(
-        &mut self,
-        gpu: &Gpu,
-        backend: &B,
-        src: &[T],
-    ) -> Result<(), GpuError> {
+    pub fn upload<B: GpuBackend>(&mut self, gpu: &Gpu, backend: &B, src: &[T]) -> Result<(), GpuError> {
         let _ = gpu;
         if src.len() != self.len {
-            return Err(GpuError::LengthMismatch {
-                expected: self.len,
-                actual: src.len(),
-            });
+            return Err(GpuError::LengthMismatch { expected: self.len, actual: src.len() });
         }
         backend.write_vram(self.id, bytes_of_slice(src))
     }
@@ -1029,18 +963,10 @@ impl<T: Pod> GpuBuf<T> {
     ///
     /// Takes `&self`, so Rust's borrow checker statically prevents reading an output buffer while
     /// any [`GpuSubmission`] holds an exclusive `&mut` (`bind_rw`) borrow of it.
-    pub fn download<B: GpuBackend>(
-        &self,
-        gpu: &Gpu,
-        backend: &B,
-        dst: &mut [T],
-    ) -> Result<(), GpuError> {
+    pub fn download<B: GpuBackend>(&self, gpu: &Gpu, backend: &B, dst: &mut [T]) -> Result<(), GpuError> {
         let _ = gpu;
         if dst.len() != self.len {
-            return Err(GpuError::LengthMismatch {
-                expected: self.len,
-                actual: dst.len(),
-            });
+            return Err(GpuError::LengthMismatch { expected: self.len, actual: dst.len() });
         }
         backend.read_vram(self.id, bytes_of_slice_mut(dst))
     }
@@ -1122,26 +1048,20 @@ impl<T: Pod> fmt::Debug for GpuBuf<T> {
 }
 
 #[inline]
-const fn map_unified_cast_error<T: Pod>(
-    err: CastError,
-    expected_len: usize,
-    actual_bytes: usize,
-) -> GpuError {
+const fn map_unified_cast_error<T: Pod>(err: CastError, expected_len: usize, actual_bytes: usize) -> GpuError {
     match err {
         CastError::AlignmentMismatch | CastError::TargetAlignmentGreaterAndInputNotAligned => {
-            GpuError::MisalignedUnifiedBuffer {
-                required_align: align_of::<T>(),
+            GpuError::MisalignedUnifiedBuffer { required_align: align_of::<T>() }
+        }
+        CastError::SizeMismatch | CastError::OutputSliceWouldHaveSlop | CastError::InvalidBitPattern => {
+            GpuError::LengthMismatch {
+                expected: expected_len,
+                actual: match actual_bytes.checked_div(size_of::<T>()) {
+                    Some(n) => n,
+                    None => 0,
+                },
             }
         }
-        CastError::SizeMismatch
-        | CastError::OutputSliceWouldHaveSlop
-        | CastError::InvalidBitPattern => GpuError::LengthMismatch {
-            expected: expected_len,
-            actual: match actual_bytes.checked_div(size_of::<T>()) {
-                Some(n) => n,
-                None => 0,
-            },
-        },
     }
 }
 
@@ -1294,9 +1214,7 @@ impl SafeKernelRef {
             }
         }
         if all_zero {
-            return Err(GpuError::UnverifiedKernel {
-                kernel_id: desc.kernel_id,
-            });
+            return Err(GpuError::UnverifiedKernel { kernel_id: desc.kernel_id });
         }
         let [wx, wy, wz] = desc.workgroup_size;
         if wx == 0 || wy == 0 || wz == 0 {
@@ -1306,10 +1224,7 @@ impl SafeKernelRef {
             });
         }
         if desc.max_gpu_fuel == 0 {
-            return Err(GpuError::InvalidFuelBudget {
-                requested: 0,
-                max: 0,
-            });
+            return Err(GpuError::InvalidFuelBudget { requested: 0, max: 0 });
         }
         Ok(Self {
             kernel_id: desc.kernel_id,
@@ -1460,9 +1375,7 @@ impl GpuDispatchNeed {
             }
         }
         if all_zero {
-            return Err(GpuError::UnverifiedKernel {
-                kernel_id: self.kernel_id,
-            });
+            return Err(GpuError::UnverifiedKernel { kernel_id: self.kernel_id });
         }
         let [wx, wy, wz] = self.workgroup_size;
         if wx == 0 || wy == 0 || wz == 0 {
@@ -1472,39 +1385,21 @@ impl GpuDispatchNeed {
             });
         }
         if self.total_workgroups().is_none() {
-            return Err(GpuError::InvalidGrid {
-                groups: self.grid,
-                threads: self.workgroup_size,
-            });
+            return Err(GpuError::InvalidGrid { groups: self.grid, threads: self.workgroup_size });
         }
         let [gx, gy, gz] = self.grid;
-        if gx > limits.max_workgroups_x
-            || gy > limits.max_workgroups_y
-            || gz > limits.max_workgroups_z
-        {
+        if gx > limits.max_workgroups_x || gy > limits.max_workgroups_y || gz > limits.max_workgroups_z {
             return Err(GpuError::GridExceedsLimits {
                 grid: self.grid,
-                max: [
-                    limits.max_workgroups_x,
-                    limits.max_workgroups_y,
-                    limits.max_workgroups_z,
-                ],
+                max: [limits.max_workgroups_x, limits.max_workgroups_y, limits.max_workgroups_z],
             });
         }
         if self.gpu_fuel_budget == 0 || self.gpu_fuel_budget > limits.max_gpu_fuel {
-            return Err(GpuError::InvalidFuelBudget {
-                requested: self.gpu_fuel_budget,
-                max: limits.max_gpu_fuel,
-            });
+            return Err(GpuError::InvalidFuelBudget { requested: self.gpu_fuel_budget, max: limits.max_gpu_fuel });
         }
-        let total_bindings = self
-            .binding_count
-            .saturating_add(self.accel_binding_count);
+        let total_bindings = self.binding_count.saturating_add(self.accel_binding_count);
         if total_bindings > limits.max_bindings {
-            return Err(GpuError::TooManyBindings {
-                count: total_bindings,
-                max: limits.max_bindings,
-            });
+            return Err(GpuError::TooManyBindings { count: total_bindings, max: limits.max_bindings });
         }
         let mut seen_slots: u32 = 0;
         let mut counted_bufs: u8 = 0;
@@ -1551,9 +1446,7 @@ impl GpuDispatchNeed {
                     return Err(GpuError::UnexpectedAccelStructInCompute);
                 }
                 if self.max_ray_steps != 0 {
-                    return Err(GpuError::InvalidRayStepBound {
-                        max_ray_steps: self.max_ray_steps,
-                    });
+                    return Err(GpuError::InvalidRayStepBound { max_ray_steps: self.max_ray_steps });
                 }
             }
             GpuDispatchKind::RayQuery => {
@@ -1684,12 +1577,7 @@ impl<'a> DispatchEncoder<'a> {
     }
 
     /// Binds a read-only hardware BVH [`AccelStruct`] to `slot` for ray-query dispatches.
-    pub fn bind_accel_struct(
-        &mut self,
-        rt: GpuRayTracing,
-        slot: u8,
-        tlas: &'a AccelStruct,
-    ) -> Result<(), GpuError> {
+    pub fn bind_accel_struct(&mut self, rt: GpuRayTracing, slot: u8, tlas: &'a AccelStruct) -> Result<(), GpuError> {
         let _ = rt;
         if usize::from(slot) >= MAX_SAFE_BINDINGS {
             return Err(GpuError::BindingSlotOutOfRange {
@@ -1734,10 +1622,7 @@ impl<'a> DispatchEncoder<'a> {
         }
         let raw = bytes_of(val);
         if raw.len() > MAX_UNIFORM_BYTES {
-            return Err(GpuError::UniformTooLarge {
-                max: MAX_UNIFORM_BYTES,
-                actual: raw.len(),
-            });
+            return Err(GpuError::UniformTooLarge { max: MAX_UNIFORM_BYTES, actual: raw.len() });
         }
         self.uniform_bytes[..raw.len()].copy_from_slice(raw);
         self.uniform_len = Cast::<usize, u16>::truncate(raw.len());
@@ -1769,12 +1654,7 @@ impl<'a> DispatchEncoder<'a> {
                 max: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
             });
         }
-        self.bindings[idx] = Some(BindingDesc {
-            slot,
-            buf_id,
-            byte_len,
-            access,
-        });
+        self.bindings[idx] = Some(BindingDesc { slot, buf_id, byte_len, access });
         self.binding_count += 1;
         self.used_slots_mask |= bit;
         self.vram_bytes_bound = self.vram_bytes_bound.saturating_add(byte_len);
@@ -1809,16 +1689,11 @@ impl<'a> DispatchEncoder<'a> {
     ) -> Result<GpuDispatchNeed, GpuError> {
         let limits = gpu.limits();
         if self.kernel.uniform_schema_hash() != 0 && !self.uniform_bound {
-            return Err(GpuError::MissingUniform {
-                expected_schema_hash: self.kernel.uniform_schema_hash(),
-            });
+            return Err(GpuError::MissingUniform { expected_schema_hash: self.kernel.uniform_schema_hash() });
         }
         let max_fuel = limits.max_gpu_fuel.min(u64::from(self.kernel.max_gpu_fuel()));
         if gpu_fuel_budget == 0 || gpu_fuel_budget > max_fuel {
-            return Err(GpuError::InvalidFuelBudget {
-                requested: gpu_fuel_budget,
-                max: max_fuel,
-            });
+            return Err(GpuError::InvalidFuelBudget { requested: gpu_fuel_budget, max: max_fuel });
         }
         let need = GpuDispatchNeed {
             kind,
@@ -1843,12 +1718,7 @@ impl<'a> DispatchEncoder<'a> {
 
     /// Finalizes a validated sans-IO compute [`GpuDispatchNeed`] without submitting to a backend
     /// (for serverless tenants yielding GPU work through [`blaze_machine::Machine`]).
-    pub fn into_need(
-        self,
-        gpu: &Gpu,
-        grid: [u32; 3],
-        gpu_fuel_budget: u64,
-    ) -> Result<GpuDispatchNeed, GpuError> {
+    pub fn into_need(self, gpu: &Gpu, grid: [u32; 3], gpu_fuel_budget: u64) -> Result<GpuDispatchNeed, GpuError> {
         self.build_need(gpu, GpuDispatchKind::Compute, grid, gpu_fuel_budget, 0)
     }
 
@@ -1862,13 +1732,7 @@ impl<'a> DispatchEncoder<'a> {
         max_ray_steps: u32,
     ) -> Result<GpuDispatchNeed, GpuError> {
         let _ = rt;
-        self.build_need(
-            gpu,
-            GpuDispatchKind::RayQuery,
-            grid,
-            gpu_fuel_budget,
-            max_ray_steps,
-        )
+        self.build_need(gpu, GpuDispatchKind::RayQuery, grid, gpu_fuel_budget, max_ray_steps)
     }
 
     /// Submits a compute dispatch to `backend`, returning a linear [`GpuSubmission<'a>`] that
@@ -2006,11 +1870,7 @@ impl<'a> GpuSubmission<'a> {
     /// Awaits completion of this dispatch on `backend`, decrementing `in_flight_dma`, releasing
     /// the `'a` buffer borrows, and returning the deterministic [`GpuDispatchOutcome`] receipt.
     #[blaze::consumes]
-    pub fn wait<B: GpuBackend>(
-        self,
-        gpu: &Gpu,
-        backend: &B,
-    ) -> Result<GpuDispatchOutcome, GpuError> {
+    pub fn wait<B: GpuBackend>(self, gpu: &Gpu, backend: &B) -> Result<GpuDispatchOutcome, GpuError> {
         let _ = gpu;
         let GpuSubmission { id, need: _, _borrows: _, unfinished } = self;
         unfinished.finished();
@@ -2088,12 +1948,7 @@ pub trait GpuBackend {
     /// Runs `f` with exactly `byte_len` bytes of unified memory. The backend must keep
     /// the buffer pinned and reject frees, dispatches and conflicting borrows until
     /// the callback returns or unwinds. Backends without host access refuse the borrow.
-    fn with_unified_bytes<R>(
-        &self,
-        id: GpuBufId,
-        byte_len: u64,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Result<R, GpuError>
+    fn with_unified_bytes<R>(&self, id: GpuBufId, byte_len: u64, f: impl FnOnce(&[u8]) -> R) -> Result<R, GpuError>
     where
         Self: Sized,
     {

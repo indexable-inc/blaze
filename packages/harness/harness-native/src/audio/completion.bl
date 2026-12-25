@@ -61,7 +61,7 @@ mod tests {
             (1, &[(1, false, false), (2, false, true)], Some(Failed)), // same-frame endings coalesce
             (2, &[(2, false, true)], None),
             (2, &[(2, true, false)], None),
-            (1, &[], None), // a disconnected or vanished busy session did not finish
+            (1, &[], None),                  // a disconnected or vanished busy session did not finish
             (2, &[(2, false, false)], None), // reappearance is not a completion
             (2, &[(2, true, false)], None),
             (2, &[(2, false, false)], Some(Done)), // a new observed turn still completes normally

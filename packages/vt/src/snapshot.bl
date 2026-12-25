@@ -55,12 +55,7 @@ pub enum RestoreError {
     /// A stream is incomplete, uses non-snapshot controls or disagrees with its metadata.
     InvalidSnapshot(&'static str),
     /// The target terminal's dimensions do not match the snapshot's `(cols, rows)`.
-    DimensionMismatch {
-        snapshot_cols: u16,
-        snapshot_rows: u16,
-        terminal_cols: usize,
-        terminal_rows: usize,
-    },
+    DimensionMismatch { snapshot_cols: u16, snapshot_rows: u16, terminal_cols: usize, terminal_rows: usize },
     /// The terminal's allocator refused an allocation while restoring.
     Alloc(AllocFailure),
 }
@@ -75,12 +70,7 @@ impl fmt::Display for RestoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             RestoreError::InvalidSnapshot(reason) => write!(f, "invalid blaze-vt snapshot: {reason}"),
-            RestoreError::DimensionMismatch {
-                snapshot_cols,
-                snapshot_rows,
-                terminal_cols,
-                terminal_rows,
-            } => write!(
+            RestoreError::DimensionMismatch { snapshot_cols, snapshot_rows, terminal_cols, terminal_rows } => write!(
                 f,
                 "blaze-vt snapshot restore dimension mismatch: snapshot is {snapshot_cols}x{snapshot_rows}, terminal is {terminal_cols}x{terminal_rows}"
             ),
@@ -243,9 +233,7 @@ fn snapshot_number(digits: &[u8]) -> Result<u16, RestoreError> {
         if !digit.is_ascii_digit() {
             return Err(invalid);
         }
-        value = value.checked_mul(10)
-            .and_then(|v| v.checked_add(u16::from(digit - b'0')))
-            .ok_or(invalid)?;
+        value = value.checked_mul(10).and_then(|v| v.checked_add(u16::from(digit - b'0'))).ok_or(invalid)?;
     }
     Ok(value)
 }
@@ -312,8 +300,7 @@ fn validate_stream<'a>(
         let Some((_, sequence)) = escape.split_first() else { break };
         bytes = match sequence {
             [b']', body @ ..] => {
-                let end = body.iter().position(|&b| b < 0x20)
-                    .ok_or(InvalidSnapshot("unterminated OSC"))?;
+                let end = body.iter().position(|&b| b < 0x20).ok_or(InvalidSnapshot("unterminated OSC"))?;
                 let (osc, terminator) = body.split_at(end);
                 if osc.len() > caps.osc {
                     return Err(InvalidSnapshot("OSC exceeds capture limit"));
@@ -336,8 +323,8 @@ fn validate_stream<'a>(
                 terminator.strip_prefix(b"\x1b\\").ok_or(InvalidSnapshot("invalid OSC terminator"))?
             }
             [b'[', body @ ..] => {
-                let end = body.iter().position(|&b| !(0x20..=0x3f).contains(&b))
-                    .ok_or(InvalidSnapshot("unterminated CSI"))?;
+                let end =
+                    body.iter().position(|&b| !(0x20..=0x3f).contains(&b)).ok_or(InvalidSnapshot("unterminated CSI"))?;
                 let (params, tail) = body.split_at(end);
                 let (&command, rest) = tail.split_first().ok_or(InvalidSnapshot("unterminated CSI"))?;
                 match command {
@@ -346,8 +333,14 @@ fn validate_stream<'a>(
                         let digits = params.strip_prefix(b"?").unwrap_or(params);
                         let number = snapshot_number(digits)?;
                         let mode = Mode::from_int(number, ansi).ok_or(InvalidSnapshot("unknown mode"))?;
-                        if matches!(mode, Mode::Col132 | Mode::AltScreenLegacy | Mode::AltScreen
-                            | Mode::AltScreenSaveCursorClear | Mode::SaveCursor) {
+                        if matches!(
+                            mode,
+                            Mode::Col132
+                                | Mode::AltScreenLegacy
+                                | Mode::AltScreen
+                                | Mode::AltScreenSaveCursorClear
+                                | Mode::SaveCursor
+                        ) {
                             return Err(InvalidSnapshot("non-replayable mode"));
                         }
                     }
@@ -359,7 +352,9 @@ fn validate_stream<'a>(
                         }
                     }
                     b'u' => {
-                        let digits = params.strip_prefix(b"=").and_then(|p| p.strip_suffix(b";1"))
+                        let digits = params
+                            .strip_prefix(b"=")
+                            .and_then(|p| p.strip_suffix(b";1"))
                             .ok_or(InvalidSnapshot("invalid keyboard flags"))?;
                         if !(1..=31).contains(&snapshot_number(digits)?) {
                             return Err(InvalidSnapshot("keyboard flags out of range"));
@@ -382,7 +377,8 @@ fn validate_stream<'a>(
                         let second = snapshot_number(coords.next().ok_or(missing)?)?;
                         let first_max = if command == b's' { cols } else { rows };
                         let second_max = if command == b'r' { rows } else { cols };
-                        if !(1..=first_max).contains(&first) || !(1..=second_max).contains(&second)
+                        if !(1..=first_max).contains(&first)
+                            || !(1..=second_max).contains(&second)
                             || (command != b'H' && first >= second)
                         {
                             return Err(InvalidSnapshot("invalid CSI position or margins"));
@@ -428,8 +424,7 @@ pub fn restore<A: Allocator, P: Planted<VtPlant>>(
     }
 
     let visible = row_flags_len(term.rows());
-    let &flags = snap.primary_soft_wraps.first()
-        .ok_or(RestoreError::InvalidSnapshot("missing primary row metadata"))?;
+    let &flags = snap.primary_soft_wraps.first().ok_or(RestoreError::InvalidSnapshot("missing primary row metadata"))?;
     // Each extra history row requires at least one input byte. Reject
     // impossible lengths before walking attacker-supplied metadata.
     let max_rows = term.rows().saturating_add(snap.primary_vt.len().min(MAX_STREAM_BYTES));
@@ -457,7 +452,9 @@ pub fn restore<A: Allocator, P: Planted<VtPlant>>(
             Some(validate_stream(vt, term.snapshot_caps(), snap.cols, snap.rows)?)
         }
         None => {
-            if snap.active_alt || !snap.alt_soft_wraps.is_empty() || snap.alt_pending_wrap
+            if snap.active_alt
+                || !snap.alt_soft_wraps.is_empty()
+                || snap.alt_pending_wrap
                 || snap.non_replay_modes & NR_ALT_SAVED_WRAP != 0
             {
                 return Err(RestoreError::InvalidSnapshot("missing alternate stream"));
@@ -520,9 +517,7 @@ fn replay<A: Allocator, P: Planted<VtPlant>>(
     if stats.unsupported != 0 {
         return Err(RestoreError::InvalidSnapshot("unsupported replay command"));
     }
-    if stats.strings_truncated != 0 || screen_stats.styles_refused != 0
-        || screen_stats.ext_refused != 0
-    {
+    if stats.strings_truncated != 0 || screen_stats.styles_refused != 0 || screen_stats.ext_refused != 0 {
         return Err(RestoreError::InvalidSnapshot("replay exceeded terminal limits"));
     }
     if term.primary().pin_lost(oldest) {
@@ -538,8 +533,7 @@ fn replay<A: Allocator, P: Planted<VtPlant>>(
     }
 
     if (snap.non_replay_modes & NR_PRIMARY_SAVED_WRAP != 0 && term.primary().saved.is_none())
-        || (snap.non_replay_modes & NR_ALT_SAVED_WRAP != 0
-            && !term.alternate().is_some_and(|s| s.saved.is_some()))
+        || (snap.non_replay_modes & NR_ALT_SAVED_WRAP != 0 && !term.alternate().is_some_and(|s| s.saved.is_some()))
     {
         return Err(RestoreError::InvalidSnapshot("deferred wrap without saved cursor"));
     }
@@ -612,10 +606,7 @@ fn pack_soft_wraps<A: Allocator, P: Planted<VtPlant>>(
     Ok(out)
 }
 
-fn apply_soft_wraps<P: Planted<VtPlant>>(
-    screen: &mut Screen<'_, P>,
-    packed: &[u8],
-) -> Result<(), RestoreError> {
+fn apply_soft_wraps<P: Planted<VtPlant>>(screen: &mut Screen<'_, P>, packed: &[u8]) -> Result<(), RestoreError> {
     let total = screen.pages.total();
     let cols = screen.cols();
     for r in 0..total {
@@ -790,10 +781,8 @@ fn emit_pwd_url<A: Allocator>(w: &mut Writer<A>, path: &[u8], caps: &crate::term
     const RAW: &[u8] = b"kitty-shell-cwd://localhost";
     // OSC 7 appends a NUL in the parser. The capture cap includes "7;".
     let limit = caps.pwd.min(caps.osc.saturating_sub(2)).min(crate::osc::MAX_BUF - 1);
-    let escape = |b: u8, compact: bool| {
-        b < 0x20 || matches!(b, b'%' | b'?' | b'#')
-            || (!compact && !(0x21..=0x7e).contains(&b))
-    };
+    let escape =
+        |b: u8, compact: bool| b < 0x20 || matches!(b, b'%' | b'?' | b'#') || (!compact && !(0x21..=0x7e).contains(&b));
     let fits = |compact| {
         let count = path.iter().filter(|&&b| escape(b, compact)).count();
         FILE.len().saturating_add(path.len()).saturating_add(count.saturating_mul(2)) <= limit
@@ -871,11 +860,7 @@ fn row_has_content<P: Planted<VtPlant>>(screen: &Screen<'_, P>, r: usize) -> boo
     if screen.pages.row(r).prompt != RowPrompt::None {
         return true;
     }
-    screen
-        .pages
-        .cells(r)
-        .iter()
-        .any(|c| c.has_text() || c.is_bg() || c.wide() != Wide::Narrow)
+    screen.pages.cells(r).iter().any(|c| c.has_text() || c.is_bg() || c.wide() != Wide::Narrow)
 }
 
 // Read the stack on a copy. Only nonzero flags and intervening disabled
@@ -1146,8 +1131,7 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
                 && next_row.wrap_continuation
                 && next_c0.has_text()
                 && next_row.prompt == RowPrompt::None
-                && (cur_y + 1 < rows
-                    || (!drop_style && screen.style(next_c0.style_id()).bg == Color::None));
+                && (cur_y + 1 < rows || (!drop_style && screen.style(next_c0.style_id()).bg == Color::None));
 
             if can_natural_wrap {
                 in_natural_wrap = true;
@@ -1342,11 +1326,7 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
     match screen.cursor.semantic {
         SemanticContent::Output => {}
         SemanticContent::Input => {
-            w.bytes(if screen.cursor.semantic_clear_eol {
-                b"\x1b]133;I\x1b\\"
-            } else {
-                b"\x1b]133;B\x1b\\"
-            });
+            w.bytes(if screen.cursor.semantic_clear_eol { b"\x1b]133;I\x1b\\" } else { b"\x1b]133;B\x1b\\" });
         }
         SemanticContent::Prompt => {
             let r = screen.cursor_r();
@@ -1356,12 +1336,7 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
     }
 }
 
-fn move_x<A: Allocator>(
-    w: &mut Writer<A>,
-    cur_x: &mut usize,
-    cur_pending_wrap: &mut bool,
-    target_x: usize,
-) {
+fn move_x<A: Allocator>(w: &mut Writer<A>, cur_x: &mut usize, cur_pending_wrap: &mut bool, target_x: usize) {
     if *cur_x == target_x && !*cur_pending_wrap {
         return;
     }
@@ -1464,11 +1439,7 @@ fn has_custom_tabstops<P: Planted<VtPlant>>(term: &Terminal<'_, P>) -> bool {
     false
 }
 
-fn emit_charsets<A: Allocator>(
-    w: &mut Writer<A>,
-    cur: &mut crate::screen::Charsets,
-    target: crate::screen::Charsets,
-) {
+fn emit_charsets<A: Allocator>(w: &mut Writer<A>, cur: &mut crate::screen::Charsets, target: crate::screen::Charsets) {
     if *cur == target {
         return;
     }
@@ -1518,10 +1489,7 @@ fn emit_mode<A: Allocator>(w: &mut Writer<A>, num: u16, ansi: bool, on: bool) {
     w.byte(if on { b'h' } else { b'l' });
 }
 
-fn emit_global_modes<A: Allocator, P: Planted<VtPlant>>(
-    w: &mut Writer<A>,
-    term: &Terminal<'_, P>,
-) {
+fn emit_global_modes<A: Allocator, P: Planted<VtPlant>>(w: &mut Writer<A>, term: &Terminal<'_, P>) {
     let flags = term.flags();
     let winner_mouse_event = match flags.mouse_event {
         MouseEvents::None => None,
@@ -1543,14 +1511,16 @@ fn emit_global_modes<A: Allocator, P: Planted<VtPlant>>(
         if matches!(
             mode,
             Mode::Origin
-            | Mode::EnableLeftRightMargin
-            | Mode::CursorBlinking
-            | Mode::Col132
-            | Mode::AltScreenLegacy
-            | Mode::AltScreen
-            | Mode::AltScreenSaveCursorClear
-            | Mode::SaveCursor
-        ) || Some(mode) == winner_mouse_event || Some(mode) == winner_mouse_format {
+                | Mode::EnableLeftRightMargin
+                | Mode::CursorBlinking
+                | Mode::Col132
+                | Mode::AltScreenLegacy
+                | Mode::AltScreen
+                | Mode::AltScreenSaveCursorClear
+                | Mode::SaveCursor
+        ) || Some(mode) == winner_mouse_event
+            || Some(mode) == winner_mouse_format
+        {
             continue;
         }
         let val = term.mode(mode);
@@ -1573,11 +1543,7 @@ fn emit_global_modes<A: Allocator, P: Planted<VtPlant>>(
     }
 }
 
-fn emit_mouse_reset<A: Allocator, P: Planted<VtPlant>>(
-    w: &mut Writer<A>,
-    term: &Terminal<'_, P>,
-    modes: &[Mode],
-) {
+fn emit_mouse_reset<A: Allocator, P: Planted<VtPlant>>(w: &mut Writer<A>, term: &Terminal<'_, P>, modes: &[Mode]) {
     if modes.iter().any(|&m| term.mode(m)) {
         if let Some(&off) = modes.iter().find(|&&m| !term.mode(m)) {
             emit_mode(w, off.value(), false, false);

@@ -11,26 +11,15 @@ impl Gpu {
     ) -> Result<Buffer<T, A>, GpuError> {
         let byte_len = checked_byte_len::<T>(len)?;
         let lease = BudgetLease::acquire(&self.budget, byte_len)?;
-        let mut data = OwnVec::try_with_capacity_in(len, alloc)
-            .map_err(|_| GpuError::OutOfMemory { asked: byte_len })?;
+        let mut data = OwnVec::try_with_capacity_in(len, alloc).map_err(|_| GpuError::OutOfMemory { asked: byte_len })?;
         init(&mut data, byte_len)?;
-        Ok(Buffer {
-            data,
-            memory_kind: self.memory_kind,
-            dirty: None,
-            _lease: lease,
-        })
+        Ok(Buffer { data, memory_kind: self.memory_kind, dirty: None, _lease: lease })
     }
 
     /// Allocates a host-accessible [`Buffer`] of `len` elements initialized to clones of `fill`
     /// inside `alloc`, counted against this device's budget.
     #[blaze::may(panic, alloc, block)]
-    pub fn buffer_in<T: Clone, A: Allocator>(
-        &self,
-        len: usize,
-        fill: T,
-        alloc: A,
-    ) -> Result<Buffer<T, A>, GpuError> {
+    pub fn buffer_in<T: Clone, A: Allocator>(&self, len: usize, fill: T, alloc: A) -> Result<Buffer<T, A>, GpuError> {
         self.alloc_buffer_in(len, alloc, |data, _| {
             data.resize(len, fill);
             Ok(())
@@ -40,11 +29,7 @@ impl Gpu {
     /// Allocates a host-accessible [`Buffer`] of `len` default/zeroed elements inside `alloc`,
     /// counted against this device's budget.
     #[blaze::may(panic, alloc, block)]
-    pub fn buffer_zeroed_in<T: Default, A: Allocator>(
-        &self,
-        len: usize,
-        alloc: A,
-    ) -> Result<Buffer<T, A>, GpuError> {
+    pub fn buffer_zeroed_in<T: Default, A: Allocator>(&self, len: usize, alloc: A) -> Result<Buffer<T, A>, GpuError> {
         self.alloc_buffer_in(len, alloc, |data, _| {
             data.resize_with(len, T::default);
             Ok(())
@@ -54,14 +39,9 @@ impl Gpu {
     /// Allocates a host-accessible [`Buffer`] initialized from `src` inside `alloc`, counted
     /// against this device's budget.
     #[blaze::may(panic, alloc, block)]
-    pub fn buffer_from_slice_in<T: Clone, A: Allocator>(
-        &self,
-        src: &[T],
-        alloc: A,
-    ) -> Result<Buffer<T, A>, GpuError> {
+    pub fn buffer_from_slice_in<T: Clone, A: Allocator>(&self, src: &[T], alloc: A) -> Result<Buffer<T, A>, GpuError> {
         self.alloc_buffer_in(src.len(), alloc, |data, byte_len| {
-            data.try_extend_from_slice(src)
-                .map_err(|_| GpuError::OutOfMemory { asked: byte_len })
+            data.try_extend_from_slice(src).map_err(|_| GpuError::OutOfMemory { asked: byte_len })
         })
     }
 
@@ -187,11 +167,7 @@ impl<T, A: Allocator> Buffer<T, A> {
     }
 
     fn into_device(self) -> DeviceBuffer<T, A> {
-        DeviceBuffer {
-            data: self.data,
-            memory_kind: self.memory_kind,
-            _lease: self._lease,
-        }
+        DeviceBuffer { data: self.data, memory_kind: self.memory_kind, _lease: self._lease }
     }
 }
 
@@ -251,10 +227,7 @@ impl<T, A: Allocator> DeviceBuffer<T, A> {
         T: Clone,
     {
         if src.len() != self.data.len() {
-            return Err(GpuError::LengthMismatch {
-                expected: self.data.len(),
-                actual: src.len(),
-            });
+            return Err(GpuError::LengthMismatch { expected: self.data.len(), actual: src.len() });
         }
         self.data.as_mut_slice().clone_from_slice(src);
         Ok(())
@@ -293,10 +266,7 @@ impl<T, A: Allocator> DeviceBuffer<T, A> {
         T: Clone,
     {
         if dst.len() != self.data.len() {
-            return Err(GpuError::LengthMismatch {
-                expected: self.data.len(),
-                actual: dst.len(),
-            });
+            return Err(GpuError::LengthMismatch { expected: self.data.len(), actual: dst.len() });
         }
         dst.clone_from_slice(self.data.as_slice());
         Ok(())
@@ -328,10 +298,7 @@ impl<T, A: Allocator> DeviceBuffer<T, A> {
 
     /// Device-to-device copy from another [`DeviceBuffer`] of the same length.
     #[blaze::may(panic, alloc, block)]
-    pub fn copy_from_device<B: Allocator>(
-        &mut self,
-        src: &DeviceBuffer<T, B>,
-    ) -> Result<(), GpuError>
+    pub fn copy_from_device<B: Allocator>(&mut self, src: &DeviceBuffer<T, B>) -> Result<(), GpuError>
     where
         T: Clone,
     {

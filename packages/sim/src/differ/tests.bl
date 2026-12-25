@@ -3,7 +3,6 @@
 //! one side is a difference; an approved difference that never fires is reported; a run that is
 //! not the declared one does not judge approvals; too few sides are refused by name.
 
-
 use super::{Answer, Approved, Compared, Differ, Pair, Refused, Side, compare, differ};
 use crate::search::{Config, Given, Origin, Verdict};
 use crate::tape::Tape;
@@ -77,10 +76,7 @@ fn two_sides_planted_difference_shrinks_to_its_least_input() {
         panic!("two sides are a comparison");
     };
     assert_eq!(least_values(&planted), [100], "shrunk to the least input that differs");
-    assert_eq!(
-        difference_text(&planted),
-        "`new` differs from `old`\n  input  100\n  old    200\n  new    201"
-    );
+    assert_eq!(difference_text(&planted), "`new` differs from `old`\n  input  100\n  old    200\n  new    201");
 
     let Ok(clean) = compare(
         Config::cases(CASES),
@@ -146,11 +142,7 @@ fn instantiations_compared_to_the_first() {
     let Ok(planted) = compare(
         Config::cases(CASES),
         draw_list,
-        &[
-            Side::of::<Forward>(&forward),
-            Side::of::<Backward>(&backward),
-            Side::of::<Capped>(&capped),
-        ],
+        &[Side::of::<Forward>(&forward), Side::of::<Backward>(&backward), Side::of::<Capped>(&capped)],
         &Differ::plain(),
     ) else {
         panic!("three sides are a comparison");
@@ -203,10 +195,7 @@ fn a_panic_on_one_side_is_a_difference() {
     };
     assert!(matches!(both_panic.verdict, Verdict::Passed(_)), "they agree: {both_panic:?}");
     assert!(both_panic.summary.tally.panicked_alike > 0, "{:?}", both_panic.summary);
-    assert_eq!(
-        both_panic.summary.tally.equal, CASES,
-        "a case whose sides agree by panicking is an equal case"
-    );
+    assert_eq!(both_panic.summary.tally.equal, CASES, "a case whose sides agree by panicking is an equal case");
 }
 
 /// Allows the planted difference: from 100 up, the new side gives one more.
@@ -262,9 +251,7 @@ fn an_approval_that_never_fires_is_reported() {
         panic!("a stale approval fails the differential test");
     };
     assert!(
-        message.contains(&format!(
-            "approved differences that matched none of the {CASES} declared cases: \"{STALE}\""
-        )),
+        message.contains(&format!("approved differences that matched none of the {CASES} declared cases: \"{STALE}\"")),
         "{message}"
     );
 
@@ -305,11 +292,6 @@ fn a_given_tape_does_not_judge_approvals() {
 /// Prints `test differ::tests::one_side_is_refused_by_name ... ok`.
 #[test]
 fn one_side_is_refused_by_name() {
-    let refused = compare(
-        Config::cases(CASES),
-        draw_x,
-        &[Side::new("old", &old_twice)],
-        &Differ::plain(),
-    );
+    let refused = compare(Config::cases(CASES), draw_x, &[Side::new("old", &old_twice)], &Differ::plain());
     assert_eq!(refused.err(), Some(Refused::TooFewSides { given: 1 }));
 }

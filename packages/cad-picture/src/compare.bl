@@ -112,7 +112,14 @@ pub fn diff_pictures<'a>(
     let rms_error = blaze_math::sqrt((sq_sum / count).max(0.0));
     let changed_fraction = f64::from(changed_pixels) / count;
 
-    Ok(PictureDiff { rms_error, max_channel_delta, changed_pixels: u64::from(changed_pixels), total_pixels, changed_fraction, heatmap })
+    Ok(PictureDiff {
+        rms_error,
+        max_channel_delta,
+        changed_pixels: u64::from(changed_pixels),
+        total_pixels,
+        changed_fraction,
+        heatmap,
+    })
 }
 
 /// Place `panels` horizontally left-to-right with `gap_px` dividers and crisp 1 px border frames
@@ -203,7 +210,8 @@ pub fn compose_grid<'a>(
         total_h = total_h.saturating_add(u64::from(row_height(r)) + u64::from(border2));
     }
 
-    let total_pixels = total_w.checked_mul(total_h).ok_or(PictureError::TooManyPixels { pixels: u64::MAX, most: MAX_FRAME_PIXELS })?;
+    let total_pixels =
+        total_w.checked_mul(total_h).ok_or(PictureError::TooManyPixels { pixels: u64::MAX, most: MAX_FRAME_PIXELS })?;
     if total_pixels > MAX_FRAME_PIXELS {
         return Err(PictureError::TooManyPixels { pixels: total_pixels, most: MAX_FRAME_PIXELS });
     }
@@ -270,7 +278,10 @@ pub fn compose_grid<'a>(
                     let src_row = crate::idx(py) * pw;
                     let dst_row = crate::idx(iy + py) * out_w_us + crate::idx(ix);
                     let src_bytes = panel.pixels().get(src_row * 4..(src_row + pw) * 4).ok_or(PictureError::Unbounded)?;
-                    pixels.get_mut(dst_row * 4..(dst_row + pw) * 4).ok_or(PictureError::Unbounded)?.copy_from_slice(src_bytes);
+                    pixels
+                        .get_mut(dst_row * 4..(dst_row + pw) * 4)
+                        .ok_or(PictureError::Unbounded)?
+                        .copy_from_slice(src_bytes);
                     if let Some(src_depth) = panel.depth().get(src_row..src_row + pw) {
                         depth.get_mut(dst_row..dst_row + pw).ok_or(PictureError::Unbounded)?.copy_from_slice(src_depth);
                     }

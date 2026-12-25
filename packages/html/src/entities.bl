@@ -43,10 +43,7 @@ fn decode_to<E>(src: &str, move mut emit: impl FnMut(&str) -> Result<(), E>) -> 
     Ok(())
 }
 
-type Decoded {
-    Static(&'static str) |
-    Char([u8; 4], usize)
-}
+type Decoded { Static(&'static str) | Char([u8; 4], usize) }
 
 impl Decoded {
     fn from_char(ch: char) -> Self {
@@ -58,9 +55,7 @@ impl Decoded {
     fn as_str(self) -> &str {
         match self {
             Self::Static(s) => s,
-            Self::Char(buf, n) => {
-                buf.get(..n).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
-            }
+            Self::Char(buf, n) => buf.get(..n).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or(""),
         }
     }
 }

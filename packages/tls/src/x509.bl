@@ -10,8 +10,7 @@ use core::fmt;
 use core::net::IpAddr;
 
 use blaze_pqc::nist_ecc::{
-    p256_verify_ecdsa_sha256, p256_verify_ecdsa_sha384, p384_verify_ecdsa_sha256,
-    p384_verify_ecdsa_sha384,
+    p256_verify_ecdsa_sha256, p256_verify_ecdsa_sha384, p384_verify_ecdsa_sha256, p384_verify_ecdsa_sha384,
 };
 use blaze_pqc::rsa::{MAX_RSA_BYTES, RsaHash, rsa_verify_pkcs1v15, rsa_verify_pss};
 
@@ -246,10 +245,8 @@ impl<'a> DerCursor<'a> {
             return Err(X509Error::InvalidBitString);
         }
         if unused > 0 {
-            let mask = 1u8
-                .checked_shl(u32::from(unused))
-                .and_then(|n| n.checked_sub(1))
-                .ok_or(X509Error::InvalidBitString)?;
+            let mask =
+                1u8.checked_shl(u32::from(unused)).and_then(|n| n.checked_sub(1)).ok_or(X509Error::InvalidBitString)?;
             if *bits.last().ok_or(X509Error::InvalidBitString)? & mask != 0 {
                 return Err(X509Error::InvalidBitString);
             }
@@ -563,10 +560,7 @@ impl RootCertStore {
         let Ok(offset) = u16::try_from(end) else {
             return Err(X509Error::RootStoreFull);
         };
-        self.der_bytes
-            .get_mut(start..end)
-            .ok_or(X509Error::RootStoreFull)?
-            .copy_from_slice(der);
+        self.der_bytes.get_mut(start..end).ok_or(X509Error::RootStoreFull)?.copy_from_slice(der);
         *slot = offset;
         Ok(())
     }
@@ -616,10 +610,7 @@ impl fmt::Debug for RootCertStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = self.len();
         let der_len = self.start(count).ok_or(fmt::Error)?;
-        f.debug_struct("RootCertStore")
-            .field("count", &count)
-            .field("der_len", &der_len)
-            .finish()
+        f.debug_struct("RootCertStore").field("count", &count).field("der_len", &der_len).finish()
     }
 }
 
@@ -700,9 +691,7 @@ fn parse_rsa_pss_params(params: &[u8]) -> Result<RsaHash, X509Error> {
     Ok(h)
 }
 
-fn parse_signature_algorithm<'a>(
-    cursor: &mut DerCursor<'a>,
-) -> Result<(CertSignatureAlgorithm, &'a [u8]), X509Error> {
+fn parse_signature_algorithm<'a>(cursor: &mut DerCursor<'a>) -> Result<(CertSignatureAlgorithm, &'a [u8]), X509Error> {
     let (mut seq, whole) = cursor.read_sequence()?;
     let oid = seq.read_oid()?;
     let alg = if oid == OID_ED25519 {
@@ -783,9 +772,7 @@ fn parse_2_digits(bytes: &mut &[u8]) -> Result<u32, X509Error> {
     let tens = char::from(*tens).to_digit(10).ok_or(X509Error::InvalidValidityTime)?;
     let ones = char::from(*ones).to_digit(10).ok_or(X509Error::InvalidValidityTime)?;
     *bytes = rest;
-    tens.checked_mul(10)
-        .and_then(|n| n.checked_add(ones))
-        .ok_or(X509Error::InvalidValidityTime)
+    tens.checked_mul(10).and_then(|n| n.checked_add(ones)).ok_or(X509Error::InvalidValidityTime)
 }
 
 fn is_leap_year(year: i64) -> bool {
@@ -796,27 +783,14 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
+        2 => if is_leap_year(year) { 29 } else { 28 },
         _ => 0,
     }
 }
 
 /// Convert a validated proleptic Gregorian UTC timestamp to Unix seconds (Howard Hinnant's
 /// `days_from_civil`).
-fn civil_to_unix_secs(
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: u32,
-    min: u32,
-    sec: u32,
-) -> Result<i64, X509Error> {
+fn civil_to_unix_secs(year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Result<i64, X509Error> {
     if !(1..=12).contains(&month) {
         return Err(X509Error::InvalidValidityTime);
     }
@@ -843,11 +817,8 @@ fn civil_to_unix_secs(
         .and_then(|n| n.checked_sub(yoe.checked_div(100)?))
         .and_then(|n| n.checked_add(doy))
         .ok_or(invalid)?;
-    let days = era
-        .checked_mul(146_097)
-        .and_then(|n| n.checked_add(doe))
-        .and_then(|n| n.checked_sub(719_468))
-        .ok_or(invalid)?;
+    let days =
+        era.checked_mul(146_097).and_then(|n| n.checked_add(doe)).and_then(|n| n.checked_sub(719_468)).ok_or(invalid)?;
     days.checked_mul(24)
         .and_then(|n| n.checked_add(i64::from(hour)))
         .and_then(|n| n.checked_mul(60))
@@ -1032,11 +1003,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
             *seen_oids.get_mut(seen_count).ok_or(full)? = oid;
             seen_count = seen_count.checked_add(1).ok_or(full)?;
 
-            let critical = if ext.peek_tag() == Some(TAG_BOOLEAN) {
-                ext.read_bool()?
-            } else {
-                false
-            };
+            let critical = if ext.peek_tag() == Some(TAG_BOOLEAN) { ext.read_bool()? } else { false };
             let ext_val = ext.read_octet_string()?;
             ext.expect_empty()?;
 
@@ -1148,10 +1115,7 @@ pub fn check_san_matches(san_raw: Option<&[u8]>, server_name: &ServerName) -> Re
 // ---------------------------------------------------------------------------
 
 /// Verify `cert`'s TBSCertificate signature using `issuer_key`.
-pub fn verify_cert_signature(
-    issuer_key: PublicKey<'_>,
-    cert: &ParsedCert<'_>,
-) -> Result<(), X509Error> {
+pub fn verify_cert_signature(issuer_key: PublicKey<'_>, cert: &ParsedCert<'_>) -> Result<(), X509Error> {
     let ok = match (issuer_key, cert.sig_alg) {
         (PublicKey::Ed25519(pk), CertSignatureAlgorithm::Ed25519) => {
             let Ok(sig): Result<[u8; 64], _> = cert.sig_value.try_into() else {
@@ -1183,10 +1147,7 @@ pub fn verify_cert_signature(
         (PublicKey::Rsa(pk), CertSignatureAlgorithm::RsaPss(hash)) => {
             rsa_verify_pss(pk, hash, cert.tbs_der, cert.sig_value)
         }
-        (
-            PublicKey::EcdsaP256(_) | PublicKey::EcdsaP384(_) | PublicKey::Rsa(_),
-            CertSignatureAlgorithm::Ed25519,
-        )
+        (PublicKey::EcdsaP256(_) | PublicKey::EcdsaP384(_) | PublicKey::Rsa(_), CertSignatureAlgorithm::Ed25519)
         | (
             PublicKey::Ed25519(_) | PublicKey::Rsa(_),
             CertSignatureAlgorithm::EcdsaSha256 | CertSignatureAlgorithm::EcdsaSha384,
@@ -1312,31 +1273,33 @@ fn verify_path_recursive(
                 }
                 last_err = Some(X509Error::ChainTooDeep);
             }
-            Err(e @ (X509Error::UnexpectedEof
-            | X509Error::UnexpectedTag { .. }
-            | X509Error::InvalidDerLength
-            | X509Error::TrailingData
-            | X509Error::InvalidBitString
-            | X509Error::InvalidOid
-            | X509Error::UnsupportedVersion(_)
-            | X509Error::SignatureAlgorithmMismatch
-            | X509Error::UnsupportedSignatureAlgorithm
-            | X509Error::UnsupportedPublicKey
-            | X509Error::InvalidPublicKey
-            | X509Error::Ed25519Key(_)
-            | X509Error::InvalidValidityTime
-            | X509Error::NotYetValid { .. }
-            | X509Error::Expired { .. }
-            | X509Error::DuplicateExtension
-            | X509Error::UnsupportedCriticalExtension
-            | X509Error::InvalidExtension(_)
-            | X509Error::HostnameMismatch
-            | X509Error::InvalidExtendedKeyUsage
-            | X509Error::InvalidKeyUsage
-            | X509Error::InvalidCaConstraints
-            | X509Error::BadSignature
-            | X509Error::UnknownIssuer
-            | X509Error::RootStoreFull)) => last_err = Some(e),
+            Err(
+                e @ (X509Error::UnexpectedEof
+                | X509Error::UnexpectedTag { .. }
+                | X509Error::InvalidDerLength
+                | X509Error::TrailingData
+                | X509Error::InvalidBitString
+                | X509Error::InvalidOid
+                | X509Error::UnsupportedVersion(_)
+                | X509Error::SignatureAlgorithmMismatch
+                | X509Error::UnsupportedSignatureAlgorithm
+                | X509Error::UnsupportedPublicKey
+                | X509Error::InvalidPublicKey
+                | X509Error::Ed25519Key(_)
+                | X509Error::InvalidValidityTime
+                | X509Error::NotYetValid { .. }
+                | X509Error::Expired { .. }
+                | X509Error::DuplicateExtension
+                | X509Error::UnsupportedCriticalExtension
+                | X509Error::InvalidExtension(_)
+                | X509Error::HostnameMismatch
+                | X509Error::InvalidExtendedKeyUsage
+                | X509Error::InvalidKeyUsage
+                | X509Error::InvalidCaConstraints
+                | X509Error::BadSignature
+                | X509Error::UnknownIssuer
+                | X509Error::RootStoreFull),
+            ) => last_err = Some(e),
         }
     }
 
@@ -1395,9 +1358,11 @@ pub fn verify_server_chain(
                 *inter_buf.get_mut(count).ok_or(X509Error::ChainTooDeep)? = cert;
                 count = count.checked_add(1).ok_or(X509Error::ChainTooDeep)?;
             }
-            Err(e @ (X509Error::UnsupportedSignatureAlgorithm
+            Err(
+                e @ (X509Error::UnsupportedSignatureAlgorithm
                 | X509Error::UnsupportedPublicKey
-                | X509Error::UnsupportedCriticalExtension)) => unsupported = Some(e),
+                | X509Error::UnsupportedCriticalExtension),
+            ) => unsupported = Some(e),
             Err(e) => return Err(e),
         }
     }
@@ -1412,13 +1377,8 @@ pub fn verify_server_chain(
         roots,
         now_unix_secs,
         &mut sig_budget,
-    ).map_err(|error| {
-        if error == X509Error::UnknownIssuer {
-            unsupported.unwrap_or(error)
-        } else {
-            error
-        }
-    })?;
+    )
+    .map_err(|error| if error == X509Error::UnknownIssuer { unsupported.unwrap_or(error) } else { error })?;
     OwnedPublicKey::from_borrowed(leaf.public_key)
 }
 
@@ -1426,9 +1386,8 @@ pub fn verify_server_chain(
 #[test]
 fn der_sequence_depth_is_per_branch() {
     let mut cursor = DerCursor::new(&[
-        0x30, 32, 0x30, 30, 0x30, 28, 0x30, 26, 0x30, 24, 0x30, 22, 0x30, 20, 0x30, 18,
-        0x30, 16, 0x30, 14, 0x30, 12, 0x30, 10, 0x30, 8, 0x30, 6, 0x30, 4, 0x30, 2, 0x30, 0,
-        0x30, 0,
+        0x30, 32, 0x30, 30, 0x30, 28, 0x30, 26, 0x30, 24, 0x30, 22, 0x30, 20, 0x30, 18, 0x30, 16, 0x30, 14, 0x30, 12,
+        0x30, 10, 0x30, 8, 0x30, 6, 0x30, 4, 0x30, 2, 0x30, 0, 0x30, 0,
     ]);
     let (mut child, _) = crate::must_ok(cursor.read_sequence(), "outer sequence");
     for _ in 1..MAX_SEQUENCE_DEPTH {
@@ -1460,17 +1419,11 @@ fn certificate_chain_byte_budget_includes_leaf_and_intermediates() {
         X509Error::UnknownIssuer
     );
     assert_eq!(
-        crate::must_err(
-            verify_server_chain(half, &[half, &[0]], &roots, &name, 0),
-            "oversized chain",
-        ),
+        crate::must_err(verify_server_chain(half, &[half, &[0]], &roots, &name, 0), "oversized chain",),
         X509Error::InvalidDerLength
     );
     assert_eq!(
-        crate::must_err(
-            parse_certificate(&[0; crate::HS_REASSEMBLY_CAP + 1]),
-            "oversized certificate",
-        ),
+        crate::must_err(parse_certificate(&[0; crate::HS_REASSEMBLY_CAP + 1]), "oversized certificate",),
         X509Error::InvalidDerLength
     );
 }
@@ -1489,10 +1442,7 @@ fn validity_calendar_and_inclusive_endpoints() {
         (2024, 1, 1, 0, 60, 0),
         (2024, 1, 1, 0, 0, 60),
     ] {
-        assert_eq!(
-            civil_to_unix_secs(year, month, day, hour, minute, second),
-            Err(X509Error::InvalidValidityTime)
-        );
+        assert_eq!(civil_to_unix_secs(year, month, day, hour, minute, second), Err(X509Error::InvalidValidityTime));
     }
     assert!(check_validity(10, 20, 9).is_err());
     assert!(check_validity(10, 20, 10).is_ok());

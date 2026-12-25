@@ -33,18 +33,16 @@ use crate::scratch::{self, Lent};
 
 use crate::line_break::has_bare_cr;
 use crate::unescape::{
-    EscapeError, Mode, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char,
-    unescape_str,
+    EscapeError, Mode, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char, unescape_str,
 };
 
 use crate::{
     Edition, Message,
     SyntaxKind::{
-        self, AMP, AT, BANG, BYTE, BYTE_STRING, CARET, CHAR, COLON, COMMA, COMMENT, C_STRING,
-        DOLLAR, DOT, EOF, EQ, ERROR, FLOAT_NUMBER, FRONTMATTER, IDENT, INNER_DOC_COMMENT,
-        INT_NUMBER, LAZY_BODY, LIFETIME_IDENT, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MINUS,
-        OUTER_DOC_COMMENT, PERCENT, PIPE, PLUS, POUND, QUESTION, REGEX_STRING, R_ANGLE, R_BRACK,
-        R_CURLY, R_PAREN, SEMICOLON, SHEBANG, SLASH, STAR, STRING, TILDE, UNDERSCORE, WHITESPACE,
+        self, AMP, AT, BANG, BYTE, BYTE_STRING, C_STRING, CARET, CHAR, COLON, COMMA, COMMENT, DOLLAR, DOT, EOF, EQ,
+        ERROR, FLOAT_NUMBER, FRONTMATTER, IDENT, INNER_DOC_COMMENT, INT_NUMBER, L_ANGLE, L_BRACK, L_CURLY, L_PAREN,
+        LAZY_BODY, LIFETIME_IDENT, MINUS, OUTER_DOC_COMMENT, PERCENT, PIPE, PLUS, POUND, QUESTION, R_ANGLE, R_BRACK,
+        R_CURLY, R_PAREN, REGEX_STRING, SEMICOLON, SHEBANG, SLASH, STAR, STRING, TILDE, UNDERSCORE, WHITESPACE,
     },
 };
 
@@ -418,10 +416,7 @@ impl<'a> Converter<'a> {
     /// member machine ([`members::Members`]), having read every token before it, says whether
     /// it opens a `fn` body; when it does and [`scan::body_len`] finds the body's end, the body
     /// is one [`SyntaxKind::LAZY_BODY`] token.
-    fn lex_rest<const HASH: bool, const OUTLINE: bool>(
-        &mut self,
-        mut classes: Option<&mut classify::Classes<'_>>,
-    ) {
+    fn lex_rest<const HASH: bool, const OUTLINE: bool>(&mut self, mut classes: Option<&mut classify::Classes<'_>>) {
         let text = self.res.text;
         let mut members = members::Members::new(self.edition);
         while self.offset < text.len() {
@@ -432,8 +427,7 @@ impl<'a> Converter<'a> {
                     let skip = !scan::plant::on(scan::plant::Plant::SkipOff);
                     #[cfg(not(test))]
                     let skip = true;
-                    let body = (skip && members.at_body())
-                        .then(|| scan::body_len(text, self.offset, classes));
+                    let body = (skip && members.at_body()).then(|| scan::body_len(text, self.offset, classes));
                     match body {
                         Some(Some(len)) => self.push(LAZY_BODY, len),
                         Some(None) | None => self.push(L_CURLY, 1),
@@ -441,12 +435,7 @@ impl<'a> Converter<'a> {
                     continue;
                 }
                 if classify::is_simple_first(text.as_bytes()[self.offset]) {
-                    self.offset = scan::simple::<HASH, OUTLINE>(
-                        &mut self.res,
-                        classes,
-                        self.edition,
-                        self.offset,
-                    );
+                    self.offset = scan::simple::<HASH, OUTLINE>(&mut self.res, classes, self.edition, self.offset);
                     if self.offset == text.len() {
                         break;
                     }
@@ -566,9 +555,7 @@ impl<'a> Converter<'a> {
 
                 rustc_lexer::TokenKind::Whitespace => WHITESPACE,
 
-                rustc_lexer::TokenKind::Ident => {
-                    ident_kind(self.res.text, self.offset, token_text.len(), self.edition)
-                }
+                rustc_lexer::TokenKind::Ident => ident_kind(self.res.text, self.offset, token_text.len(), self.edition),
                 rustc_lexer::TokenKind::InvalidIdent => {
                     self.error("Ident contains invalid characters");
                     IDENT
@@ -728,10 +715,7 @@ impl<'a> Converter<'a> {
             }
             // A nondecimal float can have both an empty exponent and an
             // unsupported base. Let the cooker report both in that case.
-            rustc_lexer::LiteralKind::Float {
-                base: rustc_lexer::Base::Decimal,
-                empty_exponent: true,
-            } => {
+            rustc_lexer::LiteralKind::Float { base: rustc_lexer::Base::Decimal, empty_exponent: true } => {
                 self.error("Missing digits after the exponent symbol");
                 FLOAT_NUMBER
             }
@@ -745,16 +729,12 @@ impl<'a> Converter<'a> {
                     self.push(ERROR, len);
                     return;
                 };
-                if let Err(error) = crate::cook::cook_lexer_literal(
-                    rest, bytes, suffix, *kind, |error| self.error(error.message),
-                ) {
+                if let Err(error) =
+                    crate::cook::cook_lexer_literal(rest, bytes, suffix, *kind, |error| self.error(error.message))
+                {
                     self.error(error.message);
                 }
-                if matches!(kind, rustc_lexer::LiteralKind::Int { .. }) {
-                    INT_NUMBER
-                } else {
-                    FLOAT_NUMBER
-                }
+                if matches!(kind, rustc_lexer::LiteralKind::Int { .. }) { INT_NUMBER } else { FLOAT_NUMBER }
             }
             rustc_lexer::LiteralKind::Char { terminated } => {
                 if let Some(text) = contents(terminated, 1) {
@@ -852,9 +832,7 @@ fn err_to_msg(error: &EscapeError, mode: Mode) -> &'static str {
         EscapeError::ZeroChars => "empty character literal",
         EscapeError::MoreThanOneChar => "character literal may only contain one codepoint",
         EscapeError::LoneSlash => "",
-        EscapeError::InvalidEscape if mode == Mode::Byte || mode == Mode::ByteStr => {
-            "unknown byte escape"
-        }
+        EscapeError::InvalidEscape if mode == Mode::Byte || mode == Mode::ByteStr => "unknown byte escape",
         EscapeError::InvalidEscape => "unknown character escape",
         // A CR not part of a CR LF (crate::line_break); a CR LF is a line break, no error.
         EscapeError::BareCarriageReturn if mode == Mode::Char || mode == Mode::Byte => {
@@ -876,12 +854,8 @@ fn err_to_msg(error: &EscapeError, mode: Mode) -> &'static str {
         EscapeError::LoneSurrogateUnicodeEscape => "invalid unicode character escape",
         EscapeError::OutOfRangeUnicodeEscape => "invalid unicode character escape",
         EscapeError::UnicodeEscapeInByte => "unicode escape in byte string",
-        EscapeError::NonAsciiCharInByte if mode == Mode::Byte => {
-            "non-ASCII character in byte literal"
-        }
-        EscapeError::NonAsciiCharInByte if mode == Mode::ByteStr => {
-            "non-ASCII character in byte string literal"
-        }
+        EscapeError::NonAsciiCharInByte if mode == Mode::Byte => "non-ASCII character in byte literal",
+        EscapeError::NonAsciiCharInByte if mode == Mode::ByteStr => "non-ASCII character in byte string literal",
         EscapeError::NonAsciiCharInByte => "non-ASCII character in raw byte string literal",
         EscapeError::NulInCStr => "null character in C string literal",
         EscapeError::UnskippedWhitespaceWarning => "",
@@ -895,8 +869,8 @@ mod tests {
     use crate::{
         Edition,
         SyntaxKind::{
-            self, BYTE_STRING, COMMENT, C_STRING, FLOAT_NUMBER, FN_KW, IDENT, INT_NUMBER,
-            LIFETIME_IDENT, MATCH_KW, POUND, REGEX_STRING, STRING, WHITESPACE,
+            self, BYTE_STRING, C_STRING, COMMENT, FLOAT_NUMBER, FN_KW, IDENT, INT_NUMBER, LIFETIME_IDENT, MATCH_KW,
+            POUND, REGEX_STRING, STRING, WHITESPACE,
         },
     };
 
@@ -904,10 +878,7 @@ mod tests {
     fn empty_exponent_does_not_hide_an_unsupported_float_base() {
         for (literal, base) in [("0b1e+", "binary"), ("0o7e-f32", "octal"), ("0x1.0e", "hexadecimal")] {
             let unsupported = format!("{base} float literal is not supported");
-            for lexed in [
-                LexedStr::new(Edition::CURRENT, literal),
-                LexedStr::new_outline(Edition::CURRENT, literal),
-            ] {
+            for lexed in [LexedStr::new(Edition::CURRENT, literal), LexedStr::new_outline(Edition::CURRENT, literal)] {
                 assert_eq!(lexed.kind(0), FLOAT_NUMBER);
                 assert_eq!(lexed.text(0), literal);
                 assert_eq!(
@@ -949,10 +920,7 @@ mod tests {
             ("0b1.0", FLOAT_NUMBER, "binary float literal is not supported"),
         ] {
             let edition = Edition::CURRENT;
-            assert_eq!(
-                LexedStr::single_token(edition, literal),
-                Some((kind, Some(message.to_owned()))),
-            );
+            assert_eq!(LexedStr::single_token(edition, literal), Some((kind, Some(message.to_owned()))),);
             let source = format!("fn a() {{ {literal}; }} fn b() {{}}");
             for lexed in [LexedStr::new(edition, &source), LexedStr::new_outline(edition, &source)] {
                 let Some((index, error)) = lexed.errors().next() else {
@@ -968,8 +936,14 @@ mod tests {
     #[test]
     fn suffixes_and_line_continuation_warnings_do_not_invalidate_literals() {
         for literal in [
-            "br#\"a\"#名", "cr\"é\"名", "0b1_0u8", "0o7u32", "0x1e1usize",
-            "\"a\\\n\nb\"", "b\"a\\\r\n\r\nb\"", "c\"a\\\n\u{a0}b\"",
+            "br#\"a\"#名",
+            "cr\"é\"名",
+            "0b1_0u8",
+            "0o7u32",
+            "0x1e1usize",
+            "\"a\\\n\nb\"",
+            "b\"a\\\r\n\r\nb\"",
+            "c\"a\\\n\u{a0}b\"",
         ] {
             let lexed = LexedStr::new(Edition::CURRENT, literal);
             assert_eq!(lexed.len(), 1, "{literal}");
@@ -981,9 +955,7 @@ mod tests {
     #[test]
     fn f_prefix_is_an_identifier_before_an_ordinary_string() {
         let text = r#"f"hello {名}""#;
-        for edition in [
-            Edition::Edition2015, Edition::Edition2018, Edition::Edition2021, Edition::Edition2024,
-        ] {
+        for edition in [Edition::Edition2015, Edition::Edition2018, Edition::Edition2021, Edition::Edition2024] {
             assert_eq!(LexedStr::single_token(edition, text), None);
             for lexed in [LexedStr::new(edition, text), LexedStr::new_outline(edition, text)] {
                 assert_eq!(lexed.len(), 2);
@@ -1000,10 +972,7 @@ mod tests {
     fn regex_literals_end_before_the_next_item_from_2024() {
         for literal in [r#"re"[}]\d""#, r##"re#"["}]"#"##] {
             assert_eq!(LexedStr::single_token(Edition::Edition2021, literal), None);
-            assert_eq!(
-                LexedStr::single_token(Edition::Edition2024, literal),
-                Some((REGEX_STRING, None)),
-            );
+            assert_eq!(LexedStr::single_token(Edition::Edition2024, literal), Some((REGEX_STRING, None)),);
             let source = format!("{literal} fn next() {{}}");
             let lexed = LexedStr::new(Edition::Edition2024, &source);
             assert_eq!(lexed.kind(0), REGEX_STRING, "{source}");
@@ -1055,10 +1024,7 @@ mod tests {
         assert_eq!(lexed.range_text(0..lexed.len()), text);
         let kinds: Vec<_> = (0..lexed.len()).map(|i| lexed.kind(i)).collect();
         assert!(kinds.contains(&STRING) && kinds.contains(&COMMENT) && kinds.contains(&FN_KW));
-        assert_eq!(
-            LexedStr::single_token(Edition::CURRENT, &long_string).map(|it| it.0),
-            Some(STRING)
-        );
+        assert_eq!(LexedStr::single_token(Edition::CURRENT, &long_string).map(|it| it.0), Some(STRING));
     }
 
     fn tokens(edition: Edition, text: &str) -> Vec<(SyntaxKind, &str, Option<String>)> {
@@ -1080,9 +1046,7 @@ mod tests {
     #[test]
     fn unknown_prefixes_are_errors_from_2021() {
         for edition in Edition::iter() {
-            let error = |prefix: &str| {
-                edition.at_least_2021().then(|| format!("prefix `{prefix}` is unknown"))
-            };
+            let error = |prefix: &str| edition.at_least_2021().then(|| format!("prefix `{prefix}` is unknown"));
             let got = tokens(edition, "z\"hey\" hey#1 'foo#x match\"x\"");
             let kinds: Vec<_> = got.iter().map(|it| (it.0, it.1)).collect();
             assert_eq!(
@@ -1182,20 +1146,12 @@ mod tests {
             for name in ["_", "self", "Self", "super", "crate"] {
                 let text = format!("'r#{name}");
                 let message = format!("`{name}` cannot be a raw lifetime");
-                assert_eq!(
-                    tokens(edition, &text),
-                    [(LIFETIME_IDENT, &*text, Some(message))],
-                    "{edition:?}"
-                );
+                assert_eq!(tokens(edition, &text), [(LIFETIME_IDENT, &*text, Some(message))], "{edition:?}");
             }
             let got = tokens(edition, "'r#a'");
             assert_eq!(
                 got[0],
-                (
-                    LIFETIME_IDENT,
-                    "'r#a",
-                    Some("character literal may only contain one codepoint".to_owned())
-                )
+                (LIFETIME_IDENT, "'r#a", Some("character literal may only contain one codepoint".to_owned()))
             );
         }
     }
@@ -1221,8 +1177,7 @@ mod tests {
     #[test]
     fn forced_keywords_split_and_are_gated_from_2021() {
         for edition in Edition::iter() {
-            let error =
-                edition.at_least_2021().then(|| "forced keywords are experimental".to_owned());
+            let error = edition.at_least_2021().then(|| "forced keywords are experimental".to_owned());
             assert_eq!(
                 tokens(edition, "k#fn"),
                 [(IDENT, "k", error), (POUND, "#", None), (FN_KW, "fn", None)],
@@ -1240,23 +1195,16 @@ mod tests {
         let edition = Edition::CURRENT;
         let whole = LexedStr::new(edition, text);
         let input = |it: &crate::Input| {
-            (0..it.len())
-                .map(|i| (it.kind(i), it.contextual_kind(i), it.is_joint(i)))
-                .collect::<Vec<_>>()
+            (0..it.len()).map(|i| (it.kind(i), it.contextual_kind(i), it.is_joint(i))).collect::<Vec<_>>()
         };
         let expected = input(&whole.to_input(edition));
         for split in 0..=whole.len() {
             let at = whole.text_start(split);
-            let (head, tail) =
-                (LexedStr::new(edition, &text[..at]), LexedStr::new(edition, &text[at..]));
+            let (head, tail) = (LexedStr::new(edition, &text[..at]), LexedStr::new(edition, &text[at..]));
             if head.len() + tail.len() != whole.len() {
                 continue;
             }
-            assert_eq!(
-                input(&head.to_input_followed_by(&tail, edition)),
-                expected,
-                "split at {at}"
-            );
+            assert_eq!(input(&head.to_input_followed_by(&tail, edition)), expected, "split at {at}");
         }
     }
 
@@ -1266,10 +1214,7 @@ mod tests {
     #[test]
     fn the_input_in_one_pass_is_the_input_token_by_token() {
         let mut texts = super::differential::parser_files();
-        texts.push(
-            "fn f() { x.0.1 + 1. + 1.5 + 1e3; union::default; dyn auto macro_rules! /* c */ }"
-                .to_owned(),
-        );
+        texts.push("fn f() { x.0.1 + 1. + 1.5 + 1e3; union::default; dyn auto macro_rules! /* c */ }".to_owned());
         texts.push(format!("fn f() {{ \"{}\" ; 2. }}", "s".repeat((1 << 22) + 3)));
         for text in &texts {
             for edition in Edition::iter() {
@@ -1281,10 +1226,8 @@ mod tests {
                     if kind.is_trivia() {
                         was_joint = false;
                     } else if kind == IDENT {
-                        expected.push_ident(
-                            SyntaxKind::from_contextual_keyword(text, edition).unwrap_or(IDENT),
-                            edition,
-                        );
+                        expected
+                            .push_ident(SyntaxKind::from_contextual_keyword(text, edition).unwrap_or(IDENT), edition);
                     } else {
                         if was_joint {
                             assert_eq!(expected.was_joint(), Ok(()));
@@ -1302,8 +1245,7 @@ mod tests {
                 let got = lexed.to_input(edition);
                 assert_eq!(got.len(), expected.len(), "{edition:?}");
                 for i in 0..got.len() {
-                    let at =
-                        |it: &crate::Input| (it.kind(i), it.contextual_kind(i), it.is_joint(i));
+                    let at = |it: &crate::Input| (it.kind(i), it.contextual_kind(i), it.is_joint(i));
                     assert_eq!(at(&got), at(&expected), "token {i} in {edition:?}");
                 }
             }
@@ -1318,8 +1260,7 @@ mod tests {
     fn the_input_a_token_at_a_time_is_the_input() {
         let mut texts = super::differential::parser_files();
         texts.push(
-            "fn f() { x.0.1 + 1. + 1.5 + 1e3; union::default; a+b-1.5-c; dyn auto macro_rules! /* c */ }"
-                .to_owned(),
+            "fn f() { x.0.1 + 1. + 1.5 + 1e3; union::default; a+b-1.5-c; dyn auto macro_rules! /* c */ }".to_owned(),
         );
         texts.push(String::new());
         for text in &texts {

@@ -17,15 +17,15 @@
 use core::fmt;
 
 use crate::gpu::AirGpuModule;
-use blaze_blake3::Hasher;
 use crate::numeric::usize_to_u64;
+use blaze_blake3::Hasher;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 use crate::{
-    AirGpuSafetyCert, GpuAirVerifyError, GpuEmitOpts, GpuSafetyPolicy, LowerGpuError, PtxEmitOpts,
-    PtxTarget, SpirvValidationError, VerifiedGpuAir, emit_msl, emit_ptx, emit_spirv, emit_wgsl,
-    validate_spirv, verify_safe_gpu_air,
+    AirGpuSafetyCert, GpuAirVerifyError, GpuEmitOpts, GpuSafetyPolicy, LowerGpuError, PtxEmitOpts, PtxTarget,
+    SpirvValidationError, VerifiedGpuAir, emit_msl, emit_ptx, emit_spirv, emit_wgsl, validate_spirv,
+    verify_safe_gpu_air,
 };
 
 /// Typed emission error returned by [`compile_shader_blob`] (Rule 3: never silently fall back).
@@ -103,9 +103,7 @@ impl fmt::Display for EmitError {
                 f.write_str("SPIR-V validation failed: ")?;
                 f.write_str(e.describe())
             }
-            Self::PtxLoopFuelRequired | Self::InvalidUniformLayout { .. } => {
-                f.write_str(self.describe())
-            }
+            Self::PtxLoopFuelRequired | Self::InvalidUniformLayout { .. } => f.write_str(self.describe()),
         }
     }
 }
@@ -153,12 +151,7 @@ impl ShaderId {
 
     /// Deterministically derives a [`ShaderId`] from canonical item path, stage, target, and entry
     /// point name (machine-free, span-free; Rule 25).
-    pub fn derive(
-        canonical_path: &str,
-        stage: ShaderStage,
-        target: ShaderTarget,
-        entry_point: &str,
-    ) -> Self {
+    pub fn derive(canonical_path: &str, stage: ShaderStage, target: ShaderTarget, entry_point: &str) -> Self {
         let mut h = Hasher::new_derive_key(SHADER_ID_DOMAIN);
         hash_part(&mut h, canonical_path.as_bytes());
         h.update(&[stage.as_u8(), target.as_u8()]);
@@ -186,12 +179,7 @@ impl ShaderContentHash {
     }
 
     /// Computes the deterministic content hash of emitted shader bytes for `(stage, target, entry)`.
-    pub fn compute(
-        stage: ShaderStage,
-        target: ShaderTarget,
-        entry_point: &str,
-        source_bytes: &[u8],
-    ) -> Self {
+    pub fn compute(stage: ShaderStage, target: ShaderTarget, entry_point: &str, source_bytes: &[u8]) -> Self {
         let mut h = Hasher::new_derive_key(SHADER_CONTENT_DOMAIN);
         h.update(&[stage.as_u8(), target.as_u8()]);
         hash_part(&mut h, entry_point.as_bytes());
@@ -303,9 +291,7 @@ impl UniformLayoutSpec<'_> {
             return Err(EmitError::InvalidUniformLayout { what: "uniform binding schema mismatch" });
         }
         if !self.align.is_power_of_two() || self.size == 0 || self.size % self.align != 0 {
-            return Err(EmitError::InvalidUniformLayout {
-                what: "invalid uniform struct alignment or tail padding",
-            });
+            return Err(EmitError::InvalidUniformLayout { what: "invalid uniform struct alignment or tail padding" });
         }
         let mut ranges = Vec::try_with_capacity(self.fields.len()).map_err(EmitError::Allocation)?;
         for field in self.fields {
@@ -315,15 +301,11 @@ impl UniformLayoutSpec<'_> {
                 || field.size == 0
             {
                 ranges.free();
-                return Err(EmitError::InvalidUniformLayout {
-                    what: "invalid uniform field size or alignment",
-                });
+                return Err(EmitError::InvalidUniformLayout { what: "invalid uniform field size or alignment" });
             }
             let Some(end) = field.offset.checked_add(field.size).filter(|&end| end <= self.size) else {
                 ranges.free();
-                return Err(EmitError::InvalidUniformLayout {
-                    what: "uniform field exceeds struct size",
-                });
+                return Err(EmitError::InvalidUniformLayout { what: "uniform field exceeds struct size" });
             };
             ranges.push((field.offset, end, field.name));
         }
@@ -390,12 +372,11 @@ pub struct UniformLayoutSnapshot {
 
 impl UniformLayoutSnapshot {
     /// Clones a borrowed [`UniformLayoutSpec`] into owned storage.
-    pub fn from_spec(spec: &UniformLayoutSpec<'_>) -> Result<Self, AllocFailure>
-    using alloc: Alloc<'_> {
-        let mut fields = LinearGuard::new(
-            Vec::try_with_capacity(spec.fields.len())?,
-            move |v: Vec<UniformFieldOwned>| v.drop_with_alloc_elems(alloc),
-        );
+    pub fn from_spec(spec: &UniformLayoutSpec<'_>) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        let mut fields =
+            LinearGuard::new(Vec::try_with_capacity(spec.fields.len())?, move |v: Vec<UniformFieldOwned>| {
+                v.drop_with_alloc_elems(alloc)
+            });
         for f in spec.fields {
             let name = String::try_from_str(f.name)?;
             fields.push(UniformFieldOwned {
@@ -541,20 +522,16 @@ pub fn compile_shader_blob(
         .with_loop_fuel(safety_cert.loop_fuel);
 
     let source_bytes = match opts.target {
-        ShaderTarget::Wgsl => {
-            emit_wgsl(module, safe.verified(), safe.func_idx(), emit_opts)?.into_bytes()
-        }
-        ShaderTarget::Msl => {
-            emit_msl(module, safe.verified(), safe.func_idx(), emit_opts)?.into_bytes()
-        }
+        ShaderTarget::Wgsl => emit_wgsl(module, safe.verified(), safe.func_idx(), emit_opts)?.into_bytes(),
+        ShaderTarget::Msl => emit_msl(module, safe.verified(), safe.func_idx(), emit_opts)?.into_bytes(),
         ShaderTarget::Spirv => {
             let spv = LinearGuard::new(
                 emit_spirv(module, safe.verified(), safe.func_idx(), emit_opts)?,
                 move |v: crate::SpirvModule| v.drop_with(alloc),
             );
             validate_spirv(spv.as_words())?;
-            let mut bytes = Vec::try_with_capacity(core::mem::size_of_val(spv.as_words()))
-                .map_err(EmitError::Allocation)?;
+            let mut bytes =
+                Vec::try_with_capacity(core::mem::size_of_val(spv.as_words())).map_err(EmitError::Allocation)?;
             for &word in spv.as_words() {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
@@ -572,20 +549,14 @@ pub fn compile_shader_blob(
         }
     };
 
-    let shader_id =
-        ShaderId::derive(opts.canonical_path, opts.stage, opts.target, opts.entry_point);
-    let content_hash = ShaderContentHash::compute(
-        opts.stage,
-        opts.target,
-        opts.entry_point,
-        source_bytes.as_slice(),
-    );
+    let shader_id = ShaderId::derive(opts.canonical_path, opts.stage, opts.target, opts.entry_point);
+    let content_hash = ShaderContentHash::compute(opts.stage, opts.target, opts.entry_point, source_bytes.as_slice());
 
     let source_bytes = LinearGuard::new(source_bytes, move |v: Vec<u8>| v.drop_with(alloc));
-    let entry_point = LinearGuard::new(
-        String::try_from_str(opts.entry_point).map_err(EmitError::Allocation)?,
-        move |s: String| s.drop_with(alloc),
-    );
+    let entry_point =
+        LinearGuard::new(String::try_from_str(opts.entry_point).map_err(EmitError::Allocation)?, move |s: String| {
+            s.drop_with(alloc)
+        });
     let uniform_layout = match opts.uniform_layout {
         Some(spec) => Some(UniformLayoutSnapshot::from_spec(spec).map_err(EmitError::Allocation)?),
         None => None,
@@ -630,11 +601,8 @@ impl fmt::Debug for ComptimeConstBlob {
 impl ComptimeConstBlob {
     /// Constructs a deterministic [`ComptimeConstBlob`] from a canonical item path, element/table
     /// schema hash, and evaluated constant bytes.
-    pub fn from_bytes(
-        canonical_path: &str,
-        schema_hash: u128,
-        raw_bytes: &[u8],
-    ) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+    pub fn from_bytes(canonical_path: &str, schema_hash: u128, raw_bytes: &[u8]) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_> {
         let mut id_h = Hasher::new_derive_key(COMPTIME_CONST_DOMAIN);
         hash_part(&mut id_h, b"const_id");
         hash_part(&mut id_h, canonical_path.as_bytes());
@@ -646,10 +614,7 @@ impl ComptimeConstBlob {
         hash_part(&mut content_h, raw_bytes);
         let content_hash = digest_to_u128(content_h.finalize());
 
-        let name = LinearGuard::new(
-            String::try_from_str(canonical_path)?,
-            move |s: String| s.drop_with(alloc),
-        );
+        let name = LinearGuard::new(String::try_from_str(canonical_path)?, move |s: String| s.drop_with(alloc));
         let bytes = Vec::try_from_slice(raw_bytes)?;
 
         Ok(Self { const_id, name: LinearGuard::dismiss(name), schema_hash, content_hash, bytes })
@@ -682,10 +647,7 @@ pub struct UniformFieldDiff {
 
 impl fmt::Debug for UniformFieldDiff {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UniformFieldDiff")
-            .field("name", &self.name.as_str())
-            .field("kind", &self.kind)
-            .finish()
+        f.debug_struct("UniformFieldDiff").field("name", &self.name.as_str()).field("kind", &self.kind).finish()
     }
 }
 
@@ -798,10 +760,7 @@ impl ShaderDelta {
     /// comptime table has a compatible schema (allowing 100% live hot-swap without pipeline
     /// bind-group teardown).
     pub fn all_live_hot_swappable(&self) -> bool {
-        self.shader_changes
-            .as_slice()
-            .iter()
-            .all(|e| matches!(e.kind, ShaderChangeKind::HotSwapLive))
+        self.shader_changes.as_slice().iter().all(|e| matches!(e.kind, ShaderChangeKind::HotSwapLive))
             && self.const_changes.as_slice().iter().all(|c| c.schema_compatible)
     }
 }
@@ -864,10 +823,7 @@ fn diff_uniform_snapshots(
     old_layout: Option<&UniformLayoutSnapshot>,
     new_layout: Option<&UniformLayoutSnapshot>,
 ) -> Result<UniformLayoutChange, AllocFailure> using alloc: Alloc<'_> {
-    let mut field_diffs = LinearGuard::new(
-        Vec::new(),
-        move |v: Vec<UniformFieldDiff>| v.drop_with_alloc_elems(alloc),
-    );
+    let mut field_diffs = LinearGuard::new(Vec::new(), move |v: Vec<UniformFieldDiff>| v.drop_with_alloc_elems(alloc));
     if let (Some(ol), Some(nl)) = (old_layout, new_layout) {
         let mut pairs = LinearGuard::new(
             pair_snapshots(ol.fields.as_slice(), nl.fields.as_slice(), |f| f.name.as_str())?,
@@ -918,10 +874,8 @@ fn diff_uniform_snapshots(
 
 /// Computes the minimal, deterministically sorted [`ShaderDelta`] between `old` and `new` compiled
 /// shader blob slices.
-pub fn diff_shader_blobs(
-    old: &[CompiledShaderBlob],
-    new: &[CompiledShaderBlob],
-) -> Result<ShaderDelta, AllocFailure> using alloc: Alloc<'_> {
+pub fn diff_shader_blobs(old: &[CompiledShaderBlob], new: &[CompiledShaderBlob]) -> Result<ShaderDelta, AllocFailure>
+using alloc: Alloc<'_> {
     diff_shader_and_const_blobs(old, new, &[], &[])
 }
 
@@ -938,10 +892,8 @@ pub fn diff_shader_and_const_blobs(
         move |v: Vec<SnapshotPair<(usize, &CompiledShaderBlob)>>| v.drop_with(alloc),
     );
     let mut unchanged_shaders = 0u32;
-    let mut shader_changes = LinearGuard::new(
-        Vec::new(),
-        move |v: Vec<ShaderDeltaEntry>| v.drop_with_alloc_elems(alloc),
-    );
+    let mut shader_changes =
+        LinearGuard::new(Vec::new(), move |v: Vec<ShaderDeltaEntry>| v.drop_with_alloc_elems(alloc));
     for &pair in plan.as_slice() {
         let (shader, old_content_hash, new_index, kind) = match pair {
             SnapshotPair::Present { old: Some((_, ob)), new: (new, nb) } => {
@@ -960,12 +912,8 @@ pub fn diff_shader_and_const_blobs(
                 };
                 (nb, Some(ob.content_hash), Some(new), kind)
             }
-            SnapshotPair::Present { old: None, new: (new, nb) } => {
-                (nb, None, Some(new), ShaderChangeKind::Added)
-            }
-            SnapshotPair::Removed((_, ob)) => {
-                (ob, Some(ob.content_hash), None, ShaderChangeKind::Removed)
-            }
+            SnapshotPair::Present { old: None, new: (new, nb) } => (nb, None, Some(new), ShaderChangeKind::Added),
+            SnapshotPair::Removed((_, ob)) => (ob, Some(ob.content_hash), None, ShaderChangeKind::Removed),
         };
         if let Err(refused) = shader_changes.try_push(ShaderDeltaEntry {
             shader_id: shader.shader_id,
@@ -986,10 +934,7 @@ pub fn diff_shader_and_const_blobs(
         pair_snapshots(old_consts, new_consts, |c| c.const_id)?,
         move |v: Vec<SnapshotPair<(usize, &ComptimeConstBlob)>>| v.drop_with(alloc),
     );
-    let mut const_changes = LinearGuard::new(
-        Vec::new(),
-        move |v: Vec<ConstTableDeltaEntry>| v.drop_with(alloc),
-    );
+    let mut const_changes = LinearGuard::new(Vec::new(), move |v: Vec<ConstTableDeltaEntry>| v.drop_with(alloc));
     let mut unchanged_consts = 0u32;
     for &pair in plan.as_slice() {
         let (table, old_content_hash, new_index, schema_compatible) = match pair {
@@ -1002,17 +947,17 @@ pub fn diff_shader_and_const_blobs(
                 (nc, Some(oc.content_hash), Some(new), compatible)
             }
             SnapshotPair::Present { old: None, new: (new, nc) } => (nc, None, Some(new), true),
-            SnapshotPair::Removed((_, oc)) => {
-                (oc, Some(oc.content_hash), None, false)
-            }
+            SnapshotPair::Removed((_, oc)) => (oc, Some(oc.content_hash), None, false),
         };
-        const_changes.try_push(ConstTableDeltaEntry {
-            const_id: table.const_id,
-            old_content_hash,
-            new_content_hash: new_index.map(|_| table.content_hash),
-            new_index,
-            schema_compatible,
-        }).map_err(|refused| refused.why)?;
+        const_changes
+            .try_push(ConstTableDeltaEntry {
+                const_id: table.const_id,
+                old_content_hash,
+                new_content_hash: new_index.map(|_| table.content_hash),
+                new_index,
+                schema_compatible,
+            })
+            .map_err(|refused| refused.why)?;
     }
 
     Ok(ShaderDelta {
@@ -1025,11 +970,11 @@ pub fn diff_shader_and_const_blobs(
 
 #[cfg(test)]
 mod tests {
-    use crate::{GpuSafetyPolicy, PtxTarget, verify_module};
     use crate::gpu::{
-        AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, EffectMask, NodeKind, NumericPolicy,
-        RegionKind, ScalarTy, Uniformity,
+        AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, EffectMask, NodeKind, NumericPolicy, RegionKind, ScalarTy,
+        Uniformity,
     };
+    use crate::{GpuSafetyPolicy, PtxTarget, verify_module};
     use blaze_own::{
         Alloc, DropWith, Erased, LinearGuard,
         cap::CompactVec,
@@ -1054,12 +999,8 @@ mod tests {
                 UniformFieldSpec { name: "x", field_type_hash: 1, offset: 0, size: 4, align: 4 },
                 UniformFieldSpec { name: "y", field_type_hash: 1, offset: 4, size: 4, align: 4 },
             ];
-            let spec = UniformLayoutSpec {
-                schema_hash: super::UniformSchemaHash(1),
-                size: 8,
-                align: 4,
-                fields: &fields,
-            };
+            let spec =
+                UniformLayoutSpec { schema_hash: super::UniformSchemaHash(1), size: 8, align: 4, fields: &fields };
             let snapshot = super::UniformLayoutSnapshot::from_spec(&spec);
             assert!(snapshot.is_err());
             snapshot.drop_with(handle);
@@ -1073,12 +1014,8 @@ mod tests {
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
             let hash = super::UniformSchemaHash(1);
-            let vector = UniformFieldSpec {
-                name: "v", field_type_hash: 1, offset: 0, size: 12, align: 16,
-            };
-            let scalar = UniformFieldSpec {
-                name: "s", field_type_hash: 2, offset: 12, size: 4, align: 4,
-            };
+            let vector = UniformFieldSpec { name: "v", field_type_hash: 1, offset: 0, size: 12, align: 16 };
+            let scalar = UniformFieldSpec { name: "s", field_type_hash: 2, offset: 12, size: 4, align: 4 };
             let fields = [scalar, vector];
             let layout = UniformLayoutSpec { schema_hash: hash, size: 16, align: 16, fields: &fields };
             assert_eq!(layout.validate(hash), Ok(()));
@@ -1105,13 +1042,16 @@ mod tests {
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
             let pairs = pair_snapshots(&[3, 1, 3, 4], &[3, 2, 3], |value| *value)?;
-            assert_eq!(pairs.as_slice(), &[
-                SnapshotPair::Removed((1, &1)),
-                SnapshotPair::Present { old: None, new: (1, &2) },
-                SnapshotPair::Present { old: Some((0, &3)), new: (0, &3) },
-                SnapshotPair::Present { old: Some((0, &3)), new: (2, &3) },
-                SnapshotPair::Removed((3, &4)),
-            ]);
+            assert_eq!(
+                pairs.as_slice(),
+                &[
+                    SnapshotPair::Removed((1, &1)),
+                    SnapshotPair::Present { old: None, new: (1, &2) },
+                    SnapshotPair::Present { old: Some((0, &3)), new: (0, &3) },
+                    SnapshotPair::Present { old: Some((0, &3)), new: (2, &3) },
+                    SnapshotPair::Removed((3, &4)),
+                ]
+            );
             pairs.free();
         }
         counting.assert_empty();
@@ -1159,12 +1099,7 @@ mod tests {
             &[(AirGpuTy::I32, Uniformity::Uniform, EffectMask::PURE)],
         );
         let st = m.push_node(
-            NodeKind::Store {
-                buf,
-                idx: m.node_outputs(gid)[0],
-                val: m.node_outputs(sum)[0],
-                state: s0,
-            },
+            NodeKind::Store { buf, idx: m.node_outputs(gid)[0], val: m.node_outputs(sum)[0], state: s0 },
             EffectMask::WRITE_MEM,
             Uniformity::Divergent,
             NumericPolicy::STRICT,
@@ -1184,52 +1119,19 @@ mod tests {
         let handle = erased.handle();
         with alloc = handle {
             let u_fields_v1 = [
-                UniformFieldSpec {
-                    name: "time",
-                    field_type_hash: 0x1111,
-                    offset: 0,
-                    size: 4,
-                    align: 4,
-                },
-                UniformFieldSpec {
-                    name: "exposure",
-                    field_type_hash: 0x1111,
-                    offset: 4,
-                    size: 4,
-                    align: 4,
-                },
+                UniformFieldSpec { name: "time", field_type_hash: 0x1111, offset: 0, size: 4, align: 4 },
+                UniformFieldSpec { name: "exposure", field_type_hash: 0x1111, offset: 4, size: 4, align: 4 },
             ];
             let u_hash_v1 = hash_uniform_layout("scene::Uniforms", 8, 4, &u_fields_v1);
-            let u_spec_v1 = UniformLayoutSpec {
-                schema_hash: u_hash_v1,
-                size: 8,
-                align: 4,
-                fields: &u_fields_v1,
-            };
+            let u_spec_v1 = UniformLayoutSpec { schema_hash: u_hash_v1, size: 8, align: 4, fields: &u_fields_v1 };
 
             let u_fields_v2_changed = [
-                UniformFieldSpec {
-                    name: "exposure",
-                    field_type_hash: 0x1111,
-                    offset: 0,
-                    size: 4,
-                    align: 4,
-                },
-                UniformFieldSpec {
-                    name: "time",
-                    field_type_hash: 0x2222,
-                    offset: 8,
-                    size: 8,
-                    align: 8,
-                },
+                UniformFieldSpec { name: "exposure", field_type_hash: 0x1111, offset: 0, size: 4, align: 4 },
+                UniformFieldSpec { name: "time", field_type_hash: 0x2222, offset: 8, size: 8, align: 8 },
             ];
             let u_hash_v2 = hash_uniform_layout("scene::Uniforms", 16, 8, &u_fields_v2_changed);
-            let u_spec_v2 = UniformLayoutSpec {
-                schema_hash: u_hash_v2,
-                size: 16,
-                align: 8,
-                fields: &u_fields_v2_changed,
-            };
+            let u_spec_v2 =
+                UniformLayoutSpec { schema_hash: u_hash_v2, size: 16, align: 8, fields: &u_fields_v2_changed };
 
             let m_unchanged = LinearGuard::new(make_compute_shader(10), |m| m.drop_with(handle));
             let m_edited_v1 = LinearGuard::new(make_compute_shader(20), |m| m.drop_with(handle));
@@ -1312,12 +1214,10 @@ mod tests {
             let b_msl_new_compat = LinearGuard::new(b_msl_new_compat, |blob| blob.drop_with(handle));
 
             let lut_old =
-                ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 3, 4])
-                    .map_err(EmitError::Allocation)?;
+                ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 3, 4]).map_err(EmitError::Allocation)?;
             let lut_old = LinearGuard::new(lut_old, |lut| lut.drop_with(handle));
             let lut_new =
-                ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 9, 4])
-                    .map_err(EmitError::Allocation)?;
+                ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 9, 4]).map_err(EmitError::Allocation)?;
             let lut_new = LinearGuard::new(lut_new, |lut| lut.drop_with(handle));
 
             let mut old_blobs = LinearGuard::new(CompactVec::new(), |v: CompactVec<CompiledShaderBlob>| {
@@ -1368,11 +1268,9 @@ mod tests {
             )?;
             let b_msl_new_incompat = LinearGuard::new(b_msl_new_incompat, |blob| blob.drop_with(handle));
 
-            let incompat_delta = diff_shader_blobs(
-                &old_blobs.as_slice()[1..2],
-                core::slice::from_ref(&*b_msl_new_incompat),
-            )
-            .map_err(EmitError::Allocation)?;
+            let incompat_delta =
+                diff_shader_blobs(&old_blobs.as_slice()[1..2], core::slice::from_ref(&*b_msl_new_incompat))
+                    .map_err(EmitError::Allocation)?;
             assert!(!incompat_delta.all_live_hot_swappable());
             assert_eq!(incompat_delta.shader_changes.len(), 1);
             let kind = &incompat_delta.shader_changes.as_slice()[0].kind;
@@ -1391,10 +1289,7 @@ mod tests {
                     assert_eq!(change.field_diffs.as_slice()[1].name.as_str(), "time");
                     assert_eq!(
                         change.field_diffs.as_slice()[1].kind,
-                        UniformFieldDiffKind::TypeChanged {
-                            old_type_hash: 0x1111,
-                            new_type_hash: 0x2222,
-                        }
+                        UniformFieldDiffKind::TypeChanged { old_type_hash: 0x1111, new_type_hash: 0x2222 }
                     );
                 }
                 ShaderChangeKind::HotSwapLive | ShaderChangeKind::Added | ShaderChangeKind::Removed => {

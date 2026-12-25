@@ -54,11 +54,14 @@ use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
-use blaze_own::{Int as _, SharedAlloc, blaze_int::{Cast, idx}};
+use blaze_own::{
+    Int as _, SharedAlloc,
+    blaze_int::{Cast, idx},
+};
 
 use crate::ring::{Emitter, Producer};
-use blaze_atomics::PublishOnce;
 use crate::{Metadata, Parent, Sink, Value, Values};
+use blaze_atomics::PublishOnce;
 
 /// The words of a slot: the stamp and three payload words, 32 bytes.
 pub const SLOT: usize = 4;
@@ -137,7 +140,8 @@ impl Site {
                 let decision = if (config.wants)(self.meta) { RING } else { SKIP };
                 // Concurrent first calls can both run the filter. Use the first published
                 // decision on both, without holding the registration lock over user code.
-                state = match self.state.compare_exchange(state, state | decision, Ordering::AcqRel, Ordering::Acquire) {
+                state = match self.state.compare_exchange(state, state | decision, Ordering::AcqRel, Ordering::Acquire)
+                {
                     Ok(old) => old | decision,
                     Err(other) => other,
                 };
@@ -695,15 +699,14 @@ pub fn decode(words: [u64; WORDS]) -> Entry {
     let small = u16::from_le_bytes([a, b]);
     let site = u32::from_le_bytes([c, d, e, f]);
     match kind {
-        kind::OPEN | kind::EVENT | kind::ENTER | kind::EXIT | kind::RECORD
-            if site == 0 || idx(site) >= MOST_SITES => Entry::Unknown { word: w0 },
+        kind::OPEN | kind::EVENT | kind::ENTER | kind::EXIT | kind::RECORD if site == 0 || idx(site) >= MOST_SITES => {
+            Entry::Unknown { word: w0 }
+        }
         // Unlike an explicit parent, these references always name a ring open.
         kind::ENTER | kind::EXIT | kind::RECORD if span_parts(w2).is_none() => Entry::Unknown { word: w0 },
         // The writer needs room for the entered depth as well as its parent depth.
         kind::ENTER | kind::EXIT if small == u16::MAX => Entry::Unknown { word: w0 },
-        kind::OPEN | kind::EVENT if tag > 1 || (tag == 1 && !matches!(w2, 0 | u64::MAX)) => {
-            Entry::Unknown { word: w0 }
-        }
+        kind::OPEN | kind::EVENT if tag > 1 || (tag == 1 && !matches!(w2, 0 | u64::MAX)) => Entry::Unknown { word: w0 },
         kind::ENTER if tag == 0 => Entry::Enter { site, depth: small, tick: w1, span: w2 },
         kind::EXIT if tag == 0 => Entry::Exit { site, depth: small, tick: w1, span: w2 },
         kind::OPEN if small == 0 => Entry::Open { site, tick: w1, parent: parent_of_word(tag, w2) },
@@ -933,27 +936,29 @@ mod tests {
                 });
             }
         });
-        let rows = super::PROFILE.sites.iter().filter(|row| {
-            core::ptr::eq(row.load(core::sync::atomic::Ordering::Acquire), &SITE)
-        });
+        let rows = super::PROFILE
+            .sites
+            .iter()
+            .filter(|row| core::ptr::eq(row.load(core::sync::atomic::Ordering::Acquire), &SITE));
         assert_eq!(rows.count(), 1);
     }
 
     #[test]
     fn mismatched_ring_decisions_cannot_publish_different_open_and_edge_sites() {
         static SITE: super::Site = super::Site::new(&crate::Metadata::new(
-            "unregistered", "dispatch", crate::Level::INFO, None, None, None,
-            crate::field::FieldSet::new(&[]), crate::Kind::SPAN,
+            "unregistered",
+            "dispatch",
+            crate::Level::INFO,
+            None,
+            None,
+            None,
+            crate::field::FieldSet::new(&[]),
+            crate::Kind::SPAN,
         ));
         let alloc = blaze_own::testing::heap().shared();
         let rings: &'static Rings =
             blaze_own::Box::leak_static(blaze_own::Box::new_in(ok(Rings::new_in(1, 8, alloc)), alloc));
-        let config = RingConfig {
-            rings,
-            wants: |_| true,
-            clock: Clock::Sim(|| 1),
-            limits: TraceLimits::SHIPPED,
-        };
+        let config = RingConfig { rings, wants: |_| true, clock: Clock::Sim(|| 1), limits: TraceLimits::SHIPPED };
         let config: &'static RingConfig = blaze_own::Box::leak_static(blaze_own::Box::new_in(config, alloc));
         for id in [0, 1] {
             let how = super::How::Ring(config, id);
@@ -1032,12 +1037,8 @@ mod tests {
             let alloc = blaze_own::testing::heap().shared();
             let rings: &'static Rings =
                 blaze_own::Box::leak_static(blaze_own::Box::new_in(ok(Rings::new_in(1, 8, alloc)), alloc));
-            let config = RingConfig {
-                rings,
-                wants: |_| true,
-                clock: Clock::Sim(|| 1),
-                limits: TraceLimits { most_text: 17 },
-            };
+            let config =
+                RingConfig { rings, wants: |_| true, clock: Clock::Sim(|| 1), limits: TraceLimits { most_text: 17 } };
             super::event(&config, 1, Parent::Root, &[Some(Value::Display(&Nested(&config)))]);
             let mut entries = [None; 3];
             let next = ok(rings.drain::<3>(Lane(0), 0, |got| match got {
@@ -1047,6 +1048,7 @@ mod tests {
             assert_eq!(next, 3);
             assert_eq!(entries[1], Some(Entry::Text { len: 16, bytes: *b"0123456789abcdef" }));
             assert_eq!(entries[2], Some(Entry::Field { index: 0, value: Raw::Text { kept: 16, cut: 3 } }));
-        }).join());
+        })
+        .join());
     }
 }

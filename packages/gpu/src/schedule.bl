@@ -8,12 +8,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{u32_from_u8, u64_from_u32, u64_from_usize};
 use crate::layout::{
-    BankConfig, BankConflict, CuteLayout, LayoutAlgebraError, LayoutConstraintKind, LayoutEdgeKind,
-    LayoutGraph, LayoutInferError, LayoutNode, LayoutSolution, SpaceKind, Swizzle, TvLayout,
-    const_get, infer_tile_layouts,
+    BankConfig, BankConflict, CuteLayout, LayoutAlgebraError, LayoutConstraintKind, LayoutEdgeKind, LayoutGraph,
+    LayoutInferError, LayoutNode, LayoutSolution, SpaceKind, Swizzle, TvLayout, const_get, infer_tile_layouts,
 };
+use crate::{u32_from_u8, u64_from_u32, u64_from_usize};
 
 /// Hardware vendor family for a compute target.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -226,15 +225,13 @@ impl VerifiedSchedule {
     /// Verified shared-memory CuTe layout for the `M × K` operand tile `A`.
     #[inline]
     pub const fn tile_a_layout(&self) -> CuteLayout {
-        CuteLayout::row_major(self.schedule.tile_m, self.schedule.tile_k)
-            .with_swizzle(self.schedule.swizzle)
+        CuteLayout::row_major(self.schedule.tile_m, self.schedule.tile_k).with_swizzle(self.schedule.swizzle)
     }
 
     /// Verified shared-memory CuTe layout for the K-major `N × K` operand tile `B`.
     #[inline]
     pub const fn tile_b_layout(&self) -> CuteLayout {
-        CuteLayout::row_major(self.schedule.tile_n, self.schedule.tile_k)
-            .with_swizzle(self.schedule.swizzle)
+        CuteLayout::row_major(self.schedule.tile_n, self.schedule.tile_k).with_swizzle(self.schedule.swizzle)
     }
 
     /// Certifies this schedule and its independent tile axes against `target`.
@@ -243,10 +240,7 @@ impl VerifiedSchedule {
         target: &TargetModel,
         proof: blaze_lir::polyhedral::AffineIndependenceProof,
         tiled_axes: [u8; 2],
-    ) -> Result<
-        crate::polyhedral_bridge::ProvenTilePlan,
-        crate::polyhedral_bridge::PolyhedralBridgeError,
-    > {
+    ) -> Result<crate::polyhedral_bridge::ProvenTilePlan, crate::polyhedral_bridge::PolyhedralBridgeError> {
         crate::polyhedral_bridge::prove_tiled_schedule(self.schedule(), target, proof, tiled_axes)
     }
 
@@ -305,8 +299,7 @@ fn partition_2d_threads(tile_m: u32, tile_n: u32, max_threads: u32) -> (u32, u32
             }
             let tm = tm.max(1);
             let prod = tm.saturating_mul(tn);
-            let better = prod > best_prod
-                || (prod == best_prod && tn <= 32 && (best_tn > 32 || tn > best_tn));
+            let better = prod > best_prod || (prod == best_prod && tn <= 32 && (best_tn > 32 || tn > best_tn));
             if better {
                 best_tm = tm;
                 best_tn = tn;
@@ -351,16 +344,10 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
 
     let warpgroups = u32_from_u8(s.producer_warpgroups).saturating_add(u32_from_u8(s.consumer_warpgroups));
     let Some(total_threads) = target.warp_size.checked_mul(warpgroups * WARPS_PER_WARPGROUP) else {
-        return Err(ScheduleError::ExceedsMaxThreads {
-            requested: u32::MAX,
-            max: target.max_threads_per_group,
-        });
+        return Err(ScheduleError::ExceedsMaxThreads { requested: u32::MAX, max: target.max_threads_per_group });
     };
     if total_threads > target.max_threads_per_group {
-        return Err(ScheduleError::ExceedsMaxThreads {
-            requested: total_threads,
-            max: target.max_threads_per_group,
-        });
+        return Err(ScheduleError::ExceedsMaxThreads { requested: total_threads, max: target.max_threads_per_group });
     }
 
     let warp = u64_from_u32(target.warp_size);
@@ -401,12 +388,7 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
         }
     }
 
-    Ok(VerifiedSchedule {
-        schedule: s,
-        target: target.name,
-        shared_bytes_used,
-        total_threads,
-    })
+    Ok(VerifiedSchedule { schedule: s, target: target.name, shared_bytes_used, total_threads })
 }
 
 #[cfg(test)]
@@ -437,13 +419,7 @@ fn schedule_reserves_each_swizzled_operand_in_every_stage() -> Result<(), Rewrit
         verify_schedule(schedule, &target),
         Err(ScheduleError::SharedMemExceeded { required: 1024, available: 1023 })
     );
-    let huge = Schedule {
-        tile_m: 65536,
-        tile_n: 65536,
-        tile_k: 65536,
-        swizzle: Swizzle::NONE,
-        ..schedule
-    };
+    let huge = Schedule { tile_m: 65536, tile_n: 65536, tile_k: 65536, swizzle: Swizzle::NONE, ..schedule };
     assert_eq!(
         verify_schedule(huge, &target),
         Err(ScheduleError::SharedMemExceeded { required: 1u64 << 36, available: 1023 })
@@ -491,14 +467,7 @@ impl LoopAxis {
     /// Constructs a sequential loop `0..extent` with unit step and vector width `1`.
     #[inline]
     pub const fn seq(name: &'static str, extent: u32, carries_dep: bool) -> Self {
-        Self {
-            name,
-            extent,
-            step: 1,
-            binding: AxisBinding::Seq,
-            vector_width: 1,
-            carries_dep,
-        }
+        Self { name, extent, step: 1, binding: AxisBinding::Seq, vector_width: 1, carries_dep }
     }
 }
 
@@ -608,12 +577,7 @@ impl LoopNest {
     /// Creates an empty [`LoopNest`].
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            loops: [None; MAX_LOOPS],
-            num_loops: 0,
-            buffers: [None; MAX_BUFFERS],
-            num_buffers: 0,
-        }
+        Self { loops: [None; MAX_LOOPS], num_loops: 0, buffers: [None; MAX_BUFFERS], num_buffers: 0 }
     }
 
     /// Applies independence facts for this nest's modeled domain and accesses.
@@ -660,7 +624,8 @@ impl LoopNest {
     /// Finds the first loop matching `name`.
     pub fn cursor_by_name(&self, name: &str) -> Option<LoopCursor> {
         let active = self.loops.get(..usize::from(self.num_loops))?;
-        (0..self.num_loops).zip(active)
+        (0..self.num_loops)
+            .zip(active)
             .find(|(_, slot)| slot.is_some_and(|axis| axis.name == name))
             .map(|(i, _)| LoopCursor(i))
     }
@@ -788,8 +753,7 @@ impl LoopNest {
             vector_width: b.vector_width,
             carries_dep: a.carries_dep || b.carries_dep,
         };
-        let slots = self.loops.get_mut(first.index()..usize::from(self.num_loops))
-            .ok_or(RewriteError::TooManyLoops)?;
+        let slots = self.loops.get_mut(first.index()..usize::from(self.num_loops)).ok_or(RewriteError::TooManyLoops)?;
         let Some((head, rest)) = slots.split_first_mut() else {
             return Err(RewriteError::InvalidCursor(first));
         };
@@ -826,25 +790,17 @@ impl LoopNest {
         match space {
             SpaceKind::Shared => {
                 if target.banks > 0 {
-                    layout
-                        .check_bank_conflicts(elem_bytes, target.bank_config())
-                        .map_err(RewriteError::BankConflict)?;
+                    layout.check_bank_conflicts(elem_bytes, target.bank_config()).map_err(RewriteError::BankConflict)?;
                 }
                 let required = buf.end_offset(self.total_shared_bytes());
                 if required > u64::from(target.shared_mem_bytes) {
-                    return Err(RewriteError::SharedMemExceeded {
-                        required,
-                        available: target.shared_mem_bytes,
-                    });
+                    return Err(RewriteError::SharedMemExceeded { required, available: target.shared_mem_bytes });
                 }
             }
             SpaceKind::TensorMem => {
                 let required = buf.end_offset(self.staged_bytes(SpaceKind::TensorMem));
                 if required > u64::from(target.tensor_mem_bytes) {
-                    return Err(RewriteError::SharedMemExceeded {
-                        required,
-                        available: target.tensor_mem_bytes,
-                    });
+                    return Err(RewriteError::SharedMemExceeded { required, available: target.tensor_mem_bytes });
                 }
             }
             SpaceKind::Global | SpaceKind::Reg => {}
@@ -907,13 +863,7 @@ pub const MAX_CONFIG_CANDIDATES: usize = 32;
 /// Finds a 1-way bank-conflict-free element-space [`Swizzle`] for both `A (tile_m × tile_k)` and
 /// `B (tile_n × tile_k)` under `cfg`, returning `Swizzle::NONE` when unswizzled is already
 /// conflict-free or the target has no SRAM banks.
-fn synthesize_ab_swizzle(
-    tile_m: u32,
-    tile_n: u32,
-    tile_k: u32,
-    elem_bytes: u32,
-    cfg: BankConfig,
-) -> Option<Swizzle> {
+fn synthesize_ab_swizzle(tile_m: u32, tile_n: u32, tile_k: u32, elem_bytes: u32, cfg: BankConfig) -> Option<Swizzle> {
     if cfg.banks <= 1 || elem_bytes == 0 {
         return Some(Swizzle::NONE);
     }
@@ -1005,17 +955,9 @@ impl LateConfig {
     /// Lifts a live-probed [`blaze_hw_probe::SynthesizedSchedule`] into a Helion [`LateConfig`],
     /// translating warp counts to warpgroups and synthesizing a bank-conflict-free element-space
     /// [`Swizzle`] matching `synth.proof.bank_count()`.
-    pub fn from_synthesized(
-        synth: &blaze_hw_probe::SynthesizedSchedule,
-        elem_bytes: u32,
-        goal: OptGoal,
-    ) -> Self {
+    pub fn from_synthesized(synth: &blaze_hw_probe::SynthesizedSchedule, elem_bytes: u32, goal: OptGoal) -> Self {
         let banks = u32::from(synth.proof.bank_count());
-        let bank_cfg = BankConfig {
-            banks,
-            word_bytes: 4,
-            warp_lanes: if banks == 0 { 0 } else { banks.min(32) },
-        };
+        let bank_cfg = BankConfig { banks, word_bytes: 4, warp_lanes: if banks == 0 { 0 } else { banks.min(32) } };
         let swizzle = synthesize_ab_swizzle(synth.tile_m, synth.tile_n, synth.tile_k, elem_bytes, bank_cfg)
             .unwrap_or_else(|| {
                 if synth.swizzle_bits > 0 && synth.swizzle_shift > 0 {
@@ -1054,14 +996,7 @@ pub struct ConfigSpace {
 impl ConfigSpace {
     /// Enumerates up to [`MAX_CONFIG_CANDIDATES`] statically verified [`LateConfig`] candidates
     /// that pass [`verify_schedule`] on `target` for problem `(m, n, k, elem_bytes, goal)`.
-    pub fn enumerate_valid(
-        m: u32,
-        n: u32,
-        k: u32,
-        elem_bytes: u32,
-        goal: OptGoal,
-        target: &TargetModel,
-    ) -> Self {
+    pub fn enumerate_valid(m: u32, n: u32, k: u32, elem_bytes: u32, goal: OptGoal, target: &TargetModel) -> Self {
         let mut space = Self { configs: [None; MAX_CONFIG_CANDIDATES], len: 0 };
         if m == 0 || n == 0 || k == 0 || elem_bytes == 0 {
             return space;
@@ -1247,11 +1182,7 @@ impl BoundKernel {
 
 /// Helion-style late config binding: statically verifies `cfg` and every staged buffer in `nest`
 /// against `target`, producing a proof-carrying [`BoundKernel`].
-pub fn bind_config(
-    nest: &LoopNest,
-    cfg: LateConfig,
-    target: &TargetModel,
-) -> Result<BoundKernel, ScheduleError> {
+pub fn bind_config(nest: &LoopNest, cfg: LateConfig, target: &TargetModel) -> Result<BoundKernel, ScheduleError> {
     if nest.num_loops == 0 {
         return Err(ScheduleError::ZeroTileDim);
     }
@@ -1278,8 +1209,7 @@ pub fn bind_config(
         let bank_cfg = target.bank_config();
         for buf in nest.buffers.iter().take(usize::from(nest.num_buffers)).flatten() {
             if buf.space == SpaceKind::Shared {
-                buf.layout.check_bank_conflicts(buf.elem_bytes, bank_cfg)
-                    .map_err(ScheduleError::BankConflict)?;
+                buf.layout.check_bank_conflicts(buf.elem_bytes, bank_cfg).map_err(ScheduleError::BankConflict)?;
             }
         }
     }
@@ -1290,15 +1220,7 @@ pub fn bind_config(
         return Err(ScheduleError::UnalignedToWarp);
     };
 
-    Ok(BoundKernel {
-        nest: *nest,
-        config: cfg,
-        verified,
-        target: *target,
-        tile_a,
-        tile_b,
-        tv,
-    })
+    Ok(BoundKernel { nest: *nest, config: cfg, verified, target: *target, tile_a, tile_b, tv })
 }
 
 // ===========================================================================
@@ -1341,12 +1263,7 @@ pub struct FlattenedKernelSet {
 impl FlattenedKernelSet {
     /// Builds and verifies flattening capacity thresholds for `(outer_max, inner_max, elem_bytes)`
     /// on `target`.
-    pub fn build(
-        outer_max: u32,
-        inner_max: u32,
-        elem_bytes: u32,
-        target: &TargetModel,
-    ) -> Result<Self, ScheduleError> {
+    pub fn build(outer_max: u32, inner_max: u32, elem_bytes: u32, target: &TargetModel) -> Result<Self, ScheduleError> {
         if outer_max == 0 || inner_max == 0 || elem_bytes == 0 {
             return Err(ScheduleError::ZeroTileDim);
         }
@@ -1362,14 +1279,7 @@ impl FlattenedKernelSet {
         }
         let intra_group_inner_cap = sram_elem_cap.min(inner_max).max(1);
         let seq_outer_threshold = target.max_threads_per_group.max(target.warp_size.saturating_mul(4));
-        Ok(Self {
-            outer_max,
-            inner_max,
-            elem_bytes,
-            intra_group_inner_cap,
-            seq_outer_threshold,
-            target: target.name,
-        })
+        Ok(Self { outer_max, inner_max, elem_bytes, intra_group_inner_cap, seq_outer_threshold, target: target.name })
     }
 
     /// Select a candidate for `(outer_len, inner_len)` on `target`. Before dispatch,

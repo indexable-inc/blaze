@@ -16,7 +16,6 @@
 //!               info, wait {timeout_ms?}, read {stage?, stream?, offset?, max_bytes?, wait_ms?}
 //!     stages:   info, read {stream?, offset?, ...}
 //! The old ops (send, screen, resize, kill, run_kill, run_read, ...) stay as aliases.
-use blaze_sys::posix::signal;
 use crate::daemon::Daemon;
 use crate::err::{Context, Error, Result};
 use crate::json::{self, J};
@@ -24,6 +23,7 @@ use crate::proto::{self, H, List, Map, Reply, Request as Req, Value};
 use crate::sync::Mutex;
 use crate::{db, messages, runs};
 use blaze_data::value;
+use blaze_sys::posix::signal;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -49,7 +49,8 @@ pub fn parse(id: &str) -> Option<Target> {
 
 /// The live object holding `name`.
 fn live_named(d: &Daemon, name: &str) -> Option<String> {
-    let s = d.sessions.lock().values().find(|s| s.name.as_deref() == Some(name) && s.exit.lock().is_none()).map(|s| s.id);
+    let s =
+        d.sessions.lock().values().find(|s| s.name.as_deref() == Some(name) && s.exit.lock().is_none()).map(|s| s.id);
     s.map(|n| format!("s{n}")).or_else(|| runs::live_named(name))
 }
 
@@ -67,7 +68,12 @@ pub fn resolve(d: &Daemon, id_or_name: &str) -> Result<String> {
 
 fn kind_of(d: &Daemon, id: &str, a: H) -> String {
     match parse(id) {
-        Some(Target::Session(n)) => d.get(n).map(|s| s.kind.clone()).ok().or_else(|| db::object_kind_meta(id, a).map(|k| k.0)).unwrap_or_default(),
+        Some(Target::Session(n)) => d
+            .get(n)
+            .map(|s| s.kind.clone())
+            .ok()
+            .or_else(|| db::object_kind_meta(id, a).map(|k| k.0))
+            .unwrap_or_default(),
         Some(Target::Run(_)) => "proc".into(),
         Some(Target::Stage(..)) => "stage".into(),
         None => String::new(),
@@ -81,7 +87,9 @@ fn session_num(v: Option<&Value>, a: H) -> Result<Option<u64>> {
         Some(Value::Float(_)) => None,
         Some(Value::Text(s)) => match parse(s.as_str()) {
             Some(Target::Session(n)) => Some(n),
-            Some(Target::Run(_) | Target::Stage(_, _)) | None => return Err(Error::msg(format!("parent {:?} of an agent must be a session (s7)", s.as_str()))),
+            Some(Target::Run(_) | Target::Stage(_, _)) | None => {
+                return Err(Error::msg(format!("parent {:?} of an agent must be a session (s7)", s.as_str())))
+            }
         },
         Some(other) => return Err(Error::msg(format!("bad parent {}", json::line(other, a)))),
     })
@@ -129,13 +137,23 @@ fn spawn_value(d: &Arc<Daemon>, mut v: Value, a: H) -> Result<Value> {
             Some(Value::Text(p)) => match parse(p.as_str()) {
                 Some(Target::Session(n)) => session = Some(n),
                 Some(Target::Run(r)) => parent = Some(r),
-                Some(Target::Stage(_, _)) | None => return Err(Error::msg(format!("parent {:?} must be a session (s7) or a run (r12)", p.as_str()))),
+                Some(Target::Stage(_, _)) | None => {
+                    return Err(Error::msg(format!("parent {:?} must be a session (s7) or a run (r12)", p.as_str())))
+                }
             },
             Some(other) => return Err(Error::msg(format!("bad parent {}", json::line(other, a)))),
         }
         let r = runs::spawn(
-            cmd, cwd, env, jv.k("clear_env").bool().unwrap_or(false), session, parent, jv.k("stdin").str().map(str::to_string),
-            name.clone(), jv.k("live_stdin").bool().unwrap_or(true), a,
+            cmd,
+            cwd,
+            env,
+            jv.k("clear_env").bool().unwrap_or(false),
+            session,
+            parent,
+            jv.k("stdin").str().map(str::to_string),
+            name.clone(),
+            jv.k("live_stdin").bool().unwrap_or(true),
+            a,
         )?;
         J::of(&r).k("id").str().unwrap_or_default().to_string()
     } else {
@@ -239,7 +257,14 @@ fn sig_num(v: Option<&Value>) -> Result<i32> {
 /// Dispatch one RPC. `handle` runs an old-style socket request (so `prompt` goes through the same
 /// per-kind `send` path as every other client).
 /// `args` is the call's open record as the client sent it; the answer's texts are in `a`.
-pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req) -> Result<Reply>, a: H) -> Result<Reply> {
+pub fn rpc(
+    d: &Daemon,
+    id: &str,
+    method: &str,
+    args: &Value,
+    handle: impl Fn(Req) -> Result<Reply>,
+    a: H,
+) -> Result<Reply> {
     let ja = J::of(args);
     let id = resolve(d, id)?;
     let arg = |k: &str| ja.k(k).str().map(str::to_string);
@@ -284,7 +309,10 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
             }),
             "kill" => handle(Req::Kill { id: n }),
             "forget" => handle(Req::Forget { id: n }),
-            "rename" => handle(Req::Rename { id: n, title: arg_text("title").context("rename needs args.title (\"\": its name taken away)")? }),
+            "rename" => handle(Req::Rename {
+                id: n,
+                title: arg_text("title").context("rename needs args.title (\"\": its name taken away)")?,
+            }),
             "signal" => {
                 d.get(n)?.signal(sig_num(args.get("sig"))?)?;
                 Ok(Reply::Ok)
@@ -295,7 +323,12 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
                 messages::sync_object(&id, a)?;
                 Ok(Reply::Ok)
             }
-            m => return Err(Error::msg(format!("{id} ({}) has no method {m:?} (prompt input interrupt resize kill signal screen info sync forget rename)", kind_of(d, &id, a)))),
+            m => {
+                return Err(Error::msg(format!(
+                    "{id} ({}) has no method {m:?} (prompt input interrupt resize kill signal screen info sync forget rename)",
+                    kind_of(d, &id, a)
+                )))
+            }
         },
         Some(Target::Run(r)) => {
             let rec = |v: Value| proto::record(v, a).map(Reply::Record);
@@ -306,7 +339,11 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
                 "interrupt" => rec(runs::signal(&r, signal::SIGINT, a)?),
                 "signal" => {
                     let sig = sig_num(args.get("sig"))?;
-                    if sig == signal::SIGTERM && ja.k("sig").is_null() { rec(runs::run_kill(&r, a)?) } else { rec(runs::signal(&r, sig, a)?) }
+                    if sig == signal::SIGTERM && ja.k("sig").is_null() {
+                        rec(runs::run_kill(&r, a)?)
+                    } else {
+                        rec(runs::signal(&r, sig, a)?)
+                    }
                 }
                 "info" | "status" => info(d, &id, a).map(Reply::Record),
                 "wait" => {
@@ -314,7 +351,11 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
                     info(d, &r, a).map(Reply::Record)
                 }
                 "read" => rec(read(&r, ja.k("stage").u64().map(usize::try_from).transpose()?, args, a)?),
-                m => return Err(Error::msg(format!("{id} (proc) has no method {m:?} (stdin close_stdin kill signal interrupt info wait read)"))),
+                m => {
+                    return Err(Error::msg(format!(
+                        "{id} (proc) has no method {m:?} (stdin close_stdin kill signal interrupt info wait read)"
+                    )))
+                }
             }
         }
         Some(Target::Stage(r, k)) => match method {
@@ -346,7 +387,13 @@ fn read(id: &str, stage: Option<usize>, args: &Value, a: H) -> Result<Value> {
 ///
 /// # Errors
 /// Naming each missing or doubled field.
-fn explicit_sub_agent(kind: &str, name: Option<&str>, model: Option<&str>, effort: Option<&str>, args: &[String]) -> Result<()> {
+fn explicit_sub_agent(
+    kind: &str,
+    name: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    args: &[String],
+) -> Result<()> {
     if !matches!(kind, "claude" | "codex" | "cursor") {
         return Ok(());
     }
@@ -360,16 +407,26 @@ fn explicit_sub_agent(kind: &str, name: Option<&str>, model: Option<&str>, effor
     // The effort is required exactly when the model's listed entry takes efforts: a kind that has listed none yet
     // (codex before its first start) or a model without efforts (cursor) cannot be given one (models::check).
     let takes_effort = model.is_some_and(|m| {
-        crate::chat::models::snapshot().get(kind).and_then(|l| l.iter().find(|c| c.is(m))).is_some_and(|c| !c.efforts.is_empty())
+        crate::chat::models::snapshot()
+            .get(kind)
+            .and_then(|l| l.iter().find(|c| c.is(m)))
+            .is_some_and(|c| !c.efforts.is_empty())
     });
     if takes_effort && effort.map_or(true, str::is_empty) {
         missing.push("effort");
     }
     if !missing.is_empty() {
-        return Err(Error::msg(format!("a {kind} sub agent needs an explicit {}: spawn('{kind}', {{ name, model, effort, prompt }})", missing.join(", "))));
+        return Err(Error::msg(format!(
+            "a {kind} sub agent needs an explicit {}: spawn('{kind}', {{ name, model, effort, prompt }})",
+            missing.join(", ")
+        )));
     }
-    if let Some(flag) = args.iter().find(|a| ["--model", "--effort"].iter().any(|f| a == f || a.starts_with(&format!("{f}=")))) {
-        return Err(Error::msg(format!("{flag} in args: say the model and effort as spawn's own model and effort fields")));
+    if let Some(flag) =
+        args.iter().find(|a| ["--model", "--effort"].iter().any(|f| a == f || a.starts_with(&format!("{f}="))))
+    {
+        return Err(Error::msg(format!(
+            "{flag} in args: say the model and effort as spawn's own model and effort fields"
+        )));
     }
     Ok(())
 }

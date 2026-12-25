@@ -21,7 +21,13 @@
 //! members compare equal when they have as many words, which every caller keeps by sizing
 //! the sets of one domain alike.
 
-use core::{alloc::Allocator, fmt, hash, iter::{FusedIterator, Walk}, marker::PhantomData, ops::Range};
+use core::{
+    alloc::Allocator,
+    fmt, hash,
+    iter::{FusedIterator, Walk},
+    marker::PhantomData,
+    ops::Range,
+};
 
 use blaze_int::Int;
 use blaze_swiss::sync::atomic::{AtomicU64, Ordering};
@@ -517,11 +523,7 @@ impl<S: WordsMut, I: BitIndex> Bits<S, I> {
         let (ours, theirs) = (self.words_mut(), other.words());
         let shared = ours.len().min(theirs.len());
         let (source, extra) = theirs.split_at(shared);
-        assert!(
-            is_zero(extra),
-            "a copy of a set with a member past {} bits",
-            ours.len() * 64
-        );
+        assert!(is_zero(extra), "a copy of a set with a member past {} bits", ours.len() * 64);
         let (head, tail) = ours.split_at_mut(shared);
         head.copy_from_slice(source);
         tail.fill(0);
@@ -882,9 +884,9 @@ fn is_zero(words: &[u64]) -> bool {
 fn count_words(words: &[u64]) -> usize {
     // The rounded capacity can overflow even when the population fits.
     if words.len() > usize::MAX / 64 {
-        let Some(count) = words.iter().try_fold(0usize, |sum, word| {
-            sum.checked_add(word.count_ones().widen_to::<usize>())
-        }) else {
+        let Some(count) =
+            words.iter().try_fold(0usize, |sum, word| sum.checked_add(word.count_ones().widen_to::<usize>()))
+        else {
             panic!("bit count overflow");
         };
         return count;
@@ -976,12 +978,7 @@ impl<I: BitIndex, S: Words> BitMatrix<I, S> {
     /// The matrix of `rows` rows of `columns` bits in `data`, which holds exactly their words.
     pub fn from_words(rows: usize, columns: usize, data: S) -> Self {
         let (row_words, total) = matrix_words(rows, columns);
-        assert_eq!(
-            data.words().len(),
-            total,
-            "{rows} rows of {columns} bits in {} words",
-            data.words().len()
-        );
+        assert_eq!(data.words().len(), total, "{rows} rows of {columns} bits in {} words", data.words().len());
         BitMatrix { rows, row_words, data, index: PhantomData }
     }
 
@@ -1050,11 +1047,7 @@ impl<I: BitIndex, S: WordsMut> BitMatrix<I, S> {
 
     /// Row `into` gains the members of row `from`; whether it gained any.
     pub fn union_rows(&mut self, into: usize, from: usize) -> bool {
-        assert!(
-            into < self.rows && from < self.rows,
-            "rows {into} and {from} of a matrix of {}",
-            self.rows
-        );
+        assert!(into < self.rows && from < self.rows, "rows {into} and {from} of a matrix of {}", self.rows);
         if into == from {
             return false;
         }
@@ -1064,11 +1057,7 @@ impl<I: BitIndex, S: WordsMut> BitMatrix<I, S> {
         let (_, low) = low.split_at_mut(into.min(from) * words);
         let (first, _) = low.split_at_mut(words);
         let (second, _) = high.split_at_mut(words);
-        if into < from {
-            union_words(first, second)
-        } else {
-            union_words(second, first)
-        }
+        if into < from { union_words(first, second) } else { union_words(second, first) }
     }
 
     /// Row `row` gains `other`'s members; whether it gained any.
@@ -1089,19 +1078,13 @@ impl<I: BitIndex, S: WordsMut> BitMatrix<I, S> {
 impl<I, S: Clone> Clone for BitMatrix<I, S> {
     fn clone(&self) -> Self {
         // clone: a matrix's buffer, where its owner copies the analysis
-        BitMatrix {
-            rows: self.rows,
-            row_words: self.row_words,
-            data: self.data.clone(),
-            index: PhantomData,
-        }
+        BitMatrix { rows: self.rows, row_words: self.row_words, data: self.data.clone(), index: PhantomData }
     }
 }
 
 impl<I, S: Words> PartialEq for BitMatrix<I, S> {
     fn eq(&self, other: &Self) -> bool {
-        (self.rows, self.row_words) == (other.rows, other.row_words)
-            && self.data.words() == other.data.words()
+        (self.rows, self.row_words) == (other.rows, other.row_words) && self.data.words() == other.data.words()
     }
 }
 
@@ -1265,9 +1248,10 @@ impl Ranked {
     /// How many members it has.
     pub fn count(&self) -> usize {
         // Construction checks the total population and stores one rank per word.
-        self.ranks.last().zip(self.words.last()).map_or(0, |(&rank, word)| {
-            rank.widen_to::<usize>() + word.count_ones().widen_to::<usize>()
-        })
+        self.ranks
+            .last()
+            .zip(self.words.last())
+            .map_or(0, |(&rank, word)| rank.widen_to::<usize>() + word.count_ones().widen_to::<usize>())
     }
 
     /// The members, ascending.
@@ -1409,12 +1393,7 @@ impl<'a> AtomicBitSlice<'a> {
     /// swap's and the store's, so `Relaxed`, `Release` or `SeqCst`. Panics when `to` is
     /// shorter.
     pub fn move_into(&self, to: AtomicBitSlice<'_>, order: Ordering) {
-        assert!(
-            to.words.len() >= self.words.len(),
-            "a move of {} words into {}",
-            self.words.len(),
-            to.words.len()
-        );
+        assert!(to.words.len() >= self.words.len(), "a move of {} words into {}", self.words.len(), to.words.len());
         for (from, to) in self.words.iter().zip(to.words) {
             to.store(from.swap(0, order), order);
         }

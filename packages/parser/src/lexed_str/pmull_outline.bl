@@ -239,11 +239,7 @@ impl LexedStr<'_> {
             'suffix: while cursor < end {
                 let active = u64::MAX << (cursor - base);
                 let slashes = masks.slashes & active;
-                let escaped = if slashes != 0 || carry {
-                    escaped_mask(slashes, &mut carry)
-                } else {
-                    0
-                };
+                let escaped = if slashes != 0 || carry { escaped_mask(slashes, &mut carry) } else { 0 };
                 let quotes = masks.quotes & active & !escaped;
                 let parity = if quotes == 0 { 0 } else { prefix_xor_u64(quotes) };
                 let strings = parity ^ 0u64.wrapping_sub(u64::from(inside));
@@ -282,12 +278,9 @@ impl LexedStr<'_> {
                                 // guarded prefixes and raw strings, including error recovery.
                                 let mut lexer = Cursor::new(&text[start..], FrontmatterAllowed::No);
                                 let token = lexer.advance_token();
-                                if !edition.at_least_2024()
-                                    && token.kind == rustc_lexer::TokenKind::GuardedStrPrefix
-                                {
+                                if !edition.at_least_2024() && token.kind == rustc_lexer::TokenKind::GuardedStrPrefix {
                                     start + 1
-                                } else if !edition.at_least_2021()
-                                    && token.kind == rustc_lexer::TokenKind::RawLifetime
+                                } else if !edition.at_least_2021() && token.kind == rustc_lexer::TokenKind::RawLifetime
                                 {
                                     start + 2
                                 } else {
@@ -364,25 +357,72 @@ mod tests {
     fn regions_and_delimiters_match_rust_lexer() {
         for fragment in [
             "{ { } { { } } } {}",
-            r#""\"}""#, r#""\\" {}"#, r#""\\\"{""#, r#""\\\\" {}"#,
-            r#"'\''"#, r#"'"'"#, "'{'", "'}'", r"'\\'", r"'\u{7b}'", "'🦀'",
-            r#"b'"'"#, "b'{'", r"b'\''",
-            "'a", "'static", "'_", "'a: 'b", "'a, 'b", "'label: { }", "'r#match { }",
-            "'!\n{}", "'!/* } */ {}", "b'invalid }' {}",
+            r#""\"}""#,
+            r#""\\" {}"#,
+            r#""\\\"{""#,
+            r#""\\\\" {}"#,
+            r#"'\''"#,
+            r#"'"'"#,
+            "'{'",
+            "'}'",
+            r"'\\'",
+            r"'\u{7b}'",
+            "'🦀'",
+            r#"b'"'"#,
+            "b'{'",
+            r"b'\''",
+            "'a",
+            "'static",
+            "'_",
+            "'a: 'b",
+            "'a, 'b",
+            "'label: { }",
+            "'r#match { }",
+            "'!\n{}",
+            "'!/* } */ {}",
+            "b'invalid }' {}",
             "fn f<'a, 'b>(x: &'a str, y: &'b str) { }",
-            "where 'a: 'b { }", "'a {} 'b", "'名 {} 'é",
-            r#"r"{""#, r##"r#" { " } "#"##, r###"r##" "# { "##"###,
-            r##"br#"}"#"##, r##"cr#"{"#"##, r###"cr##" } "##"###,
-            r#"r"\" {}"#, r##"r#"\"# {}"##,
-            "r#match { }", "r#struct { }", "r#type { }", r#"foo_r"{""#, r#"foo_r"\"{""#,
-            r#"foo_br"\"{""#, r#"foo_cr"\"{""#, "foo_r#\"{}", "foo_br#\"{}", "foo_cr#\"{}",
-            "r#\"x\"#r\"\\\"}\"", "r#{ } {}", "r##{ } {}",
-            r##"r#r"\"}""##, r#"'r"\"{""#,
-            r#"名r"\"}""#, r#"b"}""#, r#"c"{""#,
-            r#""🦀 {'/* // }""#, "fn 名é() { /* 🦀 } */ }",
-            "/* /* { */ } */", "/* \" */ { }", r#""/*" } "*/""#,
-            "// {\n", "// {\r\n", "// \"\n", "// \"\r\n", "// 🦀 }\n",
-            "{ a / b }", "{ // }\n /* \" */ { '}' } }",
+            "where 'a: 'b { }",
+            "'a {} 'b",
+            "'名 {} 'é",
+            r#"r"{""#,
+            r##"r#" { " } "#"##,
+            r###"r##" "# { "##"###,
+            r##"br#"}"#"##,
+            r##"cr#"{"#"##,
+            r###"cr##" } "##"###,
+            r#"r"\" {}"#,
+            r##"r#"\"# {}"##,
+            "r#match { }",
+            "r#struct { }",
+            "r#type { }",
+            r#"foo_r"{""#,
+            r#"foo_r"\"{""#,
+            r#"foo_br"\"{""#,
+            r#"foo_cr"\"{""#,
+            "foo_r#\"{}",
+            "foo_br#\"{}",
+            "foo_cr#\"{}",
+            "r#\"x\"#r\"\\\"}\"",
+            "r#{ } {}",
+            "r##{ } {}",
+            r##"r#r"\"}""##,
+            r#"'r"\"{""#,
+            r#"名r"\"}""#,
+            r#"b"}""#,
+            r#"c"{""#,
+            r#""🦀 {'/* // }""#,
+            "fn 名é() { /* 🦀 } */ }",
+            "/* /* { */ } */",
+            "/* \" */ { }",
+            r#""/*" } "*/""#,
+            "// {\n",
+            "// {\r\n",
+            "// \"\n",
+            "// \"\r\n",
+            "// 🦀 }\n",
+            "{ a / b }",
+            "{ // }\n /* \" */ { '}' } }",
         ] {
             at_boundaries(fragment, " {}");
             // A stray close at depth zero is invisible. Inside a body, the same
@@ -414,9 +454,9 @@ mod tests {
                     let padding = " ".repeat(pad);
                     let source = format!("{{{padding}{prefix}r\"\\\" }} {{}}");
                     let lexed = LexedStr::new(edition, &source);
-                    assert!((0..lexed.len()).any(|i| {
-                        lexed.kind(i) == SyntaxKind::STRING && lexed.text(i) == "r\"\\\""
-                    }));
+                    assert!(
+                        (0..lexed.len()).any(|i| { lexed.kind(i) == SyntaxKind::STRING && lexed.text(i) == "r\"\\\"" })
+                    );
                     let Ok(end) = u32::try_from(source.len()) else { panic!("source too long") };
                     assert_eq!(
                         LexedStr::scan_top_level_body_spans_for(edition, &source),
@@ -436,10 +476,7 @@ mod tests {
         let Some(close) = source.find("} fn b") else { panic!("missing first closing brace") };
         let Ok(end) = u32::try_from(close + 1) else { panic!("source too long") };
         for edition in [Edition::Edition2015, Edition::Edition2018] {
-            assert_eq!(
-                LexedStr::scan_top_level_body_spans_for(edition, source),
-                [6..end, end + 7..end + 9],
-            );
+            assert_eq!(LexedStr::scan_top_level_body_spans_for(edition, source), [6..end, end + 7..end + 9],);
         }
     }
 
@@ -447,10 +484,7 @@ mod tests {
     fn older_editions_treat_regex_prefixes_as_identifiers() {
         use crate::Edition;
 
-        for source in [
-            r#"fn a(){ m!(re"\"} fn fake"); } fn b(){}"#,
-            r##"fn a(){ m!(re#"\"} fn fake"#); } fn b(){}"##,
-        ] {
+        for source in [r#"fn a(){ m!(re"\"} fn fake"); } fn b(){}"#, r##"fn a(){ m!(re#"\"} fn fake"#); } fn b(){}"##] {
             let Some(close) = source.find("} fn b") else { panic!("missing first closing brace") };
             let Ok(end) = u32::try_from(close + 1) else { panic!("source too long") };
             for edition in [Edition::Edition2018, Edition::Edition2021] {
@@ -465,31 +499,20 @@ mod tests {
 
     #[test]
     fn f_prefix_uses_ordinary_rust_string_boundaries() {
-        for expr in [
-            r#"x+f"{"}"}""#,
-            r#"x-f"{f"{ "{" }"}""#,
-        ] {
+        for expr in [r#"x+f"{"}"}""#, r#"x-f"{f"{ "{" }"}""#] {
             at_boundaries(&format!("{{ {expr} }}"), " {}");
         }
     }
 
     #[test]
     fn regex_literals_keep_the_following_body_visible() {
-        for expr in [
-            r##"re#"[}]"#"##,
-            r##"re#"["}]"#"##,
-            r#"re"\""#,
-        ] {
+        for expr in [r##"re#"[}]"#"##, r##"re#"["}]"#"##, r#"re"\""#] {
             for pad in [0, 48, 49, 50, 51, 52, 114] {
                 let padding = " ".repeat(pad);
                 let first = format!("fn f(){{let p={padding}{expr};}}");
                 let source = format!("{first} fn g(){{}}");
                 let Ok(end) = u32::try_from(first.len()) else { panic!("first item too long") };
-                assert_eq!(
-                    LexedStr::scan_top_level_body_spans(&source),
-                    [6..end, end + 7..end + 9],
-                    "{source}",
-                );
+                assert_eq!(LexedStr::scan_top_level_body_spans(&source), [6..end, end + 7..end + 9], "{source}",);
             }
         }
         // These apparent prefixes belong to longer identifiers or literal suffixes.
@@ -510,14 +533,11 @@ mod tests {
 
         for start in 48..=130 {
             let pad = " ".repeat(start - "fn f() { ".len());
-            let text = format!(
-                r###"fn f() {{ {pad}br#"}}"#; '}}'; /* {{ */ {{ "}}" }} }} fn g() {{}}"###
-            );
+            let text = format!(r###"fn f() {{ {pad}br#"}}"#; '}}'; /* {{ */ {{ "}}" }} }} fn g() {{}}"###);
             let expected = reference(&text);
             let lexed = LexedStr::new_outline(Edition::CURRENT, &text);
-            let mut bodies = (0..lexed.len())
-                .filter(|&i| lexed.kind(i) == SyntaxKind::LAZY_BODY)
-                .map(|i| lexed.text_range(i));
+            let mut bodies =
+                (0..lexed.len()).filter(|&i| lexed.kind(i) == SyntaxKind::LAZY_BODY).map(|i| lexed.text_range(i));
             assert_eq!(expected.len(), 2);
             for span in expected {
                 assert_eq!(bodies.next(), Some(crate::wide(span.start)..crate::wide(span.end)));
@@ -525,9 +545,16 @@ mod tests {
             assert_eq!(bodies.next(), None);
         }
         for text in [
-            "fn f() { #[a] }", "fn f() { < }", "fn f() { /// doc\n }",
-            "fn f() { \"a\rb\" }", "fn f() { r#\"a\rb\"# }", "fn f() { /** a\rb */ x }",
-            "fn f() { builtin }", "fn f() { \"\\q\" }", "fn f() { /*/ }", "fn f() { /*/*/ }",
+            "fn f() { #[a] }",
+            "fn f() { < }",
+            "fn f() { /// doc\n }",
+            "fn f() { \"a\rb\" }",
+            "fn f() { r#\"a\rb\"# }",
+            "fn f() { /** a\rb */ x }",
+            "fn f() { builtin }",
+            "fn f() { \"\\q\" }",
+            "fn f() { /*/ }",
+            "fn f() { /*/*/ }",
         ] {
             let lexed = LexedStr::new_outline(Edition::CURRENT, text);
             assert!((0..lexed.len()).all(|i| lexed.kind(i) != SyntaxKind::LAZY_BODY));
@@ -537,10 +564,9 @@ mod tests {
     #[test]
     fn eof_preserves_only_completed_spans() {
         for fragment in [
-            "", "{", "}", "} {} {", "{ { }", "// {", "// \"", "{ // }",
-            "\" } {}", "{ \" }", "\"\\", "/* } {}", "{ /* /* */ }",
-            "/*/ {}", "/*/*/ {}", "/*/*/ */ {}", "/*/*/ */ */ {}",
-            "r\" } {}", "r#\" } \" {}", "{ cr##\" } \"# {}",
+            "", "{", "}", "} {} {", "{ { }", "// {", "// \"", "{ // }", "\" } {}", "{ \" }", "\"\\", "/* } {}",
+            "{ /* /* */ }", "/*/ {}", "/*/*/ {}", "/*/*/ */ {}", "/*/*/ */ */ {}", "r\" } {}", "r#\" } \" {}",
+            "{ cr##\" } \"# {}",
         ] {
             at_boundaries(fragment, "");
         }

@@ -117,7 +117,8 @@ impl ScriptKind {
     pub const fn classify_char(ch: char) -> Self {
         match ch {
             '\u{00D7}' | '\u{00F7}' => Self::Other,
-            'A'..='Z' | 'a'..='z'
+            'A'..='Z'
+            | 'a'..='z'
             | '\u{00C0}'..='\u{024F}'
             | '\u{1E00}'..='\u{1EFF}'
             | '\u{FB00}'..='\u{FB06}'
@@ -129,15 +130,9 @@ impl ScriptKind {
             | '\u{20000}'..='\u{2FA1F}'
             | '\u{30000}'..='\u{3134F}'
             | '\u{31350}'..='\u{323AF}' => Self::Han,
-            '\u{3040}'..='\u{30FF}'
-            | '\u{31F0}'..='\u{31FF}'
-            | '\u{FF65}'..='\u{FF9F}' => Self::Kana,
-            '\u{AC00}'..='\u{D7AF}'
-            | '\u{1100}'..='\u{11FF}'
-            | '\u{3130}'..='\u{318F}' => Self::Hangul,
-            '\u{0400}'..='\u{052F}'
-            | '\u{2DE0}'..='\u{2DFF}'
-            | '\u{A640}'..='\u{A69F}' => Self::Cyrillic,
+            '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF65}'..='\u{FF9F}' => Self::Kana,
+            '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => Self::Hangul,
+            '\u{0400}'..='\u{052F}' | '\u{2DE0}'..='\u{2DFF}' | '\u{A640}'..='\u{A69F}' => Self::Cyrillic,
             '\u{0600}'..='\u{06FF}'
             | '\u{0750}'..='\u{077F}'
             | '\u{08A0}'..='\u{08FF}'
@@ -616,9 +611,7 @@ fn is_hiragana(ch: char) -> bool {
 #[inline]
 fn is_katakana(ch: char) -> bool {
     let cp = u32::from(ch);
-    (0x30A0..=0x30FF).contains(&cp)
-        || (0x31F0..=0x31FF).contains(&cp)
-        || (0xFF65..=0xFF9F).contains(&cp)
+    (0x30A0..=0x30FF).contains(&cp) || (0x31F0..=0x31FF).contains(&cp) || (0xFF65..=0xFF9F).contains(&cp)
 }
 
 #[inline]
@@ -645,17 +638,11 @@ fn classify_raw_run(ch: char) -> Option<RawRunKind> {
             }
         }
         ScriptKind::Hangul => Some(RawRunKind::Hangul),
-        ScriptKind::Latin
-        | ScriptKind::Cyrillic
-        | ScriptKind::Arabic
-        | ScriptKind::Greek
-        | ScriptKind::Devanagari => Some(RawRunKind::Word),
+        ScriptKind::Latin | ScriptKind::Cyrillic | ScriptKind::Arabic | ScriptKind::Greek | ScriptKind::Devanagari => {
+            Some(RawRunKind::Word)
+        }
         ScriptKind::Other => {
-            if norm.is_alphanumeric() || blaze_unicode::is_decimal_number(norm) {
-                Some(RawRunKind::Word)
-            } else {
-                None
-            }
+            if norm.is_alphanumeric() || blaze_unicode::is_decimal_number(norm) { Some(RawRunKind::Word) } else { None }
         }
     }
 }
@@ -667,12 +654,7 @@ fn is_compound_sep(ch: char) -> bool {
 
 /// Emits folded sub-tokens for a single alphanumeric word segment, splitting `CamelCase`
 /// boundaries (`parseHTTPServer` -> `parse`, `http`, `server`, plus full `parsehttpserver`).
-fn emit_word_segment<F>(
-    seg: CharIndices<'_>,
-    end: usize,
-    emit_full_if_split: bool,
-    emit: &mut F,
-) -> ScriptKind
+fn emit_word_segment<F>(seg: CharIndices<'_>, end: usize, emit_full_if_split: bool, emit: &mut F) -> ScriptKind
 where
     F: FnMut(&str, usize, usize, ScriptKind),
 {
@@ -684,9 +666,8 @@ where
 
     // Filter before peeking so acronym lookahead sees the next base letter.
     // char_indices still measures boundaries in the original UTF-8 segment.
-    let mut chars_iter = seg.clone().take_while(|&(off, _)| off < end)
-        .filter(|&(_, ch)| !is_ignored_word_mark(ch))
-        .peekable();
+    let mut chars_iter =
+        seg.clone().take_while(|&(off, _)| off < end).filter(|&(_, ch)| !is_ignored_word_mark(ch)).peekable();
     let mut prev_is_lower_or_digit = false;
     let mut prev_is_upper = false;
 
@@ -699,9 +680,8 @@ where
         let is_lower = ch.is_lowercase();
         let next_is_lower = chars_iter.peek().is_some_and(|&(_, next_ch)| next_ch.is_lowercase());
 
-        let camel_boundary = !tok.is_empty()
-            && ((prev_is_lower_or_digit && is_upper)
-                || (prev_is_upper && is_upper && next_is_lower));
+        let camel_boundary =
+            !tok.is_empty() && ((prev_is_lower_or_digit && is_upper) || (prev_is_upper && is_upper && next_is_lower));
 
         if camel_boundary {
             emit(tok.as_str(), sub_start, off, script);
@@ -776,12 +756,8 @@ where
 }
 
 /// Emits folded single-char, bigram, and short-run tokens for a CJK / Kana / Hangul run.
-fn emit_cjk_run<F>(
-    run_kind: RawRunKind,
-    run_start: usize,
-    chars: &[(char, usize, usize)],
-    emit: &mut F,
-) where
+fn emit_cjk_run<F>(run_kind: RawRunKind, run_start: usize, chars: &[(char, usize, usize)], emit: &mut F)
+where
     F: FnMut(&str, usize, usize, ScriptKind),
 {
     if chars.is_empty() {
@@ -900,8 +876,7 @@ where
         // Allow `_`, `-`, `/` inside compound word tokens when immediately followed by a Word char.
         if word_start.is_some()
             && is_compound_sep(ch)
-            && iter.clone().next()
-                .is_some_and(|(_, next_ch)| classify_raw_run(next_ch) == Some(RawRunKind::Word))
+            && iter.clone().next().is_some_and(|(_, next_ch)| classify_raw_run(next_ch) == Some(RawRunKind::Word))
         {
             continue;
         }
@@ -924,11 +899,7 @@ where
                 };
                 let active_kind = active_cjk.map(|(k, _)| k);
                 let same_run = active_kind == Some(kind)
-                    || (ch == 'ー'
-                        && matches!(
-                            active_kind,
-                            Some(RawRunKind::Hiragana | RawRunKind::Katakana)
-                        ));
+                    || (ch == 'ー' && matches!(active_kind, Some(RawRunKind::Hiragana | RawRunKind::Katakana)));
                 if !same_run {
                     flush_cjk(&mut active_cjk, &cjk_buf, &mut cjk_len, &mut emit);
                     active_cjk = Some((kind, off));

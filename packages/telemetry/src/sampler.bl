@@ -88,8 +88,8 @@ pub mod mac;
 /// slot's one-writer cell and the drivers' reads of a stopped stack are `unsafe`, and every
 /// `unsafe` of the sampler is there. What is here is pure.
 pub use blaze_sys::sample::{
-    ADDRESS, ALIGN, FRAMES, Marks, RING, Regs, Ring, Sample, SamplePlant, Slot, Stack, StillWriting, Stop, Walked, take,
-    walk,
+    ADDRESS, ALIGN, FRAMES, Marks, RING, Regs, Ring, Sample, SamplePlant, Slot, Stack, StillWriting, Stop, Walked,
+    take, walk,
 };
 pub use symbols::{Found, Symbols, SymbolsError};
 
@@ -143,7 +143,11 @@ impl Period {
     pub const LONGEST_NS: u64 = 1_000_000_000;
 
     pub fn new(ns: u64) -> Result<Period, SamplerError> {
-        if (Period::SHORTEST_NS..=Period::LONGEST_NS).contains(&ns) { Ok(Period { ns }) } else { Err(SamplerError::Period { ns }) }
+        if (Period::SHORTEST_NS..=Period::LONGEST_NS).contains(&ns) {
+            Ok(Period { ns })
+        } else {
+            Err(SamplerError::Period { ns })
+        }
     }
 
     pub const fn ns(self) -> u64 {
@@ -178,12 +182,22 @@ impl fmt::Display for SamplerError {
                 write!(f, "a sampling period of {ns} ns is outside {}..={} ns", Period::SHORTEST_NS, Period::LONGEST_NS)
             }
             SamplerError::Reserve { bytes } => write!(f, "could not reserve {bytes} bytes for the sampler's rings"),
-            SamplerError::Mach { worker, call, kern } => write!(f, "`{call}` on worker {worker}'s thread returned kern_return_t {kern}"),
-            SamplerError::Linux { worker, call, errno, name } => write!(f, "`{call}` for worker {worker} failed: {name} ({errno})"),
+            SamplerError::Mach { worker, call, kern } => {
+                write!(f, "`{call}` on worker {worker}'s thread returned kern_return_t {kern}")
+            }
+            SamplerError::Linux { worker, call, errno, name } => {
+                write!(f, "`{call}` for worker {worker} failed: {name} ({errno})")
+            }
             SamplerError::Sleep => f.write_str("the sampler's sleep between passes failed"),
-            SamplerError::Enter { worker } => write!(f, "worker {worker} entered the sampler's roster twice or is past it"),
-            SamplerError::Busy { worker } => write!(f, "worker {worker}'s sampling handler did not leave before the stop's bound"),
-            SamplerError::NoStack { worker } => write!(f, "no readable mapping in /proc/self/maps holds worker {worker}'s stack"),
+            SamplerError::Enter { worker } => {
+                write!(f, "worker {worker} entered the sampler's roster twice or is past it")
+            }
+            SamplerError::Busy { worker } => {
+                write!(f, "worker {worker}'s sampling handler did not leave before the stop's bound")
+            }
+            SamplerError::NoStack { worker } => {
+                write!(f, "no readable mapping in /proc/self/maps holds worker {worker}'s stack")
+            }
         }
     }
 }
@@ -206,7 +220,13 @@ pub struct RingView<'a> {
 
 impl<'a> RingView<'a> {
     pub fn of(ring: &'a Ring) -> RingView<'a> {
-        RingView { samples: ring.samples(), stride: ring.stride(), seen: ring.seen(), parked: ring.parked(), stops: ring.stops() }
+        RingView {
+            samples: ring.samples(),
+            stride: ring.stride(),
+            seen: ring.seen(),
+            parked: ring.parked(),
+            stops: ring.stops(),
+        }
     }
 }
 
@@ -215,9 +235,8 @@ impl<'a> RingView<'a> {
 /// driver needs them for the rest of the process (`&'static`: a leaked vector).
 pub fn slots_in(workers: u32, period: Option<Period>) -> Result<cap::Vec<Slot>, SamplerError> using alloc: Alloc<'_> {
     let n = if period.is_some() { idx(workers) } else { 0 };
-    let mut slots = cap::Vec::<Slot>::try_with_capacity(n).map_err(|error| SamplerError::Reserve {
-        bytes: blaze_own::allocation_bytes::<Slot>(error),
-    })?;
+    let mut slots = cap::Vec::<Slot>::try_with_capacity(n)
+        .map_err(|error| SamplerError::Reserve { bytes: blaze_own::allocation_bytes::<Slot>(error) })?;
     for _ in 0..n {
         slots.push(Slot::new());
     }
@@ -295,7 +314,8 @@ impl<'s> Roster<'s> {
     /// takes. A writer still in flight past [`CLOSE_LOADS`] is [`SamplerError::Busy`].
     pub fn close(&self) -> Result<Stopped, SamplerError> {
         for (worker, slot) in self.slots.iter().enumerate() {
-            slot.close(CLOSE_LOADS).map_err(|StillWriting| SamplerError::Busy { worker: Cast::<usize, u32>::truncate(worker) })?;
+            slot.close(CLOSE_LOADS)
+                .map_err(|StillWriting| SamplerError::Busy { worker: Cast::<usize, u32>::truncate(worker) })?;
         }
         Ok(Stopped { _made: () })
     }

@@ -1,5 +1,8 @@
-use blaze_runtime::{Plant, test::{root, world}};
 use crate::{NetKind, local::Local};
+use blaze_runtime::{
+    Plant,
+    test::{root, world},
+};
 
 #[test]
 fn a_resolver_looks_names_up_and_cannot_connect() {

@@ -76,7 +76,13 @@ impl<'a> Encoder<'a> {
     /// the starting point of RFC 7541 Appendix C.5 and C.6 ("using a header table size of 256").
     pub fn agreed(max: u32, strings: Strings, alloc: Alloc<'a>) -> Encoder<'a> {
         let max = max.min(super::MAX_TABLE_SIZE);
-        Encoder { table: Table::new(Side::Encoder, max, alloc), own_max: max, pending_min: None, pending_final: None, strings }
+        Encoder {
+            table: Table::new(Side::Encoder, max, alloc),
+            own_max: max,
+            pending_min: None,
+            pending_final: None,
+            strings,
+        }
     }
 
     /// The dynamic table.
@@ -159,11 +165,7 @@ impl<'a> Encoder<'a> {
         let len = if use_huffman { coded } else { bytes.len() };
         let length = crate::wire_len("HPACK string length", len)?;
         put_int(out, if use_huffman { 0x80 } else { 0 }, 7, length)?;
-        if use_huffman {
-            huffman::encode(bytes, out)
-        } else {
-            out.try_extend_from_slice(bytes)
-        }
+        if use_huffman { huffman::encode(bytes, out) } else { out.try_extend_from_slice(bytes) }
     }
 
     /// The newest dynamic entry holding the field whole, and the newest holding its name, as

@@ -99,10 +99,7 @@ fn long_star_runs_and_recursive_components_miss_without_backtracking() {
         stars.push_str("b*");
         recursive.push('x');
     };
-    for (pattern, input, last) in [
-        (stars.as_str(), &mut *text, 'b'),
-        (recursive.as_str(), &mut *path, 'x'),
-    ] {
+    for (pattern, input, last) in [(stars.as_str(), &mut *text, 'b'), (recursive.as_str(), &mut *path, 'x')] {
         let parsed = Pattern::new_in(pattern, Root::default()).unwrap();
         let segments = PathPattern::new(pattern).unwrap();
         assert!(!parsed.matches(input.as_str()));
@@ -368,8 +365,7 @@ fn deep_literal_walk_uses_the_worklist() {
 #[test]
 fn a_walk_is_glob_s() {
     let tree = Mem::of(&[
-        "/w/", "/w/m/", "/w/m/.c/", "/w/m/a/", "/w/m/a/Cargo.toml", "/w/m/a/src/",
-        "/w/m/b/", "/w/m/file", "/w/n/",
+        "/w/", "/w/m/", "/w/m/.c/", "/w/m/a/", "/w/m/a/Cargo.toml", "/w/m/a/src/", "/w/m/b/", "/w/m/file", "/w/n/",
     ]);
     let cases: &[(&str, &[&str])] = &[
         ("/w/m/*", &["/w/m/.c", "/w/m/a", "/w/m/b", "/w/m/file"]),
@@ -393,8 +389,14 @@ fn a_walk_is_glob_s() {
 #[test]
 fn separated_globstars_expand_each_directory_once_per_position() {
     let tree = Mem::of(&[
-        "/a/", "/a/a/", "/a/a/a/", "/a/a/a/b/", "/a/a/a/b/b/",
-        "/a/a/a/b/b/c", "/a/a/a/b/b/d/", "/a/a/a/b/b/e",
+        "/a/",
+        "/a/a/",
+        "/a/a/a/",
+        "/a/a/a/b/",
+        "/a/a/a/b/b/",
+        "/a/a/a/b/b/c",
+        "/a/a/a/b/b/d/",
+        "/a/a/a/b/b/e",
     ]);
     assert_walk(&tree, "/**/a/**/b/**/c", &["/a/a/a/b/b/c"]);
     assert_walk(&tree, "/**/a/**/b/**", &["/a/a/a/b/b", "/a/a/a/b/b/d"]);

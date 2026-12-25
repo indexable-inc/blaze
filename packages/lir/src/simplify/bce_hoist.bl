@@ -30,25 +30,20 @@ use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard};
 
 use super::{
-    scratch_filled, scratch_vec,
+    SimplifyError, at,
     counted::{
         CfgInfo, positive_const_bound, read_header_edge, read_loop_exit, read_pretested_back_edge_to_header,
         within_nest_budget,
     },
-    decode::{BoolMode, IntMode::Unflagged, disjoint_or_const},
-    SimplifyError,
     dce::{
-        Item, NONE, ValFixup, coalesce_cfg, copy_with_exit_args, dead, dead_with_branches, each, emit_folded_br, for_each_use,
-        push_bin_at, push_br_at, push_icmp_at, push_iconst_at, push_inst_at, push_mapped_extra,
+        Item, NONE, ValFixup, coalesce_cfg, copy_with_exit_args, dead, dead_with_branches, each, emit_folded_br,
+        for_each_use, push_bin_at, push_br_at, push_icmp_at, push_iconst_at, push_inst_at, push_mapped_extra,
     },
+    decode::{BoolMode, IntMode::Unflagged, disjoint_or_const},
+    scratch_filled, scratch_vec, set_at, to_idx, to_u32, trunc_u32,
     value_info::{ValueInfo, scalar_int_width},
-    at, set_at, to_idx, to_u32, trunc_u32,
 };
-use crate::{
-    GuardedVec, Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    cfg::CfgAnalysis,
-    verify,
-};
+use crate::{Block, BlockKind, Flags, Func, GuardedVec, IntCond, Op, Ty, View, cfg::CfgAnalysis, verify};
 
 /// Maximum number of loops versioned in a single call to [`hoist_loop_bounds_checks`].
 const MAX_LOOPS_PER_FUNC: usize = 16;
@@ -79,11 +74,7 @@ pub struct BceHoistOpts {
 impl BceHoistOpts {
     /// Optimizer default budgets for 1D vectorizable loops and 2D/3D matrix nests.
     pub const fn default_opt() -> Self {
-        Self {
-            max_loop_blocks: 64,
-            max_loop_insts: 512,
-            max_checks: 16,
-        }
+        Self { max_loop_blocks: 64, max_loop_insts: 512, max_checks: 16 }
     }
 }
 
@@ -312,15 +303,13 @@ fn preheader_guards_entry(
 
     if enter {
         if is_signed {
-            (lhs_start && rhs_bound && cond == IntCond::Slt)
-                || (lhs_bound && rhs_start && cond == IntCond::Sgt)
+            (lhs_start && rhs_bound && cond == IntCond::Slt) || (lhs_bound && rhs_start && cond == IntCond::Sgt)
         } else {
             (lhs_start && rhs_bound && (cond == IntCond::Ult || (start_is_zero && cond == IntCond::Ne)))
                 || (lhs_bound && rhs_start && (cond == IntCond::Ugt || (start_is_zero && cond == IntCond::Ne)))
         }
     } else if is_signed {
-        (lhs_start && rhs_bound && cond == IntCond::Sge)
-            || (lhs_bound && rhs_start && cond == IntCond::Sle)
+        (lhs_start && rhs_bound && cond == IntCond::Sge) || (lhs_bound && rhs_start && cond == IntCond::Sle)
     } else {
         (lhs_start && rhs_bound && (cond == IntCond::Uge || (start_is_zero && cond == IntCond::Eq)))
             || (lhs_bound && rhs_start && (cond == IntCond::Ule || (start_is_zero && cond == IntCond::Eq)))
@@ -497,7 +486,8 @@ fn discover_counted_loops<'a, A: Allocator + Copy>(
         // Read preheader edge into `header`.
         // For pre-tested `HeaderBody` loops, `preheader` may end in `Op::Jump` OR any `Op::Br`
         // (e.g. a preceding sibling loop header `z_hdr` exiting directly into `k_hdr(0)`).
-        let Some((pre_args, pre_br_skip)) = read_header_edge(view, preheader, header, h_params.len(), wave_alloc) else {
+        let Some((pre_args, pre_br_skip)) = read_header_edge(view, preheader, header, h_params.len(), wave_alloc)
+        else {
             mark_header_as_exit(&mut loop_header_or_exit_br);
             continue;
         };
@@ -736,25 +726,11 @@ struct ActiveLoop {
 enum IdxExpr {
     Const(u64),
     Inv(u32),
-    Linear {
-        active_idx: usize,
-        offset: u64,
-    },
-    Scaled {
-        active_idx: usize,
-        stride: TermVal,
-        offset: u64,
-    },
-    Affine2D {
-        outer_active: usize,
-        stride: TermVal,
-        inner_active: usize,
-        offset: u64,
-    },
+    Linear { active_idx: usize, offset: u64 },
+    Scaled { active_idx: usize, stride: TermVal, offset: u64 },
+    Affine2D { outer_active: usize, stride: TermVal, inner_active: usize, offset: u64 },
     /// Statically upper-bounded unsigned index (e.g. `(inp[i] & 15) as usize` -> `max_val = 15`).
-    Bounded {
-        max_val: u64,
-    },
+    Bounded { max_val: u64 },
     Unknown,
 }
 
@@ -763,13 +739,13 @@ impl IdxExpr {
         match (self, other) {
             (Self::Const(a), Self::Const(b)) => a.checked_add(b).map_or(Self::Unknown, Self::Const),
             (Self::Linear { active_idx, offset }, Self::Const(c))
-            | (Self::Const(c), Self::Linear { active_idx, offset }) => offset
-                .checked_add(c)
-                .map_or(Self::Unknown, |o| Self::Linear { active_idx, offset: o }),
+            | (Self::Const(c), Self::Linear { active_idx, offset }) => {
+                offset.checked_add(c).map_or(Self::Unknown, |o| Self::Linear { active_idx, offset: o })
+            }
             (Self::Scaled { active_idx, stride, offset }, Self::Const(c))
-            | (Self::Const(c), Self::Scaled { active_idx, stride, offset }) => offset
-                .checked_add(c)
-                .map_or(Self::Unknown, |o| Self::Scaled { active_idx, stride, offset: o }),
+            | (Self::Const(c), Self::Scaled { active_idx, stride, offset }) => {
+                offset.checked_add(c).map_or(Self::Unknown, |o| Self::Scaled { active_idx, stride, offset: o })
+            }
             (
                 Self::Scaled { active_idx: outer_active, stride, offset: o1 },
                 Self::Linear { active_idx: inner_active, offset: o2 },
@@ -783,26 +759,25 @@ impl IdxExpr {
                 inner_active,
                 offset,
             }),
-            (
-                Self::Affine2D { outer_active, stride, inner_active, offset },
-                Self::Const(c),
-            )
-            | (
-                Self::Const(c),
-                Self::Affine2D { outer_active, stride, inner_active, offset },
-            ) => offset.checked_add(c).map_or(Self::Unknown, |o| Self::Affine2D {
-                outer_active,
-                stride,
-                inner_active,
-                offset: o,
-            }),
+            (Self::Affine2D { outer_active, stride, inner_active, offset }, Self::Const(c))
+            | (Self::Const(c), Self::Affine2D { outer_active, stride, inner_active, offset }) => offset
+                .checked_add(c)
+                .map_or(Self::Unknown, |o| Self::Affine2D { outer_active, stride, inner_active, offset: o }),
             (Self::Inv(_) | Self::Bounded { .. } | Self::Unknown, Self::Const(_))
             | (Self::Const(_), Self::Inv(_) | Self::Bounded { .. } | Self::Unknown)
             | (
-                Self::Linear { .. } | Self::Scaled { .. } | Self::Affine2D { .. }
-                | Self::Inv(_) | Self::Bounded { .. } | Self::Unknown,
-                Self::Linear { .. } | Self::Scaled { .. } | Self::Affine2D { .. }
-                | Self::Inv(_) | Self::Bounded { .. } | Self::Unknown,
+                Self::Linear { .. }
+                | Self::Scaled { .. }
+                | Self::Affine2D { .. }
+                | Self::Inv(_)
+                | Self::Bounded { .. }
+                | Self::Unknown,
+                Self::Linear { .. }
+                | Self::Scaled { .. }
+                | Self::Affine2D { .. }
+                | Self::Inv(_)
+                | Self::Bounded { .. }
+                | Self::Unknown,
             ) => Self::Unknown,
         }
     }
@@ -820,8 +795,13 @@ impl IdxExpr {
             }
             (
                 Self::Scaled { .. } | Self::Affine2D { .. } | Self::Bounded { .. } | Self::Unknown,
-                Self::Const(_) | Self::Inv(_) | Self::Linear { .. } | Self::Scaled { .. }
-                | Self::Affine2D { .. } | Self::Bounded { .. } | Self::Unknown,
+                Self::Const(_)
+                | Self::Inv(_)
+                | Self::Linear { .. }
+                | Self::Scaled { .. }
+                | Self::Affine2D { .. }
+                | Self::Bounded { .. }
+                | Self::Unknown,
             )
             | (
                 Self::Const(_) | Self::Inv(_) | Self::Linear { .. },
@@ -1028,8 +1008,7 @@ pub(super) fn proven_bounded_max(view: &View<'_>, mut cur: u32) -> Option<u64> {
             let pos = to_idx(at(view.data, ci));
             let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
             let lty = Ty(at(view.tys, to_idx(l)));
-            if let Some(k) = Unflagged.const_u64(view, to_idx(r)).filter(|_| lty.is_scalar() && lty.is_int())
-            {
+            if let Some(k) = Unflagged.const_u64(view, to_idx(r)).filter(|_| lty.is_scalar() && lty.is_int()) {
                 let bits = u64::from(lty.bits(view.head.ptr_bits));
                 if bits > 0 && bits <= 64 && k < bits {
                     let type_max = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
@@ -1064,10 +1043,7 @@ fn proves_ule(view: &View<'_>, lhs: u32, rhs: u32) -> bool {
         if ci >= view.len() {
             continue;
         }
-        if Unflagged.const_u64(view, ci)
-            .zip(Unflagged.const_u64(view, to_idx(rhs)))
-            .is_some_and(|(a, b)| a <= b)
-        {
+        if Unflagged.const_u64(view, ci).zip(Unflagged.const_u64(view, to_idx(rhs))).is_some_and(|(a, b)| a <= b) {
             return true;
         }
         let op = view.op(ci);
@@ -1084,11 +1060,7 @@ fn proves_ule(view: &View<'_>, lhs: u32, rhs: u32) -> bool {
             }
         } else if op == Op::Select {
             let pos = to_idx(at(view.data, ci));
-            let (cv, tv, fv) = (
-                at(view.extra, pos),
-                at(view.extra, pos + 1),
-                at(view.extra, pos + 2),
-            );
+            let (cv, tv, fv) = (at(view.extra, pos), at(view.extra, pos + 1), at(view.extra, pos + 2));
             let (inner_c, flipped) = BoolMode::FreezeUnflagged.unwrap_bool_cond(view, cv);
             let ii = to_idx(inner_c);
             if view.op(ii) == Op::Icmp {
@@ -1121,14 +1093,7 @@ enum GuardCond {
     /// 1D unit-stride (`offset == 0`) or shifted (`offset > 0`):
     /// `start <= bound` (if `start != 0`, plus `start >= 0` if signed)
     /// AND `bound <=u len` (and `(len - bound) >=u offset` when `offset > 0`).
-    Bound1D {
-        ty: Ty,
-        start: TermVal,
-        is_signed: bool,
-        bound: TermVal,
-        offset: u64,
-        len: TermVal,
-    },
+    Bound1D { ty: Ty, start: TermVal, is_signed: bool, bound: TermVal, offset: u64, len: TermVal },
     /// 2D/3D affine `iv_a * stride + iv_b + offset` (`0..bound_outer`, `0..bound_inner`):
     /// `(bound_outer empty || bound_inner empty)` OR exact zero-overflow:
     /// `max_a = bound_outer - 1`, `max_b = bound_inner - 1`,
@@ -1145,11 +1110,7 @@ enum GuardCond {
     },
     /// A statically upper-bounded index only needs `max_val <u len`.
     /// Its width need not match the outer induction variable's width.
-    BoundMax {
-        ty: Ty,
-        max_val: u64,
-        len: TermVal,
-    },
+    BoundMax { ty: Ty, max_val: u64, len: TermVal },
 }
 
 #[inline]
@@ -1313,11 +1274,7 @@ pub(crate) fn assumes_prove_ult(view: &View<'_>, assumes: &[AssumeRel], lhs: u32
 }
 
 /// Returns the provable unsigned `[lo, hi]` range of `tv` at `block` from [`ValueInfo`].
-fn term_val_range(
-    value_info: &ValueInfo<'_>,
-    block: Block,
-    tv: TermVal,
-) -> (u128, u128) {
+fn term_val_range(value_info: &ValueInfo<'_>, block: Block, tv: TermVal) -> (u128, u128) {
     match tv {
         TermVal::Const(c) => (u128::from(c), u128::from(c)),
         TermVal::Inv(v) => {
@@ -1368,12 +1325,10 @@ fn is_guard_trivially_true(
                         || value_info.eval_icmp(preheader, IntCond::Ule, to_idx(bv), to_idx(lv)) == Some(true)
                 }
                 (TermVal::Inv(bv), TermVal::Const(l)) => {
-                    Unflagged.const_u64(view, to_idx(bv)).is_some_and(|b| b <= l)
-                        || b_hi <= u128::from(l)
+                    Unflagged.const_u64(view, to_idx(bv)).is_some_and(|b| b <= l) || b_hi <= u128::from(l)
                 }
                 (TermVal::Const(b), TermVal::Inv(lv)) => {
-                    u128::from(b) <= l_lo
-                        || Unflagged.const_u64(view, to_idx(lv)).is_some_and(|l| b <= l)
+                    u128::from(b) <= l_lo || Unflagged.const_u64(view, to_idx(lv)).is_some_and(|l| b <= l)
                 }
             }
         }
@@ -1419,11 +1374,7 @@ struct HoistedBranch {
 /// Normalizes an in-loop bounds-check `Op::Br` (unsigned, or signed with a nonnegative constant length, including boolean
 /// negations via `Not`/`Xor(_, 1)`/`Icmp(Eq|Ne, zext(i1), 0|1)`) with one panic-sink target into
 /// `(ok_is_then, trap_blk, idx, len, ty)`.
-fn parse_bounds_check_br(
-    view: &View<'_>,
-    term: usize,
-    outer_in_loop: &[bool],
-) -> Option<(bool, u32, u32, u32, Ty)> {
+fn parse_bounds_check_br(view: &View<'_>, term: usize, outer_in_loop: &[bool]) -> Option<(bool, u32, u32, u32, Ty)> {
     if view.op(term) != Op::Br {
         return None;
     }
@@ -1434,7 +1385,8 @@ fn parse_bounds_check_br(
     let e_at = pos + 3 + t_argc;
     let e_blk = at(view.extra, e_at);
 
-    let (ok_is_then, trap_blk) = if at(outer_in_loop, to_idx(t_blk)) && is_panic_sink_block(view, e_blk, outer_in_loop) {
+    let (ok_is_then, trap_blk) = if at(outer_in_loop, to_idx(t_blk)) && is_panic_sink_block(view, e_blk, outer_in_loop)
+    {
         (true, e_blk)
     } else if at(outer_in_loop, to_idx(e_blk)) && is_panic_sink_block(view, t_blk, outer_in_loop) {
         (false, t_blk)
@@ -1481,14 +1433,7 @@ fn build_guard_cond(expr: IdxExpr, active_loops: &[ActiveLoop], len: TermVal, ty
                 return None;
             }
             let lp = active_loops.get(active_idx).copied()?;
-            Some(GuardCond::Bound1D {
-                ty,
-                start: lp.start,
-                is_signed: lp.is_signed,
-                bound: lp.bound,
-                offset,
-                len,
-            })
+            Some(GuardCond::Bound1D { ty, start: lp.start, is_signed: lp.is_signed, bound: lp.bound, offset, len })
         }
         IdxExpr::Scaled { active_idx, stride, offset } => {
             if !fits_in_ty(offset, ty) || matches!(stride, TermVal::Const(c) if !fits_in_ty(c, ty)) {
@@ -1565,11 +1510,7 @@ fn find_version_plan<'a, A: Allocator + Copy>(
 ) -> Option<VersionPlan<'a>> {
     let blocks = view.blocks();
     // Bound repeated CFG construction and range analysis, including newly cloned blocks.
-    if !within_nest_budget(view)
-        || opts.max_checks == 0
-        || opts.max_loop_blocks == 0
-        || opts.max_loop_insts == 0
-    {
+    if !within_nest_budget(view) || opts.max_checks == 0 || opts.max_loop_blocks == 0 || opts.max_loop_insts == 0 {
         return None;
     }
 
@@ -1579,418 +1520,425 @@ fn find_version_plan<'a, A: Allocator + Copy>(
         return None;
     }
     BrandedAlloc::scope(alloc, |balloc| {
-    let value_info = LinearGuard::new(ValueInfo::analyze(*view, balloc), |v| v.free(balloc));
-    let mut defined = None;
+        let value_info = LinearGuard::new(ValueInfo::analyze(*view, balloc), |v| v.free(balloc));
+        let mut defined = None;
 
-    // Order candidate loops outermost-first (descending block count, deterministic tie-break on header).
-    let mut order = scratch_vec::<usize>(counted.len(), wave_alloc);
-    for idx in 0..counted.len() {
-        order.push(idx);
-    }
-    order.sort_unstable_by(|&a, &b| {
-        let la = counted.get(a);
-        let lb = counted.get(b);
-        let ba = la.map_or(0, |l| l.loop_blocks.len());
-        let bb = lb.map_or(0, |l| l.loop_blocks.len());
-        let ha = la.map_or(0, |l| l.header);
-        let hb = lb.map_or(0, |l| l.header);
-        bb.cmp(&ba).then_with(|| ha.cmp(&hb))
-    });
-
-    // Discovery emits at most one loop per header, in ascending block order.
-    let mut loop_at_header = scratch_filled(blocks, None, wave_alloc);
-    for (li, lp) in counted.iter().enumerate() {
-        set_at(&mut loop_at_header, to_idx(lp.header), Some(li));
-    }
-
-    'candidates: for &cand_idx in order.iter() {
-        let Some(outer) = counted.get(cand_idx) else {
-            continue;
-        };
-
-        // Enforce entry-block separation and loop-versioning budget.
-        if at(&outer.in_loop, 0) || outer.loop_blocks.len() > opts.max_loop_blocks {
-            continue;
+        // Order candidate loops outermost-first (descending block count, deterministic tie-break on header).
+        let mut order = scratch_vec::<usize>(counted.len(), wave_alloc);
+        for idx in 0..counted.len() {
+            order.push(idx);
         }
-        let mut total_insts = 0usize;
-        for &bb in outer.loop_blocks.iter() {
-            total_insts += view.block(Block(bb)).len();
-        }
-        if total_insts > opts.max_loop_insts {
-            continue;
+        order.sort_unstable_by(|&a, &b| {
+            let la = counted.get(a);
+            let lb = counted.get(b);
+            let ba = la.map_or(0, |l| l.loop_blocks.len());
+            let bb = lb.map_or(0, |l| l.loop_blocks.len());
+            let ha = la.map_or(0, |l| l.header);
+            let hb = lb.map_or(0, |l| l.header);
+            bb.cmp(&ba).then_with(|| ha.cmp(&hb))
+        });
+
+        // Discovery emits at most one loop per header, in ascending block order.
+        let mut loop_at_header = scratch_filled(blocks, None, wave_alloc);
+        for (li, lp) in counted.iter().enumerate() {
+            set_at(&mut loop_at_header, to_idx(lp.header), Some(li));
         }
 
-        // Verify all `pre_args` are defined outside `outer.in_loop` and dominate `outer.preheader`.
-        if outer.pre_args.iter().any(|&a| {
-            let ab = at(&cfg.inst_block, to_idx(a));
-            at(&outer.in_loop, to_idx(ab)) || !cfg.dominates(ab, outer.preheader)
-        }) {
-            continue;
-        }
-
-        // Pre-collect all counted loops nested inside `outer` whose `start` & `bound` are
-        // invariant to `outer` (putting `outer` first so `active_at_blk.first()` is `outer`).
-        let mut nested_loops = scratch_vec::<(usize, ActiveLoop)>(0, wave_alloc);
-        let push_active = |li: usize, lp: &CountedLoop<'_>, dst: &mut GuardedVec<'_, (usize, ActiveLoop)>| {
-            let Some(start_tv) =
-                classify_invariant(view, lp.start, lp.iv_ty, &outer.in_loop, outer.preheader, &cfg)
-            else {
-                return;
-            };
-            let Some(bound_tv) =
-                classify_invariant(view, lp.bound, lp.iv_ty, &outer.in_loop, outer.preheader, &cfg)
-            else {
-                return;
-            };
-            let mut scaled_ivs = [(NONE, TermVal::Const(0)); 2];
-            let mut scaled_iv_len = 0usize;
-            for &(siv, stride_v) in lp.scaled_ivs.iter().take(lp.scaled_iv_len) {
-                if let Some(st_tv) =
-                    classify_invariant(view, stride_v, lp.iv_ty, &outer.in_loop, outer.preheader, &cfg)
-                {
-                    set_at(&mut scaled_ivs, scaled_iv_len, (siv, st_tv));
-                    scaled_iv_len += 1;
-                }
-            }
-            dst.push((
-                li,
-                ActiveLoop {
-                    iv_inst: lp.iv_inst,
-                    iv_ty: lp.iv_ty,
-                    start: start_tv,
-                    bound: bound_tv,
-                    is_signed: lp.is_signed,
-                    scaled_ivs,
-                    scaled_iv_len,
-                },
-            ));
-        };
-        push_active(cand_idx, outer, &mut nested_loops);
-        // A natural loop contains every predecessor of each non-header member.
-        // From an inner header that closure includes its latches and body:
-        // the inner header cannot dominate the distinct outer header.
-        for &bb in outer.loop_blocks.iter() {
-            if bb == outer.header {
-                continue;
-            }
-            if let Some(li) = at(&loop_at_header, to_idx(bb)) {
-                let lp = counted.get(li)?;
-                push_active(li, lp, &mut nested_loops);
-            }
-        }
-
-        // Collect dominating `Op::Assume` relations at `outer.preheader` once for this nest.
-        let preheader_blk = Block(outer.preheader);
-        let preheader_assumes = collect_dominating_assumes(view, &cfg.graph, outer.preheader, wave_alloc);
-
-        // Scan every block in `outer.loop_blocks` for hoistable bounds-check branches.
-        let mut checks = scratch_vec(0, wave_alloc);
-        let mut unique_guards = scratch_vec(0, wave_alloc);
-        let mut seen_unique_guards = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-        let mut active_at_blk = scratch_vec::<ActiveLoop>(nested_loops.len(), wave_alloc);
-
-        for &bb in outer.loop_blocks.iter() {
-            // Never mistake a natural loop's own header/latch exit branch for a bounds check!
-            if at(&loop_header_or_exit_br, to_idx(bb)) {
-                continue;
-            }
-            let term = view.terminator(Block(bb));
-            let Some((ok_is_then, trap_blk, idx_val, len_val, ty)) =
-                parse_bounds_check_br(view, term, &outer.in_loop)
-            else {
-                continue;
-            };
-            if view.op(to_idx(idx_val)) == Op::Uninit || view.op(to_idx(len_val)) == Op::Uninit {
-                continue;
-            }
-            if checks.len() >= opts.max_checks {
-                break;
-            }
-            let check = HoistedBranch { br_inst: term, ok_is_then, trap_blk };
-            let known = value_info.eval_icmp(Block(bb), IntCond::Ult, to_idx(idx_val), to_idx(len_val)) == Some(true)
-                || assumes_prove_ult(view, preheader_assumes.as_slice(), idx_val, len_val);
-            let Some(len_tv) = classify_invariant(view, len_val, ty, &outer.in_loop, outer.preheader, &cfg) else {
-                if known {
-                    checks.push(check);
-                }
+        'candidates: for &cand_idx in order.iter() {
+            let Some(outer) = counted.get(cand_idx) else {
                 continue;
             };
 
-            // Active counted loops containing `bb`.
-            active_at_blk.clear();
-            for &(li, al) in nested_loops.iter() {
-                if counted.get(li).is_some_and(|lp| at(&lp.in_loop, to_idx(bb))) {
-                    active_at_blk.push(al);
-                }
+            // Enforce entry-block separation and loop-versioning budget.
+            if at(&outer.in_loop, 0) || outer.loop_blocks.len() > opts.max_loop_blocks {
+                continue;
             }
-            if active_at_blk.is_empty() || active_at_blk.len() > 3 {
+            let mut total_insts = 0usize;
+            for &bb in outer.loop_blocks.iter() {
+                total_insts += view.block(Block(bb)).len();
+            }
+            if total_insts > opts.max_loop_insts {
                 continue;
             }
 
-            let expr = match eval_idx_expr(
-                view,
-                idx_val,
-                ty,
-                active_at_blk.as_slice(),
-                &outer.in_loop,
-                outer.preheader,
-                &cfg,
-            ) {
-                IdxExpr::Unknown => {
-                    let type_max = if scalar_int_width(ty, view.head.ptr_bits) == 32 {
-                        u64::from(u32::MAX)
-                    } else {
-                        u64::MAX
-                    };
-                    let vi_max = value_info
-                        .max_u64(Block(bb), to_idx(idx_val))
-                        .filter(|&m| m < type_max && fits_in_ty(m, ty));
-                    let combined = match (proven_bounded_max(view, idx_val), vi_max) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
-                    match combined {
-                        Some(max_val) => IdxExpr::Bounded { max_val },
-                        None => IdxExpr::Unknown,
-                    }
-                }
-                other @ (IdxExpr::Const(_) | IdxExpr::Inv(_) | IdxExpr::Linear { .. }
-                    | IdxExpr::Scaled { .. } | IdxExpr::Affine2D { .. } | IdxExpr::Bounded { .. }) => other,
-            };
-            let Some(guard) = build_guard_cond(expr, active_at_blk.as_slice(), len_tv, ty) else {
-                if known {
-                    checks.push(check);
-                }
-                continue;
-            };
-            let proved = is_guard_trivially_true(
-                view,
-                &value_info,
-                preheader_blk,
-                preheader_assumes.as_slice(),
-                guard,
-            );
-            // A failed constant guard can never select the fast path. Keep
-            // the original check even if the wrapped result looks favorable.
-            if !proved && matches!(guard,
-                GuardCond::Bound2D {
-                    bound_outer: TermVal::Const(_), bound_inner: TermVal::Const(_),
-                    stride: TermVal::Const(_), len: TermVal::Const(_), ..
-                } | GuardCond::Bound1D {
-                    start: TermVal::Const(0), bound: TermVal::Const(_), len: TermVal::Const(_), ..
-                } | GuardCond::BoundMax { len: TermVal::Const(_), .. }
-            ) {
-                continue;
-            }
-            checks.push(check);
-            if !proved && !known && seen_unique_guards.insert(guard) {
-                unique_guards.push(guard);
-            }
-        }
-
-        if checks.is_empty() {
-            continue;
-        }
-
-        // Dispatch runs even if the loop (or an inner loop) never executes.
-        // Dominance alone does not make a forwarded length or stride safe
-        // to read here. Static elimination introduces no such observation.
-        if !unique_guards.is_empty() {
-            let facts = defined.get_or_insert_with(|| {
-                super::stream_fusion::known_defined(view, |b| !cfg.graph.preds(to_u32(b)).is_empty(), wave_alloc)
-            });
-            let safe = |term| match term {
-                TermVal::Const(_) => true,
-                TermVal::Inv(v) => at(facts, to_idx(v)),
-            };
-            if !unique_guards.iter().all(|&guard| match guard {
-                GuardCond::Bound1D { start, bound, len, .. } => safe(start) && safe(bound) && safe(len),
-                GuardCond::Bound2D { bound_outer, bound_inner, stride, len, .. } => {
-                    safe(bound_outer) && safe(bound_inner) && safe(stride) && safe(len)
-                }
-                GuardCond::BoundMax { len, .. } => safe(len),
+            // Verify all `pre_args` are defined outside `outer.in_loop` and dominate `outer.preheader`.
+            if outer.pre_args.iter().any(|&a| {
+                let ab = at(&cfg.inst_block, to_idx(a));
+                at(&outer.in_loop, to_idx(ab)) || !cfg.dominates(ab, outer.preheader)
             }) {
                 continue;
             }
-        }
 
-        // Identify which outside blocks are reached ONLY via hoisted-out panic edges (`slow_only_sinks`).
-        let mut fast_reaches_outside = scratch_filled(blocks, false, wave_alloc);
-        let mut slow_reaches_outside = scratch_filled(blocks, false, wave_alloc);
-        let mut trap_targets = scratch_filled(blocks, false, wave_alloc);
-        let mut folded_checks = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
-        for &ch in checks.iter() {
-            folded_checks.insert(ch.br_inst, ch);
-            set_at(&mut trap_targets, to_idx(ch.trap_blk), true);
-        }
-
-        for &bb in outer.loop_blocks.iter() {
-            let term = view.terminator(Block(bb));
-            let folded = folded_checks.get(&term).copied();
-            let mut remaining_trap = false;
-            each(view, term, |item| {
-                if let Item::Edge(edge) = item {
-                    if at(&outer.in_loop, to_idx(edge.block)) {
-                        return;
-                    }
-                    set_at(&mut slow_reaches_outside, to_idx(edge.block), true);
-                    let is_folded_trap = folded.is_some_and(|ch| {
-                        (ch.ok_is_then && edge.ordinal == 1) || (!ch.ok_is_then && edge.ordinal == 0)
-                    });
-                    if !is_folded_trap {
-                        set_at(&mut fast_reaches_outside, to_idx(edge.block), true);
-                        if is_panic_sink_block(view, edge.block, &outer.in_loop) {
-                            remaining_trap = true;
-                        }
+            // Pre-collect all counted loops nested inside `outer` whose `start` & `bound` are
+            // invariant to `outer` (putting `outer` first so `active_at_blk.first()` is `outer`).
+            let mut nested_loops = scratch_vec::<(usize, ActiveLoop)>(0, wave_alloc);
+            let push_active = |li: usize, lp: &CountedLoop<'_>, dst: &mut GuardedVec<'_, (usize, ActiveLoop)>| {
+                let Some(start_tv) =
+                    classify_invariant(view, lp.start, lp.iv_ty, &outer.in_loop, outer.preheader, &cfg)
+                else {
+                    return;
+                };
+                let Some(bound_tv) =
+                    classify_invariant(view, lp.bound, lp.iv_ty, &outer.in_loop, outer.preheader, &cfg)
+                else {
+                    return;
+                };
+                let mut scaled_ivs = [(NONE, TermVal::Const(0)); 2];
+                let mut scaled_iv_len = 0usize;
+                for &(siv, stride_v) in lp.scaled_ivs.iter().take(lp.scaled_iv_len) {
+                    if let Some(st_tv) =
+                        classify_invariant(view, stride_v, lp.iv_ty, &outer.in_loop, outer.preheader, &cfg)
+                    {
+                        set_at(&mut scaled_ivs, scaled_iv_len, (siv, st_tv));
+                        scaled_iv_len += 1;
                     }
                 }
-            });
-            // A surviving panic branch still blocks vectorization. Inspect actual fast
-            // edges so unsupported conditions and checks past max_checks count too.
-            if remaining_trap {
-                continue 'candidates;
-            }
-        }
-
-        let mut slow_only_sinks = scratch_filled(blocks, false, wave_alloc);
-        for b in 1..blocks {
-            if !at(&outer.in_loop, b) && at(&trap_targets, b) && !at(&fast_reaches_outside, b) {
-                let ps = cfg.graph.preds(to_u32(b));
-                let all_preds_in_loop =
-                    !ps.is_empty() && ps.iter().all(|&p| at(&outer.in_loop, to_idx(p)));
-                if all_preds_in_loop {
-                    set_at(&mut slow_only_sinks, b, true);
-                }
-            }
-        }
-        // Sink membership only grows. Resume each predecessor scan at its
-        // first unmarked block so even a wide join advances at most once per edge.
-        let mut sink_prefix = scratch_filled(blocks, 0usize, wave_alloc);
-        let max_sink_rounds = blocks.min(32);
-        for _ in 0..max_sink_rounds {
-            let mut changed = false;
-            for b in 1..blocks {
-                if !at(&slow_only_sinks, b) {
+                dst.push((
+                    li,
+                    ActiveLoop {
+                        iv_inst: lp.iv_inst,
+                        iv_ty: lp.iv_ty,
+                        start: start_tv,
+                        bound: bound_tv,
+                        is_signed: lp.is_signed,
+                        scaled_ivs,
+                        scaled_iv_len,
+                    },
+                ));
+            };
+            push_active(cand_idx, outer, &mut nested_loops);
+            // A natural loop contains every predecessor of each non-header member.
+            // From an inner header that closure includes its latches and body:
+            // the inner header cannot dominate the distinct outer header.
+            for &bb in outer.loop_blocks.iter() {
+                if bb == outer.header {
                     continue;
                 }
-                for &succ in cfg.graph.succs(to_u32(b)) {
-                    let nb = to_idx(succ);
-                    if nb != 0
-                        && !at(&outer.in_loop, nb)
-                        && !at(&slow_only_sinks, nb)
-                        && !at(&fast_reaches_outside, nb)
-                    {
-                        let ps = cfg.graph.preds(succ);
-                        let mut prefix = at(&sink_prefix, nb);
-                        while prefix < ps.len() && at(&slow_only_sinks, to_idx(at(ps, prefix))) {
-                            prefix += 1;
-                        }
-                        set_at(&mut sink_prefix, nb, prefix);
-                        if !ps.is_empty() && prefix == ps.len() {
-                            set_at(&mut slow_only_sinks, nb, true);
-                            changed = true;
-                        }
-                    }
+                if let Some(li) = at(&loop_at_header, to_idx(bb)) {
+                    let lp = counted.get(li)?;
+                    push_active(li, lp, &mut nested_loops);
                 }
             }
-            if !changed {
-                break;
-            }
-        }
 
-        // Collect values defined inside `outer.in_loop` directly used in non-`slow_only_sinks` outside blocks.
-        let mut escaped_vals = scratch_vec(0, wave_alloc);
-        let mut seen_escaped_vals = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-        let mut escape_use_blocks = scratch_vec(0, wave_alloc);
-        let mut uses_escape = scratch_filled(blocks, false, wave_alloc);
-        for b in 0..blocks {
-            if at(&outer.in_loop, b) || at(&slow_only_sinks, b) {
+            // Collect dominating `Op::Assume` relations at `outer.preheader` once for this nest.
+            let preheader_blk = Block(outer.preheader);
+            let preheader_assumes = collect_dominating_assumes(view, &cfg.graph, outer.preheader, wave_alloc);
+
+            // Scan every block in `outer.loop_blocks` for hoistable bounds-check branches.
+            let mut checks = scratch_vec(0, wave_alloc);
+            let mut unique_guards = scratch_vec(0, wave_alloc);
+            let mut seen_unique_guards = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+            let mut active_at_blk = scratch_vec::<ActiveLoop>(nested_loops.len(), wave_alloc);
+
+            for &bb in outer.loop_blocks.iter() {
+                // Never mistake a natural loop's own header/latch exit branch for a bounds check!
+                if at(&loop_header_or_exit_br, to_idx(bb)) {
+                    continue;
+                }
+                let term = view.terminator(Block(bb));
+                let Some((ok_is_then, trap_blk, idx_val, len_val, ty)) =
+                    parse_bounds_check_br(view, term, &outer.in_loop)
+                else {
+                    continue;
+                };
+                if view.op(to_idx(idx_val)) == Op::Uninit || view.op(to_idx(len_val)) == Op::Uninit {
+                    continue;
+                }
+                if checks.len() >= opts.max_checks {
+                    break;
+                }
+                let check = HoistedBranch { br_inst: term, ok_is_then, trap_blk };
+                let known = value_info.eval_icmp(Block(bb), IntCond::Ult, to_idx(idx_val), to_idx(len_val))
+                    == Some(true)
+                    || assumes_prove_ult(view, preheader_assumes.as_slice(), idx_val, len_val);
+                let Some(len_tv) = classify_invariant(view, len_val, ty, &outer.in_loop, outer.preheader, &cfg) else {
+                    if known {
+                        checks.push(check);
+                    }
+                    continue;
+                };
+
+                // Active counted loops containing `bb`.
+                active_at_blk.clear();
+                for &(li, al) in nested_loops.iter() {
+                    if counted.get(li).is_some_and(|lp| at(&lp.in_loop, to_idx(bb))) {
+                        active_at_blk.push(al);
+                    }
+                }
+                if active_at_blk.is_empty() || active_at_blk.len() > 3 {
+                    continue;
+                }
+
+                let expr = match eval_idx_expr(
+                    view,
+                    idx_val,
+                    ty,
+                    active_at_blk.as_slice(),
+                    &outer.in_loop,
+                    outer.preheader,
+                    &cfg,
+                ) {
+                    IdxExpr::Unknown => {
+                        let type_max =
+                            if scalar_int_width(ty, view.head.ptr_bits) == 32 { u64::from(u32::MAX) } else { u64::MAX };
+                        let vi_max = value_info
+                            .max_u64(Block(bb), to_idx(idx_val))
+                            .filter(|&m| m < type_max && fits_in_ty(m, ty));
+                        let combined = match (proven_bounded_max(view, idx_val), vi_max) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        match combined {
+                            Some(max_val) => IdxExpr::Bounded { max_val },
+                            None => IdxExpr::Unknown,
+                        }
+                    }
+                    other @ (IdxExpr::Const(_)
+                    | IdxExpr::Inv(_)
+                    | IdxExpr::Linear { .. }
+                    | IdxExpr::Scaled { .. }
+                    | IdxExpr::Affine2D { .. }
+                    | IdxExpr::Bounded { .. }) => other,
+                };
+                let Some(guard) = build_guard_cond(expr, active_at_blk.as_slice(), len_tv, ty) else {
+                    if known {
+                        checks.push(check);
+                    }
+                    continue;
+                };
+                let proved =
+                    is_guard_trivially_true(view, &value_info, preheader_blk, preheader_assumes.as_slice(), guard);
+                // A failed constant guard can never select the fast path. Keep
+                // the original check even if the wrapped result looks favorable.
+                if !proved
+                    && matches!(
+                        guard,
+                        GuardCond::Bound2D {
+                            bound_outer: TermVal::Const(_),
+                            bound_inner: TermVal::Const(_),
+                            stride: TermVal::Const(_),
+                            len: TermVal::Const(_),
+                            ..
+                        } | GuardCond::Bound1D {
+                            start: TermVal::Const(0),
+                            bound: TermVal::Const(_),
+                            len: TermVal::Const(_),
+                            ..
+                        } | GuardCond::BoundMax { len: TermVal::Const(_), .. }
+                    )
+                {
+                    continue;
+                }
+                checks.push(check);
+                if !proved && !known && seen_unique_guards.insert(guard) {
+                    unique_guards.push(guard);
+                }
+            }
+
+            if checks.is_empty() {
                 continue;
             }
-            let b32 = to_u32(b);
-            for inst in view.block(Block(b32)) {
-                for_each_use(view, inst, |v| {
-                    if at(&outer.in_loop, to_idx(at(&cfg.inst_block, to_idx(v)))) {
-                        if seen_escaped_vals.insert(v) {
-                            escaped_vals.push(v);
+
+            // Dispatch runs even if the loop (or an inner loop) never executes.
+            // Dominance alone does not make a forwarded length or stride safe
+            // to read here. Static elimination introduces no such observation.
+            if !unique_guards.is_empty() {
+                let facts = defined.get_or_insert_with(|| {
+                    super::stream_fusion::known_defined(view, |b| !cfg.graph.preds(to_u32(b)).is_empty(), wave_alloc)
+                });
+                let safe = |term| match term {
+                    TermVal::Const(_) => true,
+                    TermVal::Inv(v) => at(facts, to_idx(v)),
+                };
+                if !unique_guards.iter().all(|&guard| match guard {
+                    GuardCond::Bound1D { start, bound, len, .. } => safe(start) && safe(bound) && safe(len),
+                    GuardCond::Bound2D { bound_outer, bound_inner, stride, len, .. } => {
+                        safe(bound_outer) && safe(bound_inner) && safe(stride) && safe(len)
+                    }
+                    GuardCond::BoundMax { len, .. } => safe(len),
+                }) {
+                    continue;
+                }
+            }
+
+            // Identify which outside blocks are reached ONLY via hoisted-out panic edges (`slow_only_sinks`).
+            let mut fast_reaches_outside = scratch_filled(blocks, false, wave_alloc);
+            let mut slow_reaches_outside = scratch_filled(blocks, false, wave_alloc);
+            let mut trap_targets = scratch_filled(blocks, false, wave_alloc);
+            let mut folded_checks = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+            for &ch in checks.iter() {
+                folded_checks.insert(ch.br_inst, ch);
+                set_at(&mut trap_targets, to_idx(ch.trap_blk), true);
+            }
+
+            for &bb in outer.loop_blocks.iter() {
+                let term = view.terminator(Block(bb));
+                let folded = folded_checks.get(&term).copied();
+                let mut remaining_trap = false;
+                each(view, term, |item| {
+                    if let Item::Edge(edge) = item {
+                        if at(&outer.in_loop, to_idx(edge.block)) {
+                            return;
                         }
-                        if !at(&uses_escape, b) {
-                            set_at(&mut uses_escape, b, true);
-                            escape_use_blocks.push(b32);
+                        set_at(&mut slow_reaches_outside, to_idx(edge.block), true);
+                        let is_folded_trap = folded.is_some_and(|ch| {
+                            (ch.ok_is_then && edge.ordinal == 1) || (!ch.ok_is_then && edge.ordinal == 0)
+                        });
+                        if !is_folded_trap {
+                            set_at(&mut fast_reaches_outside, to_idx(edge.block), true);
+                            if is_panic_sink_block(view, edge.block, &outer.in_loop) {
+                                remaining_trap = true;
+                            }
                         }
                     }
                 });
-            }
-        }
-
-        let mut shared_exits = scratch_vec::<u32>(0, wave_alloc);
-        for b in 0..blocks {
-            let b32 = to_u32(b);
-            let is_trap_only = at(&trap_targets, b)
-                && !at(&fast_reaches_outside, b)
-                && !at(&uses_escape, b);
-            if !at(&outer.in_loop, b)
-                && !at(&slow_only_sinks, b)
-                && !is_trap_only
-                && (at(&fast_reaches_outside, b) || at(&slow_reaches_outside, b))
-            {
-                shared_exits.push(b32);
-            }
-        }
-
-        let direct_exit = if escaped_vals.is_empty() {
-            None
-        } else if let [ex] = shared_exits.as_slice() {
-            let ex = *ex;
-            let ps = cfg.graph.preds(ex);
-            let ex_ok = ex != 0
-                && !view.block_kind(Block(ex)).is_landing()
-                && !ps.is_empty()
-                && ps.iter().all(|&p| {
-                    at(&outer.in_loop, to_idx(p))
-                        && matches!(view.op(view.terminator(Block(p))), Op::Jump | Op::Br | Op::Switch)
-                })
-                && escape_use_blocks.iter().all(|&ub| cfg.dominates(ex, ub));
-            if ex_ok {
-                Some(ex)
-            } else {
-                continue;
-            }
-        } else {
-            continue;
-        };
-
-        // preds() excludes dead sources. Their edges are still copied and
-        // cannot target a removed header or omit new exit parameters.
-        if !unique_guards.is_empty() && cfg.graph.rpo.len() != blocks {
-            for b in 0..blocks {
-                let src = to_u32(b);
-                if !cfg.graph.is_reachable(src) && cfg.graph.succs(src).iter().any(|&dst| {
-                    at(&outer.in_loop, to_idx(dst)) || direct_exit == Some(dst)
-                }) {
+                // A surviving panic branch still blocks vectorization. Inspect actual fast
+                // edges so unsupported conditions and checks past max_checks count too.
+                if remaining_trap {
                     continue 'candidates;
                 }
             }
-        }
-        let outer = counted.remove_swap(cand_idx);
-        return Some(VersionPlan {
-            preheader: outer.preheader,
-            header: outer.header,
-            preheader_is_jump: outer.preheader_is_jump,
-            pre_args: outer.pre_args,
-            loop_blocks: outer.loop_blocks,
-            in_loop: outer.in_loop,
-            checks,
-            unique_guards,
-            slow_only_sinks,
-            direct_exit,
-            escaped_vals,
-        });
-    }
 
-    None
+            let mut slow_only_sinks = scratch_filled(blocks, false, wave_alloc);
+            for b in 1..blocks {
+                if !at(&outer.in_loop, b) && at(&trap_targets, b) && !at(&fast_reaches_outside, b) {
+                    let ps = cfg.graph.preds(to_u32(b));
+                    let all_preds_in_loop = !ps.is_empty() && ps.iter().all(|&p| at(&outer.in_loop, to_idx(p)));
+                    if all_preds_in_loop {
+                        set_at(&mut slow_only_sinks, b, true);
+                    }
+                }
+            }
+            // Sink membership only grows. Resume each predecessor scan at its
+            // first unmarked block so even a wide join advances at most once per edge.
+            let mut sink_prefix = scratch_filled(blocks, 0usize, wave_alloc);
+            let max_sink_rounds = blocks.min(32);
+            for _ in 0..max_sink_rounds {
+                let mut changed = false;
+                for b in 1..blocks {
+                    if !at(&slow_only_sinks, b) {
+                        continue;
+                    }
+                    for &succ in cfg.graph.succs(to_u32(b)) {
+                        let nb = to_idx(succ);
+                        if nb != 0
+                            && !at(&outer.in_loop, nb)
+                            && !at(&slow_only_sinks, nb)
+                            && !at(&fast_reaches_outside, nb)
+                        {
+                            let ps = cfg.graph.preds(succ);
+                            let mut prefix = at(&sink_prefix, nb);
+                            while prefix < ps.len() && at(&slow_only_sinks, to_idx(at(ps, prefix))) {
+                                prefix += 1;
+                            }
+                            set_at(&mut sink_prefix, nb, prefix);
+                            if !ps.is_empty() && prefix == ps.len() {
+                                set_at(&mut slow_only_sinks, nb, true);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+
+            // Collect values defined inside `outer.in_loop` directly used in non-`slow_only_sinks` outside blocks.
+            let mut escaped_vals = scratch_vec(0, wave_alloc);
+            let mut seen_escaped_vals = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+            let mut escape_use_blocks = scratch_vec(0, wave_alloc);
+            let mut uses_escape = scratch_filled(blocks, false, wave_alloc);
+            for b in 0..blocks {
+                if at(&outer.in_loop, b) || at(&slow_only_sinks, b) {
+                    continue;
+                }
+                let b32 = to_u32(b);
+                for inst in view.block(Block(b32)) {
+                    for_each_use(view, inst, |v| {
+                        if at(&outer.in_loop, to_idx(at(&cfg.inst_block, to_idx(v)))) {
+                            if seen_escaped_vals.insert(v) {
+                                escaped_vals.push(v);
+                            }
+                            if !at(&uses_escape, b) {
+                                set_at(&mut uses_escape, b, true);
+                                escape_use_blocks.push(b32);
+                            }
+                        }
+                    });
+                }
+            }
+
+            let mut shared_exits = scratch_vec::<u32>(0, wave_alloc);
+            for b in 0..blocks {
+                let b32 = to_u32(b);
+                let is_trap_only = at(&trap_targets, b) && !at(&fast_reaches_outside, b) && !at(&uses_escape, b);
+                if !at(&outer.in_loop, b)
+                    && !at(&slow_only_sinks, b)
+                    && !is_trap_only
+                    && (at(&fast_reaches_outside, b) || at(&slow_reaches_outside, b))
+                {
+                    shared_exits.push(b32);
+                }
+            }
+
+            let direct_exit = if escaped_vals.is_empty() {
+                None
+            } else if let [ex] = shared_exits.as_slice() {
+                let ex = *ex;
+                let ps = cfg.graph.preds(ex);
+                let ex_ok = ex != 0
+                    && !view.block_kind(Block(ex)).is_landing()
+                    && !ps.is_empty()
+                    && ps.iter().all(|&p| {
+                        at(&outer.in_loop, to_idx(p))
+                            && matches!(view.op(view.terminator(Block(p))), Op::Jump | Op::Br | Op::Switch)
+                    })
+                    && escape_use_blocks.iter().all(|&ub| cfg.dominates(ex, ub));
+                if ex_ok {
+                    Some(ex)
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+
+            // preds() excludes dead sources. Their edges are still copied and
+            // cannot target a removed header or omit new exit parameters.
+            if !unique_guards.is_empty() && cfg.graph.rpo.len() != blocks {
+                for b in 0..blocks {
+                    let src = to_u32(b);
+                    if !cfg.graph.is_reachable(src)
+                        && cfg
+                            .graph
+                            .succs(src)
+                            .iter()
+                            .any(|&dst| at(&outer.in_loop, to_idx(dst)) || direct_exit == Some(dst))
+                    {
+                        continue 'candidates;
+                    }
+                }
+            }
+            let outer = counted.remove_swap(cand_idx);
+            return Some(VersionPlan {
+                preheader: outer.preheader,
+                header: outer.header,
+                preheader_is_jump: outer.preheader_is_jump,
+                pre_args: outer.pre_args,
+                loop_blocks: outer.loop_blocks,
+                in_loop: outer.in_loop,
+                checks,
+                unique_guards,
+                slow_only_sinks,
+                direct_exit,
+                escaped_vals,
+            });
+        }
+
+        None
     })
 }
 
@@ -2006,12 +1954,7 @@ fn emit_term_val<A: Allocator>(func: &mut Func<A>, ty: Ty, tv: TermVal, val_map_
     }
 }
 
-fn emit_guard_cond<A: Allocator>(
-    func: &mut Func<A>,
-    guard: GuardCond,
-    val_map_out: &[u32],
-    loc: u32,
-) -> u32 {
+fn emit_guard_cond<A: Allocator>(func: &mut Func<A>, guard: GuardCond, val_map_out: &[u32], loc: u32) -> u32 {
     match guard {
         GuardCond::Bound1D { ty, start, is_signed, bound, offset, len } => {
             let bound_v = emit_term_val(func, ty, bound, val_map_out, loc);
@@ -2083,11 +2026,8 @@ fn emit_guard_cond<A: Allocator>(
             let (mut sum, mut in_bounds) = if bi_is_one {
                 (prod, mul_ok)
             } else {
-                let max_b = if bi_same_as_bo {
-                    max_a
-                } else {
-                    push_bin_at(func, Op::Sub, Flags::NONE, ty, bi_v, one_v, loc)
-                };
+                let max_b =
+                    if bi_same_as_bo { max_a } else { push_bin_at(func, Op::Sub, Flags::NONE, ty, bi_v, one_v, loc) };
                 let s = push_bin_at(func, Op::Add, Flags::NONE, ty, prod, max_b, loc);
                 let add_ok = push_icmp_at(func, IntCond::Uge, Ty::I1, s, prod, loc);
                 (s, push_bin_at(func, Op::And, Flags::NONE, Ty::I1, mul_ok, add_ok, loc))
@@ -2173,15 +2113,7 @@ fn emit_redirected_br_preheader<A: Allocator>(
         }
     }
 
-    push_inst_at(
-        func,
-        Op::Br,
-        Flags(at(view.flags, term)),
-        Ty::NONE,
-        dst,
-        0,
-        at(view.locs, term),
-    );
+    push_inst_at(func, Op::Br, Flags(at(view.flags, term)), Ty::NONE, dst, 0, at(view.locs, term));
 }
 
 fn emit_pre_jump<A: Allocator>(
@@ -2302,16 +2234,8 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
         if b32 == plan.preheader {
             let term = range.end.saturating_sub(1);
             for inst in range.start..term {
-                let nv = copy_with_exit_args(
-                    v,
-                    inst,
-                    &val_map_out,
-                    &blk_map_outside,
-                    None,
-                    &[],
-                    &mut func,
-                    &mut fixups_out,
-                );
+                let nv =
+                    copy_with_exit_args(v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
                 set_at(&mut val_map_out, inst, nv);
                 set_at(&mut val_map_fast, inst, nv);
                 set_at(&mut val_map_slow, inst, nv);
@@ -2333,56 +2257,25 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
         } else if plan.direct_exit == Some(b32) {
             let params = v.params(Block(b32));
             for inst in params.start..params.end {
-                let nv = copy_with_exit_args(
-                    v,
-                    inst,
-                    &val_map_out,
-                    &blk_map_outside,
-                    None,
-                    &[],
-                    &mut func,
-                    &mut fixups_out,
-                );
+                let nv =
+                    copy_with_exit_args(v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
                 set_at(&mut val_map_out, inst, nv);
             }
             for &ev in plan.escaped_vals.iter() {
                 let ev_i = to_idx(ev);
-                let new_param = push_inst_at(
-                    &mut func,
-                    Op::Param,
-                    Flags::NONE,
-                    Ty(at(v.tys, ev_i)),
-                    0,
-                    0,
-                    at(v.locs, ev_i),
-                );
+                let new_param =
+                    push_inst_at(&mut func, Op::Param, Flags::NONE, Ty(at(v.tys, ev_i)), 0, 0, at(v.locs, ev_i));
                 set_at(&mut val_map_out, ev_i, new_param);
             }
             for inst in params.end..range.end {
-                let nv = copy_with_exit_args(
-                    v,
-                    inst,
-                    &val_map_out,
-                    &blk_map_outside,
-                    None,
-                    &[],
-                    &mut func,
-                    &mut fixups_out,
-                );
+                let nv =
+                    copy_with_exit_args(v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
                 set_at(&mut val_map_out, inst, nv);
             }
         } else {
             for inst in range {
-                let nv = copy_with_exit_args(
-                    v,
-                    inst,
-                    &val_map_out,
-                    &blk_map_outside,
-                    None,
-                    &[],
-                    &mut func,
-                    &mut fixups_out,
-                );
+                let nv =
+                    copy_with_exit_args(v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
                 set_at(&mut val_map_out, inst, nv);
                 set_at(&mut val_map_fast, inst, nv);
                 set_at(&mut val_map_slow, inst, nv);
@@ -2484,16 +2377,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
         func.block_kinds.push(at(v.block_kinds, b));
         let range = v.block(Block(b32));
         for inst in range {
-            let nv = copy_with_exit_args(
-                v,
-                inst,
-                &val_map_slow,
-                &blk_map_slow,
-                None,
-                &[],
-                &mut func,
-                &mut fixups_slow,
-            );
+            let nv = copy_with_exit_args(v, inst, &val_map_slow, &blk_map_slow, None, &[], &mut func, &mut fixups_slow);
             set_at(&mut val_map_slow, inst, nv);
             set_at(&mut val_map_out, inst, nv);
         }
@@ -2535,10 +2419,14 @@ pub fn hoist_loop_bounds_checks<A: Allocator + Copy>(
             // Retargeting Br.data into one arm would leave gaps in extra.
             // Let DCE choose the proven arm while rebuilding packed operands.
             // Checks follow the sorted loop block list, hence instruction order.
-            let cleaned = dead_with_branches(cur.view(), |inst| {
-                let pos = plan.checks.partition_point(|check| check.br_inst < inst);
-                plan.checks.get(pos).filter(|check| check.br_inst == inst).map(|check| check.ok_is_then)
-            }, alloc)?;
+            let cleaned = dead_with_branches(
+                cur.view(),
+                |inst| {
+                    let pos = plan.checks.partition_point(|check| check.br_inst < inst);
+                    plan.checks.get(pos).filter(|check| check.br_inst == inst).map(|check| check.ok_is_then)
+                },
+                alloc,
+            )?;
             cur = coalesce_cfg(cleaned.view(), alloc)?;
         } else {
             cur = version_loop_without_bounds_checks(&cur.view(), &plan, alloc)?;
@@ -2560,11 +2448,10 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::{
-        Allocator, BceHoistOpts, Block, BlockKind, Flags, Func, IntCond, Op, SimplifyError, Ty, Unflagged,
-        View, at, coalesce_cfg, dead, hoist_loop_bounds_checks, to_idx, verify,
+        Allocator, BceHoistOpts, Block, BlockKind, Flags, Func, IntCond, Op, SimplifyError, Ty, Unflagged, View, at,
+        coalesce_cfg, dead, hoist_loop_bounds_checks, to_idx, verify,
     };
     use crate::{
-        tests::{must_ok, must_some},
         Scalar,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Trap, Val},
@@ -2574,6 +2461,7 @@ mod tests {
             gemm::{GemmOpts, SME2_GEMM_F32_INTRINSIC, SME2_GEMM_I8_I32_INTRINSIC, optimize_gemm_loops},
             vectorize::auto_vectorize_loops,
         },
+        tests::{must_ok, must_some},
     };
 
     #[test]
@@ -2659,8 +2547,10 @@ mod tests {
         ] {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
             let sig = b.sig(
-                Conv::C, Variadic::No,
-                &[defined_param(Ty::I64), defined_param(Ty::I64), defined_param(Ty::I64)], &[],
+                Conv::C,
+                Variadic::No,
+                &[defined_param(Ty::I64), defined_param(Ty::I64), defined_param(Ty::I64)],
+                &[],
             );
             b.set_signature(sig);
             let [entry, header, first, second, latch, trap, exit] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
@@ -2867,8 +2757,8 @@ mod tests {
                 defined_param(Ty::I64), // n
                 defined_param(Ty::I64), // len_x
                 defined_param(Ty::I64), // len_y
-                Param::of(Ty::F32), // a
-                Param::of(Ty::I64), // probe_idx
+                Param::of(Ty::F32),     // a
+                Param::of(Ty::I64),     // probe_idx
             ],
             &[Param::of(Ty::F32)],
         );
@@ -2948,9 +2838,9 @@ mod tests {
             Conv::C,
             Variadic::No,
             &[
-                Param::of(Ty::PTR), // c
-                Param::of(Ty::PTR), // a
-                Param::of(Ty::PTR), // b
+                Param::of(Ty::PTR),     // c
+                Param::of(Ty::PTR),     // a
+                Param::of(Ty::PTR),     // b
                 defined_param(Ty::I64), // n
                 defined_param(Ty::I64), // len_a
                 defined_param(Ty::I64), // len_b
@@ -3117,13 +3007,7 @@ mod tests {
             // Out-of-bounds on `y` first (hits on iteration 8 -> Trap::Code(2))
             (17, 12, 8, 0),
         ] {
-            let args = [
-                Val::Int(n),
-                Val::Int(lx),
-                Val::Int(ly),
-                Val::Int(alpha_bits),
-                Val::Int(probe),
-            ];
+            let args = [Val::Int(n), Val::Int(lx), Val::Int(ly), Val::Int(alpha_bits), Val::Int(probe)];
             let expected = must_ok(eval::run_in(orig.view(), &args, 100_000, TestHeap));
             let actual = must_ok(eval::run_in(hoisted.func.view(), &args, 100_000, TestHeap));
             assert_eq!(expected, actual, "saxpy mismatch for n={n}, lx={lx}, ly={ly}");
@@ -3168,8 +3052,7 @@ mod tests {
             assert_eq!(first.stats.loops_versioned, 1);
             assert!(first.stats.checks_hoisted >= 2);
 
-            let second =
-                must_ok(hoist_loop_bounds_checks(first.func.view(), BceHoistOpts::default_opt(), TestHeap));
+            let second = must_ok(hoist_loop_bounds_checks(first.func.view(), BceHoistOpts::default_opt(), TestHeap));
             must_ok(verify(second.func.view()));
             assert_eq!(second.stats.loops_versioned, 0, "second pass must not re-version");
             assert_eq!(second.stats.checks_hoisted, 0, "second pass must hoist 0 checks");
@@ -3297,9 +3180,9 @@ mod tests {
             Conv::C,
             Variadic::No,
             &[
-                Param::of(Ty::PTR), // c
-                Param::of(Ty::PTR), // a
-                Param::of(Ty::PTR), // b
+                Param::of(Ty::PTR),     // c
+                Param::of(Ty::PTR),     // a
+                Param::of(Ty::PTR),     // b
                 defined_param(Ty::I64), // n
                 defined_param(Ty::I64), // len_a
                 defined_param(Ty::I64), // len_b
@@ -3308,12 +3191,7 @@ mod tests {
             &[],
         );
         b.set_signature(sig);
-        let panic_sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[],
-        );
+        let panic_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[]);
         let panic_fn = b.reference(RefKind::Func, 0);
 
         let [
@@ -3526,7 +3404,11 @@ mod tests {
         assert_eq!(hoisted.stats.loops_versioned, 1);
         assert_eq!(hoisted.stats.checks_hoisted, 2);
         let hv = hoisted.func.view();
-        assert_eq!((0..hv.len()).filter(|&k| hv.op(k) == Op::Call).count(), 0, "slow panic calls must be dead-eliminated");
+        assert_eq!(
+            (0..hv.len()).filter(|&k| hv.op(k) == Op::Call).count(),
+            0,
+            "slow panic calls must be dead-eliminated"
+        );
         assert_eq!((0..hv.len()).filter(|&k| hv.op(k) == Op::Unreachable).count(), 0);
         let vec_out = must_ok(auto_vectorize_loops(hv, TestHeap));
         must_ok(verify(vec_out.func.view()));
@@ -3628,11 +3510,7 @@ mod tests {
     ///
     /// When `collapse_latches` is true, also collapses `i_latch` and `k_latch` straight into
     /// `k_hdr`'s and `j_hdr`'s `Op::Br` exit arms (matching `Range::next` + `thread_jumps`).
-    fn build_showdown_matmul<A: Allocator + Copy>(
-        is_i8: bool,
-        collapse_latches: bool,
-        alloc: A,
-    ) -> Func<A> {
+    fn build_showdown_matmul<A: Allocator + Copy>(is_i8: bool, collapse_latches: bool, alloc: A) -> Func<A> {
         use crate::func::RefKind;
 
         let mut b = Builder::<A, Full>::new_in(64, alloc);
@@ -3640,9 +3518,9 @@ mod tests {
             Conv::C,
             Variadic::No,
             &[
-                Param::of(Ty::PTR), // c
-                Param::of(Ty::PTR), // a
-                Param::of(Ty::PTR), // b
+                Param::of(Ty::PTR),     // c
+                Param::of(Ty::PTR),     // a
+                Param::of(Ty::PTR),     // b
                 defined_param(Ty::I64), // n
                 defined_param(Ty::I64), // a_len
                 defined_param(Ty::I64), // b_len
@@ -3651,12 +3529,8 @@ mod tests {
             &[],
         );
         b.set_signature(sig);
-        let panic_sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::PTR)],
-            &[],
-        );
+        let panic_sig =
+            b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::PTR)], &[]);
         let panic_fn = b.reference(RefKind::Func, 0);
         let d_loc0 = b.data(b"matmul_loc_0", 0, &[]);
         let d_loc1 = b.data(b"matmul_loc_1", 0, &[]);
@@ -3845,10 +3719,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         // 1. Exact `showdown_blaze_w3b` CFG for both `matmul_f32` and `matmul_i8_i32`.
-        for (is_i8, want_intrinsic) in [
-            (false, SME2_GEMM_F32_INTRINSIC),
-            (true, SME2_GEMM_I8_I32_INTRINSIC),
-        ] {
+        for (is_i8, want_intrinsic) in [(false, SME2_GEMM_F32_INTRINSIC), (true, SME2_GEMM_I8_I32_INTRINSIC)] {
             let orig = build_showdown_matmul(is_i8, false, alloc);
             let hoisted = must_ok(hoist_loop_bounds_checks(orig.view(), BceHoistOpts::default_opt(), alloc));
             must_ok(verify(hoisted.func.view()));
@@ -3860,11 +3731,8 @@ mod tests {
             must_ok(verify(post_coal.view()));
 
             // Check 1 (`z_body`) and Check 4 (`j_ok1`) both guard `c_len` and deduplicate to 3 guards.
-            let entry_umulhi = post_coal
-                .view()
-                .block(Block(0))
-                .filter(|&inst| post_coal.view().op(inst) == Op::Umulhi)
-                .count();
+            let entry_umulhi =
+                post_coal.view().block(Block(0)).filter(|&inst| post_coal.view().op(inst) == Op::Umulhi).count();
             assert_eq!(entry_umulhi, 3, "expected 3 deduplicated 2D Umulhi guards in entry (is_i8={is_i8})");
 
             let gemm = must_ok(optimize_gemm_loops(post_coal.view(), GemmOpts::sme2(), alloc));
@@ -3970,12 +3838,12 @@ mod tests {
         assert_eq!(win_hoisted.stats.checks_hoisted, 1);
 
         for &(mv, kv, sv, lv) in &[
-            (0u128, 5u128, 2u128, 0u128),  // empty outer
-            (4, 0, 2, 0),                  // empty inner
-            (4, 5, 2, 11),                 // exact boundary: (4-1)*2 + (5-1) = 10 < 11 (`k > stride`!)
-            (4, 5, 2, 10),                 // OOB on last iteration: 10 >= 10 -> Trap::Code(42)
-            (3, 4, 4, 12),                 // standard tight row-major: (3-1)*4 + (4-1) = 11 < 12
-            (3, 4, 4, 11),                 // OOB: 11 >= 11 -> Trap::Code(42)
+            (0u128, 5u128, 2u128, 0u128), // empty outer
+            (4, 0, 2, 0),                 // empty inner
+            (4, 5, 2, 11),                // exact boundary: (4-1)*2 + (5-1) = 10 < 11 (`k > stride`!)
+            (4, 5, 2, 10),                // OOB on last iteration: 10 >= 10 -> Trap::Code(42)
+            (3, 4, 4, 12),                // standard tight row-major: (3-1)*4 + (4-1) = 11 < 12
+            (3, 4, 4, 11),                // OOB: 11 >= 11 -> Trap::Code(42)
         ] {
             let args = [Val::Int(mv), Val::Int(kv), Val::Int(sv), Val::Int(lv)];
             let expected = must_ok(eval::run_in(win_fn.view(), &args, 50_000, alloc));

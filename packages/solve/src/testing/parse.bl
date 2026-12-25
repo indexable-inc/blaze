@@ -1,10 +1,10 @@
 //! The `.solve` test language's parser: one line per declaration, directive or goal, read into a syntax tree that
 //! [`super::world`] lowers into the world's portable tables or the case's arena.
 
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::term::{FloatTy, IntTy, Mutbl, TypingMode, UintTy};
 
@@ -32,7 +32,8 @@ pub enum Tok {
 }
 
 const PUNCT2: [&str; 5] = ["::", "->", "==", "=>", "<:"];
-const PUNCT1: [&str; 23] = ["<", ">", "(", ")", "[", "]", "{", "}", ",", ";", ":", "=", "!", "?", "&", "*", "'", "@", "#", "+", "|", "_", "-"];
+const PUNCT1: [&str; 23] =
+    ["<", ">", "(", ")", "[", "]", "{", "}", ",", ";", ":", "=", "!", "?", "&", "*", "'", "@", "#", "+", "|", "_", "-"];
 
 /// Strips a comment: `#` at the line's start or after whitespace.
 pub fn strip_comment(line: &str) -> &str {
@@ -55,7 +56,9 @@ pub fn lex(line: u32, s: &str) -> Parsed<Vec<Tok>> {
             i += 1;
             continue;
         }
-        if c.is_ascii_alphabetic() || (c == b'_' && i + 1 < b.len() && (b[i + 1].is_ascii_alphanumeric() || b[i + 1] == b'_')) {
+        if c.is_ascii_alphabetic()
+            || (c == b'_' && i + 1 < b.len() && (b[i + 1].is_ascii_alphanumeric() || b[i + 1] == b'_'))
+        {
             let st = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
@@ -68,7 +71,9 @@ pub fn lex(line: u32, s: &str) -> Parsed<Vec<Tok>> {
             while i < b.len() && b[i].is_ascii_digit() {
                 i += 1;
             }
-            let n = s[st..i].parse::<u64>().map_err(|cause| CaseError { line, what: format!("bad number {}: {cause}", &s[st..i]) })?;
+            let n = s[st..i]
+                .parse::<u64>()
+                .map_err(|cause| CaseError { line, what: format!("bad number {}: {cause}", &s[st..i]) })?;
             out.push(Tok::Num(n));
             continue;
         }
@@ -224,9 +229,26 @@ pub struct ImplItemA {
 pub enum DeclA {
     /// `wheres`: the trait's `where` list (`trait T: S where P; P`), which is not elaborated
     /// (only `supers` and their associated item constraints are implied by `X: T`).
-    Trait { attrs: Attrs, name: String, params: Vec<ParamA>, supers: Vec<BoundA>, wheres: Vec<PredA>, items: Vec<TraitItemA> },
+    Trait {
+        attrs: Attrs,
+        name: String,
+        params: Vec<ParamA>,
+        supers: Vec<BoundA>,
+        wheres: Vec<PredA>,
+        items: Vec<TraitItemA>,
+    },
     Adt { attrs: Attrs, name: String, params: Vec<ParamA>, is_enum: bool, variants: Vec<Vec<TyA>> },
-    Impl { attrs: Attrs, label: Option<String>, params: Vec<ParamA>, negative: bool, trait_: String, args: Vec<TyA>, self_ty: TyA, wheres: Vec<PredA>, items: Vec<ImplItemA> },
+    Impl {
+        attrs: Attrs,
+        label: Option<String>,
+        params: Vec<ParamA>,
+        negative: bool,
+        trait_: String,
+        args: Vec<TyA>,
+        self_ty: TyA,
+        wheres: Vec<PredA>,
+        items: Vec<ImplItemA>,
+    },
     Fn { attrs: Attrs, name: String, params: Vec<ParamA>, inputs: Vec<TyA>, output: TyA },
     Opaque { name: String, params: Vec<ParamA>, bounds: Vec<BoundA>, hidden: Option<TyA> },
     Foreign { attrs: Attrs, name: String },
@@ -288,10 +310,8 @@ pub struct FileA {
 pub fn parse_file(text: &str) -> Parsed<FileA> {
     let mut file = FileA::default();
     for (n, raw) in text.lines().enumerate() {
-        let line = u32::try_from(n + 1).map_err(|cause| CaseError {
-            line: u32::MAX,
-            what: format!("line number exceeds u32: {cause}"),
-        })?;
+        let line = u32::try_from(n + 1)
+            .map_err(|cause| CaseError { line: u32::MAX, what: format!("line number exceeds u32: {cause}") })?;
         let s = strip_comment(raw).trim();
         if s.is_empty() {
             continue;
@@ -490,9 +510,10 @@ impl P<'_> {
                 self.require_token("(")?;
                 let n = self.num()?;
                 self.require_token(")")?;
-                Expect::Uncovered(u32::try_from(n).map_err(|cause| {
-                    self.err(&format!("uncovered parameter index {n} exceeds u32: {cause}"))
-                })?)
+                Expect::Uncovered(
+                    u32::try_from(n)
+                        .map_err(|cause| self.err(&format!("uncovered parameter index {n} exceeds u32: {cause}")))?,
+                )
             }
             _ => return Err(self.err("unknown expectation")),
         })
@@ -760,7 +781,14 @@ impl P<'_> {
             if t != "Sized" {
                 return Err(self.err("only `?Sized`"));
             }
-            return Ok(BoundA { negative: false, maybe: true, trait_: t, args: Vec::new(), assoc: Vec::new(), assoc_bounds: Vec::new() });
+            return Ok(BoundA {
+                negative: false,
+                maybe: true,
+                trait_: t,
+                args: Vec::new(),
+                assoc: Vec::new(),
+                assoc_bounds: Vec::new(),
+            });
         }
         let negative = self.eat("!");
         let trait_ = self.ident()?;
@@ -846,7 +874,8 @@ impl P<'_> {
             if self.eat("&") {
                 let lt = if self.eat("'") { self.lifetime()? } else { Lt::Erased };
                 let m = if self.eat_word("mut") { Mutbl::Mut } else { Mutbl::Not };
-                push_frame(&mut stack, &mut sp, Frame::Ref(lt, m)).map_err(|()| self.err("type nesting depth exceeded"))?;
+                push_frame(&mut stack, &mut sp, Frame::Ref(lt, m))
+                    .map_err(|()| self.err("type nesting depth exceeded"))?;
                 continue;
             }
             if self.eat("*") {
@@ -867,7 +896,8 @@ impl P<'_> {
                     TyA::Tuple(Default::default())
                 } else {
                     let start = buf.len();
-                    push_frame(&mut stack, &mut sp, Frame::Tuple { start }).map_err(|()| self.err("type nesting depth exceeded"))?;
+                    push_frame(&mut stack, &mut sp, Frame::Tuple { start })
+                        .map_err(|()| self.err("type nesting depth exceeded"))?;
                     continue;
                 }
             } else if self.eat("[") {
@@ -882,7 +912,8 @@ impl P<'_> {
             } else if self.eat("!") {
                 if let Some(Tok::Num(_)) = self.peek() {
                     let index = self.num()?;
-                    let n = u32::try_from(index).map_err(|cause| self.err(&format!("placeholder index out of range: {index}: {cause}")))?;
+                    let n = u32::try_from(index)
+                        .map_err(|cause| self.err(&format!("placeholder index out of range: {index}: {cause}")))?;
                     TyA::Placeholder(n)
                 } else {
                     TyA::Never
@@ -898,7 +929,8 @@ impl P<'_> {
                         if self.eat("<") {
                             self.proj(true)?
                         } else {
-                            push_frame(&mut stack, &mut sp, Frame::Rigid).map_err(|()| self.err("type nesting depth exceeded"))?;
+                            push_frame(&mut stack, &mut sp, Frame::Rigid)
+                                .map_err(|()| self.err("type nesting depth exceeded"))?;
                             continue;
                         }
                     }
@@ -933,13 +965,15 @@ impl P<'_> {
                         } else if self.eat(")") {
                             if self.eat("->") {
                                 let start = buf.len();
-                                push_frame(&mut stack, &mut sp, Frame::FnPtrOut { start }).map_err(|()| self.err("type nesting depth exceeded"))?;
+                                push_frame(&mut stack, &mut sp, Frame::FnPtrOut { start })
+                                    .map_err(|()| self.err("type nesting depth exceeded"))?;
                                 continue;
                             }
                             TyA::FnPtr(Default::default(), Box::new(TyA::Tuple(Default::default())))
                         } else {
                             let start = buf.len();
-                            push_frame(&mut stack, &mut sp, Frame::FnPtrIn { start }).map_err(|()| self.err("type nesting depth exceeded"))?;
+                            push_frame(&mut stack, &mut sp, Frame::FnPtrIn { start })
+                                .map_err(|()| self.err("type nesting depth exceeded"))?;
                             continue;
                         }
                     }
@@ -995,7 +1029,8 @@ impl P<'_> {
                         buf.push(val);
                         let trailing = self.eat(",");
                         if trailing && !self.eat(")") {
-                            push_frame(&mut stack, &mut sp, Frame::Tuple { start }).map_err(|()| self.err("type nesting depth exceeded"))?;
+                            push_frame(&mut stack, &mut sp, Frame::Tuple { start })
+                                .map_err(|()| self.err("type nesting depth exceeded"))?;
                             continue 'parse;
                         }
                         if !trailing {
@@ -1024,14 +1059,16 @@ impl P<'_> {
                         buf.push(val);
                         let comma = self.eat(",");
                         if comma && !self.eat(")") {
-                            push_frame(&mut stack, &mut sp, Frame::FnPtrIn { start }).map_err(|()| self.err("type nesting depth exceeded"))?;
+                            push_frame(&mut stack, &mut sp, Frame::FnPtrIn { start })
+                                .map_err(|()| self.err("type nesting depth exceeded"))?;
                             continue 'parse;
                         }
                         if !comma {
                             self.require_token(")")?;
                         }
                         if self.eat("->") {
-                            push_frame(&mut stack, &mut sp, Frame::FnPtrOut { start }).map_err(|()| self.err("type nesting depth exceeded"))?;
+                            push_frame(&mut stack, &mut sp, Frame::FnPtrOut { start })
+                                .map_err(|()| self.err("type nesting depth exceeded"))?;
                             continue 'parse;
                         }
                         let ins = buf.split_off(start);

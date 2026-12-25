@@ -8,15 +8,12 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear, swap_linear};
 
 use crate::buffer::{
-    MAX_INITIAL_EDIT_BYTES, TextBuffer, char_at, clamp_boundary, clamp_normal_cursor, classify,
-    first_non_blank, line_bounds, line_column, motion_match_bracket, motion_paragraph,
-    motion_word_backward, motion_word_end, motion_word_end_backward, motion_word_forward,
-    move_vertical, next_char, normal_line_last_char, prev_char,
+    MAX_INITIAL_EDIT_BYTES, TextBuffer, char_at, clamp_boundary, clamp_normal_cursor, classify, first_non_blank,
+    line_bounds, line_column, motion_match_bracket, motion_paragraph, motion_word_backward, motion_word_end,
+    motion_word_end_backward, motion_word_forward, move_vertical, next_char, normal_line_last_char, prev_char,
 };
 use crate::objects::{ObjectScope, TextObjectResolver};
-use crate::{
-    CursorShape, FindKind, KeyCode, KeyEvent, Mode, MotionKind, Operator, Span,
-};
+use crate::{CursorShape, FindKind, KeyCode, KeyEvent, Mode, MotionKind, Operator, Span};
 
 /// Options for [`VimMachine::new`] (rule `options-struct`, rule `bounded-progress`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,10 +39,7 @@ pub struct Register {
 
 impl core::fmt::Debug for Register {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Register")
-            .field("text", &self.text.as_str())
-            .field("kind", &self.kind)
-            .finish()
+        f.debug_struct("Register").field("text", &self.text.as_str()).field("kind", &self.kind).finish()
     }
 }
 
@@ -380,9 +374,7 @@ impl<'a> VimMachine<'a> {
             DotReplay::Checkpointed => return,
         }
         let alloc = self.storage.alloc;
-        if self.storage.undo_stack.last().is_some_and(|last| {
-            last.cursor == self.cursor && last.text.as_str() == text
-        }) {
+        if self.storage.undo_stack.last().is_some_and(|last| last.cursor == self.cursor && last.text.as_str() == text) {
             self.storage.redo_stack.clear(alloc);
             return;
         }
@@ -438,7 +430,9 @@ impl<'a> VimMachine<'a> {
             return;
         }
         self.storage.recording_keys.clear();
-        with alloc = self.storage.alloc { self.storage.recording_keys.push(first); }
+        with alloc = self.storage.alloc {
+            self.storage.recording_keys.push(first);
+        }
         self.is_recording = true;
     }
 
@@ -450,7 +444,9 @@ impl<'a> VimMachine<'a> {
                 self.storage.last_dot.clear();
                 return;
             }
-            with alloc = self.storage.alloc { self.storage.recording_keys.push(ev); }
+            with alloc = self.storage.alloc {
+                self.storage.recording_keys.push(ev);
+            }
         }
     }
 
@@ -492,12 +488,7 @@ impl<'a> VimMachine<'a> {
     }
 
     /// Feed one normalized [`KeyEvent`] into the Vim state machine.
-    pub fn feed<B: TextBuffer, O: TextObjectResolver>(
-        &mut self,
-        key: KeyEvent,
-        buf: &mut B,
-        objects: &O,
-    ) -> Outcome {
+    pub fn feed<B: TextBuffer, O: TextObjectResolver>(&mut self, key: KeyEvent, buf: &mut B, objects: &O) -> Outcome {
         // A host edit can leave a Normal cursor at EOF or on a line separator.
         self.cursor = match self.mode {
             Mode::Normal => clamp_normal_cursor(buf.text(), self.cursor),
@@ -519,8 +510,7 @@ impl<'a> VimMachine<'a> {
         } else {
             key
         };
-        let redo = self.mode == Mode::Normal && self.pending == Pending::None
-            && key.code == KeyCode::Char('r');
+        let redo = self.mode == Mode::Normal && self.pending == Pending::None && key.code == KeyCode::Char('r');
         if key.mods.alt || (key.mods.ctrl && !redo) {
             self.pending = Pending::None;
             self.count_buf = 0;
@@ -579,9 +569,17 @@ impl<'a> VimMachine<'a> {
                     self.cursor = p;
                     return Outcome::Handled { mutated: true, yanked: false };
                 }
-                KeyCode::Char(_) | KeyCode::Escape | KeyCode::Enter | KeyCode::Delete | KeyCode::Left
-                | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home
-                | KeyCode::End | KeyCode::Tab => {
+                KeyCode::Char(_)
+                | KeyCode::Escape
+                | KeyCode::Enter
+                | KeyCode::Delete
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Tab => {
                     return Outcome::Handled { mutated: false, yanked: false };
                 }
             }
@@ -604,9 +602,18 @@ impl<'a> VimMachine<'a> {
                     let prev = prev_char(buf.text(), self.cursor);
                     Some((prev, len - (self.cursor - prev)))
                 }
-                KeyCode::Char(_) | KeyCode::Escape | KeyCode::Enter | KeyCode::Delete
-                | KeyCode::Backspace | KeyCode::Left | KeyCode::Right | KeyCode::Up
-                | KeyCode::Down | KeyCode::Home | KeyCode::End | KeyCode::Tab => None,
+                KeyCode::Char(_)
+                | KeyCode::Escape
+                | KeyCode::Enter
+                | KeyCode::Delete
+                | KeyCode::Backspace
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Tab => None,
             };
             if self.expected_insert.is_some() {
                 self.push_recorded(key);
@@ -656,10 +663,10 @@ impl<'a> VimMachine<'a> {
                         self.push_undo_raw(text);
                         let alloc = self.storage.alloc;
                         with alloc = alloc {
-                            let mut rep = LinearGuard::new(
-                                String::with_capacity(bytes.min(MAX_INITIAL_EDIT_BYTES)),
-                                move |s| s.drop_with(alloc),
-                            );
+                            let mut rep =
+                                LinearGuard::new(String::with_capacity(bytes.min(MAX_INITIAL_EDIT_BYTES)), move |s| {
+                                    s.drop_with(alloc)
+                                });
                             for _ in 0..chars_replaced {
                                 rep.push(ch);
                             }
@@ -686,8 +693,7 @@ impl<'a> VimMachine<'a> {
                     self.push_recorded(key);
                     return self.apply_find_operator(op, kind, target, count, buf);
                 }
-                if let Some(dest) = find_char_on_line(buf.text(), self.cursor, kind, target, count)
-                {
+                if let Some(dest) = find_char_on_line(buf.text(), self.cursor, kind, target, count) {
                     self.cursor = dest;
                     self.desired_col = None;
                 }
@@ -704,9 +710,7 @@ impl<'a> VimMachine<'a> {
             if let (KeyCode::Char(obj_key), false, false) = (key.code, key.mods.ctrl, key.mods.alt) {
                 if let Some(op) = op {
                     self.push_recorded(key);
-                    if let Some((span, kind)) =
-                        objects.resolve(buf.text(), self.cursor, scope, obj_key, count)
-                    {
+                    if let Some((span, kind)) = objects.resolve(buf.text(), self.cursor, scope, obj_key, count) {
                         return self.apply_operator(op, span, kind, buf);
                     }
                 }
@@ -722,11 +726,8 @@ impl<'a> VimMachine<'a> {
                 match ch {
                     'g' => {
                         let count = self.take_count();
-                        let dest = if count <= 1 {
-                            first_non_blank(buf.text(), 0)
-                        } else {
-                            goto_line(buf.text(), count)
-                        };
+                        let dest =
+                            if count <= 1 { first_non_blank(buf.text(), 0) } else { goto_line(buf.text(), count) };
                         if let Some(op) = op {
                             self.push_recorded(key);
                             let span = linewise_span(buf.text(), self.cursor, dest);
@@ -739,18 +740,11 @@ impl<'a> VimMachine<'a> {
                     'e' | 'E' => {
                         let count = self.take_count();
                         let big = ch == 'E';
-                        let dest = repeat_motion(
-                            buf.text(), self.cursor, count, big, motion_word_end_backward,
-                        );
+                        let dest = repeat_motion(buf.text(), self.cursor, count, big, motion_word_end_backward);
                         if let Some(op) = op {
                             self.push_recorded(key);
                             let end = next_char(buf.text(), self.cursor).min(buf.text().len());
-                            return self.apply_operator(
-                                op,
-                                Span::new(dest, end),
-                                MotionKind::Charwise,
-                                buf,
-                            );
+                            return self.apply_operator(op, Span::new(dest, end), MotionKind::Charwise, buf);
                         }
                         self.cursor = clamp_normal_cursor(buf.text(), dest);
                         self.desired_col = None;
@@ -1164,12 +1158,8 @@ impl<'a> VimMachine<'a> {
                 let n = self.take_count();
                 let end = horizontal_end(buf.text(), (pos: self.cursor, count: n, backward: false));
                 let suffix_len = buf.text().len() - end;
-                let out = self.apply_operator(
-                    Operator::ToggleCase,
-                    Span::new(self.cursor, end),
-                    MotionKind::Charwise,
-                    buf,
-                );
+                let out =
+                    self.apply_operator(Operator::ToggleCase, Span::new(self.cursor, end), MotionKind::Charwise, buf);
                 self.cursor = clamp_normal_cursor(buf.text(), buf.text().len().saturating_sub(suffix_len));
                 out
             }
@@ -1280,15 +1270,13 @@ impl<'a> VimMachine<'a> {
                 }
             }
         }
-        with alloc = self.storage.alloc { self.storage.recording_keys.push(op_key); }
+        with alloc = self.storage.alloc {
+            self.storage.recording_keys.push(op_key);
+        }
         self.is_recording = true;
     }
 
-    fn replay_dot<B: TextBuffer, O: TextObjectResolver>(
-        &mut self,
-        buf: &mut B,
-        objects: &O,
-    ) -> Outcome {
+    fn replay_dot<B: TextBuffer, O: TextObjectResolver>(&mut self, buf: &mut B, objects: &O) -> Outcome {
         if self.replay != DotReplay::Idle || self.storage.last_dot.is_empty() {
             return Outcome::Handled { mutated: false, yanked: false };
         }
@@ -1354,8 +1342,7 @@ impl<'a> VimMachine<'a> {
             let count = self.take_count();
             if let KeyCode::Char(target) = key.code {
                 self.last_find = Some((kind, target));
-                if let Some(dest) = find_char_on_line(buf.text(), self.cursor, kind, target, count)
-                {
+                if let Some(dest) = find_char_on_line(buf.text(), self.cursor, kind, target, count) {
                     self.cursor = dest;
                 }
             }
@@ -1366,11 +1353,7 @@ impl<'a> VimMachine<'a> {
             self.pending = Pending::None;
             if let KeyCode::Char('g') = key.code {
                 let count = self.take_count();
-                self.cursor = if count <= 1 {
-                    first_non_blank(buf.text(), 0)
-                } else {
-                    goto_line(buf.text(), count)
-                };
+                self.cursor = if count <= 1 { first_non_blank(buf.text(), 0) } else { goto_line(buf.text(), count) };
             }
             return Outcome::Handled { mutated: false, yanked: false };
         }
@@ -1382,8 +1365,14 @@ impl<'a> VimMachine<'a> {
                 KeyCode::Right => self.move_horiz(buf.text(), delta),
                 KeyCode::Up => self.move_vert(buf.text(), -delta),
                 KeyCode::Down => self.move_vert(buf.text(), delta),
-                KeyCode::Char(_) | KeyCode::Escape | KeyCode::Enter | KeyCode::Backspace
-                | KeyCode::Delete | KeyCode::Home | KeyCode::End | KeyCode::Tab => {}
+                KeyCode::Char(_)
+                | KeyCode::Escape
+                | KeyCode::Enter
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Tab => {}
             }
             return Outcome::Handled { mutated: false, yanked: false };
         };
@@ -1400,11 +1389,7 @@ impl<'a> VimMachine<'a> {
         if matches!(ch, 'd' | 'x' | 'c' | 's' | 'y' | '~' | 'u' | 'U' | '>' | '<' | 'p') {
             self.count_buf = 0;
         }
-        let sel_kind = if self.mode == Mode::VisualLine {
-            MotionKind::Linewise
-        } else {
-            MotionKind::Charwise
-        };
+        let sel_kind = if self.mode == Mode::VisualLine { MotionKind::Linewise } else { MotionKind::Charwise };
 
         match ch {
             'v' if self.mode == Mode::Visual => {
@@ -1430,10 +1415,8 @@ impl<'a> VimMachine<'a> {
                 Outcome::Handled { mutated: false, yanked: false }
             }
             'i' | 'a' => {
-                self.pending = Pending::Obj {
-                    op: None,
-                    scope: if ch == 'i' { ObjectScope::Inner } else { ObjectScope::Around },
-                };
+                self.pending =
+                    Pending::Obj { op: None, scope: if ch == 'i' { ObjectScope::Inner } else { ObjectScope::Around } };
                 Outcome::Handled { mutated: false, yanked: false }
             }
             'd' | 'x' => {
@@ -1645,12 +1628,7 @@ impl<'a> VimMachine<'a> {
         self.cursor = move_vertical(text, (idx: self.cursor, delta:, target_col: target, normal_clamp: true));
     }
 
-    fn resolve_operator_motion(
-        &self,
-        text: &str,
-        op: Operator,
-        ch: char,
-    ) -> Option<(Span, MotionKind)> {
+    fn resolve_operator_motion(&self, text: &str, op: Operator, ch: char) -> Option<(Span, MotionKind)> {
         let start = self.cursor;
         let count = self.count_buf.max(1);
         match ch {
@@ -1751,23 +1729,12 @@ impl<'a> VimMachine<'a> {
         self.apply_operator(op, span, MotionKind::Charwise, buf)
     }
 
-    fn delete_chars_under_cursor<B: TextBuffer>(
-        &mut self,
-        buf: &mut B,
-        count: usize,
-        backward: bool,
-    ) -> Outcome {
+    fn delete_chars_under_cursor<B: TextBuffer>(&mut self, buf: &mut B, count: usize, backward: bool) -> Outcome {
         let end = horizontal_end(buf.text(), (pos: self.cursor, count:, backward:));
         self.apply_operator(Operator::Delete, Span::new(self.cursor, end), MotionKind::Charwise, buf)
     }
 
-    fn apply_operator<B: TextBuffer>(
-        &mut self,
-        op: Operator,
-        span: Span,
-        kind: MotionKind,
-        buf: &mut B,
-    ) -> Outcome {
+    fn apply_operator<B: TextBuffer>(&mut self, op: Operator, span: Span, kind: MotionKind, buf: &mut B) -> Outcome {
         // External resolvers may return stale ranges. Never widen them into other text.
         let text = buf.text();
         let Some(selected) = text.get(span.start..span.end) else {
@@ -1843,10 +1810,10 @@ impl<'a> VimMachine<'a> {
                 let slice = selected;
                 let alloc = self.storage.alloc;
                 with alloc = alloc {
-                    let mut out = LinearGuard::new(
-                        String::with_capacity(slice.len().min(MAX_INITIAL_EDIT_BYTES)),
-                        move |s| s.drop_with(alloc),
-                    );
+                    let mut out =
+                        LinearGuard::new(String::with_capacity(slice.len().min(MAX_INITIAL_EDIT_BYTES)), move |s| {
+                            s.drop_with(alloc)
+                        });
                     for ch in slice.chars() {
                         if op == Operator::Lowercase || (op == Operator::ToggleCase && ch.is_uppercase()) {
                             for lower in ch.to_lowercase() {
@@ -1877,10 +1844,10 @@ impl<'a> VimMachine<'a> {
                 let alloc = self.storage.alloc;
                 with alloc = alloc {
                     let bytes = slice.len().saturating_add(16);
-                    let mut out = LinearGuard::new(
-                        String::with_capacity(bytes.min(MAX_INITIAL_EDIT_BYTES)),
-                        move |s| s.drop_with(alloc),
-                    );
+                    let mut out =
+                        LinearGuard::new(String::with_capacity(bytes.min(MAX_INITIAL_EDIT_BYTES)), move |s| {
+                            s.drop_with(alloc)
+                        });
                     for (i, line) in slice.split('\n').enumerate() {
                         if i > 0 {
                             out.push('\n');
@@ -1931,10 +1898,9 @@ impl<'a> VimMachine<'a> {
         let single = self.storage.register.text.as_str();
         let alloc = self.storage.alloc;
         with alloc = alloc {
-            let mut payload = LinearGuard::new(
-                String::with_capacity(capacity.min(MAX_INITIAL_EDIT_BYTES)),
-                move |s| s.drop_with(alloc),
-            );
+            let mut payload = LinearGuard::new(String::with_capacity(capacity.min(MAX_INITIAL_EDIT_BYTES)), move |s| {
+                s.drop_with(alloc)
+            });
 
             match reg_kind {
                 MotionKind::Charwise => {
@@ -1942,16 +1908,10 @@ impl<'a> VimMachine<'a> {
                         payload.push_str(single);
                     }
                     let lb = line_bounds(buf.text(), self.cursor);
-                    let pos = if after && self.cursor < lb.end {
-                        next_char(buf.text(), self.cursor)
-                    } else {
-                        self.cursor
-                    };
+                    let pos =
+                        if after && self.cursor < lb.end { next_char(buf.text(), self.cursor) } else { self.cursor };
                     buf.replace_range(pos, pos, payload.as_str());
-                    self.cursor = clamp_normal_cursor(
-                        buf.text(),
-                        prev_char(buf.text(), pos + payload.len()),
-                    );
+                    self.cursor = clamp_normal_cursor(buf.text(), prev_char(buf.text(), pos + payload.len()));
                 }
                 MotionKind::Linewise => {
                     let body = single.strip_suffix('\n').unwrap_or(single);
@@ -2045,19 +2005,11 @@ fn find_operator_span(text: &str, cursor: usize, kind: FindKind, dest: usize) ->
     // motion excludes the cursor, so it cannot delete or change anything.
     match kind {
         FindKind::Forward | FindKind::TillForward => Some(Span::new(cursor, next_char(text, dest))),
-        FindKind::Backward | FindKind::TillBackward => {
-            (dest < cursor).then_some(Span::new(dest, cursor))
-        }
+        FindKind::Backward | FindKind::TillBackward => (dest < cursor).then_some(Span::new(dest, cursor)),
     }
 }
 
-fn find_char_on_line(
-    text: &str,
-    cursor: usize,
-    kind: FindKind,
-    target: char,
-    count: usize,
-) -> Option<usize> {
+fn find_char_on_line(text: &str, cursor: usize, kind: FindKind, target: char, count: usize) -> Option<usize> {
     let lb = line_bounds(text, cursor);
     let mut rem = count.max(1);
     match kind {

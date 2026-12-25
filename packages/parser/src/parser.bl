@@ -182,11 +182,7 @@ impl<'t> Parser<'t> {
         sink: EventSink,
         closed: Option<&'t [u64]>,
     ) -> Self {
-        Parser {
-            pos,
-            closed_curlies: closed.map(Cow::Borrowed),
-            ..Parser::with_sink(inp, outline, sink)
-        }
+        Parser { pos, closed_curlies: closed.map(Cow::Borrowed), ..Parser::with_sink(inp, outline, sink) }
     }
 
     pub(super) fn flush(&mut self, drive: &mut impl crate::event::EventDrive) {
@@ -221,12 +217,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     }
 
     /// Restore only the scoped mode. Cursor progress can change UNWIND_REPORTED.
-    fn with_flag<R>(
-        &mut self,
-        flag: ParserFlags,
-        on: bool,
-        parse: impl FnOnce(&mut Self) -> R,
-    ) -> R {
+    fn with_flag<R>(&mut self, flag: ParserFlags, on: bool, parse: impl FnOnce(&mut Self) -> R) -> R {
         let before = self.flags.replace(flag, on);
         let result = parse(self);
         self.flags.set(flag, before);
@@ -264,8 +255,7 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Whether a bare `T is PAT` is a type here (`#![blaze::pattern_types]`).
     pub(crate) fn bare_pattern_types(&self) -> bool {
-        self.flags.has(ParserFlags::BARE_PATTERN_TYPES)
-            && !self.flags.has(ParserFlags::PATTERN_BASE)
+        self.flags.has(ParserFlags::BARE_PATTERN_TYPES) && !self.flags.has(ParserFlags::PATTERN_BASE)
     }
 
     /// Leave `is PAT` for the enclosing raw pointer or `builtin#pattern_type`.
@@ -299,7 +289,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// Whether the current token, a `{`, is of a crate that says `#![blaze::records]`: only then
     /// does the grammar read it as a record type, value or pattern
     /// (compiler/design/records.md). A `{` another crate wrote (a macro's own, expanded
-        /// here) is Rust's.
+    /// here) is Rust's.
     pub(crate) fn records_gate(&self) -> bool {
         self.inp.extensions_at(self.pos).records()
     }
@@ -404,11 +394,7 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.flags.has(ParserFlags::GENERIC_CLOSER)
     }
 
-    pub(crate) fn with_generic_closer(
-        &mut self,
-        enabled: bool,
-        parse: impl FnOnce(&mut Parser<'t, S>),
-    ) {
+    pub(crate) fn with_generic_closer(&mut self, enabled: bool, parse: impl FnOnce(&mut Parser<'t, S>)) {
         self.with_flag(ParserFlags::GENERIC_CLOSER, enabled, parse);
     }
 
@@ -443,9 +429,7 @@ impl<'t, S: Sink> Parser<'t, S> {
             return true;
         }
         // After a bare path even an empty row is a valid Rust macro token tree.
-        !self.inp.extensions_at(self.pos).is_none()
-            && !self.inp.is_joint(self.pos)
-            && self.is_braced_effect_row(1)
+        !self.inp.extensions_at(self.pos).is_none() && !self.inp.is_joint(self.pos) && self.is_braced_effect_row(1)
     }
 
     /// Check the entire row before committing to a non-macro parse. A tail can
@@ -488,8 +472,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// [`SyntaxKind::LAZY_BODY`] token ([`crate::LexedStr::new_outline`]; a `{` whose contextual
     /// kind says so) has no tokens to parse: it is that one token, lazy in any parse.
     pub(crate) fn lazy_body(&self) -> Option<u32> {
-        if self.inp.kind(self.pos) == SyntaxKind::L_CURLY
-            && self.inp.contextual_kind(self.pos) == SyntaxKind::LAZY_BODY
+        if self.inp.kind(self.pos) == SyntaxKind::L_CURLY && self.inp.contextual_kind(self.pos) == SyntaxKind::LAZY_BODY
         {
             return Some(1);
         }
@@ -561,10 +544,14 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.at(SyntaxKind::WHERE_KW)
             && self.blaze_enabled_at(0)
             && (self.nth(1) == SyntaxKind::PIPE
-                || (!matches!(self.nth(1),
-                        SyntaxKind::LIFETIME_IDENT | SyntaxKind::FOR_KW | SyntaxKind::CONST_KW
-                        | SyntaxKind::SEMICOLON | EOF)
-                    && self.inp.kind(self.colon_or_boundary()) != SyntaxKind::COLON))
+                || (!matches!(
+                    self.nth(1),
+                    SyntaxKind::LIFETIME_IDENT
+                        | SyntaxKind::FOR_KW
+                        | SyntaxKind::CONST_KW
+                        | SyntaxKind::SEMICOLON
+                        | EOF
+                ) && self.inp.kind(self.colon_or_boundary()) != SyntaxKind::COLON))
     }
 
     fn colon_or_boundary(&self) -> usize {
@@ -608,7 +595,8 @@ impl<'t, S: Sink> Parser<'t, S> {
                 brace += 1;
             } else if kind == SyntaxKind::R_CURLY {
                 brace = brace.saturating_sub(1);
-            } else if matches!(kind, SyntaxKind::MINUS | SyntaxKind::EQ) && self.inp.is_joint(pos)
+            } else if matches!(kind, SyntaxKind::MINUS | SyntaxKind::EQ)
+                && self.inp.is_joint(pos)
                 && self.inp.kind(pos + 1) == SyntaxKind::R_ANGLE
             {
                 pos += 2;
@@ -631,8 +619,7 @@ impl<'t, S: Sink> Parser<'t, S> {
         }
         let kind = self.inp.contextual_kind(self.pos + n);
         let qualifier = crate::FnQualifier::from_kind(kind)?;
-        (qualifier.is_verification()
-            || matches!(qualifier, crate::FnQualifier::Pure | crate::FnQualifier::Comptime))
+        (qualifier.is_verification() || matches!(qualifier, crate::FnQualifier::Pure | crate::FnQualifier::Comptime))
             .then_some((kind, qualifier))
     }
 
@@ -648,11 +635,13 @@ impl<'t, S: Sink> Parser<'t, S> {
                 if pos < limit && self.inp.kind(pos) == SyntaxKind::STRING {
                     pos += 1;
                 }
-            } else if kind == SyntaxKind::UNSAFE_KW && !self.inp.extensions_at(pos).is_none()
-                && self.inp.kind(pos + 1) == SyntaxKind::L_PAREN {
+            } else if kind == SyntaxKind::UNSAFE_KW
+                && !self.inp.extensions_at(pos).is_none()
+                && self.inp.kind(pos + 1) == SyntaxKind::L_PAREN
+            {
                 pos += 2;
-                while pos < limit && matches!(self.inp.kind(pos),
-                    SyntaxKind::IDENT | SyntaxKind::PIPE | SyntaxKind::COMMA)
+                while pos < limit
+                    && matches!(self.inp.kind(pos), SyntaxKind::IDENT | SyntaxKind::PIPE | SyntaxKind::COMMA)
                 {
                     pos += 1;
                 }
@@ -661,8 +650,7 @@ impl<'t, S: Sink> Parser<'t, S> {
                 }
                 pos += 1;
             } else if crate::FnQualifier::from_kind(kind).is_some()
-                || (kind == SyntaxKind::IDENT
-                    && crate::FnQualifier::from_kind(self.inp.contextual_kind(pos)).is_some())
+                || (kind == SyntaxKind::IDENT && crate::FnQualifier::from_kind(self.inp.contextual_kind(pos)).is_some())
             {
                 pos += 1;
             } else {
@@ -693,14 +681,13 @@ impl<'t, S: Sink> Parser<'t, S> {
             }
             if matches!(
                 kind,
-                SyntaxKind::IDENT
-                    | SyntaxKind::INT_NUMBER
-                    | SyntaxKind::MUT_KW
-                    | SyntaxKind::COMMA
-                    | SyntaxKind::MINUS
-            ) || (kind == SyntaxKind::FLOAT_NUMBER && !self.inp.extensions_at(pos).is_none()) {
+                SyntaxKind::IDENT | SyntaxKind::INT_NUMBER | SyntaxKind::MUT_KW | SyntaxKind::COMMA | SyntaxKind::MINUS
+            ) || (kind == SyntaxKind::FLOAT_NUMBER && !self.inp.extensions_at(pos).is_none())
+            {
                 pos += 1;
-            } else if kind == SyntaxKind::DOT && pos + 1 < limit && self.inp.is_joint(pos)
+            } else if kind == SyntaxKind::DOT
+                && pos + 1 < limit
+                && self.inp.is_joint(pos)
                 && self.inp.kind(pos + 1) == SyntaxKind::DOT
             {
                 pos += 2;
@@ -758,18 +745,13 @@ impl<'t, S: Sink> Parser<'t, S> {
         if self.inp.kind(pos + 1) != SyntaxKind::COLON {
             return false;
         }
-        !(pos + 2 < limit
-            && self.inp.is_joint(pos + 1)
-            && self.inp.kind(pos + 2) == SyntaxKind::COLON)
+        !(pos + 2 < limit && self.inp.is_joint(pos + 1) && self.inp.kind(pos + 2) == SyntaxKind::COLON)
     }
 
     /// Look past a parenthesized group without rescanning nested `with` calls.
     pub(crate) fn after_paren(&mut self, offset: usize) -> SyntaxKind {
         let open = self.pos.saturating_add(offset);
-        if open < self.paren_base
-            || open >= self.inp.len()
-            || self.inp.kind(open) != SyntaxKind::L_PAREN
-        {
+        if open < self.paren_base || open >= self.inp.len() || self.inp.kind(open) != SyntaxKind::L_PAREN {
             return EOF;
         }
         if open - self.paren_base >= self.paren_closes.len() {
@@ -814,9 +796,7 @@ impl<'t, S: Sink> Parser<'t, S> {
         if open >= inp.len() {
             return false;
         }
-        let closed = self
-            .closed_curlies
-            .get_or_insert_with(|| -> Cow<'t, [u64]> { Cow::Owned(closed_curlies(inp)) });
+        let closed = self.closed_curlies.get_or_insert_with(|| -> Cow<'t, [u64]> { Cow::Owned(closed_curlies(inp)) });
         let word = match *closed {
             Cow::Borrowed(bits) => bits[open >> 6],
             Cow::Owned(ref bits) => bits[open >> 6],
@@ -835,10 +815,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// Runs `parse` one recursion level deeper, returning `Some(result)` while below
     /// [`PARSER_DEPTH_LIMIT`], or `None` without calling `parse` once the limit is reached.
     #[inline]
-    pub(crate) fn with_depth<R>(
-        &mut self,
-        parse: impl FnOnce(&mut Parser<'t, S>) -> R,
-    ) -> Option<R> {
+    pub(crate) fn with_depth<R>(&mut self, parse: impl FnOnce(&mut Parser<'t, S>) -> R) -> Option<R> {
         if self.depth >= PARSER_DEPTH_LIMIT {
             return None;
         }
@@ -904,10 +881,8 @@ impl<'t, S: Sink> Parser<'t, S> {
             parts[SyntaxKind::PIPE2.index()] = [SyntaxKind::PIPE, SyntaxKind::PIPE, EOF];
             parts[SyntaxKind::DOT3.index()] = [SyntaxKind::DOT, SyntaxKind::DOT, SyntaxKind::DOT];
             parts[SyntaxKind::DOT2EQ.index()] = [SyntaxKind::DOT, SyntaxKind::DOT, SyntaxKind::EQ];
-            parts[SyntaxKind::SHLEQ.index()] =
-                [SyntaxKind::L_ANGLE, SyntaxKind::L_ANGLE, SyntaxKind::EQ];
-            parts[SyntaxKind::SHREQ.index()] =
-                [SyntaxKind::R_ANGLE, SyntaxKind::R_ANGLE, SyntaxKind::EQ];
+            parts[SyntaxKind::SHLEQ.index()] = [SyntaxKind::L_ANGLE, SyntaxKind::L_ANGLE, SyntaxKind::EQ];
+            parts[SyntaxKind::SHREQ.index()] = [SyntaxKind::R_ANGLE, SyntaxKind::R_ANGLE, SyntaxKind::EQ];
             parts
         };
         PARTS[kind.index()]
@@ -930,7 +905,13 @@ impl<'t, S: Sink> Parser<'t, S> {
             return false;
         }
         let [first, _, third] = Self::composite(kind);
-        let n_raw_tokens = if first == EOF { 1 } else if third == EOF { 2 } else { 3 };
+        let n_raw_tokens = if first == EOF {
+            1
+        } else if third == EOF {
+            2
+        } else {
+            3
+        };
         self.do_bump(kind, n_raw_tokens);
         true
     }
@@ -950,9 +931,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     }
 
     fn at_composite2(&self, n: usize, k1: SyntaxKind, k2: SyntaxKind) -> bool {
-        self.nth(n) == k1
-            && self.inp.kind(self.pos + n + 1) == k2
-            && self.inp.is_joint(self.pos + n)
+        self.nth(n) == k1 && self.inp.kind(self.pos + n + 1) == k2 && self.inp.is_joint(self.pos + n)
     }
 
     fn at_composite3(&self, n: usize, k1: SyntaxKind, k2: SyntaxKind, k3: SyntaxKind) -> bool {
@@ -1253,10 +1232,10 @@ impl CompletedMarker {
 
     /// Extends this completed marker *to the left* up to `m`.
     pub(crate) fn extend_to<S: Sink>(mut self, p: &mut Parser<'_, S>, mut m: Marker) -> CompletedMarker {
-            m.done = true;
-            self.start_pos = p.sink.extend_to(self.start_pos, m.pos);
-            self
-        }
+        m.done = true;
+        self.start_pos = p.sink.extend_to(self.start_pos, m.pos);
+        self
+    }
 
     pub(crate) fn kind(&self) -> SyntaxKind {
         self.kind
@@ -1270,8 +1249,7 @@ impl CompletedMarker {
 #[cfg(test)]
 mod tests {
     use super::{
-        EOF, ERROR, Edition, EventSink, PARSER_STEP_LIMIT, Parser, SyntaxKind, TokenSet, Tokens,
-        TraitParamScan,
+        EOF, ERROR, Edition, EventSink, PARSER_STEP_LIMIT, Parser, SyntaxKind, TokenSet, Tokens, TraitParamScan,
     };
     use crate::Input;
 
@@ -1293,7 +1271,10 @@ mod tests {
             SyntaxKind::R_PAREN,
             SyntaxKind::R_PAREN,
             SyntaxKind::COMMA,
-            SyntaxKind::IDENT, SyntaxKind::L_PAREN, SyntaxKind::R_PAREN, SyntaxKind::L_CURLY,
+            SyntaxKind::IDENT,
+            SyntaxKind::L_PAREN,
+            SyntaxKind::R_PAREN,
+            SyntaxKind::L_CURLY,
         ]);
         let mut p = Parser::chunk((&tokens).into(), false, 1, EventSink::for_tokens(10), None);
         assert_eq!(p.paren_closes.capacity(), 0);
@@ -1314,7 +1295,7 @@ mod tests {
             SyntaxKind::L_PAREN,
             SyntaxKind::L_PAREN,
             SyntaxKind::R_PAREN,
-            SyntaxKind::COMMA
+            SyntaxKind::COMMA,
         ]);
         let mut p = Parser::new(&tokens);
         assert_eq!(p.after_paren(0), EOF);
@@ -1373,8 +1354,12 @@ mod tests {
     #[test]
     fn missing_commas_share_one_scan_per_trait_parameter_range() {
         let tokens = input(&[
-            SyntaxKind::IDENT, SyntaxKind::IDENT, SyntaxKind::COMMA,
-            SyntaxKind::IDENT, SyntaxKind::IDENT, SyntaxKind::COLON,
+            SyntaxKind::IDENT,
+            SyntaxKind::IDENT,
+            SyntaxKind::COMMA,
+            SyntaxKind::IDENT,
+            SyntaxKind::IDENT,
+            SyntaxKind::COLON,
         ]);
         let mut parser = Parser::new(&tokens);
         let mut scan = TraitParamScan::default();
@@ -1403,12 +1388,7 @@ mod tests {
         parser.err_and_bump("bad group");
         assert_eq!(parser.token_index(), 4);
 
-        let Some(tree) =
-            crate::grammar::reparser::<EventSink>(
-                SyntaxKind::TOKEN_TREE,
-                Some(SyntaxKind::L_CURLY),
-                None
-            )
+        let Some(tree) = crate::grammar::reparser::<EventSink>(SyntaxKind::TOKEN_TREE, Some(SyntaxKind::L_CURLY), None)
         else {
             panic!("braced token tree reparser");
         };

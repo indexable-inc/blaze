@@ -20,9 +20,9 @@
 
 use core::alloc::Allocator;
 
+use crate::OwnedVec;
 use blaze_data::{Cursor, FromValue, Map, ShapeError, Sink, Tell, Value};
 use blaze_own::{BTreeMap, DefaultIn, String};
-use crate::OwnedVec;
 
 use crate::event::ModelChoice;
 use crate::peek::{GhChecks, GhItem, GhRef, PageMeta};
@@ -424,7 +424,9 @@ impl<A: Allocator> Request<A> {
                 o.tag("op", "rpc").field("id", id).field("method", method).field("args", args);
             }
             Self::Browser => _ = o.tag("op", "browser"),
-            Self::GithubStatus { refs, fresh } => _ = o.tag("op", "github_status").field("refs", refs).field("fresh", fresh),
+            Self::GithubStatus { refs, fresh } => {
+                _ = o.tag("op", "github_status").field("refs", refs).field("fresh", fresh)
+            }
             Self::GithubChecks { pr } => _ = o.tag("op", "github_checks").field("pr", pr),
             Self::PagePeek { url } => _ = o.tag("op", "page_peek").field("url", url),
             // Untagged: the run request's own `op` and fields.
@@ -457,7 +459,11 @@ impl<A: Allocator> RunReq<A> {
             }
             Self::RunStatus { id } => _ = o.tag("op", "run_status").field("id", id),
             Self::Runs { session, limit, before, q } => {
-                o.tag("op", "runs").field("session", session).field("limit", limit).field("before", before).field("q", q);
+                o.tag("op", "runs")
+                    .field("session", session)
+                    .field("limit", limit)
+                    .field("before", before)
+                    .field("q", q);
             }
             Self::RunRead { id, stage, stream, offset, max_bytes, wait_ms } => {
                 o.tag("op", "run_read")
@@ -469,7 +475,9 @@ impl<A: Allocator> RunReq<A> {
                     .field("wait_ms", wait_ms);
             }
             Self::RunKill { id } => _ = o.tag("op", "run_kill").field("id", id),
-            Self::RunWait { id, timeout_ms } => _ = o.tag("op", "run_wait").field("id", id).field("timeout_ms", timeout_ms),
+            Self::RunWait { id, timeout_ms } => {
+                _ = o.tag("op", "run_wait").field("id", id).field("timeout_ms", timeout_ms)
+            }
             Self::RunStdin { id, data, close } => {
                 o.tag("op", "run_stdin").field("id", id).field("data", data).field("close", close);
             }
@@ -565,8 +573,8 @@ impl<A: Allocator> Tell for SessionInfo<A> {
 const UP: &[&str] = &["hello", "req", "resize", "detach"];
 const DOWN: &[&str] = &["hello", "reply", "error", "exit", "changed", "ui"];
 const REQUEST: &[&str] = &[
-    "list", "info", "last", "spawn", "attach", "watch", "send", "set_model", "rename", "aside", "screen", "resize", "kill",
-    "forget", "shutdown", "repl_task", "ui_event", "ui_listen", "spawn_object", "object", "rpc", "browser",
+    "list", "info", "last", "spawn", "attach", "watch", "send", "set_model", "rename", "aside", "screen", "resize",
+    "kill", "forget", "shutdown", "repl_task", "ui_event", "ui_listen", "spawn_object", "object", "rpc", "browser",
     "github_status", "github_checks", "page_peek",
 ];
 const RUN_REQ: &[&str] = &["run", "run_status", "runs", "run_read", "run_kill", "run_wait", "run_stdin"];
@@ -616,7 +624,9 @@ impl<A: Allocator + Clone> Request<A> {
         let a = c.alloc().clone();
         let a = &a;
         Ok(match tag(c, "op")? {
-            "list" => record(c, |f| Ok(Self::List { all: or_default(f, "all", a)?, chats: or_default(f, "chats", a)? }))?,
+            "list" => {
+                record(c, |f| Ok(Self::List { all: or_default(f, "all", a)?, chats: or_default(f, "chats", a)? }))?
+            }
             "info" => Self::Info,
             "last" => Self::Last,
             "spawn" => record(c, |f| {
@@ -658,13 +668,19 @@ impl<A: Allocator + Clone> Request<A> {
             "rename" => record(c, |f| Ok(Self::Rename { id: f.take("id")?, title: f.take("title")? }))?,
             "aside" => record(c, |f| Ok(Self::Aside { id: f.take("id")?, text: f.take("text")? }))?,
             "screen" => record(c, |f| Ok(Self::Screen { id: f.take("id")? }))?,
-            "resize" => record(c, |f| Ok(Self::Resize { id: f.take("id")?, cols: f.take("cols")?, rows: f.take("rows")? }))?,
+            "resize" => {
+                record(c, |f| Ok(Self::Resize { id: f.take("id")?, cols: f.take("cols")?, rows: f.take("rows")? }))?
+            }
             "kill" => record(c, |f| Ok(Self::Kill { id: f.take("id")? }))?,
             "forget" => record(c, |f| Ok(Self::Forget { id: f.take("id")? }))?,
             "shutdown" => Self::Shutdown,
             "repl_task" => Self::ReplTask { task: rest(c, consumed)? },
             "ui_event" => record(c, |f| {
-                Ok(Self::UiEvent { cell: f.take("cell")?, handler: f.take("handler")?, value: value_or_null(f, "value")? })
+                Ok(Self::UiEvent {
+                    cell: f.take("cell")?,
+                    handler: f.take("handler")?,
+                    value: value_or_null(f, "value")?,
+                })
             })?,
             "ui_listen" => record(c, |f| Ok(Self::UiListen { repl: f.take("repl")? }))?,
             "spawn_object" => Self::SpawnObject { opts: rest(c, consumed)? },
@@ -734,7 +750,9 @@ impl<A: Allocator + Clone> FromValue<A> for RunReq<A> {
                 })
             })?,
             "run_kill" => record(c, |f| Ok(Self::RunKill { id: f.take("id")? }))?,
-            "run_wait" => record(c, |f| Ok(Self::RunWait { id: f.take("id")?, timeout_ms: f.take_opt("timeout_ms")? }))?,
+            "run_wait" => {
+                record(c, |f| Ok(Self::RunWait { id: f.take("id")?, timeout_ms: f.take_opt("timeout_ms")? }))?
+            }
             "run_stdin" => record(c, |f| {
                 Ok(Self::RunStdin { id: f.take("id")?, data: f.take_opt("data")?, close: or_default(f, "close", a)? })
             })?,
@@ -833,7 +851,9 @@ impl<A: Allocator + Clone> FromValue<A> for SessionInfo<A> {
 }
 
 /// A map of text to text, as `env` is written.
-fn read_text_map<A: Allocator + Clone>(c: &Cursor<'_, '_, A>) -> Result<BTreeMap<String<A>, String<A>, A>, ShapeError<A>> {
+fn read_text_map<A: Allocator + Clone>(
+    c: &Cursor<'_, '_, A>,
+) -> Result<BTreeMap<String<A>, String<A>, A>, ShapeError<A>> {
     let a = c.alloc().clone();
     let mut out = BTreeMap::new_in(a.clone());
     c.entries(|k, v| {

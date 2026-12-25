@@ -29,10 +29,7 @@ pub struct DotenvLimits {
 
 impl DotenvLimits {
     /// Generous default bounds (4 MiB, 65,536 entries).
-    pub const USUAL: Self = Self {
-        most_bytes: 4 << 20,
-        most_entries: 65_536,
-    };
+    pub const USUAL: Self = Self { most_bytes: 4 << 20, most_entries: 65_536 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -60,8 +57,9 @@ impl<A: Allocator> PartialEq for DotenvValue<'_, A> {
         match (self, other) {
             (DotenvValue::Borrowed(a), DotenvValue::Borrowed(b)) => a == b,
             (DotenvValue::Owned(a), DotenvValue::Owned(b)) => a.as_str() == b.as_str(),
-            (DotenvValue::Borrowed(_), DotenvValue::Owned(_))
-            | (DotenvValue::Owned(_), DotenvValue::Borrowed(_)) => false,
+            (DotenvValue::Borrowed(_), DotenvValue::Owned(_)) | (DotenvValue::Owned(_), DotenvValue::Borrowed(_)) => {
+                false
+            }
         }
     }
 }
@@ -92,11 +90,7 @@ pub struct Entry<'a, A: Allocator> {
 
 impl<A: Allocator> fmt::Debug for Entry<'_, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Entry")
-            .field("key", &self.key)
-            .field("value", &self.value)
-            .field("line", &self.line)
-            .finish()
+        f.debug_struct("Entry").field("key", &self.key).field("value", &self.value).field("line", &self.line).finish()
     }
 }
 
@@ -232,20 +226,12 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
         let key_end = i;
         let key = input.get(key_start..key_end).unwrap_or("");
         if !is_valid_posix_key(key) {
-            return Err(DotenvError {
-                line: entry_line,
-                offset: key_start,
-                why: DotenvWhy::InvalidKey,
-            });
+            return Err(DotenvError { line: entry_line, offset: key_start, why: DotenvWhy::InvalidKey });
         }
 
         skip_hspace(bytes, &mut i);
         if bytes.get(i) != Some(&b'=') {
-            return Err(DotenvError {
-                line: entry_line,
-                offset: i,
-                why: DotenvWhy::MissingEquals,
-            });
+            return Err(DotenvError { line: entry_line, offset: i, why: DotenvWhy::MissingEquals });
         }
         i += 1; // consume '='
 
@@ -263,19 +249,15 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
 
         let value = match bytes.get(i) {
             Some(&b'\'') => parse_single_quoted(input, bytes, &mut i, &mut line)?,
-            Some(&b'"') => {
-                parse_double_quoted(input, bytes, &mut i, &mut line, alloc, plant_skip_escape)?
-            }
+            Some(&b'"') => parse_double_quoted(input, bytes, &mut i, &mut line, alloc, plant_skip_escape)?,
             Some(_) | None => parse_unquoted(input, bytes, &mut i, &mut line, saw_space_after_eq),
         };
 
-        entries
-            .try_push(Entry { key, value, line: entry_line })
-            .map_err(|r| DotenvError {
-                line: entry_line,
-                offset: key_start,
-                why: DotenvWhy::Alloc(r.why),
-            })?;
+        entries.try_push(Entry { key, value, line: entry_line }).map_err(|r| DotenvError {
+            line: entry_line,
+            offset: key_start,
+            why: DotenvWhy::Alloc(r.why),
+        })?;
     }
 
     Ok(entries)
@@ -317,11 +299,7 @@ fn skip_to_eol(bytes: &[u8], i: &mut usize, line: &mut usize) {
     }
 }
 
-fn consume_post_quote_tail(
-    bytes: &[u8],
-    i: &mut usize,
-    line: &mut usize,
-) -> Result<(), DotenvError> {
+fn consume_post_quote_tail(bytes: &[u8], i: &mut usize, line: &mut usize) -> Result<(), DotenvError> {
     skip_hspace(bytes, i);
     match bytes.get(*i) {
         None => Ok(()),
@@ -342,11 +320,7 @@ fn consume_post_quote_tail(
             skip_to_eol(bytes, i, line);
             Ok(())
         }
-        Some(&byte) => Err(DotenvError {
-            line: *line,
-            offset: *i,
-            why: DotenvWhy::TrailingContent { byte },
-        }),
+        Some(&byte) => Err(DotenvError { line: *line, offset: *i, why: DotenvWhy::TrailingContent { byte } }),
     }
 }
 
@@ -372,11 +346,7 @@ fn parse_single_quoted<'a, A: Allocator>(
         }
         *i += 1;
     }
-    Err(DotenvError {
-        line: open_line,
-        offset: open_offset,
-        why: DotenvWhy::UnclosedSingleQuote,
-    })
+    Err(DotenvError { line: open_line, offset: open_offset, why: DotenvWhy::UnclosedSingleQuote })
 }
 
 fn parse_double_quoted<'a, A: Allocator + Copy>(
@@ -424,11 +394,7 @@ fn parse_double_quoted<'a, A: Allocator + Copy>(
     }
 
     let Some(end) = close_pos else {
-        return Err(DotenvError {
-            line: open_line,
-            offset: open_offset,
-            why: DotenvWhy::UnclosedDoubleQuote,
-        });
+        return Err(DotenvError { line: open_line, offset: open_offset, why: DotenvWhy::UnclosedDoubleQuote });
     };
 
     if !has_escape || plant_skip_escape {
@@ -452,20 +418,12 @@ fn parse_double_quoted<'a, A: Allocator + Copy>(
         };
         if b == b'\\' {
             if let Some(seg) = input.get(seg_start..cur) {
-                out.try_push_str(seg).map_err(|e| DotenvError {
-                    line: *line,
-                    offset: cur,
-                    why: DotenvWhy::Alloc(e),
-                })?;
+                out.try_push_str(seg).map_err(|e| DotenvError { line: *line, offset: cur, why: DotenvWhy::Alloc(e) })?;
             }
             let esc_offset = cur;
             cur += 1;
             let Some(&esc) = bytes.get(cur) else {
-                return Err(DotenvError {
-                    line: open_line,
-                    offset: open_offset,
-                    why: DotenvWhy::UnclosedDoubleQuote,
-                });
+                return Err(DotenvError { line: open_line, offset: open_offset, why: DotenvWhy::UnclosedDoubleQuote });
             };
             let decoded = match esc {
                 b'n' => '\n',
@@ -498,11 +456,7 @@ fn parse_double_quoted<'a, A: Allocator + Copy>(
     }
 
     if let Some(tail) = input.get(seg_start..end) {
-        out.try_push_str(tail).map_err(|e| DotenvError {
-            line: *line,
-            offset: end,
-            why: DotenvWhy::Alloc(e),
-        })?;
+        out.try_push_str(tail).map_err(|e| DotenvError { line: *line, offset: end, why: DotenvWhy::Alloc(e) })?;
     }
 
     *i = end + 1; // skip closing '"'
@@ -630,11 +584,7 @@ mod tests {
             Err(DotenvError { line: 1, why: DotenvWhy::TrailingContent { byte: b'e' }, .. })
         ));
         assert!(matches!(
-            parse_in(
-                "A=1\nB=2\n",
-                DotenvLimits { most_bytes: 100, most_entries: 1 },
-                alloc,
-            ),
+            parse_in("A=1\nB=2\n", DotenvLimits { most_bytes: 100, most_entries: 1 }, alloc,),
             Err(DotenvError { line: 2, why: DotenvWhy::TooManyEntries { limit: 1 }, .. })
         ));
     }
@@ -674,10 +624,7 @@ mod tests {
         }
     }
 
-    fn draw_pairs<A: Allocator + Copy>(
-        tape: &blaze_sim::Tape,
-        alloc: A,
-    ) -> OwnVec<(OwnString<A>, OwnString<A>), A> {
+    fn draw_pairs<A: Allocator + Copy>(tape: &blaze_sim::Tape, alloc: A) -> OwnVec<(OwnString<A>, OwnString<A>), A> {
         const KEYS: &[&str] = &["PORT", "HOST_NAME", "_SECRET_1", "APP_ENV", "TOKEN_V2"];
         const PIECES: &[&str] = &["", "abc", " ", "\n", "\r", "\t", "\"", "\\", "$VAR", "#hash", "café"];
         let count = tape.int_in(0usize..=8, "entries");
@@ -712,9 +659,7 @@ mod tests {
             .map_err(|e| Broke::Oracle(format_in!(alloc, "parse failed: {e}").as_str().into()))?;
         if parsed.len() != pairs.len() {
             return Err(Broke::Oracle(
-                format_in!(alloc, "count mismatch: expected {}, got {}", pairs.len(), parsed.len())
-                    .as_str()
-                    .into(),
+                format_in!(alloc, "count mismatch: expected {}, got {}", pairs.len(), parsed.len()).as_str().into(),
             ));
         }
         for (idx, (got, (ek, ev))) in parsed.iter().zip(pairs.iter()).enumerate() {

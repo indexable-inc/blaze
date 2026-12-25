@@ -161,10 +161,7 @@ fn main() {
         ns(square_throughput),
         ns(square_latency)
     );
-    println!(
-        "{:<26} {:>10} {:>12} {:>9} {:>11} {:>7}",
-        "", "ns a call", "a second", "S + M", "floor (ns)", "/ floor"
-    );
+    println!("{:<26} {:>10} {:>12} {:>9} {:>11} {:>7}", "", "ns a call", "a second", "S + M", "floor (ns)", "/ floor");
     for (name, seconds, squarings, multiplications, decodes) in [
         ("verify (key decoded each)", whole, verify_s + key_s, verify_m + key_m, 2),
         ("VerifyingKey::verify", decoded, verify_s, verify_m, 1),

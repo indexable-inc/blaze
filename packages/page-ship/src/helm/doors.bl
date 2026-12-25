@@ -1,67 +1,70 @@
 //! Paired doors under the raised decks. The captured slabs set the
 //! opening and swing side. Hardware fits within their original depth.
-use super::{Mesh,X,Y,Z,IRON,BRASS,BRONZE,OAK,WALNUT,EBONY};
-use blaze_cad_mesh::panel::{Panel,Surface};
-use blaze_units::Length;
+use super::{BRASS, BRONZE, EBONY, IRON, Mesh, OAK, WALNUT, X, Y, Z};
 use crate::gunnery::point;
+use blaze_cad_mesh::panel::{Panel, Surface};
+use blaze_units::Length;
 use math::Vec3;
 
-pub const AFT_DOORS:usize = 42672;
-pub const FORE_DOORS:usize = 43872;
-const LOWER:Panel = Panel {
-    width:Length::nm(860_000_000), height:Length::nm(750_000_000),
-    thickness:Length::nm(45_000_000), rim:Length::nm(72_000_000),
-    slope:Length::nm(39_000_000), rise:Length::nm(21_000_000),
+pub const AFT_DOORS: usize = 42672;
+pub const FORE_DOORS: usize = 43872;
+const LOWER: Panel = Panel {
+    width: Length::nm(860_000_000),
+    height: Length::nm(750_000_000),
+    thickness: Length::nm(45_000_000),
+    rim: Length::nm(72_000_000),
+    slope: Length::nm(39_000_000),
+    rise: Length::nm(21_000_000),
 };
 // Two panels, middle rail, two strap hinges with pins, escutcheon and lever.
-const LEAF:usize = 2*LOWER.vertices()+7*36;
-const COUNT:usize = 4*LEAF;
+const LEAF: usize = 2 * LOWER.vertices() + 7 * 36;
+const COUNT: usize = 4 * LEAF;
 
 impl Mesh<'_> {
     // The same joinery turns to face aft on the binnacle and athwartships
     // on its end panels. Across, up and out form a right-handed frame.
-    fn raised(mut self, panel:Panel, origin:Vec3, across:Vec3) {
+    fn raised(mut self, panel: Panel, origin: Vec3, across: Vec3) {
         let out = across.cross(Z);
-        let frame = |p:Vec3| across*p.x+Z*p.y+out*p.z;
-        let result = panel.triangles(|p,n,surface| {
+        let frame = |p: Vec3| across * p.x + Z * p.y + out * p.z;
+        let result = panel.triangles(|p, n, surface| {
             let wood = match surface {
                 Surface::Back | Surface::Edge | Surface::Rim => WALNUT,
                 Surface::Rebate => EBONY,
                 Surface::Bevel => OAK,
-                Surface::Face => [0.29,0.105,0.038],
+                Surface::Face => [0.29, 0.105, 0.038],
             };
-            self.emit(origin+frame(p),frame(n),wood);
+            self.emit(origin + frame(p), frame(n), wood);
         });
-        debug_assert_eq!(result,Ok(panel.vertices()));
+        debug_assert_eq!(result, Ok(panel.vertices()));
     }
 
     fn doors(mut self) {
         self.material = 7.0;
-        for start in [AFT_DOORS,FORE_DOORS] {
-            for base in [start,start+36] {
+        for start in [AFT_DOORS, FORE_DOORS] {
+            for base in [start, start + 36] {
                 let a = point(base);
-                let b = point(base+7);
-                let center = (a+b)*0.5;
+                let b = point(base + 7);
+                let center = (a + b) * 0.5;
                 let side = center.y.signum();
                 let facing = -center.x.signum();
-                let out = X*facing;
-                let back = center-out*0.035;
-                let top = a.z.min(crate::walk::stairs(a.x).sill.z-0.09);
+                let out = X * facing;
+                let back = center - out * 0.035;
+                let top = a.z.min(crate::walk::stairs(a.x).sill.z - 0.09);
                 let mid = center.z;
-                let upper = Panel { height:Length::m(top-mid-0.02),..LOWER };
-                for (panel,z) in [(LOWER,mid-0.395),(upper,(top+mid+0.02)*0.5)] {
-                    self.raised(panel,back+Z*(z-mid),Y*facing);
+                let upper = Panel { height: Length::m(top - mid - 0.02), ..LOWER };
+                for (panel, z) in [(LOWER, mid - 0.395), (upper, (top + mid + 0.02) * 0.5)] {
+                    self.raised(panel, back + Z * (z - mid), Y * facing);
                 }
-                self.board(back+out*0.025,Vec3::new(0.025,0.43,0.020),WALNUT);
-                let front = back+out*LOWER.thickness.as_m();
-                for z in [mid-0.734,top-0.036] {
-                    let hinge = front+Z*(z-mid);
-                    self.board(hinge+Y*(side*0.292)+out*0.005,Vec3::new(0.005,0.115,0.021),IRON);
-                    self.board(hinge+Y*(side*0.416)+out*0.010,Vec3::new(0.010,0.009,0.036),BRONZE);
+                self.board(back + out * 0.025, Vec3::new(0.025, 0.43, 0.020), WALNUT);
+                let front = back + out * LOWER.thickness.as_m();
+                for z in [mid - 0.734, top - 0.036] {
+                    let hinge = front + Z * (z - mid);
+                    self.board(hinge + Y * (side * 0.292) + out * 0.005, Vec3::new(0.005, 0.115, 0.021), IRON);
+                    self.board(hinge + Y * (side * 0.416) + out * 0.010, Vec3::new(0.010, 0.009, 0.036), BRONZE);
                 }
-                let latch = front-Y*(side*0.39)+Z*0.121;
-                self.board(latch+out*0.006,Vec3::new(0.006,0.026,0.067),BRONZE);
-                self.board(latch+out*0.019+Y*(side*0.049),Vec3::new(0.008,0.067,0.012),BRASS);
+                let latch = front - Y * (side * 0.39) + Z * 0.121;
+                self.board(latch + out * 0.006, Vec3::new(0.006, 0.026, 0.067), BRONZE);
+                self.board(latch + out * 0.019 + Y * (side * 0.049), Vec3::new(0.008, 0.067, 0.012), BRASS);
             }
         }
     }
@@ -69,21 +72,21 @@ impl Mesh<'_> {
 
 #[test]
 fn hardware_stays_in_the_old_reveal_clear_of_both_stair_lanes() {
-    let mut vertices = [[0.0;14];COUNT];
-    let mut mesh = Mesh { vertices:&mut vertices,cursor:0,material:7.0 };
+    let mut vertices = [[0.0; 14]; COUNT];
+    let mut mesh = Mesh { vertices: &mut vertices, cursor: 0, material: 7.0 };
     mesh.doors();
-    assert_eq!(mesh.cursor,COUNT);
-    for (i,leaf) in mesh.vertices.chunks_exact(LEAF).enumerate() {
-        let base = (if i<2 { AFT_DOORS } else { FORE_DOORS })+36*(i%2);
+    assert_eq!(mesh.cursor, COUNT);
+    for (i, leaf) in mesh.vertices.chunks_exact(LEAF).enumerate() {
+        let base = (if i < 2 { AFT_DOORS } else { FORE_DOORS }) + 36 * (i % 2);
         let a = point(base);
-        let b = point(base+7);
+        let b = point(base + 7);
         let lane = crate::walk::stairs(a.x);
         for v in leaf {
-            let p = Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64);
-            assert!((p.x-(a.x+b.x)*0.5).abs()<0.040);
-            assert!((p.y-(a.y+b.y)*0.5).abs()<0.431);
-            assert!(p.y.abs()<lane.first.y-lane.half.y);
-            assert!(p.z>2.1 && p.z<lane.sill.z-0.08);
+            let p = Vec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
+            assert!((p.x - (a.x + b.x) * 0.5).abs() < 0.040);
+            assert!((p.y - (a.y + b.y) * 0.5).abs() < 0.431);
+            assert!(p.y.abs() < lane.first.y - lane.half.y);
+            assert!(p.z > 2.1 && p.z < lane.sill.z - 0.08);
         }
     }
 }

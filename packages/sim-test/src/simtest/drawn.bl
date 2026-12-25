@@ -123,7 +123,9 @@ where
         };
         if n == 1 || restart_live {
             let draws = Draws::of(case.tape, case.shown.filter(|_| n == 1));
-            let ended = start(&self.io, self.spec, self.manifest, self.alloc, &|given: &mut Given<'_>| (self.body)(given, &draws));
+            let ended = start(&self.io, self.spec, self.manifest, self.alloc, &|given: &mut Given<'_>| {
+                (self.body)(given, &draws)
+            });
             if n == 1 {
                 let mut record = case.record.borrow_mut();
                 case.tape.finish(&mut record);
@@ -137,7 +139,9 @@ where
             Ok(ended) => ended,
             Err(diff) => Ended::Panicked(alloc::format!(
                 "blaze_sim_test::test: start {n} diverged at draw {}. Recorded {:?}, asked {:?}",
-                diff.at, diff.recorded, diff.asked
+                diff.at,
+                diff.recorded,
+                diff.asked
             )),
         }
     }
@@ -172,19 +176,20 @@ where
     /// One case: world seed `seed`, its draws from `tape` as it stands; the run, what the first
     /// start drew, and the last world (for what `out` and `err` wrote).
     fn case(&self, seed: u64, tape: &Tape, shown: Option<&RefCell<String<LaunchAlloc>>>) -> (Run, Record, Option<Io>) {
-        let case = Case {
-            tape,
-            record: RefCell::new(Record::new()),
-            starts: Cell::new(0),
-            shown,
-            again: self.again,
-        };
+        let case = Case { tape, record: RefCell::new(Record::new()), starts: Cell::new(0), shown, again: self.again };
         let mut last: Option<Io> = None;
         let run = seeds::one(seed, &self.test.planned.seeds, &mut |seed: u64| {
             let io = boot(seed, self.test.setup, &self.laid);
             // clone: the world's handle, kept for what `out` and `err` wrote.
             last = Some(io.clone());
-            DrawnWorld { io, spec: &self.spec, manifest: self.test.manifest, body: self.body, alloc: self.alloc, case: &case }
+            DrawnWorld {
+                io,
+                spec: &self.spec,
+                manifest: self.test.manifest,
+                body: self.body,
+                alloc: self.alloc,
+                case: &case,
+            }
         });
         (run, case.record.into_inner(), last)
     }
@@ -194,7 +199,8 @@ where
     fn search(&self, seed: u64, given: Option<&[u64]>) -> (Verdict, u64) {
         let cases = self.test.setup.cases.unwrap_or(CASES);
         let given = blaze_sim::Given { seed: None, seeds: None, tape: given.map(<[u64]>::to_vec) };
-        let config = Config { cases, first: seed ^ TAPE_SALT, shrink_runs: SHRINK_RUNS, ..Config::DEFAULT }.given(given);
+        let config =
+            Config { cases, first: seed ^ TAPE_SALT, shrink_runs: SHRINK_RUNS, ..Config::DEFAULT }.given(given);
         let mut search = Search::new(config);
         let tape = Tape::new(&[], Tail::Calm, Tape::MOST_CHOICES);
         let mut effects = 0u64;
@@ -220,8 +226,11 @@ where
         let again = match recorded.play(|exact| self.case(seed, exact, None)) {
             Ok((again, _, _)) => again,
             Err(diff) => {
-                let _ = write!(out, "runtime::test: {listed} at seed {seed} diverged at draw {}. Recorded {:?}, asked {:?}\n",
-                    diff.at, diff.recorded, diff.asked);
+                let _ = write!(
+                    out,
+                    "runtime::test: {listed} at seed {seed} diverged at draw {}. Recorded {:?}, asked {:?}\n",
+                    diff.at, diff.recorded, diff.asked
+                );
                 let _ = write!(out, "Original verdict {:?}\nTape {}", run.verdict, blaze_sim::text::print(values));
                 return;
             }
@@ -240,8 +249,13 @@ where
         path.str(&listed).str("@").int(seed);
         match kept::write_line(out, path.as_str(), kept::PRIMITIVES, values, kept::DATE_TO_FILL, why) {
             Ok(()) => {
-                out.str("\n  add it to ").str(kept::FILE_NAME).str(" in the folder of the package ").str(self.test.package);
-                out.str(", with today's date for ").str(kept::DATE_TO_FILL).str(", and write `kept` in the test's attribute");
+                out.str("\n  add it to ")
+                    .str(kept::FILE_NAME)
+                    .str(" in the folder of the package ")
+                    .str(self.test.package);
+                out.str(", with today's date for ")
+                    .str(kept::DATE_TO_FILL)
+                    .str(", and write `kept` in the test's attribute");
             }
             Err(_) => {
                 out.str("none: the test path `").str(path.as_str()).str("` holds white space or `#`");
@@ -308,7 +322,13 @@ pub struct DrawnGiven<'g> {
 
 /// `test`'s `body` with its drawn parameters: kept tapes first (with `kept`), then each world
 /// seed's search; the first failure's report block, or the seeds that passed.
-pub fn run<B, R>(test: &Test, given: DrawnGiven<'_>, kept: Option<kept::File>, alloc: LaunchAlloc, body: &B) -> Result<u32, String<LaunchAlloc>>
+pub fn run<B, R>(
+    test: &Test,
+    given: DrawnGiven<'_>,
+    kept: Option<kept::File>,
+    alloc: LaunchAlloc,
+    body: &B,
+) -> Result<u32, String<LaunchAlloc>>
 where
     B: Fn(&mut Given<'_>, &Draws<'_>) -> Result<R, Refused>,
     R: Outcome,
@@ -390,15 +410,21 @@ where
             }
             Verdict::NotAFunction { tape, .. } => {
                 values.extend_from_slice(tape);
-                how.str("drawn: THE SHRUNK TAPE DOES NOT FAIL AGAIN: the case reads something outside its seed and tape\n");
+                how.str(
+                    "drawn: THE SHRUNK TAPE DOES NOT FAIL AGAIN: the case reads something outside its seed and tape\n",
+                );
             }
             Verdict::Misfit { clamped, unused, .. } => {
-                out.str("blaze_sim_test::test: the given tape does not fit the test's draws: ").int(*clamped).str(" values lowered, ");
+                out.str("blaze_sim_test::test: the given tape does not fit the test's draws: ")
+                    .int(*clamped)
+                    .str(" values lowered, ");
                 out.int(*unused).str(" never drawn");
                 return Err(out);
             }
             Verdict::DrewNothing { .. } | Verdict::AllDiscarded { .. } | Verdict::Unreached { .. } => {
-                out.str("blaze_sim_test::test: `").str(&listed).str("` drew nothing from its tape in any case: its drawn parameters are all `()`");
+                out.str("blaze_sim_test::test: `")
+                    .str(&listed)
+                    .str("` drew nothing from its tape in any case: its drawn parameters are all `()`");
                 return Err(out);
             }
         }
@@ -406,7 +432,9 @@ where
         return Err(out);
     }
     if !one_world && effects == 0 {
-        out.str("blaze_sim_test::test: `").str(&listed).str("` asked the simulation for nothing in any case: its faults tested nothing");
+        out.str("blaze_sim_test::test: `")
+            .str(&listed)
+            .str("` asked the simulation for nothing in any case: its faults tested nothing");
         return Err(out);
     }
     Ok(count)
@@ -415,7 +443,12 @@ where
 /// The crate's kept lines for this test (`<test>@<seed>`), each run alone under its seed, in
 /// file order; a line of another primitives version is said by name in the report of a
 /// failure, and not replayed.
-fn replay_kept<B, R>(runner: &Runner<'_, B>, listed: &str, file: kept::File, out: &mut String<LaunchAlloc>) -> Result<(), String<LaunchAlloc>>
+fn replay_kept<B, R>(
+    runner: &Runner<'_, B>,
+    listed: &str,
+    file: kept::File,
+    out: &mut String<LaunchAlloc>,
+) -> Result<(), String<LaunchAlloc>>
 where
     B: Fn(&mut Given<'_>, &Draws<'_>) -> Result<R, Refused>,
     R: Outcome,
@@ -434,7 +467,12 @@ where
             continue;
         }
         let Ok(seed) = seed.parse::<u64>() else {
-            out.str("blaze_sim_test::test: line ").int(line.number).str(" of `").str(file.krate).str("`'s ").str(kept::FILE_NAME);
+            out.str("blaze_sim_test::test: line ")
+                .int(line.number)
+                .str(" of `")
+                .str(file.krate)
+                .str("`'s ")
+                .str(kept::FILE_NAME);
             out.str(" is kept for `").str(line.test).str("`, whose seed after `@` is not a number");
             return Err(core::mem::replace(out, String::new_in(runner.alloc)));
         };
@@ -445,7 +483,13 @@ where
         let values = match blaze_sim::text::parse(line.tape) {
             Ok(values) => values,
             Err(error) => {
-                let _ = write!(out, "blaze_sim_test::test: line {} of `{}`'s {}: {error}", line.number, file.krate, kept::FILE_NAME);
+                let _ = write!(
+                    out,
+                    "blaze_sim_test::test: line {} of `{}`'s {}: {error}",
+                    line.number,
+                    file.krate,
+                    kept::FILE_NAME
+                );
                 return Err(core::mem::replace(out, String::new_in(runner.alloc)));
             }
         };
@@ -455,7 +499,13 @@ where
             for refusal in &refused {
                 let _ = writeln!(out, "{refusal}");
             }
-            out.str("kept tape replayed first: line ").int(line.number).str(" of `").str(file.krate).str("`'s ").str(kept::FILE_NAME).str("\n");
+            out.str("kept tape replayed first: line ")
+                .int(line.number)
+                .str(" of `")
+                .str(file.krate)
+                .str("`'s ")
+                .str(kept::FILE_NAME)
+                .str("\n");
             runner.report(seed, &values, (1, 1), "drawn (a kept tape):\n", out);
             return Err(core::mem::replace(out, String::new_in(runner.alloc)));
         }

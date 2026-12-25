@@ -7,13 +7,10 @@ use blaze_units::Length;
 
 use crate::PolyError;
 use crate::boolean::{difference, intersection, union};
-use crate::mesh::{
-    FaceTag, PolyMesh, box_poly, cone_poly, cylinder_poly, extrude_polygon_2d,
-    prism_poly,
-};
+use crate::mesh::{FaceTag, PolyMesh, box_poly, cone_poly, cylinder_poly, extrude_polygon_2d, prism_poly};
 use crate::ops::{
-    bevel_edges, bisect_mesh, creases_from_selector, deform_lattice, extrude_faces, identity_lattice,
-    inset_faces, subsurf,
+    bevel_edges, bisect_mesh, creases_from_selector, deform_lattice, extrude_faces, identity_lattice, inset_faces,
+    subsurf,
 };
 use crate::selector::{Axis, EdgeSelector, FaceSelector, select_edges, select_faces};
 
@@ -51,15 +48,12 @@ fn assert_watertight_manifold(mesh: &PolyMesh, expected_genus: i64, label: &str)
     assert!(
         inv.is_watertight,
         "{label}: expected watertight (boundary={}, non_manifold_e={}, inconsistent={})",
-        inv.boundary_edges,
-        inv.non_manifold_edges,
-        inv.inconsistent_edges
+        inv.boundary_edges, inv.non_manifold_edges, inv.inconsistent_edges
     );
     assert!(
         inv.is_manifold,
         "{label}: expected manifold (non_manifold_e={}, non_manifold_v={})",
-        inv.non_manifold_edges,
-        inv.non_manifold_vertices
+        inv.non_manifold_edges, inv.non_manifold_vertices
     );
     assert!(
         inv.genus == Some(expected_genus),
@@ -70,11 +64,7 @@ fn assert_watertight_manifold(mesh: &PolyMesh, expected_genus: i64, label: &str)
         inv.face_count,
         inv.euler_characteristic
     );
-    assert!(
-        inv.signed_volume > 0.0,
-        "{label}: expected positive signed volume, got {}",
-        inv.signed_volume
-    );
+    assert!(inv.signed_volume > 0.0, "{label}: expected positive signed volume, got {}", inv.signed_volume);
 
     // Also verify lossless bridge straight into `blaze_cad_mesh::Soup` -> `Verified`!
     let verified = mesh.to_verified_mesh(alloc, alloc);
@@ -168,11 +158,7 @@ fn box_inset_extrude_bevel_pipeline_exact_volume_and_watertight() {
     drop(move top_faces);
 
     // Step 1: inset Top by 0.25m, depth 0.0m -> inner face 1.5m x 1.5m, preserves `top_lineage`, tag `INSET`.
-    let m1 = owned(
-        alloc,
-        inset_faces(&m0, &FaceSelector::Top, Length::m(0.25), Length::ZERO, alloc, alloc),
-        "m1",
-    );
+    let m1 = owned(alloc, inset_faces(&m0, &FaceSelector::Top, Length::m(0.25), Length::ZERO, alloc, alloc), "m1");
     assert_watertight_manifold(&m1, 0, "after_inset");
     let inv1 = checked(m1.invariants(alloc), "inv1");
     assert!(approx(inv1.signed_volume, 8.0, 1e-12));
@@ -183,11 +169,7 @@ fn box_inset_extrude_bevel_pipeline_exact_volume_and_watertight() {
     drop(move by_lineage);
 
     // Step 2: extrude the inset face upward by 1.0m -> V = 8.0 + 1.5*1.5*1.0 = 10.25 m^3.
-    let m2 = owned(
-        alloc,
-        extrude_faces(&m1, &FaceSelector::Tag(FaceTag::INSET), Length::m(1.0), alloc, alloc),
-        "m2",
-    );
+    let m2 = owned(alloc, extrude_faces(&m1, &FaceSelector::Tag(FaceTag::INSET), Length::m(1.0), alloc, alloc), "m2");
     assert_watertight_manifold(&m2, 0, "after_extrude");
     let inv2 = checked(m2.invariants(alloc), "inv2");
     assert!(approx(inv2.signed_volume, 10.25, 1e-12), "expected 10.25, got {}", inv2.signed_volume);
@@ -264,10 +246,7 @@ fn composable_selectors_algebra() {
     assert!(s_ns.len() == 2);
     assert!(s_tb.as_slice() == s_ns.as_slice());
 
-    let pos_x = FaceSelector::And(
-        &FaceSelector::Sides,
-        &FaceSelector::CoordGt { axis: Axis::X, val: 0.5 },
-    );
+    let pos_x = FaceSelector::And(&FaceSelector::Sides, &FaceSelector::CoordGt { axis: Axis::X, val: 0.5 });
     let s_px = owned(alloc, select_faces(&b, &pos_x, alloc), "s_px");
     assert!(s_px.len() == 1);
 
@@ -338,11 +317,8 @@ fn catmull_clark_subsurf_smooth_and_creased() {
 
     // 3. Partial crease: crease ONLY TopRim at weight = 1.0 -> top rim stays crisp at z = +1.0,
     // while bottom smooths inward (min_z > -0.95)!
-    let top_creases = owned(
-        alloc,
-        creases_from_selector(&cube, &adj, &EdgeSelector::TopRim, 1.0, alloc),
-        "top_creases",
-    );
+    let top_creases =
+        owned(alloc, creases_from_selector(&cube, &adj, &EdgeSelector::TopRim, 1.0, alloc), "top_creases");
     let half_sharp = owned(alloc, subsurf(&cube, 2, top_creases.as_slice(), alloc, alloc), "half_sharp");
     assert_watertight_manifold(&half_sharp, 0, "subsurf_toprim_creased_l2");
     let (hlo, hhi) = half_sharp.aabb().unwrap();
@@ -373,7 +349,8 @@ fn bisect_mesh_exact_half_volume_and_watertight_cap() {
     let outer = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
     let hole = [[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]];
     let plate = owned(alloc, extrude_polygon_2d(&outer, &[&hole], Length::m(2.0), alloc), "plate");
-    let half_plate = owned(alloc, bisect_mesh(&plate, [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], true, alloc, alloc), "half_plate");
+    let half_plate =
+        owned(alloc, bisect_mesh(&plate, [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], true, alloc, alloc), "half_plate");
     assert_watertight_manifold(&half_plate, 1, "bisect_hollow_plate");
     let ihp = checked(half_plate.invariants(alloc), "ihp");
     assert!(approx(ihp.signed_volume, 12.0, 1e-11), "expected 12.0, got {}", ihp.signed_volume);
@@ -403,12 +380,7 @@ fn deform_lattice_preserves_topology_and_watertightness() {
     assert!(deformed.face_count() == cyl.face_count());
     let v_orig = checked(cyl.invariants(alloc), "v_orig").signed_volume;
     let v_def = checked(deformed.invariants(alloc), "v_def").signed_volume;
-    assert!(
-        approx(v_def, v_orig * (7.0 / 12.0), 1e-10),
-        "expected {}, got {}",
-        v_orig * 7.0 / 12.0,
-        v_def
-    );
+    assert!(approx(v_def, v_orig * (7.0 / 12.0), 1e-10), "expected {}, got {}", v_orig * 7.0 / 12.0, v_def);
 }
 
 #[test]
@@ -474,7 +446,8 @@ fn double_run_bit_for_bit_determinism() {
     let run_pipeline = || -> ([u8; 32], [u8; 32], [u8; 32]) {
         let b0 = cube_fixture(alloc, "b0");
         let b1 = owned(alloc, inset_faces(&b0, &FaceSelector::Top, Length::m(0.25), Length::ZERO, alloc, alloc), "b1");
-        let b2 = owned(alloc, extrude_faces(&b1, &FaceSelector::Tag(FaceTag::INSET), Length::m(1.0), alloc, alloc), "b2");
+        let b2 =
+            owned(alloc, extrude_faces(&b1, &FaceSelector::Tag(FaceTag::INSET), Length::m(1.0), alloc, alloc), "b2");
         let b3 = owned(alloc, bevel_edges(&b2, &EdgeSelector::TopRim, Length::m(0.15), 3, alloc, alloc), "b3");
         let d_model = b3.canonical_digest();
 
@@ -525,7 +498,8 @@ fn single_edge_bevel_and_pocket_extrusion() {
 
     // Negative-distance pocket extrusion: inset Top by 0.25m (1.5x1.5 = 2.25 m^2), extrude by -0.5m!
     // Exact volume = 8.0 - 2.25 * 0.5 = 6.875 m^3!
-    let inset = owned(alloc, inset_faces(&cube, &FaceSelector::Top, Length::m(0.25), Length::ZERO, alloc, alloc), "inset");
+    let inset =
+        owned(alloc, inset_faces(&cube, &FaceSelector::Top, Length::m(0.25), Length::ZERO, alloc, alloc), "inset");
     let pocket = owned(
         alloc,
         extrude_faces(&inset, &FaceSelector::Tag(FaceTag::INSET), Length::m(-0.5), alloc, alloc),

@@ -4,8 +4,7 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, replace_linear};
 
 use crate::help_parser::{
-    deduplicate, is_valid_short_flag, split_inline_value, split_spec_and_desc,
-    strip_ansi_and_overstrike_in,
+    deduplicate, is_valid_short_flag, split_inline_value, split_spec_and_desc, strip_ansi_and_overstrike_in,
 };
 use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec, literal_name};
 
@@ -18,9 +17,7 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
     let mut spec = CliSpec::empty_in(cmd, SpecSource::Fish, alloc);
     for raw_line in src.lines() {
         let line = raw_line.trim();
-        if line.split_whitespace().next() != Some("complete")
-            || line.chars().any(|c| c.is_control() && c != '\t')
-        {
+        if line.split_whitespace().next() != Some("complete") || line.chars().any(|c| c.is_control() && c != '\t') {
             continue;
         }
         let tokens = split_shell_words(line);
@@ -97,13 +94,9 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
                 value_hint: None,
                 description: String::from_str(desc),
             });
-        } else if let Some(arg) = sub_arg.filter(|arg| {
-            is_top_subcmd_cond && !arg.starts_with('-') && literal_name(arg)
-        }) {
-            spec.subcommands.push(SubcommandSpec {
-                name: String::from_str(arg),
-                description: String::from_str(desc),
-            });
+        } else if let Some(arg) = sub_arg.filter(|arg| is_top_subcmd_cond && !arg.starts_with('-') && literal_name(arg))
+        {
+            spec.subcommands.push(SubcommandSpec { name: String::from_str(arg), description: String::from_str(desc) });
         }
         tokens.drop_with_alloc_elems(alloc);
     }
@@ -130,10 +123,7 @@ fn parse_man<'a>(cmd: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
         let indent = line.len() - line.trim_start_matches(' ').len();
 
         if indent == 0 && !trimmed.is_empty() && trimmed.chars().all(|c| !c.is_ascii_lowercase()) {
-            in_options = matches!(
-                trimmed,
-                "OPTIONS" | "DESCRIPTION" | "FLAGS" | "COMMANDS" | "COMMAND-LINE OPTIONS"
-            );
+            in_options = matches!(trimmed, "OPTIONS" | "DESCRIPTION" | "FLAGS" | "COMMANDS" | "COMMAND-LINE OPTIONS");
             continue;
         }
 
@@ -179,8 +169,7 @@ fn parse_man<'a>(cmd: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
                         value_hint = value_hint.or(hint);
                     }
                 } else if value_hint.is_none()
-                    && (tok.starts_with('<')
-                        || tok.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+                    && (tok.starts_with('<') || tok.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
                 {
                     value_hint = Some(tok);
                 }
@@ -212,8 +201,7 @@ pub fn parse_man_summary_in(src: &str, alloc: Alloc<'_>) -> Option<String> {
     with alloc = alloc {
         let clean = strip_ansi_and_overstrike_in(src);
         let mut joined = String::new();
-        let summary = summary_text(clean.as_str(), &mut joined)
-            .map(|text| String::from_str(text));
+        let summary = summary_text(clean.as_str(), &mut joined).map(|text| String::from_str(text));
         joined.free();
         clean.free();
         summary
@@ -278,9 +266,7 @@ fn is_all_caps_section_header(trimmed: &str, indent: usize, header_indent: usize
         return false;
     }
     let all_caps = trimmed.chars().any(|c| c.is_ascii_uppercase())
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, ' ' | '-' | '_'));
+        && trimmed.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, ' ' | '-' | '_'));
     all_caps && indent <= header_indent
 }
 
@@ -300,14 +286,7 @@ fn push_collapsed_ws(out: &mut String, s: &str) using alloc: Alloc<'_> {
 }
 
 fn extract_after_dash_sep(s: &str) -> &str {
-    const SEPS: &[&str] = &[
-        " -- ",
-        " - ",
-        " \u{2013} ",
-        " \u{2014} ",
-        " \u{2010} ",
-        " \u{2212} ",
-    ];
+    const SEPS: &[&str] = &[" -- ", " - ", " \u{2013} ", " \u{2014} ", " \u{2010} ", " \u{2212} "];
     let mut best: Option<(usize, usize, &str)> = None;
     for sep in SEPS {
         if let Some((before, after)) = s.split_once(*sep) {
@@ -482,10 +461,7 @@ complete -c fd -n __fish_use_subcommand -a 'show|more'
         // En-dash separator
         let en = "NAME\n     rg \u{2013} recursively search the current directory for lines matching a pattern\n\nDESCRIPTION\n";
         let s2 = must_some(parse_man_summary_in(en, alloc));
-        assert_eq!(
-            s2.as_str(),
-            "recursively search the current directory for lines matching a pattern"
-        );
+        assert_eq!(s2.as_str(), "recursively search the current directory for lines matching a pattern");
         s2.drop_with(alloc);
 
         // No dash separator returns full trimmed line

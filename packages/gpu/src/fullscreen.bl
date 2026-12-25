@@ -20,28 +20,19 @@ fn triangle_uv(i: u32) -> Vec2 {
 #[gpu::vertex(ir)]
 fn triangle(i: VertexIndex) -> Surface {
     let uv: Vec2 = triangle_uv(i.get());
-    return Surface {
-        pos: Position(vec4(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, 0.0, 1.0)),
-        uv: uv,
-    };
+    return Surface { pos: Position(vec4(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, 0.0, 1.0)), uv: uv };
 }
 
 #[gpu::vertex(ir)]
 fn full(i: VertexIndex) -> Surface {
     let uv: Vec2 = triangle_uv(i.get());
-    return Surface {
-        pos: Position(vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0)),
-        uv: uv,
-    };
+    return Surface { pos: Position(vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0)), uv: uv };
 }
 
 #[gpu::vertex(ir)]
 fn flatScreen(i: VertexIndex) -> Surface {
     let uv: Vec2 = triangle_uv(i.get());
-    return Surface {
-        pos: Position(vec4(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, 1.0, 1.0)),
-        uv: uv,
-    };
+    return Surface { pos: Position(vec4(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, 1.0, 1.0)), uv: uv };
 }
 
 #[gpu::fragment(ir)]
@@ -49,22 +40,15 @@ fn paste(pixel: Surface, image: &Texture2d) -> Vec4 {
     return image.load_texel(uvec2(to_u32(pixel.pos.0.x), to_u32(pixel.pos.0.y)));
 }
 
-const MODULE: ShaderModule<'static> = ShaderModule {
-    structs: &[],
-    helpers: &[triangle_uv::IR],
-    entries: &[triangle::IR, paste::IR],
-};
+const MODULE: ShaderModule<'static> =
+    ShaderModule { structs: &[], helpers: &[triangle_uv::IR], entries: &[triangle::IR, paste::IR] };
 
 /// Two fullscreen vertex entries with no resource bindings. Draw three
 /// vertices starting at zero. The fragment stage receives normalized UVs
 /// at location 0. `full` starts at the top left at depth zero, `flatScreen`
 /// at the bottom left at depth one.
 pub fn emit_views(out: &mut dyn fmt::Write) -> fmt::Result {
-    let views = ShaderModule {
-        structs: &[],
-        helpers: &[triangle_uv::IR],
-        entries: &[full::IR, flatScreen::IR],
-    };
+    let views = ShaderModule { structs: &[], helpers: &[triangle_uv::IR], entries: &[full::IR, flatScreen::IR] };
     emit_wgsl_pipeline(&views, out)
 }
 

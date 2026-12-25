@@ -18,12 +18,7 @@
 //!   cannot be exposed as executable and executable windows cannot be written without explicitly
 //!   reopening them via [`TypedCodeWindow::reopen_for_write`].
 
-use core::{
-    fmt,
-    marker::PhantomData,
-    mem::size_of,
-    ptr::NonNull,
-};
+use core::{fmt, marker::PhantomData, mem::size_of, ptr::NonNull};
 
 pub use crate::ghost::{GhostCell, GhostToken};
 use crate::{Brand, with_brand};
@@ -235,24 +230,15 @@ impl<'id, T> Perm<'id, T> {
         cells: &[GhostCell<'id, T>],
         first: usize,
         second: usize,
-        f: impl for<'sl, 'sr, 'l, 'r> FnOnce(
-            &'sl GhostCell<'l, T>,
-            Perm<'l, T>,
-            &'sr GhostCell<'r, T>,
-            Perm<'r, T>,
-        ) -> R,
+        f: impl for<'sl, 'sr, 'l, 'r> FnOnce(&'sl GhostCell<'l, T>, Perm<'l, T>, &'sr GhostCell<'r, T>, Perm<'r, T>) -> R,
     ) -> Option<R> {
         if first == second || first >= cells.len() || second >= cells.len() {
             return None;
         }
         if first < second {
-            self.split_disjoint(cells, second, |left, lp, right, rp| {
-                Some(f(left.get(first)?, lp, right.first()?, rp))
-            })?
+            self.split_disjoint(cells, second, |left, lp, right, rp| Some(f(left.get(first)?, lp, right.first()?, rp)))?
         } else {
-            self.split_disjoint(cells, first, |left, lp, right, rp| {
-                Some(f(right.first()?, rp, left.get(second)?, lp))
-            })?
+            self.split_disjoint(cells, first, |left, lp, right, rp| Some(f(right.first()?, rp, left.get(second)?, lp)))?
         }
     }
 }
@@ -380,17 +366,12 @@ pub struct TypedCodeWindow<'a, State> {
 }
 
 const _: () = {
-    assert!(
-        size_of::<TypedCodeWindow<'_, Writable>>() == size_of::<TypedCodeWindow<'_, Executable>>()
-    );
+    assert!(size_of::<TypedCodeWindow<'_, Writable>>() == size_of::<TypedCodeWindow<'_, Executable>>());
 };
 
 impl<State> fmt::Debug for TypedCodeWindow<'_, State> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TypedCodeWindow")
-            .field("len", &self.write.len())
-            .field("exec", &self.exec_raw())
-            .finish()
+        f.debug_struct("TypedCodeWindow").field("len", &self.write.len()).field("exec", &self.exec_raw()).finish()
     }
 }
 
@@ -527,10 +508,7 @@ impl<'a> TypedCodeWindow<'a, Executable> {
 mod tests {
     use core::mem::size_of;
 
-    use super::{
-        Executable, GhostCell, GhostToken, Perm, SharedPerm, TypedCodeWindow, WindowBoundsError,
-        Writable,
-    };
+    use super::{Executable, GhostCell, GhostToken, Perm, SharedPerm, TypedCodeWindow, WindowBoundsError, Writable};
 
     #[test]
     fn zero_sized_overhead_proofs() {
@@ -541,10 +519,7 @@ mod tests {
         assert_eq!(size_of::<Executable>(), 0);
         assert_eq!(size_of::<GhostCell<'_, u64>>(), size_of::<u64>());
         assert_eq!(size_of::<GhostCell<'_, [u32; 5]>>(), size_of::<[u32; 5]>());
-        assert_eq!(
-            size_of::<TypedCodeWindow<'_, Writable>>(),
-            size_of::<TypedCodeWindow<'_, Executable>>()
-        );
+        assert_eq!(size_of::<TypedCodeWindow<'_, Writable>>(), size_of::<TypedCodeWindow<'_, Executable>>());
     }
 
     /// Safe intrusive doubly-linked list over `GhostCell<'id, Node<'a, 'id>>` with zero `RefCell`
@@ -566,10 +541,7 @@ mod tests {
         // Verify 0 bytes of borrow-tracking overhead compared to a raw `Node`.
         assert_eq!(size_of::<GhostCell<'_, Node<'_, '_>>>(), size_of::<Node<'_, '_>>());
 
-        fn collect_forward<'a, 'id>(
-            head: &'a GhostCell<'id, Node<'a, 'id>>,
-            token: &GhostToken<'id>,
-        ) -> [u32; 3] {
+        fn collect_forward<'a, 'id>(head: &'a GhostCell<'id, Node<'a, 'id>>, token: &GhostToken<'id>) -> [u32; 3] {
             let mut out = [0u32; 3];
             let mut cur = Some(head);
             let mut idx = 0usize;
@@ -585,10 +557,7 @@ mod tests {
             out
         }
 
-        fn collect_backward<'a, 'id>(
-            tail: &'a GhostCell<'id, Node<'a, 'id>>,
-            token: &GhostToken<'id>,
-        ) -> [u32; 3] {
+        fn collect_backward<'a, 'id>(tail: &'a GhostCell<'id, Node<'a, 'id>>, token: &GhostToken<'id>) -> [u32; 3] {
             let mut out = [0u32; 3];
             let mut cur = Some(tail);
             let mut idx = 0usize;
@@ -712,28 +681,18 @@ mod tests {
         let mut flushed_calls = 0usize;
         let mut last_flushed_len = 0usize;
 
-        let mut win: TypedCodeWindow<'_, Writable> =
-            TypedCodeWindow::from_writable_slice(&mut backing);
+        let mut win: TypedCodeWindow<'_, Writable> = TypedCodeWindow::from_writable_slice(&mut backing);
         assert_eq!(win.len(), 16);
         assert!(!win.is_empty());
 
         // Write machine-code stub + unaligned 64-bit relocation patch.
         assert_eq!(win.write_at(0, &[0x20, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6]), Ok(()));
         assert_eq!(win.add_u64_le(5, 0x0102_0304_0506_0708), Ok(()));
-        assert_eq!(
-            win.as_bytes().get(5..13),
-            Some(0x0102_0304_05dc_660bu64.to_le_bytes().as_slice())
-        );
+        assert_eq!(win.as_bytes().get(5..13), Some(0x0102_0304_05dc_660bu64.to_le_bytes().as_slice()));
 
         // Out-of-bounds write returns typed `WindowBoundsError`.
-        assert_eq!(
-            win.write_at(14, &[1, 2, 3]),
-            Err(WindowBoundsError { offset: 14, write_len: 3, window_len: 16 })
-        );
-        assert_eq!(
-            win.add_u64_le(12, 1),
-            Err(WindowBoundsError { offset: 12, write_len: 8, window_len: 16 })
-        );
+        assert_eq!(win.write_at(14, &[1, 2, 3]), Err(WindowBoundsError { offset: 14, write_len: 3, window_len: 16 }));
+        assert_eq!(win.add_u64_le(12, 1), Err(WindowBoundsError { offset: 12, write_len: 8, window_len: 16 }));
 
         // Failed flush must NOT produce an `Executable` window.
         let mut backing2 = [0u8; 8];
@@ -765,14 +724,13 @@ mod tests {
         // Explicitly reopen `Executable -> Writable` for patching, then re-flush to `Executable`.
         let mut reopened = exec.reopen_for_write();
         assert_eq!(reopened.write_at(0, &[0xe0, 0x00, 0x80, 0x52]), Ok(()));
-        let exec_res2: Result<TypedCodeWindow<'_, Executable>, ()> =
-            reopened.flush_icache(|ptr, len| {
-                flushed_calls += 1;
-                last_flushed_len = len;
-                // SAFETY: `ptr` is freshly derived after the reopened writes completed.
-                assert_eq!(unsafe { *ptr.as_ptr() }, 0xe0);
-                Ok(())
-            });
+        let exec_res2: Result<TypedCodeWindow<'_, Executable>, ()> = reopened.flush_icache(|ptr, len| {
+            flushed_calls += 1;
+            last_flushed_len = len;
+            // SAFETY: `ptr` is freshly derived after the reopened writes completed.
+            assert_eq!(unsafe { *ptr.as_ptr() }, 0xe0);
+            Ok(())
+        });
         let Ok(exec2) = exec_res2 else {
             panic!("second flush_icache unexpectedly failed");
         };

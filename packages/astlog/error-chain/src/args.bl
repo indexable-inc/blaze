@@ -127,9 +127,11 @@ impl Args {
     /// The first positional argument left (one not starting with `-`, or any after `--`), taken.
     pub fn positional(&mut self) -> Option<String> {
         let flags_end = self.flags_end;
-        let (_, item) = self.items.iter_mut().enumerate().find(|(at, item)| {
-            item.as_deref().is_some_and(|arg| *at > flags_end || !is_flag(arg))
-        })?;
+        let (_, item) = self
+            .items
+            .iter_mut()
+            .enumerate()
+            .find(|(at, item)| item.as_deref().is_some_and(|arg| *at > flags_end || !is_flag(arg)))?;
         item.take()
     }
 

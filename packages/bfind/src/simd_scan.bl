@@ -12,16 +12,16 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::limit(io)]`, zero `unsafe`, explicit allocators.
 
-use blaze_int::Int as _;
 use bfind_expr::GuardedVec;
+use blaze_int::Int as _;
 use blaze_memchr::{memchr, memrchr};
 use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 use blaze_search::normalize::{ScriptKind, dominant_script, for_each_token};
 
 use crate::query::{MAX_TERMS, Query, QueryTerm};
 use crate::tokenize::{
-    find_literal, find_literal_anchored, find_token_sequence_span, find_token_sequence_span_from, is_token_end_boundary,
-    is_token_start_boundary,
+    find_literal, find_literal_anchored, find_token_sequence_span, find_token_sequence_span_from,
+    is_token_end_boundary, is_token_start_boundary,
 };
 
 /// Maximum bytes inspected for NUL-byte binary detection.
@@ -178,14 +178,7 @@ fn scan_match<'a>(
                 continue;
             }
             let mut hits = TermContentHits::default();
-            scan_term_simd(
-                bytes,
-                term,
-                query.case_sensitive,
-                &mut hits,
-                &mut candidates,
-                &mut cand_len,
-            );
+            scan_term_simd(bytes, term, query.case_sensitive, &mut hits, &mut candidates, &mut cand_len);
             if hits.total() > 0 {
                 any_hit = true;
                 if term.clause_id < 64 {
@@ -215,12 +208,8 @@ fn scan_match<'a>(
         if let Some(off) = find_phrase_simd(bytes, phrase.as_bytes(), query.case_sensitive) {
             phrase_hits = phrase_hits.saturating_add(1);
             if cand_len < candidates.len() {
-                *candidates.get_mut(cand_len)? = CandidatePos {
-                    offset: off,
-                    clause_id: 0,
-                    is_exact: true,
-                    is_phrase: true,
-                };
+                *candidates.get_mut(cand_len)? =
+                    CandidatePos { offset: off, clause_id: 0, is_exact: true, is_phrase: true };
                 cand_len += 1;
             }
         }
@@ -354,13 +343,10 @@ fn scan_match<'a>(
             for chunk in line_slice.utf8_chunks() {
                 for_each_token(chunk.valid(), |tok, _, _, _| {
                     for term in query.terms.iter().take(term_count) {
-                        if !term.is_stopword
-                            && term.clause_id < 64
-                            && (lc.clause_mask & (1u64 << term.clause_id)) == 0
+                        if !term.is_stopword && term.clause_id < 64 && (lc.clause_mask & (1u64 << term.clause_id)) == 0
                         {
                             let needle = term.lower.as_str();
-                            if !needle.is_empty()
-                                && (tok == needle || tok.starts_with(needle) || tok.contains(needle))
+                            if !needle.is_empty() && (tok == needle || tok.starts_with(needle) || tok.contains(needle))
                             {
                                 lc.clause_mask |= 1u64 << term.clause_id;
                             }
@@ -370,10 +356,7 @@ fn scan_match<'a>(
             }
         } else {
             for term in query.terms.iter().take(term_count) {
-                if !term.is_stopword
-                    && term.clause_id < 64
-                    && (lc.clause_mask & (1u64 << term.clause_id)) == 0
-                {
+                if !term.is_stopword && term.clause_id < 64 && (lc.clause_mask & (1u64 << term.clause_id)) == 0 {
                     if has_term_simd(line_slice, term, query.case_sensitive) {
                         lc.clause_mask |= 1u64 << term.clause_id;
                     }
@@ -414,12 +397,9 @@ fn scan_match<'a>(
                 alloc,
             );
             if let Err(error) = text.and_then(|text| {
-                snippets.try_push(Snippet {
-                    line_no,
-                    text,
-                    distinct_clauses,
-                    has_phrase: lc.has_phrase,
-                }).map_err(|e| e.why)
+                snippets
+                    .try_push(Snippet { line_no, text, distinct_clauses, has_phrase: lc.has_phrase })
+                    .map_err(|e| e.why)
             }) {
                 snippet_error = Some(error);
             }
@@ -494,10 +474,8 @@ fn scan_cross_script_utf8(
         if !chunk.is_empty() {
             for_each_token(chunk, |tok, rel_start, _rel_end, _tok_script| {
                 let abs_start = base_off + rel_start;
-                for ((term, hits), (last, recorded, cjk)) in query.terms.iter()
-                    .take(term_count)
-                    .zip(stack_hits.iter_mut())
-                    .zip(records.iter_mut())
+                for ((term, hits), (last, recorded, cjk)) in
+                    query.terms.iter().take(term_count).zip(stack_hits.iter_mut()).zip(records.iter_mut())
                 {
                     if hits.total() >= MAX_HITS_PER_TERM {
                         continue;
@@ -529,16 +507,10 @@ fn scan_cross_script_utf8(
                     if term.clause_id < 64 {
                         *matched_clause_mask |= 1u64 << term.clause_id;
                     }
-                    if *cand_len < candidates.len()
-                        && (*recorded < 3 || (is_exact && *recorded < 5))
-                    {
+                    if *cand_len < candidates.len() && (*recorded < 3 || (is_exact && *recorded < 5)) {
                         let Some(slot) = candidates.get_mut(*cand_len) else { return };
-                        *slot = CandidatePos {
-                            offset: abs_start,
-                            clause_id: term.clause_id,
-                            is_exact,
-                            is_phrase: false,
-                        };
+                        *slot =
+                            CandidatePos { offset: abs_start, clause_id: term.clause_id, is_exact, is_phrase: false };
                         *cand_len += 1;
                         *recorded += 1;
                     }
@@ -597,12 +569,7 @@ fn scan_compound_term_simd(
         out.exact_word = out.exact_word.saturating_add(bonus);
         if *cand_len < candidates.len() && recorded_for_term < 5 {
             let Some(slot) = candidates.get_mut(*cand_len) else { return };
-            *slot = CandidatePos {
-                offset: span.start,
-                clause_id: term.clause_id,
-                is_exact: true,
-                is_phrase: false,
-            };
+            *slot = CandidatePos { offset: span.start, clause_id: term.clause_id, is_exact: true, is_phrase: false };
             *cand_len += 1;
             recorded_for_term += 1;
         }

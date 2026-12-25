@@ -38,8 +38,11 @@ enum CapParam {
 fn contains_cap_vector(ty: &ast::Type) -> bool {
     ty.syntax().descendants().filter_map(ast::PathType::cast).any(|ty| {
         ty.path().is_some_and(|path| {
-            path.segments().filter_map(|seg| seg.name_ref().map(|name| name.text().to_owned()))
-                .eq(["blaze_own", "cap", "Vec"])
+            path.segments().filter_map(|seg| seg.name_ref().map(|name| name.text().to_owned())).eq([
+                "blaze_own",
+                "cap",
+                "Vec",
+            ])
         })
     })
 }
@@ -166,14 +169,9 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
             }
         }
         let mut imports: BTreeMap<String, (String, String)> = BTreeMap::new();
-        collect_cross_crate_imports(
-            &root,
-            &known_crates,
-            crate_ident,
-            &mut |local, krate, item| {
-                imports.insert(local.to_owned(), (krate.to_owned(), item.to_owned()));
-            },
-        );
+        collect_cross_crate_imports(&root, &known_crates, crate_ident, &mut |local, krate, item| {
+            imports.insert(local.to_owned(), (krate.to_owned(), item.to_owned()));
+        });
         for node in root.syntax().descendants() {
             let Some(func) = ast::Fn::cast(node) else { continue };
             if !is_threadable_fn(&func) {
@@ -181,13 +179,8 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
             }
             let Some(name_node) = func.name() else { continue };
             let name = name_node.text().to_string();
-            let is_method = func
-                .param_list()
-                .is_some_and(|pl| pl.self_param().is_some());
-            let is_pub = !is_method
-                && func
-                    .visibility()
-                    .is_some_and(|v| v.syntax().text().to_string().trim() == "pub");
+            let is_method = func.param_list().is_some_and(|pl| pl.self_param().is_some());
+            let is_pub = !is_method && func.visibility().is_some_and(|v| v.syntax().text().to_string().trim() == "pub");
 
             let already_has = parameter_caps(&func);
             let mut needed = BTreeSet::new();
@@ -238,7 +231,10 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
         if !f.is_method {
             free_fn_idx.entry((f.summary_idx, f.name.as_str())).and_modify(|s| *s = None).or_insert(Some(idx));
             if f.is_pub {
-                ws_pub_fn_idx.entry((f.crate_ident.as_str(), f.name.as_str())).and_modify(|s| *s = None).or_insert(Some(idx));
+                ws_pub_fn_idx
+                    .entry((f.crate_ident.as_str(), f.name.as_str()))
+                    .and_modify(|s| *s = None)
+                    .or_insert(Some(idx));
             }
         } else if !is_common_std_method(&f.name) {
             method_idx.entry((f.summary_idx, f.name.as_str())).and_modify(|s| *s = None).or_insert(Some(idx));
@@ -284,9 +280,9 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
         }
     }
     while let Some((idx, cap)) = work.pop() {
-        let (Some(f), Some(needed), Some(edges)) =
-            (fns.get(idx), needed_per_fn.get_mut(idx), callers.get(idx))
-        else { return None };
+        let (Some(f), Some(needed), Some(edges)) = (fns.get(idx), needed_per_fn.get_mut(idx), callers.get(idx)) else {
+            return None
+        };
         if !f.already_has.contains(&cap) && needed.insert(cap) {
             work.extend(edges.iter().map(|&caller| (caller, cap)));
         }
@@ -298,8 +294,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
     let mut added_by_method_name: BTreeMap<(usize, &str), BTreeSet<CapParam>> = BTreeMap::new();
     let mut added_by_ws_pub_fn: BTreeMap<(&str, &str), BTreeSet<CapParam>> = BTreeMap::new();
     for (needed, f) in needed_per_fn.iter().zip(&fns) {
-        let added: BTreeSet<CapParam> =
-            needed.difference(&f.already_has).copied().collect();
+        let added: BTreeSet<CapParam> = needed.difference(&f.already_has).copied().collect();
         if added.is_empty() {
             continue;
         }
@@ -337,7 +332,8 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                 let Some(ty) = stmt.ty() else { continue };
                 let range = ty.syntax().text_range();
                 if typed_locals.contains(&(file_idx, range.start())) {
-                    if let Some((replacement, _)) = rewrite_owned_type(&ty.syntax().text().to_string(), "'_", &shadowed) {
+                    if let Some((replacement, _)) = rewrite_owned_type(&ty.syntax().text().to_string(), "'_", &shadowed)
+                    {
                         edits.push(SpanEdit { start: range.start().into(), end: range.end().into(), replacement });
                     }
                 }
@@ -585,7 +581,8 @@ fn scan_body_caps_and_callees(
                 for binding in pat.syntax().descendants().filter_map(ast::IdentPat::cast) {
                     if let Some(name) = binding.name() {
                         if matches!(name.text(), "rng" | "env" | "clock" | "alloc" | "cx") {
-                            locals.entry((scope.text_range().start(), name.text().to_owned()))
+                            locals
+                                .entry((scope.text_range().start(), name.text().to_owned()))
                                 .or_insert(node.text_range().end());
                         }
                     }
@@ -595,7 +592,8 @@ fn scan_body_caps_and_callees(
         }
         let is_local = |name: &str| {
             node.ancestors().filter(|scope| scope.kind() == SyntaxKind::STMT_LIST).any(|scope| {
-                locals.get(&(scope.text_range().start(), name.to_owned()))
+                locals
+                    .get(&(scope.text_range().start(), name.to_owned()))
                     .is_some_and(|&end| end <= node.text_range().start())
             })
         };
@@ -653,9 +651,9 @@ fn scan_body_caps_and_callees(
                 continue;
             }
             let leaf = cleaned.rsplit("::").next().unwrap_or(cleaned);
-            let is_type_assoc = cleaned
-                .rsplit_once("::")
-                .is_some_and(|(pfx, _)| pfx.rsplit("::").next().unwrap_or(pfx).starts_with(|c: char| c.is_ascii_uppercase()));
+            let is_type_assoc = cleaned.rsplit_once("::").is_some_and(|(pfx, _)| {
+                pfx.rsplit("::").next().unwrap_or(pfx).starts_with(|c: char| c.is_ascii_uppercase())
+            });
             if !is_type_assoc && !leaf.is_empty() {
                 let first_seg = cleaned.split("::").next().unwrap_or("");
                 if cleaned.contains("::") && first_seg != own_crate && known_crates.contains(first_seg) {

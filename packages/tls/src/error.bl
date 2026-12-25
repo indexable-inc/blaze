@@ -194,13 +194,9 @@ impl fmt::Display for RecordError {
             }
             Self::BadRecordVersion(v) => write!(f, "unexpected TLS record version 0x{v:04x}"),
             Self::DecryptionFailed => f.write_str("TLS 1.3 record AEAD authentication failed"),
-            Self::EmptyInnerPlaintext => {
-                f.write_str("TLS 1.3 decrypted record had all-zero inner plaintext")
-            }
+            Self::EmptyInnerPlaintext => f.write_str("TLS 1.3 decrypted record had all-zero inner plaintext"),
             Self::SequenceOverflow => f.write_str("TLS 1.3 record sequence number exhausted"),
-            Self::InvalidChangeCipherSpec => {
-                f.write_str("invalid middlebox ChangeCipherSpec record")
-            }
+            Self::InvalidChangeCipherSpec => f.write_str("invalid middlebox ChangeCipherSpec record"),
             Self::UnexpectedPlaintextRecord(ct) => {
                 write!(f, "unexpected unencrypted TLS record type 0x{ct:02x} during encrypted state")
             }
@@ -283,9 +279,7 @@ impl fmt::Display for X509Error {
             Self::SignatureAlgorithmMismatch => {
                 f.write_str("X.509: outer signatureAlgorithm disagrees with tbsCertificate.signature")
             }
-            Self::UnsupportedSignatureAlgorithm => {
-                f.write_str("X.509: unsupported certificate signature algorithm")
-            }
+            Self::UnsupportedSignatureAlgorithm => f.write_str("X.509: unsupported certificate signature algorithm"),
             Self::UnsupportedPublicKey => f.write_str("X.509: unsupported SubjectPublicKeyInfo algorithm"),
             Self::InvalidPublicKey => f.write_str("X.509: malformed public key encoding"),
             Self::Ed25519Key(reason) => write!(f, "X.509: {reason}"),
@@ -297,26 +291,18 @@ impl fmt::Display for X509Error {
                 write!(f, "X.509: certificate expired (now={now}, not_after={not_after})")
             }
             Self::DuplicateExtension => f.write_str("X.509: duplicate extension OID"),
-            Self::UnsupportedCriticalExtension => {
-                f.write_str("X.509: unrecognized critical extension refused")
-            }
+            Self::UnsupportedCriticalExtension => f.write_str("X.509: unrecognized critical extension refused"),
             Self::InvalidExtension(what) => write!(f, "X.509: invalid {what} extension"),
             Self::HostnameMismatch => {
                 f.write_str("X.509: server certificate SubjectAltName does not match server name")
             }
-            Self::InvalidExtendedKeyUsage => {
-                f.write_str("X.509: leaf ExtendedKeyUsage does not permit serverAuth")
-            }
-            Self::InvalidKeyUsage => {
-                f.write_str("X.509: leaf KeyUsage does not permit digitalSignature")
-            }
+            Self::InvalidExtendedKeyUsage => f.write_str("X.509: leaf ExtendedKeyUsage does not permit serverAuth"),
+            Self::InvalidKeyUsage => f.write_str("X.509: leaf KeyUsage does not permit digitalSignature"),
             Self::InvalidCaConstraints => {
                 f.write_str("X.509: CA certificate violated BasicConstraints/KeyUsage/pathLen")
             }
             Self::BadSignature => f.write_str("X.509: certificate signature verification failed"),
-            Self::UnknownIssuer => {
-                f.write_str("X.509: certificate chain does not terminate at a trusted root")
-            }
+            Self::UnknownIssuer => f.write_str("X.509: certificate chain does not terminate at a trusted root"),
             Self::ChainTooDeep => f.write_str("X.509: certificate chain exceeds maximum depth"),
             Self::RootStoreFull => f.write_str("X.509: root certificate store capacity reached"),
         }
@@ -378,12 +364,10 @@ pub enum HandshakeError {
 
 impl HandshakeError {
     /// QUIC requires a transport protocol violation at a CRYPTO level boundary (§4.1.3).
-    pub const QUIC_TRAILING_CRYPTO: Self =
-        Self::MalformedMessage("trailing CRYPTO bytes at level change");
+    pub const QUIC_TRAILING_CRYPTO: Self = Self::MalformedMessage("trailing CRYPTO bytes at level change");
 
     /// QUIC tickets must use the early-data sentinel (RFC 9001 §4.6.1).
-    pub const QUIC_INVALID_EARLY_DATA_SIZE: Self =
-        Self::MalformedMessage("QUIC NST max_early_data_size != 0xffffffff");
+    pub const QUIC_INVALID_EARLY_DATA_SIZE: Self = Self::MalformedMessage("QUIC NST max_early_data_size != 0xffffffff");
 }
 
 impl fmt::Display for HandshakeError {
@@ -408,9 +392,7 @@ impl fmt::Display for HandshakeError {
             Self::InvalidKeyShare => f.write_str("TLS 1.3 handshake: invalid or weak peer key share"),
             Self::MlKem(reason) => write!(f, "TLS 1.3 handshake: {reason}"),
             Self::InvalidServerHello(why) => write!(f, "TLS 1.3 handshake: invalid ServerHello ({why})"),
-            Self::SecondHelloRetryRequest => {
-                f.write_str("TLS 1.3 handshake: peer sent a second HelloRetryRequest")
-            }
+            Self::SecondHelloRetryRequest => f.write_str("TLS 1.3 handshake: peer sent a second HelloRetryRequest"),
             Self::InvalidHelloRetryRequest(why) => {
                 write!(f, "TLS 1.3 handshake: invalid HelloRetryRequest ({why})")
             }
@@ -420,18 +402,12 @@ impl fmt::Display for HandshakeError {
             Self::UnexpectedExtension(ext) => {
                 write!(f, "TLS 1.3 handshake: unexpected or duplicate extension 0x{ext:04x}")
             }
-            Self::InvalidAlpn => {
-                f.write_str("TLS 1.3 handshake: server selected an ALPN protocol not offered")
-            }
-            Self::EmptyCertificateChain => {
-                f.write_str("TLS 1.3 handshake: server sent an empty certificate list")
-            }
+            Self::InvalidAlpn => f.write_str("TLS 1.3 handshake: server selected an ALPN protocol not offered"),
+            Self::EmptyCertificateChain => f.write_str("TLS 1.3 handshake: server sent an empty certificate list"),
             Self::InvalidCertificateVerify => {
                 f.write_str("TLS 1.3 handshake: CertificateVerify signature verification failed")
             }
-            Self::InvalidFinishedMac => {
-                f.write_str("TLS 1.3 handshake: server Finished MAC verification failed")
-            }
+            Self::InvalidFinishedMac => f.write_str("TLS 1.3 handshake: server Finished MAC verification failed"),
             Self::MessageTooLarge { len, max } => {
                 write!(f, "TLS 1.3 handshake: message length {len} exceeds limit {max}")
             }

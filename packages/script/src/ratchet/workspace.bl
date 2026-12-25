@@ -37,12 +37,24 @@ pub struct File<'a> {
 /// Each crate's sites outside test code, in file and line order; a crate with none is absent.
 /// `scan` is given each file's text and returns its sites, as (line from 1, what), test code
 /// included: the sites on a test line or in a test file are dropped here.
-pub fn walk<T>(script: &str, root: &Path, tests: &Tests, mut scan: impl FnMut(&str) -> Vec<(usize, T)>) -> BTreeMap<String, Vec<Hit<T>>> {
-    walk_with(script, root, CrateScope::Members, tests, |_| false, |file, emit| {
-        for (line, what) in scan(file.text) {
-            emit(line, what);
-        }
-    })
+pub fn walk<T>(
+    script: &str,
+    root: &Path,
+    tests: &Tests,
+    mut scan: impl FnMut(&str) -> Vec<(usize, T)>,
+) -> BTreeMap<String, Vec<Hit<T>>> {
+    walk_with(
+        script,
+        root,
+        CrateScope::Members,
+        tests,
+        |_| false,
+        |file, emit| {
+            for (line, what) in scan(file.text) {
+                emit(line, what);
+            }
+        },
+    )
 }
 
 /// Walks `.rs` files under `crates/` according to `scope`, skips test files, any file for
@@ -127,7 +139,11 @@ pub fn walk_with<T>(
             continue;
         }
         let krate = crate_of(root, &parts, &mut manifests);
-        out.entry(krate).or_default().extend(sites.into_iter().map(|(line, what)| Hit { path: path.clone(), line, what }));
+        out.entry(krate).or_default().extend(sites.into_iter().map(|(line, what)| Hit {
+            path: path.clone(),
+            line,
+            what,
+        }));
     }
     out
 }
@@ -201,9 +217,12 @@ impl Members {
         let Some(workspace) = table.get("workspace") else { return out };
         for key in ["members", "exclude"] {
             let Some(array) = workspace.get(key) else { continue };
-            let paths = array.as_list().unwrap_or_else(|| fail("ratchet", &format!("workspace.{key} must be an array")));
+            let paths =
+                array.as_list().unwrap_or_else(|| fail("ratchet", &format!("workspace.{key} must be an array")));
             'path: for value in paths {
-                let quoted = value.as_str().unwrap_or_else(|| fail("ratchet", &format!("workspace.{key} requires string paths")));
+                let quoted = value
+                    .as_str()
+                    .unwrap_or_else(|| fail("ratchet", &format!("workspace.{key} requires string paths")));
                 if quoted.starts_with('/') {
                     continue;
                 }
@@ -298,7 +317,10 @@ impl Members {
                                 continue;
                             }
                             let name = entry.file_name().into_string().map_err(|s| {
-                                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("non-UTF-8 filename {s:?}"))
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!("non-UTF-8 filename {s:?}"),
+                                )
                             })?;
                             if name.starts_with('.') && !seg.starts_with('.') {
                                 continue;
@@ -334,10 +356,7 @@ pub struct Workspaces {
 impl Workspaces {
     /// Parses root `Cargo.toml` and, when present, `apps/Cargo.toml`.
     pub fn of(root_manifest: &str, apps_manifest: Option<&str>) -> Workspaces {
-        Workspaces {
-            root: Members::of(root_manifest),
-            apps: apps_manifest.map(|text| Members::of_in("apps", text)),
-        }
+        Workspaces { root: Members::of(root_manifest), apps: apps_manifest.map(|text| Members::of_in("apps", text)) }
     }
 
     /// Loads root `Cargo.toml` and, when present, `apps/Cargo.toml` from `root`.
@@ -389,7 +408,9 @@ pub fn rust_files(root: &Path) -> Vec<Vec<String>> {
         let listed = std::fs::read_dir(&full).unwrap_or_else(|e| fail("ratchet", &error(e)));
         for entry in listed {
             let entry = entry.unwrap_or_else(|e| fail("ratchet", &error(e)));
-            let name = entry.file_name().into_string()
+            let name = entry
+                .file_name()
+                .into_string()
                 .unwrap_or_else(|s| fail("ratchet", &format!("{}: non-UTF-8 filename {s:?}", full.display())));
             let mut parts = dir.clone();
             parts.push(name.clone());

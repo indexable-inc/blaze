@@ -30,8 +30,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Erased;
 use crate::{GuardedVec, guard_filled, scratch_vec};
+use blaze_own::Erased;
 
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -40,10 +40,7 @@ use crate::{
     op::{Field, Layout},
     simplify::{
         SimplifyError,
-        dce::{
-            EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups,
-            push_emit_val,
-        },
+        dce::{EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, push_emit_val},
     },
     verify,
 };
@@ -291,9 +288,11 @@ fn extract_expr_key(view: &View<'_>, inst: usize) -> Option<ExprKey> {
         let sig = view.sig(crate::func::SigId(sig_id));
         // PURE only promises totality for inputs satisfying the call's
         // preconditions. Motion can bypass their establishing branch.
-        if !sig.params.iter().all(|p| {
-            p.facts == 0 && crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Value)
-        }) {
+        if !sig
+            .params
+            .iter()
+            .all(|p| p.facts == 0 && crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Value))
+        {
             return None;
         }
         let mut args = [NONE; 4];
@@ -307,17 +306,7 @@ fn extract_expr_key(view: &View<'_>, inst: usize) -> Option<ExprKey> {
             *slot = v;
         }
         let [a, b, c, d] = args;
-        return Some(ExprKey {
-            op_byte,
-            ty_raw,
-            argc: u8::try_from(argc).ok()?,
-            aux: ref_id,
-            aux2: sig_id,
-            a,
-            b,
-            c,
-            d,
-        });
+        return Some(ExprKey { op_byte, ty_raw, argc: u8::try_from(argc).ok()?, aux: ref_id, aux2: sig_id, a, b, c, d });
     }
 
     if !is_lcm_pure_op(op) {
@@ -351,9 +340,7 @@ fn extract_expr_key(view: &View<'_>, inst: usize) -> Option<ExprKey> {
                     let cond_word = *view.extra.get(start)?;
                     let mut a = *view.extra.get(start.checked_add(1)?)?;
                     let mut b = *view.extra.get(start.checked_add(2)?)?;
-                    if matches!(IntCond::from_word(cond_word), Some(IntCond::Eq | IntCond::Ne))
-                        && a > b
-                    {
+                    if matches!(IntCond::from_word(cond_word), Some(IntCond::Eq | IntCond::Ne)) && a > b {
                         core::mem::swap(&mut a, &mut b);
                     }
                     Some(ExprKey { op_byte, ty_raw, argc: 2, aux: cond_word, aux2: 0, a, b, c: NONE, d: NONE })
@@ -451,15 +438,12 @@ pub fn eliminate_partial_redundancies_with_opts<A: Allocator + Copy>(
     for _ in 0..max_rounds {
         let (next, round_stats, changed) = pre_round(cur.view(), max_exprs, verify_output, alloc)?;
         total.rounds_run = total.rounds_run.saturating_add(1);
-        total.candidates_analyzed =
-            total.candidates_analyzed.saturating_add(round_stats.candidates_analyzed);
-        total.expressions_inserted =
-            total.expressions_inserted.saturating_add(round_stats.expressions_inserted);
+        total.candidates_analyzed = total.candidates_analyzed.saturating_add(round_stats.candidates_analyzed);
+        total.expressions_inserted = total.expressions_inserted.saturating_add(round_stats.expressions_inserted);
         total.redundancies_eliminated =
             total.redundancies_eliminated.saturating_add(round_stats.redundancies_eliminated);
         total.phis_inserted = total.phis_inserted.saturating_add(round_stats.phis_inserted);
-        total.critical_edges_split =
-            total.critical_edges_split.saturating_add(round_stats.critical_edges_split);
+        total.critical_edges_split = total.critical_edges_split.saturating_add(round_stats.critical_edges_split);
 
         if !changed {
             return Ok((cur, total));
@@ -481,13 +465,7 @@ fn collect_block_edges(view: &View<'_>, b: u32, out: &mut GuardedVec<'_, RawEdge
         Layout::Data(Field::Block) => {
             let dst = at(view.data, term, NONE);
             if to_idx(dst) < view.blocks() {
-                out.push(RawEdge {
-                    src: b,
-                    dst,
-                    ordinal: NONE,
-                    args_start: 0,
-                    args_len: 0,
-                });
+                out.push(RawEdge { src: b, dst, ordinal: NONE, args_start: 0, args_len: 0 });
             }
             return;
         }
@@ -509,38 +487,18 @@ fn collect_block_edges(view: &View<'_>, b: u32, out: &mut GuardedVec<'_, RawEdge
             Field::Block => {
                 let dst: u32 = at(words, cursor, NONE);
                 if to_idx(dst) < view.blocks() {
-                    out.push(RawEdge {
-                        src: b,
-                        dst,
-                        ordinal: NONE,
-                        args_start: 0,
-                        args_len: 0,
-                    });
+                    out.push(RawEdge { src: b, dst, ordinal: NONE, args_start: 0, args_len: 0 });
                 }
                 cursor = cursor.saturating_add(1);
             }
-            Field::Imm
-            | Field::Offset
-            | Field::IntCond
-            | Field::FloatCond
-            | Field::Rmw
-            | Field::Ref
-            | Field::Sig
-            | Field::Slot
-            | Field::Intrinsic
-            | Field::Asm => cursor = cursor.saturating_add(1),
+            Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw | Field::Ref | Field::Sig
+            | Field::Slot | Field::Intrinsic | Field::Asm => cursor = cursor.saturating_add(1),
             Field::Target => {
                 let dst = at(words, cursor, NONE);
                 let n = at(words, cursor.saturating_add(1), 0);
                 let args_start = u32_of(cursor.saturating_add(2));
                 if to_idx(dst) < view.blocks() {
-                    out.push(RawEdge {
-                        src: b,
-                        dst,
-                        ordinal,
-                        args_start,
-                        args_len: n,
-                    });
+                    out.push(RawEdge { src: b, dst, ordinal, args_start, args_len: n });
                 }
                 ordinal = ordinal.saturating_add(1);
                 cursor = cursor.saturating_add(2).saturating_add(to_idx(n));
@@ -554,13 +512,7 @@ fn collect_block_edges(view: &View<'_>, b: u32, out: &mut GuardedVec<'_, RawEdge
                 for k in 0..n {
                     let dst = at(words, cursor.saturating_add(1).saturating_add(k), NONE);
                     if to_idx(dst) < view.blocks() {
-                        out.push(RawEdge {
-                            src: b,
-                            dst,
-                            ordinal: NONE,
-                            args_start: 0,
-                            args_len: 0,
-                        });
+                        out.push(RawEdge { src: b, dst, ordinal: NONE, args_start: 0, args_len: 0 });
                     }
                 }
                 cursor = cursor.saturating_add(1).saturating_add(n);
@@ -574,8 +526,7 @@ fn collect_block_edges(view: &View<'_>, b: u32, out: &mut GuardedVec<'_, RawEdge
                 cursor = cursor.saturating_add(w);
             }
             Field::Cases => {
-                let width = scrutinee
-                    .map_or(0, |s| to_idx(Ty(at(view.tys, to_idx(s), 0)).const_words()));
+                let width = scrutinee.map_or(0, |s| to_idx(Ty(at(view.tys, to_idx(s), 0)).const_words()));
                 let count = to_idx(at(words, cursor, 0));
                 cursor = cursor.saturating_add(1);
                 for _ in 0..count {
@@ -584,13 +535,7 @@ fn collect_block_edges(view: &View<'_>, b: u32, out: &mut GuardedVec<'_, RawEdge
                     let n = at(words, cursor.saturating_add(1), 0);
                     let args_start = u32_of(cursor.saturating_add(2));
                     if to_idx(dst) < view.blocks() {
-                        out.push(RawEdge {
-                            src: b,
-                            dst,
-                            ordinal,
-                            args_start,
-                            args_len: n,
-                        });
+                        out.push(RawEdge { src: b, dst, ordinal, args_start, args_len: n });
                     }
                     ordinal = ordinal.saturating_add(1);
                     cursor = cursor.saturating_add(2).saturating_add(to_idx(n));
@@ -632,11 +577,7 @@ struct PhiAlias {
 const _: () = assert!(core::mem::size_of::<PhiAlias>() == 24);
 
 impl PhiAlias {
-    const EMPTY: Self = Self {
-        depth: 0,
-        cursor: usize::MAX,
-        parent: ExprVal::Unresolved,
-    };
+    const EMPTY: Self = Self { depth: 0, cursor: usize::MAX, parent: ExprVal::Unresolved };
 }
 
 fn resolve_phi(mut value: ExprVal, live: &[bool], aliases: &mut [PhiAlias]) -> Option<ExprVal> {
@@ -744,11 +685,8 @@ fn collapse_phis<'a>(
                 alias.cursor = cursor.saturating_add(1);
                 continue;
             }
-            let required: ExprVal = if phi_depth(input, aliases) >= phi_depth(target, aliases) {
-                input
-            } else {
-                target
-            };
+            let required: ExprVal =
+                if phi_depth(input, aliases) >= phi_depth(target, aliases) { input } else { target };
             match required {
                 ExprVal::Unresolved => return false,
                 ExprVal::Def(_) => work.clear(),
@@ -924,12 +862,7 @@ fn pre_round<A: Allocator + Copy>(
         set_at(&mut g_pred_cur, n, at(&g_pred_off, n, 0));
     }
 
-    let add_dir = |u: u32,
-                   w: u32,
-                   s_cur: &mut [u32],
-                   s_data: &mut [u32],
-                   p_cur: &mut [u32],
-                   p_data: &mut [u32]| {
+    let add_dir = |u: u32, w: u32, s_cur: &mut [u32], s_data: &mut [u32], p_cur: &mut [u32], p_data: &mut [u32]| {
         let ui = to_idx(u);
         let wi = to_idx(w);
         let sp = to_idx(at(s_cur, ui, 0));
@@ -946,14 +879,7 @@ fn pre_round<A: Allocator + Copy>(
             add_dir(edge.src, v, &mut g_succ_cur, &mut g_succ_data, &mut g_pred_cur, &mut g_pred_data);
             add_dir(v, edge.dst, &mut g_succ_cur, &mut g_succ_data, &mut g_pred_cur, &mut g_pred_data);
         } else {
-            add_dir(
-                edge.src,
-                edge.dst,
-                &mut g_succ_cur,
-                &mut g_succ_data,
-                &mut g_pred_cur,
-                &mut g_pred_data,
-            );
+            add_dir(edge.src, edge.dst, &mut g_succ_cur, &mut g_succ_data, &mut g_pred_cur, &mut g_pred_data);
         }
     }
 
@@ -994,11 +920,7 @@ fn pre_round<A: Allocator + Copy>(
     let mut cursor = 0usize;
     // Each poll supplies fresh entry arguments. An expression reading one
     // directly cannot reuse a result computed before suspension.
-    let poll_params = if view.has_suspend() {
-        view.params(Block(0)).len()
-    } else {
-        0
-    };
+    let poll_params = if view.has_suspend() { view.params(Block(0)).len() } else { 0 };
     while cursor < all_keys.len() && expr_keys.len() < max_exprs {
         let remaining = all_keys.get(cursor..).ok_or_else(invalid)?;
         let key = remaining.first().ok_or_else(invalid)?.0;
@@ -1020,7 +942,9 @@ fn pre_round<A: Allocator + Copy>(
             for_each_key_operand(key, |opnd| {
                 let db = value_def_block(&view, &inst_block, opnd);
                 // Every use of an unfrozen Uninit can choose different bits.
-                if db == NONE || !cfg.is_reachable(db) || to_idx(opnd) < poll_params
+                if db == NONE
+                    || !cfg.is_reachable(db)
+                    || to_idx(opnd) < poll_params
                     || view.op(to_idx(opnd)) == Op::Uninit
                 {
                     valid = false;
@@ -1083,11 +1007,8 @@ fn pre_round<A: Allocator + Copy>(
     let wpn = num_exprs.checked_add(63).ok_or_else(too_large)? >> 6;
     let total_words = num_nodes.checked_mul(wpn).ok_or_else(too_large)?;
     let Ok(_) = core::alloc::Layout::array::<u64>(total_words) else { return Err(too_large()) };
-    let last_word_mask: u64 = if (num_exprs & 63) == 0 {
-        u64::MAX
-    } else {
-        (1u64 << (num_exprs & 63)).saturating_sub(1)
-    };
+    let last_word_mask: u64 =
+        if (num_exprs & 63) == 0 { u64::MAX } else { (1u64 << (num_exprs & 63)).saturating_sub(1) };
 
     let mut in_ok = guard_filled(total_words, 0u64, grant);
     let mut out_ok = guard_filled(total_words, 0u64, grant);
@@ -1109,8 +1030,7 @@ fn pre_round<A: Allocator + Copy>(
         // remains available even across a barrier.
         let block = Block(b_u32);
         let term = view.terminator(block);
-        let barrier = (view.params(block).end..term)
-            .find(|&i| !crate::simplify::dce::removable(view.op(i)));
+        let barrier = (view.params(block).end..term).find(|&i| !crate::simplify::dce::removable(view.op(i)));
         set_at(&mut through_body, b, barrier.is_none());
         set_at(&mut through_term, b, matches!(view.op(term), Op::Jump | Op::Br | Op::Switch));
         for e in 0..num_exprs {
@@ -1235,9 +1155,8 @@ fn pre_round<A: Allocator + Copy>(
                     }
                     acc
                 };
-                let new_out = at(&comp, idx, 0)
-                    | at(&ant_out, idx, 0)
-                    | (at(&transp, idx, 0) & (new_in | at(&ant_in, idx, 0)));
+                let new_out =
+                    at(&comp, idx, 0) | at(&ant_out, idx, 0) | (at(&transp, idx, 0) & (new_in | at(&ant_in, idx, 0)));
                 if new_in != at(&avail_in, idx, 0) || new_out != at(&avail_out, idx, 0) {
                     set_at(&mut avail_in, idx, new_in);
                     set_at(&mut avail_out, idx, new_out);
@@ -1298,8 +1217,7 @@ fn pre_round<A: Allocator + Copy>(
                     }
                     acc
                 };
-                let new_out = (at(&earliest_out, idx, 0)
-                    | (at(&transp, idx, 0) & (at(&earliest_in, idx, 0) | new_in)))
+                let new_out = (at(&earliest_out, idx, 0) | (at(&transp, idx, 0) & (at(&earliest_in, idx, 0) | new_in)))
                     & !at(&comp, idx, 0);
                 if new_in != at(&post_in, idx, 0) || new_out != at(&post_out, idx, 0) {
                     set_at(&mut post_in, idx, new_in);
@@ -1356,8 +1274,7 @@ fn pre_round<A: Allocator + Copy>(
                     let s_idx = to_idx(s).saturating_mul(wpn).saturating_add(w);
                     new_out |= at(&used_in, s_idx, 0);
                 }
-                let new_in = (at(&comp, idx, 0) | (new_out & !at(&latest_out, idx, 0)))
-                    & !at(&latest_in, idx, 0);
+                let new_in = (at(&comp, idx, 0) | (new_out & !at(&latest_out, idx, 0))) & !at(&latest_in, idx, 0);
                 if new_out != at(&used_out, idx, 0) || new_in != at(&used_in, idx, 0) {
                     set_at(&mut used_out, idx, new_out);
                     set_at(&mut used_in, idx, new_in);
@@ -1453,8 +1370,7 @@ fn pre_round<A: Allocator + Copy>(
 
         if has_cross_replace {
             for &n in fwd_order.iter() {
-                let is_kept_orig =
-                    n < blocks && bit_get(&comp, wpn, n, e) && !bit_get(&replace_blk, wpn, n, e);
+                let is_kept_orig = n < blocks && bit_get(&comp, wpn, n, e) && !bit_get(&replace_blk, wpn, n, e);
                 let is_ins = bit_get(&insert_out, wpn, n, e);
                 if is_kept_orig || is_ins {
                     set_at(&mut defines_e, n, true);
@@ -1557,11 +1473,7 @@ fn pre_round<A: Allocator + Copy>(
                     ExprVal::Unresolved => None,
                     ExprVal::Def(d) => {
                         let di = to_idx(d);
-                        if di < blocks {
-                            Some(d)
-                        } else {
-                            None
-                        }
+                        if di < blocks { Some(d) } else { None }
                     }
                     ExprVal::Phi(b) => Some(b),
                 }
@@ -1588,10 +1500,7 @@ fn pre_round<A: Allocator + Copy>(
                                 let p_real = if to_idx(p_u32) < blocks {
                                     p_u32
                                 } else {
-                                    virt_edges
-                                        .get(to_idx(p_u32).saturating_sub(blocks))
-                                        .ok_or_else(invalid)?
-                                        .src
+                                    virt_edges.get(to_idx(p_u32).saturating_sub(blocks)).ok_or_else(invalid)?.src
                                 };
                                 if !cfg.dominates(d, p_real) {
                                     sound = false;
@@ -1602,10 +1511,7 @@ fn pre_round<A: Allocator + Copy>(
                             let p_real = if to_idx(p_u32) < blocks {
                                 p_u32
                             } else {
-                                virt_edges
-                                    .get(to_idx(p_u32).saturating_sub(blocks))
-                                    .ok_or_else(invalid)?
-                                    .src
+                                virt_edges.get(to_idx(p_u32).saturating_sub(blocks)).ok_or_else(invalid)?.src
                             };
                             if !cfg.dominates(pb, p_real) {
                                 sound = false;
@@ -1671,10 +1577,7 @@ fn pre_round<A: Allocator + Copy>(
 
     let num_active = active_exprs.len();
     if num_active == 0 {
-        let stats = PreStats {
-            candidates_analyzed: u32_of(num_exprs),
-            ..PreStats::default()
-        };
+        let stats = PreStats { candidates_analyzed: u32_of(num_exprs), ..PreStats::default() };
         return Ok((view.to_func_in(alloc), stats, false));
     }
 
@@ -1763,69 +1666,65 @@ fn pre_round<A: Allocator + Copy>(
     let mut expressions_inserted = 0u32;
     let mut phis_inserted = 0u32;
 
-    let emit_expr = |f: &mut Func<A>,
-                     key: ExprKey,
-                     loc: u32,
-                     vmap: &[u32],
-                     vfix: &mut crate::GuardedVec<'_, ValFixup>|
-     -> u32 {
-        let Some(op) = Op::from_byte(key.op_byte) else {
-            return NONE;
-        };
-        let ty = Ty(key.ty_raw);
-        let data = match op.info().layout {
-            Layout::Data(Field::Value) => {
-                let mapped = at(vmap, to_idx(key.a), NONE);
-                if mapped == NONE {
-                    let inst_idx = f.ops.len();
-                    vfix.push(ValFixup::Data { inst: inst_idx, old_val: key.a });
-                    0
-                } else {
-                    mapped
+    let emit_expr =
+        |f: &mut Func<A>, key: ExprKey, loc: u32, vmap: &[u32], vfix: &mut crate::GuardedVec<'_, ValFixup>| -> u32 {
+            let Some(op) = Op::from_byte(key.op_byte) else {
+                return NONE;
+            };
+            let ty = Ty(key.ty_raw);
+            let data = match op.info().layout {
+                Layout::Data(Field::Value) => {
+                    let mapped = at(vmap, to_idx(key.a), NONE);
+                    if mapped == NONE {
+                        let inst_idx = f.ops.len();
+                        vfix.push(ValFixup::Data { inst: inst_idx, old_val: key.a });
+                        0
+                    } else {
+                        mapped
+                    }
                 }
-            }
-            Layout::Extra(fields) => {
-                let extra_at = u32_of(f.extra.len());
-                match fields {
-                    [Field::Value, Field::Value] => {
-                        push_emit_val(f, EmitVal::resolve(vmap, key.a), vfix);
-                        push_emit_val(f, EmitVal::resolve(vmap, key.b), vfix);
-                    }
-                    [Field::IntCond | Field::FloatCond, Field::Value, Field::Value] => {
-                        f.extra.push(key.aux);
-                        push_emit_val(f, EmitVal::resolve(vmap, key.a), vfix);
-                        push_emit_val(f, EmitVal::resolve(vmap, key.b), vfix);
-                    }
-                    [Field::Value, Field::Value, Field::Value] => {
-                        push_emit_val(f, EmitVal::resolve(vmap, key.a), vfix);
-                        push_emit_val(f, EmitVal::resolve(vmap, key.b), vfix);
-                        push_emit_val(f, EmitVal::resolve(vmap, key.c), vfix);
-                    }
-                    [Field::Ref, Field::Sig, Field::Values] => {
-                        f.extra.push(key.aux);
-                        f.extra.push(key.aux2);
-                        f.extra.push(u32::from(key.argc));
-                        let args = [key.a, key.b, key.c, key.d];
-                        for &arg in args.iter().take(usize::from(key.argc)) {
-                            push_emit_val(f, EmitVal::resolve(vmap, arg), vfix);
+                Layout::Extra(fields) => {
+                    let extra_at = u32_of(f.extra.len());
+                    match fields {
+                        [Field::Value, Field::Value] => {
+                            push_emit_val(f, EmitVal::resolve(vmap, key.a), vfix);
+                            push_emit_val(f, EmitVal::resolve(vmap, key.b), vfix);
                         }
+                        [Field::IntCond | Field::FloatCond, Field::Value, Field::Value] => {
+                            f.extra.push(key.aux);
+                            push_emit_val(f, EmitVal::resolve(vmap, key.a), vfix);
+                            push_emit_val(f, EmitVal::resolve(vmap, key.b), vfix);
+                        }
+                        [Field::Value, Field::Value, Field::Value] => {
+                            push_emit_val(f, EmitVal::resolve(vmap, key.a), vfix);
+                            push_emit_val(f, EmitVal::resolve(vmap, key.b), vfix);
+                            push_emit_val(f, EmitVal::resolve(vmap, key.c), vfix);
+                        }
+                        [Field::Ref, Field::Sig, Field::Values] => {
+                            f.extra.push(key.aux);
+                            f.extra.push(key.aux2);
+                            f.extra.push(u32::from(key.argc));
+                            let args = [key.a, key.b, key.c, key.d];
+                            for &arg in args.iter().take(usize::from(key.argc)) {
+                                push_emit_val(f, EmitVal::resolve(vmap, arg), vfix);
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                    extra_at
                 }
-                extra_at
-            }
-            Layout::None | Layout::Data(_) => 0,
+                Layout::None | Layout::Data(_) => 0,
+            };
+            let idx = u32_of(f.ops.len());
+            f.ops.push(key.op_byte);
+            let emit_flags = if op == Op::Call { Flags::PURE.0 } else { Flags::NONE.0 };
+            f.flags.push(emit_flags);
+            f.tys.push(ty.0);
+            f.data.push(data);
+            f.attrs.push(0);
+            f.locs.push(loc);
+            idx
         };
-        let idx = u32_of(f.ops.len());
-        f.ops.push(key.op_byte);
-        let emit_flags = if op == Op::Call { Flags::PURE.0 } else { Flags::NONE.0 };
-        f.flags.push(emit_flags);
-        f.tys.push(ty.0);
-        f.data.push(data);
-        f.attrs.push(0);
-        f.locs.push(loc);
-        idx
-    };
 
     // Emit real blocks `0..blocks`.
     for b in 0..blocks {
@@ -1840,14 +1739,7 @@ fn pre_round<A: Allocator + Copy>(
 
         // 9a. Copy original `Op::Param` instructions of block `b`.
         for inst in range.start..params_end {
-            let mapped = copy_remapped_with_fixups(
-                &view,
-                inst,
-                &val_map,
-                None,
-                &mut func,
-                &mut val_fixups,
-            );
+            let mapped = copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut val_fixups);
             set_at(&mut val_map, inst, mapped);
         }
 
@@ -1876,14 +1768,7 @@ fn pre_round<A: Allocator + Copy>(
                 // resolve them after we patch `val_map[inst]` from `concrete_def`/`concrete_phi`!
                 continue;
             }
-            let mapped = copy_remapped_with_fixups(
-                &view,
-                inst,
-                &val_map,
-                None,
-                &mut func,
-                &mut val_fixups,
-            );
+            let mapped = copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut val_fixups);
             set_at(&mut val_map, inst, mapped);
 
             // If this instruction is the kept first occurrence of an active expression in `b`,
@@ -1892,11 +1777,7 @@ fn pre_round<A: Allocator + Copy>(
             if eid != NONE {
                 for (ai, &e) in active_exprs.iter().enumerate() {
                     if u32_of(e) == eid {
-                        let first = at(
-                            &first_in_block,
-                            b.saturating_mul(num_exprs).saturating_add(e),
-                            NONE,
-                        );
+                        let first = at(&first_in_block, b.saturating_mul(num_exprs).saturating_add(e), NONE);
                         if first == u32_of(inst) {
                             let slot = ai.saturating_mul(num_nodes).saturating_add(b);
                             set_at(&mut concrete_def, slot, mapped);
@@ -1923,18 +1804,8 @@ fn pre_round<A: Allocator + Copy>(
         //     `AsmBr`) resolve all downstream `ValFixup`s cleanly!
         if !range.is_empty() {
             let mapped_term = emit_terminator_with_pre(
-                &view,
-                b_u32,
-                term,
-                num_nodes,
-                num_active,
-                &act_phi_live,
-                &act_val_out,
-                &find_mat_virt,
-                &val_map,
-                &mut func,
-                &mut val_fixups,
-                &mut pre_fixups,
+                &view, b_u32, term, num_nodes, num_active, &act_phi_live, &act_val_out, &find_mat_virt, &val_map,
+                &mut func, &mut val_fixups, &mut pre_fixups,
             );
             set_at(&mut val_map, term, mapped_term);
         }
@@ -1983,11 +1854,7 @@ fn pre_round<A: Allocator + Copy>(
         for ai in 0..num_active {
             let dst_slot = ai.saturating_mul(num_nodes).saturating_add(dst_i);
             if at(&act_phi_live, dst_slot, false) {
-                let src = at(
-                    &act_val_out,
-                    ai.saturating_mul(num_nodes).saturating_add(v_node),
-                    ExprVal::Unresolved,
-                );
+                let src = at(&act_val_out, ai.saturating_mul(num_nodes).saturating_add(v_node), ExprVal::Unresolved);
                 let pos = func.extra.len();
                 func.extra.push(0);
                 pre_fixups.push(PreFixup { pos, active_idx: ai, source: src });
@@ -2006,12 +1873,8 @@ fn pre_round<A: Allocator + Copy>(
     let resolve_expr_val = |ai: usize, src: ExprVal| -> u32 {
         match src {
             ExprVal::Unresolved => NONE,
-            ExprVal::Def(n) => {
-                at(&concrete_def, ai.saturating_mul(num_nodes).saturating_add(to_idx(n)), NONE)
-            }
-            ExprVal::Phi(b) => {
-                at(&concrete_phi, ai.saturating_mul(num_nodes).saturating_add(to_idx(b)), NONE)
-            }
+            ExprVal::Def(n) => at(&concrete_def, ai.saturating_mul(num_nodes).saturating_add(to_idx(n)), NONE),
+            ExprVal::Phi(b) => at(&concrete_phi, ai.saturating_mul(num_nodes).saturating_add(to_idx(b)), NONE),
         }
     };
 
@@ -2138,11 +2001,8 @@ fn emit_terminator_with_pre<A: Allocator>(
             for ai in 0..num_active {
                 let dst_slot = ai.saturating_mul(num_nodes).saturating_add(dst_i);
                 if at(act_phi_live, dst_slot, false) {
-                    let src_val = at(
-                        act_val_out,
-                        ai.saturating_mul(num_nodes).saturating_add(src_i),
-                        ExprVal::Unresolved,
-                    );
+                    let src_val =
+                        at(act_val_out, ai.saturating_mul(num_nodes).saturating_add(src_i), ExprVal::Unresolved);
                     let pos = func.extra.len();
                     func.extra.push(0);
                     pre_fixups.push(PreFixup { pos, active_idx: ai, source: src_val });
@@ -2161,8 +2021,7 @@ fn emit_terminator_with_pre<A: Allocator>(
             }
             Field::Target => emit_target(&mut cursor, &mut ordinal, func, val_fixups, pre_fixups),
             Field::Cases => {
-                let width = scrutinee
-                    .map_or(0, |s| to_idx(Ty(at(view.tys, to_idx(s), 0)).const_words()));
+                let width = scrutinee.map_or(0, |s| to_idx(Ty(at(view.tys, to_idx(s), 0)).const_words()));
                 let count = at(words, cursor, 0);
                 func.extra.push(count);
                 cursor = cursor.saturating_add(1);
@@ -2174,21 +2033,9 @@ fn emit_terminator_with_pre<A: Allocator>(
                     emit_target(&mut cursor, &mut ordinal, func, val_fixups, pre_fixups);
                 }
             }
-            Field::Imm
-            | Field::Offset
-            | Field::IntCond
-            | Field::FloatCond
-            | Field::Rmw
-            | Field::Ref
-            | Field::Sig
-            | Field::Slot
-            | Field::Intrinsic
-            | Field::Asm
-            | Field::Block
-            | Field::Values
-            | Field::Blocks
-            | Field::Mask
-            | Field::Const => {}
+            Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw | Field::Ref | Field::Sig
+            | Field::Slot | Field::Intrinsic | Field::Asm | Field::Block | Field::Values | Field::Blocks
+            | Field::Mask | Field::Const => {}
         }
     }
 
@@ -2207,8 +2054,8 @@ mod tests {
     use blaze_own::testing::{Counting, TestHeap};
 
     use super::{
-        Block, BlockKind, Erased, ExprVal, Flags, Func, GuardedVec, IntCond, Op, PhiAlias,
-        PreOpts, PreStats, SimplifyError, Ty, View, collapse_phis, eliminate_partial_redundancies,
+        Block, BlockKind, Erased, ExprVal, Flags, Func, GuardedVec, IntCond, Op, PhiAlias, PreOpts, PreStats,
+        SimplifyError, Ty, View, collapse_phis, eliminate_partial_redundancies,
         eliminate_partial_redundancies_with_opts, guard_filled, scratch_vec, to_idx, u32_of,
     };
     use crate::tests::{must_ok, must_ok_msg};
@@ -2671,10 +2518,7 @@ mod tests {
         let orig = must_ok(b.finish_checked());
         let (opt, _) = must_ok(eliminate_partial_redundancies(orig.view(), TestHeap));
         for view in [orig.view(), opt.view()] {
-            assert_eq!(
-                must_ok(eval::run_in(view, &[Val::Int(0)], 64, TestHeap)),
-                Outcome::<TestHeap>::OutOfFuel
-            );
+            assert_eq!(must_ok(eval::run_in(view, &[Val::Int(0)], 64, TestHeap)), Outcome::<TestHeap>::OutOfFuel);
             assert_eq!(
                 must_ok(eval::run_in(view, &[Val::Int(1)], 64, TestHeap)),
                 Outcome::<TestHeap>::Returned([Val::Int(2)].to_vec_in(TestHeap))
@@ -2782,8 +2626,7 @@ mod tests {
             assert!(stats.redundancies_eliminated >= 1);
             let before =
                 must_ok(eval::run_in(orig.view(), &[Val::Int(1), Val::Int(10), Val::Int(20)], FUEL, &counting));
-            let after =
-                must_ok(eval::run_in(opt.view(), &[Val::Int(1), Val::Int(10), Val::Int(20)], FUEL, &counting));
+            let after = must_ok(eval::run_in(opt.view(), &[Val::Int(1), Val::Int(10), Val::Int(20)], FUEL, &counting));
             assert!(before == after);
         }
         counting.assert_empty();
@@ -2800,8 +2643,7 @@ mod tests {
 
         blaze_sim::check(Config::cases(128), |tape| -> Result<(), Broke> {
             let alloc = TestHeap;
-            let op_idx = usize::try_from(tape.below(u64::try_from(pure_ops.len()).unwrap_or(1), "op"))
-                .unwrap_or(0);
+            let op_idx = usize::try_from(tape.below(u64::try_from(pure_ops.len()).unwrap_or(1), "op")).unwrap_or(0);
             let op = pure_ops[op_idx];
             let swap_operands_in_merge = tape.coin("swap_merge_operands");
             let compute_in_a = tape.coin("compute_in_a");
@@ -2813,12 +2655,7 @@ mod tests {
             let sig = b.sig(
                 Conv::C,
                 Variadic::No,
-                &[
-                    Param::of(Ty::I1),
-                    Param::of(Ty::I1),
-                    Param::of(Ty::I64),
-                    Param::of(Ty::I64),
-                ],
+                &[Param::of(Ty::I1), Param::of(Ty::I1), Param::of(Ty::I64), Param::of(Ty::I64)],
                 &[Param::of(Ty::I64)],
             );
             b.set_signature(sig);
@@ -2853,11 +2690,7 @@ mod tests {
             b.jump((merge, &[a_val]));
 
             b.begin(blk_b);
-            let b_val = if compute_in_b {
-                b.binary(op, Flags::NONE, x, y)
-            } else {
-                y
-            };
+            let b_val = if compute_in_b { b.binary(op, Flags::NONE, x, y) } else { y };
             if b_has_early_exit {
                 b.br(Flags::NONE, c2, (blk_c, &[]), (merge, &[b_val]));
             } else {

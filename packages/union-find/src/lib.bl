@@ -41,11 +41,11 @@ use core::{any::type_name, marker::PhantomData};
 use blaze_int::Int;
 use blaze_own::{AllocFailure, Refused, Vec};
 
+#[cfg(test)]
+use blaze_collection_check::plant::{self, Plant};
 use blaze_own::error::{fail, overflow, refused};
 use blaze_typed_table::Id;
 use blaze_typed_table::table::{MOST, out_of_range};
-#[cfg(test)]
-use blaze_collection_check::plant::{self, Plant};
 
 /// One key: its parent (itself at a root), its rank (an upper bound on its tree's height, read
 /// at roots) and its value (read at roots; a non-root's is the one it had as a root, kept for a
@@ -142,7 +142,9 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
                 return Err(Refused { value, why });
             }
         }
-        self.nodes.try_push(Node { parent: raw, rank: 0, value }).map_err(|r| Refused { value: r.value.value, why: r.why })?;
+        self.nodes
+            .try_push(Node { parent: raw, rank: 0, value })
+            .map_err(|r| Refused { value: r.value.value, why: r.why })?;
         if self.open > 0 {
             self.log.push(Undo::NewKey);
         }
@@ -359,8 +361,11 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
     }
 
     fn close(&mut self, snapshot: Snapshot) -> Result<usize, Snapshot> {
-        if snapshot.owner == 0 || snapshot.owner != self.owner || self.open == 0
-            || snapshot.depth != self.open || snapshot.log > self.log.len()
+        if snapshot.owner == 0
+            || snapshot.owner != self.owner
+            || self.open == 0
+            || snapshot.depth != self.open
+            || snapshot.log > self.log.len()
         {
             return Err(snapshot);
         }

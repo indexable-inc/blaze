@@ -45,9 +45,9 @@ impl Drop for BulkBufGuard {
     }
 }
 
+use crate::{DirName, FileName, Meta, Stamp};
 use blaze_own::Share;
 use blaze_sys::{Errno, posix::proc};
-use crate::{DirName, FileName, Meta, Stamp};
 
 /// What is asked of every entry (`ATTR_CMN_RETURNED_ATTRS` and `ATTR_CMN_NAME` the call
 /// requires; `ATTR_CMN_ERROR` so one entry's failure is its own).
@@ -149,10 +149,8 @@ fn entry(entry: &[u8]) -> Option<(&[u8], Result<Stamp, &'static str>, Option<u64
     let changed = if has(proc::ATTR_CMN_CHGTIME) { Some(fields.time_ns()?) } else { None };
     let access = if has(proc::ATTR_CMN_ACCESSMASK) { Some(fields.u32()?) } else { None };
     let id = if has(proc::ATTR_CMN_FILEID) { Some(fields.u64()?) } else { None };
-    let dir_len =
-        if of_dir & proc::ATTR_DIR_DATALENGTH != 0 { Some(fields.u64()?) } else { None };
-    let file_len =
-        if of_file & proc::ATTR_FILE_DATALENGTH != 0 { Some(fields.u64()?) } else { None };
+    let dir_len = if of_dir & proc::ATTR_DIR_DATALENGTH != 0 { Some(fields.u64()?) } else { None };
+    let file_len = if of_file & proc::ATTR_FILE_DATALENGTH != 0 { Some(fields.u64()?) } else { None };
     if error != 0 {
         let stamp = if error == u32::from(Errno::NoEnt.raw()) || error == u32::from(Errno::NotDir.raw()) {
             Stamp::GONE
@@ -216,10 +214,7 @@ pub(crate) fn listed(dir: &Path, parent: &DirName, out: &mut Vec<(FileName, Meta
 
 /// Each entry of `dir`, in the order the system packs them, handed to `put` with its stamp
 /// and device: one `getattrlistbulk` per [`BUFFER`] of entries.
-fn each(
-    dir: &Path,
-    put: impl FnMut(&std::ffi::OsStr, Stamp, Option<u64>) -> io::Result<()>,
-) -> io::Result<()> {
+fn each(dir: &Path, put: impl FnMut(&std::ffi::OsStr, Stamp, Option<u64>) -> io::Result<()>) -> io::Result<()> {
     use std::os::fd::AsFd as _;
     let fd = super::open_dir(dir)?;
     each_fd(fd.as_fd(), dir, put)
@@ -235,8 +230,7 @@ pub(crate) fn each_fd(
 ) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt as _;
     // alloc: an error path.
-    let failed =
-        |why: &str| io::Error::other(format!("{}: getattrlistbulk: {why}", label.display()));
+    let failed = |why: &str| io::Error::other(format!("{}: getattrlistbulk: {why}", label.display()));
     let mut guard = BulkBufGuard::take();
     let buffer = guard.0.get_mut(..BUFFER).ok_or_else(|| failed("short buffer"))?;
     loop {
@@ -250,11 +244,8 @@ pub(crate) fn each_fd(
         }
         let mut rest: &[u8] = buffer;
         for _ in 0..count {
-            let len = Fields { entry: rest, at: 0 }.u32()
-                .map(usize::try_from).transpose().map_err(io::Error::other)?;
-            let packed = len
-                .filter(|&len| len >= 4 && len <= rest.len() && len % 4 == 0)
-                .map(|len| rest.split_at(len));
+            let len = Fields { entry: rest, at: 0 }.u32().map(usize::try_from).transpose().map_err(io::Error::other)?;
+            let packed = len.filter(|&len| len >= 4 && len <= rest.len() && len % 4 == 0).map(|len| rest.split_at(len));
             let Some((one, after)) = packed else {
                 return Err(failed("an entry that is longer than what the call filled"));
             };
@@ -394,13 +385,15 @@ mod tests {
             found
         };
         let best = |f: &mut dyn FnMut()| {
-            some((0..20)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    f();
-                    start.elapsed()
-                })
-                .min())
+            some(
+                (0..20)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        f();
+                        start.elapsed()
+                    })
+                    .min(),
+            )
         };
         let root = crate::temp::TempDir::for_test("blaze-fs-bulk-cost-");
         for n in [1_000, 10_000] {

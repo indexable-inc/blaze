@@ -102,7 +102,10 @@ fn time(value: i64, timescale: u32) -> vt::CMTime {
 
 /// The config's colour as CoreVideo's names: primaries, transfer and matrix. A code point it has
 /// no name for is refused, never mapped to another.
-#[expect(clippy::multiple_unsafe_ops_per_block, reason = "each extern static read is an unsafe op; one block of constants, one SAFETY")]
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "each extern static read is an unsafe op; one block of constants, one SAFETY"
+)]
 fn colour_names(colour: &Colour) -> Result<[&'static vt::Value; 3], VideoError> {
     if colour.full_range {
         return Err(VideoError::Config {
@@ -171,7 +174,10 @@ pub(super) struct Session {
 impl Session {
     /// A hardware HEVC session for `config` (checked by the caller). `_gpu` is the authority to
     /// use the machine's media engine; the placeholder holds nothing yet.
-    #[expect(clippy::multiple_unsafe_ops_per_block, reason = "each extern static read is an unsafe op; one block of constants, one SAFETY")]
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "each extern static read is an unsafe op; one block of constants, one SAFETY"
+    )]
     pub(super) fn new(_gpu: &Gpu, config: &EncoderConfig) -> Result<Session, VideoError> {
         let colour = colour_names(&config.colour)?;
         let format = match config.format {
@@ -185,13 +191,15 @@ impl Session {
                 PixelFormat::P010 => vt::kVTProfileLevel_HEVC_Main10_AutoLevel,
             }
         };
-        let (width, height) = (i32::from_ne_bytes(config.width.to_ne_bytes()), i32::from_ne_bytes(config.height.to_ne_bytes()));
+        let (width, height) =
+            (i32::from_ne_bytes(config.width.to_ne_bytes()), i32::from_ne_bytes(config.height.to_ne_bytes()));
         // SAFETY: CoreVideo and VideoToolbox string constants, alive for the process.
         let (spec, attrs) = unsafe {
             let spec = vt::Value::dictionary(
                 [vt::kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder],
                 [vt::kCFBooleanTrue],
-            ).ok_or(MISSING_VALUE)?;
+            )
+            .ok_or(MISSING_VALUE)?;
             let fmt = vt::Value::integer(i32::from_ne_bytes(format.to_ne_bytes())).ok_or(MISSING_VALUE)?;
             let w = vt::Value::integer(width).ok_or(MISSING_VALUE)?;
             let h = vt::Value::integer(height).ok_or(MISSING_VALUE)?;
@@ -204,15 +212,13 @@ impl Session {
                     vt::kCVPixelBufferIOSurfacePropertiesKey,
                 ],
                 [&fmt, &w, &h, &surface],
-            ).ok_or(MISSING_VALUE)?;
+            )
+            .ok_or(MISSING_VALUE)?;
             (spec, attrs)
         };
         // Declared before the session, so it drops after it on every return below.
         // alloc: the outbox's ring, shared with the encoder's threads.
-        let outbox = Arc::new(Lock::new(
-            "bstd.video.videotoolbox.outbox",
-            Outbox { ready: VecDeque::new(), done: 0 },
-        ));
+        let outbox = Arc::new(Lock::new("bstd.video.videotoolbox.outbox", Outbox { ready: VecDeque::new(), done: 0 }));
         let mut out: *mut vt::VTCompressionSession = core::ptr::null_mut();
         // SAFETY: the dictionaries hold the value types VideoToolbox documents for their keys
         // (CFBoolean, CFNumber, CFDictionary); the callback matches VTCompressionOutputCallback;
@@ -243,7 +249,9 @@ impl Session {
         let session = Live(unsafe { vt::Owned::take(made) });
         configure(&session.0, config, profile, colour)?;
         // SAFETY: a live, configured session.
-        checked("VTCompressionSessionPrepareToEncodeFrames", unsafe { vt::VTCompressionSessionPrepareToEncodeFrames(&session.0) })?;
+        checked("VTCompressionSessionPrepareToEncodeFrames", unsafe {
+            vt::VTCompressionSessionPrepareToEncodeFrames(&session.0)
+        })?;
         // SAFETY: a live session; the pool is borrowed until the session is invalidated.
         let pool = NonNull::new(unsafe { vt::VTCompressionSessionGetPixelBufferPool(&session.0) })
             .ok_or(VideoError::Missing { what: "the compression session's pixel buffer pool" })?;
@@ -314,7 +322,9 @@ impl Session {
                 let done = self.outbox.lock().done;
                 if self.sent.saturating_sub(done) > Cast::<usize, u64>::widen(IN_FLIGHT) {
                     // SAFETY: a live session; a numeric time completes the frames up to it.
-                    let status = unsafe { vt::VTCompressionSessionCompleteFrames(&self.session.0, time(oldest, self.config.timescale)) };
+                    let status = unsafe {
+                        vt::VTCompressionSessionCompleteFrames(&self.session.0, time(oldest, self.config.timescale))
+                    };
                     checked("VTCompressionSessionCompleteFrames", status)?;
                 }
             }
@@ -343,9 +353,7 @@ impl Session {
         let rows = [int::idx(height), int::idx(height) / 2];
         // SAFETY: a live buffer from the pool, locked for writing (flags 0) and unlocked below
         // on every path.
-        checked("CVPixelBufferLockBaseAddress", unsafe {
-            vt::CVPixelBufferLockBaseAddress(buffer, 0)
-        })?;
+        checked("CVPixelBufferLockBaseAddress", unsafe { vt::CVPixelBufferLockBaseAddress(buffer, 0) })?;
         let mut copied = Ok(());
         for (index, (plane, rows)) in frame.planes().iter().zip(rows).enumerate() {
             // SAFETY: a locked biplanar buffer, index 0 or 1.
@@ -354,10 +362,9 @@ impl Session {
             let stride = unsafe { vt::CVPixelBufferGetBytesPerRowOfPlane(buffer, index) };
             // SAFETY: same locked plane.
             let height = unsafe { vt::CVPixelBufferGetHeightOfPlane(buffer, index) };
-            if base.is_null() || stride < row || height < rows
-                || stride > isize::MAX.unsigned_abs() / rows
-            {
-                copied = Err(VideoError::Frame { time: at, why: "the pool's buffer has a plane smaller than the frame's" });
+            if base.is_null() || stride < row || height < rows || stride > isize::MAX.unsigned_abs() / rows {
+                copied =
+                    Err(VideoError::Frame { time: at, why: "the pool's buffer has a plane smaller than the frame's" });
                 break;
             }
             for r in 0..rows {
@@ -398,8 +405,10 @@ impl Session {
         // No reordering in a stretch: the decode time is the presentation time.
         let dts = ticks(dts, timescale)?.unwrap_or(pts);
         let duration = ticks(duration, timescale)?.unwrap_or(0);
-        let duration = u32::try_from(duration)
-            .map_err(|_| VideoError::Frame { time: pts, why: "the encoder gave its packet a duration past 2^32 - 1 ticks" })?;
+        let duration = u32::try_from(duration).map_err(|_| VideoError::Frame {
+            time: pts,
+            why: "the encoder gave its packet a duration past 2^32 - 1 ticks",
+        })?;
         let block = block.ok_or(VideoError::Missing { what: "the packet's data buffer" })?;
         // SAFETY: a live block buffer.
         let len = unsafe { vt::CMBlockBufferGetDataLength(block) };
@@ -433,7 +442,10 @@ impl Session {
 }
 
 /// `buffer`'s colour attachments: the config's primaries, transfer and matrix, chroma sited left.
-#[expect(clippy::multiple_unsafe_ops_per_block, reason = "each extern static read is an unsafe op; the attachment keys' constants, one SAFETY")]
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "each extern static read is an unsafe op; the attachment keys' constants, one SAFETY"
+)]
 fn tag(buffer: &vt::CVPixelBuffer, [primaries, transfer, matrix]: [&'static vt::Value; 3]) {
     // SAFETY: CoreVideo's documented attachment keys with their documented CFString values, on a
     // live buffer.
@@ -450,7 +462,10 @@ fn tag(buffer: &vt::CVPixelBuffer, [primaries, transfer, matrix]: [&'static vt::
     }
 }
 
-#[expect(clippy::multiple_unsafe_ops_per_block, reason = "each extern static read is an unsafe op; the properties' constants, one SAFETY")]
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "each extern static read is an unsafe op; the properties' constants, one SAFETY"
+)]
 /// Every property, each checked: one VideoToolbox refuses is an error naming it.
 fn configure(
     session: &vt::VTCompressionSession,
@@ -465,7 +480,11 @@ fn configure(
     // SAFETY: VideoToolbox's string constants, alive for the process.
     unsafe {
         set("VTSessionSetProperty(ProfileLevel)", vt::kVTCompressionPropertyKey_ProfileLevel, profile)?;
-        set("VTSessionSetProperty(Quality)", vt::kVTCompressionPropertyKey_Quality, &*vt::Value::real(config.quality).ok_or(MISSING_VALUE)?)?;
+        set(
+            "VTSessionSetProperty(Quality)",
+            vt::kVTCompressionPropertyKey_Quality,
+            &*vt::Value::real(config.quality).ok_or(MISSING_VALUE)?,
+        )?;
         set("VTSessionSetProperty(RealTime)", vt::kVTCompressionPropertyKey_RealTime, vt::kCFBooleanFalse)?;
         set(
             "VTSessionSetProperty(PrioritizeEncodingSpeedOverQuality)",
@@ -527,17 +546,22 @@ fn ticks(t: vt::CMTime, timescale: u32) -> Result<Option<i64>, VideoError> {
     let scaled = i128::from(t.value) * i128::from(timescale);
     let theirs = i128::from(t.timescale);
     if scaled % theirs != 0 {
-        return Err(VideoError::Frame { time: t.value, why: "the encoder gave a time not in whole ticks of the frames' timescale" });
+        return Err(VideoError::Frame {
+            time: t.value,
+            why: "the encoder gave a time not in whole ticks of the frames' timescale",
+        });
     }
-    i64::try_from(scaled / theirs)
-        .map(Some)
-        .map_err(|_| VideoError::Frame { time: t.value, why: "the encoder gave a time past i64 in the frames' timescale" })
+    i64::try_from(scaled / theirs).map(Some).map_err(|_| VideoError::Frame {
+        time: t.value,
+        why: "the encoder gave a time past i64 in the frames' timescale",
+    })
 }
 
 /// The format description owns the hvcC bytes for the life of the sample.
 fn hvcc_of(sample: &vt::CMSampleBuffer) -> Result<Vec<u8>, VideoError> {
     let format = sample.format().ok_or(VideoError::Missing { what: "the first packet's format description" })?;
-    let bytes = format.atom(c"hvcC")
+    let bytes = format
+        .atom(c"hvcC")
         .ok_or(VideoError::Missing { what: "the hvcC atom in the first packet's format description" })?;
     // alloc: the stream's hvcC, once, kept for the muxer's track.
     Ok(bytes.to_vec())
@@ -571,7 +595,8 @@ mod tests {
             let heap = blaze_own::testing::heap();
             let luma = Plane { stride: 128, bytes: blaze_own::Vec::from_elem_in(shade, 128 * 64, heap.alloc()) };
             let chroma = Plane { stride: 128, bytes: blaze_own::Vec::from_elem_in(128, 128 * 32, heap.alloc()) };
-            let frame = Frame::new(PixelFormat::Nv12, (128, 64), [luma, chroma], (i64::from(i) * 20, 20, 600)).expect("a frame");
+            let frame = Frame::new(PixelFormat::Nv12, (128, 64), [luma, chroma], (i64::from(i) * 20, 20, 600))
+                .expect("a frame");
             encoder.send(&frame).expect("the encoder takes the frame");
             while let Some(p) = encoder.receive(heap.alloc()).expect("a packet") {
                 packets.push(p);

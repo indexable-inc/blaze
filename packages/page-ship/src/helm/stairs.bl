@@ -1,15 +1,15 @@
 //! Four companionways. Each original tread is housed into both oak
 //! stringers, which run from the cambered waist to the upper sill.
-use super::{Mesh,BRASS,BRONZE,OAK,WALNUT,Z};
-use crate::{planks,standing,walk};
+use super::{BRASS, BRONZE, Mesh, OAK, WALNUT, Z};
+use crate::{planks, standing, walk};
 use math::Vec3;
 
-const SIDE:usize = 10*36;
-const LINER:usize = standing::RAIL+3*standing::BAYS*6;
-const AFT:core::ops::Range<usize> = 44..48;
-const FORE:core::ops::Range<usize> = 110..112;
-const CHEEKS:usize = 2*6*((AFT.end-AFT.start)+(FORE.end-FORE.start));
-const COUNT:usize = planks::ROWS*6+4*2*SIDE+CHEEKS;
+const SIDE: usize = 10 * 36;
+const LINER: usize = standing::RAIL + 3 * standing::BAYS * 6;
+const AFT: core::ops::Range<usize> = 44..48;
+const FORE: core::ops::Range<usize> = 110..112;
+const CHEEKS: usize = 2 * 6 * ((AFT.end - AFT.start) + (FORE.end - FORE.start));
+const COUNT: usize = planks::ROWS * 6 + 4 * 2 * SIDE + CHEEKS;
 
 impl Mesh<'_> {
     fn stairs(mut self) {
@@ -17,46 +17,50 @@ impl Mesh<'_> {
         // sill. Use the very triangles sampled for planks::height.
         self.material = 1.0;
         for row in 0..planks::ROWS {
-            let start = planks::LANDING+planks::STRIDE*row;
-            for triangle in [0,3] {
-                let [a,b,c] = [0,1,2].map(|i| planks::corner(start+triangle+i));
-                let n = (b-a).cross(c-a).normalized().unwrap_or(Z);
-                for (i,p) in [a,b,c].into_iter().enumerate() {
-                    let vertex = triangle+i;
-                    let u = if matches!(vertex,0|2|5) { 13.0/14.0 } else { 1.0 };
-                    let v = row+if matches!(vertex,2|4|5) { 1 } else { 0 };
-                    self.emit_uv(p,n,OAK,[u,v as f32/planks::ROWS as f32]);
+            let start = planks::LANDING + planks::STRIDE * row;
+            for triangle in [0, 3] {
+                let [a, b, c] = [0, 1, 2].map(|i| planks::corner(start + triangle + i));
+                let n = (b - a).cross(c - a).normalized().unwrap_or(Z);
+                for (i, p) in [a, b, c].into_iter().enumerate() {
+                    let vertex = triangle + i;
+                    let u = if matches!(vertex, 0 | 2 | 5) { 13.0 / 14.0 } else { 1.0 };
+                    let v = row + if matches!(vertex, 2 | 4 | 5) { 1 } else { 0 };
+                    self.emit_uv(p, n, OAK, [u, v as f32 / planks::ROWS as f32]);
                 }
             }
         }
         self.material = 7.0;
         self.cheeks();
-        for end in [-1.0,1.0] {
+        for end in [-1.0, 1.0] {
             let s = walk::stairs(end);
-            for lane in [-1.0,1.0] {
-                for side in [-1.0,1.0] {
-                    let y = lane*s.first.y+side*s.post();
+            for lane in [-1.0, 1.0] {
+                for side in [-1.0, 1.0] {
+                    let y = lane * s.first.y + side * s.post();
                     let toe = s.toe();
                     let head = s.head();
-                    let deck = planks::height(toe,y).unwrap();
-                    let center = (head+toe)*0.5;
-                    let run = (head-toe).abs()*0.5;
-                    let grade = s.pitch.z/s.pitch.x;
-                    let height = s.first.z+grade*(center-s.first.x)-0.066;
-                    self.raked(Vec3::new(center,y,height),Vec3::new(run,0.046,0.148),grade,OAK);
+                    let deck = planks::height(toe, y).unwrap();
+                    let center = (head + toe) * 0.5;
+                    let run = (head - toe).abs() * 0.5;
+                    let grade = s.pitch.z / s.pitch.x;
+                    let height = s.first.z + grade * (center - s.first.x) - 0.066;
+                    self.raked(Vec3::new(center, y, height), Vec3::new(run, 0.046, 0.148), grade, OAK);
 
                     // Newels and brass shoes bear directly on the planks.
-                    let low = s.first.z+0.85;
-                    let high = s.sill.z+0.86;
-                    for (x,foot,top) in [(toe,deck,low),(head,s.sill.z,high)] {
-                        self.board(Vec3::new(x,y,(foot+top)*0.5),Vec3::new(0.047,0.047,(top-foot)*0.5+0.012),WALNUT);
-                        self.board(Vec3::new(x,y,foot+0.047),Vec3::new(0.055,0.055,0.057),BRONZE);
-                        self.board(Vec3::new(x,y,top+0.043),Vec3::new(walk::CAP,walk::CAP,0.036),BRASS);
+                    let low = s.first.z + 0.85;
+                    let high = s.sill.z + 0.86;
+                    for (x, foot, top) in [(toe, deck, low), (head, s.sill.z, high)] {
+                        self.board(
+                            Vec3::new(x, y, (foot + top) * 0.5),
+                            Vec3::new(0.047, 0.047, (top - foot) * 0.5 + 0.012),
+                            WALNUT,
+                        );
+                        self.board(Vec3::new(x, y, foot + 0.047), Vec3::new(0.055, 0.055, 0.057), BRONZE);
+                        self.board(Vec3::new(x, y, top + 0.043), Vec3::new(walk::CAP, walk::CAP, 0.036), BRASS);
                     }
-                    let rail = Vec3::new(center,y,(low+high)*0.5-0.021);
-                    self.raked(rail,Vec3::new(run,0.036,0.057),(high-low)/(head-toe),WALNUT);
-                    self.board(Vec3::new(head,y+side*0.123,high),Vec3::new(0.042,0.123,0.031),WALNUT);
-                    self.board(rail-Z*0.455,Vec3::new(0.026,0.026,0.455),OAK);
+                    let rail = Vec3::new(center, y, (low + high) * 0.5 - 0.021);
+                    self.raked(rail, Vec3::new(run, 0.036, 0.057), (high - low) / (head - toe), WALNUT);
+                    self.board(Vec3::new(head, y + side * 0.123, high), Vec3::new(0.042, 0.123, 0.031), WALNUT);
+                    self.board(rail - Z * 0.455, Vec3::new(0.026, 0.026, 0.455), OAK);
                 }
             }
         }
@@ -66,17 +70,19 @@ impl Mesh<'_> {
     // rises beside each flight it leaves a wedge above the lower deck.
     // Extend its existing seams to the waist, just behind the bulkheads.
     fn cheeks(mut self) {
-        let bottom = planks::corner(planks::WAIST).z-0.01;
-        for side in [-1.0,1.0] {
+        let bottom = planks::corner(planks::WAIST).z - 0.01;
+        for side in [-1.0, 1.0] {
             for bay in AFT.chain(FORE) {
-                let [a,b] = [2,4].map(|i| {
-                    let p = planks::corner(LINER+6*bay+i);
-                    Vec3::new(p.x,side*p.y,p.z)
+                let [a, b] = [2, 4].map(|i| {
+                    let p = planks::corner(LINER + 6 * bay + i);
+                    Vec3::new(p.x, side * p.y, p.z)
                 });
-                let c = Vec3::new(a.x,a.y,bottom.min(a.z-0.01));
-                let d = Vec3::new(b.x,b.y,bottom.min(b.z-0.01));
-                let n = (b-a).cross(c-a).normalized().unwrap();
-                for p in [a,b,c,b,d,c] { self.emit(p,n,[0.30,0.20,0.11]); }
+                let c = Vec3::new(a.x, a.y, bottom.min(a.z - 0.01));
+                let d = Vec3::new(b.x, b.y, bottom.min(b.z - 0.01));
+                let n = (b - a).cross(c - a).normalized().unwrap();
+                for p in [a, b, c, b, d, c] {
+                    self.emit(p, n, [0.30, 0.20, 0.11]);
+                }
             }
         }
     }
@@ -84,22 +90,22 @@ impl Mesh<'_> {
 
 #[test]
 fn both_rail_linings_reach_the_waist_outside_the_walking_lane() {
-    let mut vertices = [[0.0;14];CHEEKS];
-    let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
+    let mut vertices = [[0.0; 14]; CHEEKS];
+    let mut mesh = Mesh { vertices: &mut vertices, cursor: 0, material: 7.0 };
     mesh.cheeks();
-    assert_eq!(mesh.cursor,CHEEKS);
+    assert_eq!(mesh.cursor, CHEEKS);
     for face in mesh.vertices.chunks_exact(6) {
-        let [a,b,c,_,d,_] = face else { unreachable!() };
-        for (top,foot) in [(a,c),(b,d)] {
-            assert_eq!(&top[..2],&foot[..2]);
-            let (x,y,z) = (foot[0] as f64,foot[1] as f64,foot[2] as f64);
-            assert!(y.abs()>crate::deck::rail(x));
-            assert!(z<planks::corner(planks::WAIST).z);
+        let [a, b, c, _, d, _] = face else { unreachable!() };
+        for (top, foot) in [(a, c), (b, d)] {
+            assert_eq!(&top[..2], &foot[..2]);
+            let (x, y, z) = (foot[0] as f64, foot[1] as f64, foot[2] as f64);
+            assert!(y.abs() > crate::deck::rail(x));
+            assert!(z < planks::corner(planks::WAIST).z);
             let height = top[2] as f64;
-            assert!(height>z);
+            assert!(height > z);
             assert!((0..standing::BAYS).any(|j| {
-                let p = planks::corner(LINER+6*j+2);
-                p.x==x && p.y==y.abs() && p.z==height
+                let p = planks::corner(LINER + 6 * j + 2);
+                p.x == x && p.y == y.abs() && p.z == height
             }));
         }
     }
@@ -109,33 +115,33 @@ fn both_rail_linings_reach_the_waist_outside_the_walking_lane() {
 fn each_tread_and_sill_support_the_boot_up_to_the_next_visible_nose() {
     // These are the original solids, before the stringers are added.
     // Measure all 36 vertices independently of the contact query.
-    for (start,sill,end) in [(43356,42744,-1.0),(44556,43944,1.0)] {
+    for (start, sill, end) in [(43356, 42744, -1.0), (44556, 43944, 1.0)] {
         let stairs = walk::stairs(end);
-        for side in [-1.0,1.0] {
-            let first = if side<0.0 { start+36*walk::STEPS } else { start };
-            let y = side*stairs.first.y;
+        for side in [-1.0, 1.0] {
+            let first = if side < 0.0 { start + 36 * walk::STEPS } else { start };
+            let y = side * stairs.first.y;
             let mut next = None;
             for row in (0..=walk::STEPS).rev() {
-                let raw = if row==walk::STEPS { sill } else { first+36*row };
-                let vertices:[[f32;3];36] = core::array::from_fn(|i:usize|
-                    crate::gunnery::point(raw+i).to_array().map(|v:f64| v as f32));
+                let raw = if row == walk::STEPS { sill } else { first + 36 * row };
+                let vertices: [[f32; 3]; 36] =
+                    core::array::from_fn(|i: usize| crate::gunnery::point(raw + i).to_array().map(|v: f64| v as f32));
                 let bounds = blaze_cad_mesh::Aabb::vertices(&vertices).unwrap();
-                assert_eq!(stairs.board(row,side),bounds);
-                let open = stairs.exposed(row,side);
+                assert_eq!(stairs.board(row, side), bounds);
+                let open = stairs.exposed(row, side);
                 assert!(bounds.contains(open.lo) && bounds.contains(open.hi));
-                let nose = if end<0.0 { bounds.hi.x } else { bounds.lo.x };
-                let back = if end<0.0 { open.lo.x } else { open.hi.x };
-                assert_eq!(stairs.row(nose),Some(row));
-                assert_eq!(walk::tread(nose,y),Some(bounds.hi.z));
+                let nose = if end < 0.0 { bounds.hi.x } else { bounds.lo.x };
+                let back = if end < 0.0 { open.lo.x } else { open.hi.x };
+                assert_eq!(stairs.row(nose), Some(row));
+                assert_eq!(walk::tread(nose, y), Some(bounds.hi.z));
                 let below = row.checked_sub(1);
-                assert_eq!(stairs.row(nose-end*1e-6),below);
-                assert_eq!(walk::tread(back-end*1e-6,y),Some(bounds.hi.z));
+                assert_eq!(stairs.row(nose - end * 1e-6), below);
+                assert_eq!(walk::tread(back - end * 1e-6, y), Some(bounds.hi.z));
                 if let Some(edge) = next {
-                    assert_eq!(back,edge);
-                    assert_eq!(stairs.row(back),Some(row+1));
+                    assert_eq!(back, edge);
+                    assert_eq!(stairs.row(back), Some(row + 1));
                 } else {
-                    assert_eq!(open,bounds);
-                    assert_eq!(stairs.row(back+end*1e-6),None);
+                    assert_eq!(open, bounds);
+                    assert_eq!(stairs.row(back + end * 1e-6), None);
                 }
                 next = Some(nose);
             }
@@ -145,57 +151,61 @@ fn each_tread_and_sill_support_the_boot_up_to_the_next_visible_nose() {
 
 #[test]
 fn each_plank_tenons_into_both_stringers_from_deck_to_sill() {
-    let mut vertices = [[0.0;14];COUNT];
-    let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
+    let mut vertices = [[0.0; 14]; COUNT];
+    let mut mesh = Mesh { vertices: &mut vertices, cursor: 0, material: 7.0 };
     mesh.stairs();
-    assert_eq!(mesh.cursor,COUNT);
+    assert_eq!(mesh.cursor, COUNT);
     // Test the half-spaces of the emitted boards, including their rake.
-    let contains = |board:&[[f32;14]], p:Vec3| board.chunks_exact(6).all(|face| {
-        let Some(a) = face.first() else { return false; };
-        let point = Vec3::new(a[0] as f64,a[1] as f64,a[2] as f64);
-        let normal = Vec3::new(a[3] as f64,a[4] as f64,a[5] as f64);
-        (p-point).dot(normal)<1e-5
-    });
-    for (i,side) in mesh.vertices[planks::ROWS*6+CHEEKS..].chunks_exact(SIDE).enumerate() {
-        let end = if i<4 { -1.0 } else { 1.0 };
-        let lane = if i%4<2 { -1.0 } else { 1.0 };
-        let edge = if i%2==0 { -1.0 } else { 1.0 };
+    let contains = |board: &[[f32; 14]], p: Vec3| {
+        board.chunks_exact(6).all(|face| {
+            let Some(a) = face.first() else {
+                return false;
+            };
+            let point = Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
+            let normal = Vec3::new(a[3] as f64, a[4] as f64, a[5] as f64);
+            (p - point).dot(normal) < 1e-5
+        })
+    };
+    for (i, side) in mesh.vertices[planks::ROWS * 6 + CHEEKS..].chunks_exact(SIDE).enumerate() {
+        let end = if i < 4 { -1.0 } else { 1.0 };
+        let lane = if i % 4 < 2 { -1.0 } else { 1.0 };
+        let edge = if i % 2 == 0 { -1.0 } else { 1.0 };
         let s = walk::stairs(end);
         let beam = &side[..36];
         // Check the walking lane against the actual corners of each
         // brass cap. Neither the camera nor a sailor fits any farther.
-        for cap in [&side[108..144],&side[216..252]] {
+        for cap in [&side[108..144], &side[216..252]] {
             let bounds = blaze_cad_mesh::Aabb::vertices(cap).unwrap();
-            let center = lane*s.first.y;
-            let a = (bounds.lo.y-center).abs();
-            let b = (bounds.hi.y-center).abs();
+            let center = lane * s.first.y;
+            let a = (bounds.lo.y - center).abs();
+            let b = (bounds.hi.y - center).abs();
             let x = bounds.center().x;
-            for radius in [crate::obstacles::RADIUS,crate::watch::CORE*0.5] {
-                assert!((s.throat(radius)+radius-a.min(b)).abs()<1e-6);
-                assert!((s.outer(radius)-radius-a.max(b)).abs()<1e-6);
+            for radius in [crate::obstacles::RADIUS, crate::watch::CORE * 0.5] {
+                assert!((s.throat(radius) + radius - a.min(b)).abs() < 1e-6);
+                assert!((s.outer(radius) - radius - a.max(b)).abs() < 1e-6);
             }
             let radius = crate::obstacles::RADIUS;
-            let limit = a.min(b)-radius;
-            let open = center+edge*(limit-0.001);
-            let blocked = center+edge*(limit+0.001);
-            assert!(walk::floor(x,open).is_some());
-            assert!(walk::floor(x,blocked).is_none());
-            let start = math::Vec2::new(x,center);
-            let delta = math::Vec2::new(0.0,edge);
-            let hit = walk::gangway(start,delta).unwrap();
-            assert!((hit.time-limit).abs()<1e-6);
+            let limit = a.min(b) - radius;
+            let open = center + edge * (limit - 0.001);
+            let blocked = center + edge * (limit + 0.001);
+            assert!(walk::floor(x, open).is_some());
+            assert!(walk::floor(x, blocked).is_none());
+            let start = math::Vec2::new(x, center);
+            let delta = math::Vec2::new(0.0, edge);
+            let hit = walk::gangway(start, delta).unwrap();
+            assert!((hit.time - limit).abs() < 1e-6);
         }
         for k in 0..walk::STEPS {
-            let p = s.first+s.pitch*k as f64;
-            let joint = Vec3::new(p.x,lane*p.y+edge*(s.half.y-0.01),p.z-0.025);
-            assert!(contains(beam,joint));
+            let p = s.first + s.pitch * k as f64;
+            let joint = Vec3::new(p.x, lane * p.y + edge * (s.half.y - 0.01), p.z - 0.025);
+            assert!(contains(beam, joint));
         }
-        let y = lane*s.first.y+edge*s.post();
+        let y = lane * s.first.y + edge * s.post();
         let x = s.toe();
-        let foot = Vec3::new(x,y,planks::height(x,y).unwrap());
-        assert!(contains(beam,foot) && contains(&side[36..72],foot));
-        let head = Vec3::new(s.head(),y,s.sill.z-0.08);
-        assert!(contains(beam,head));
-        assert!(contains(&side[144..180],head+Z*0.08));
+        let foot = Vec3::new(x, y, planks::height(x, y).unwrap());
+        assert!(contains(beam, foot) && contains(&side[36..72], foot));
+        let head = Vec3::new(s.head(), y, s.sill.z - 0.08);
+        assert!(contains(beam, head));
+        assert!(contains(&side[144..180], head + Z * 0.08));
     }
 }

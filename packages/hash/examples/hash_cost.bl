@@ -15,13 +15,7 @@
 //! blaze-ids depends on this crate, so as a dev-dependency it would bring a second copy of it
 //! whose `PlainKey` is another trait.
 
-use std::{
-    alloc::Global,
-    collections::HashMap as StdMap,
-    hash::Hash,
-    hint::black_box,
-    time::Instant,
-};
+use std::{alloc::Global, collections::HashMap as StdMap, hash::Hash, hint::black_box, time::Instant};
 
 use blaze_hash::{HashMap, PlainKey};
 
@@ -151,8 +145,7 @@ fn row<K: Key + Hash>(n: usize) {
         (held.iter().map(|key| Opaque(*key)).collect(), missed.iter().map(|key| Opaque(*key)).collect());
     let mut opaque: HashMap<Opaque<K>, u32, Global> = HashMap::new_in(Global);
     opaque.extend(values().map(|(key, value)| (Opaque(key), value)));
-    let (opaque_hit, opaque_miss) =
-        measure(&opaque_held, &opaque_missed, |key| opaque.contains_key(key));
+    let (opaque_hit, opaque_miss) = measure(&opaque_held, &opaque_missed, |key| opaque.contains_key(key));
     drop(opaque);
     drop((opaque_held, opaque_missed));
 
@@ -211,9 +204,7 @@ fn miss_costs(words: usize) -> (f64, f64) {
         }
         at
     });
-    let picks: Vec<usize> = (0..1u64 << 20)
-        .map(|at| ok(usize::try_from(splitmix(at ^ 0xfeed) % word_count)))
-        .collect();
+    let picks: Vec<usize> = (0..1u64 << 20).map(|at| ok(usize::try_from(splitmix(at ^ 0xfeed) % word_count))).collect();
     let gather = best_ns(picks.len(), || {
         let mut sum = 0u64;
         for (at, &pick) in picks.iter().enumerate() {
@@ -306,9 +297,7 @@ fn shape_batched<const B: usize>(
 /// record), plus the work alone for that shape.
 fn batch_rows() {
     let (latency, gather) = miss_costs(1 << 25);
-    let work_alone = best_ns(1 << 20, || {
-        (0..1u64 << 20).fold(0u64, |sum, at| sum.wrapping_add(work(black_box(at))))
-    });
+    let work_alone = best_ns(1 << 20, || (0..1u64 << 20).fold(0u64, |sum, at| sum.wrapping_add(work(black_box(at)))));
     println!(
         "a miss over 256 MB: {latency:.1} ns alone, {gather:.2} ns overlapped ({:.1} misses \
          out at once); the work alone: {work_alone:.2} ns",
@@ -415,10 +404,7 @@ fn main() {
         return;
     }
     println!("ns per lookup: hit and miss");
-    println!(
-        "{:<9} {:>9} | {:^13} | {:^13} | {:^13}",
-        "key", "entries", "plain (spec)", "Opaque (Hash)", "std"
-    );
+    println!("{:<9} {:>9} | {:^13} | {:^13} | {:^13}", "key", "entries", "plain (spec)", "Opaque (Hash)", "std");
     for n in [1_000, 100_000, 10_000_000] {
         row::<u32>(n);
         row::<u64>(n);

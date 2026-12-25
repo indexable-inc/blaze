@@ -57,9 +57,10 @@ struct Header {
 
 impl Header {
     fn read(file: &[u8]) -> Option<Header> {
-        let mut counts = file.get(20..HEADER)?.chunks_exact(4).map_while(|count| {
-            usize::try_from(u32::from_be_bytes(count.try_into().ok()?)).ok()
-        });
+        let mut counts = file
+            .get(20..HEADER)?
+            .chunks_exact(4)
+            .map_while(|count| usize::try_from(u32::from_be_bytes(count.try_into().ok()?)).ok());
         Some(Header {
             utc: counts.next()?,
             walls: counts.next()?,
@@ -116,7 +117,14 @@ mod tests {
     #[test]
     fn each_moment_has_its_offset() {
         let file = file();
-        for (at, seconds, name) in [(-5, 3600, "CET"), (999, 3600, "CET"), (1000, 7200, "EST"), (1999, 7200, "EST"), (2000, 3600, "CET"), (i64::MAX, 3600, "CET")] {
+        for (at, seconds, name) in [
+            (-5, 3600, "CET"),
+            (999, 3600, "CET"),
+            (1000, 7200, "EST"),
+            (1999, 7200, "EST"),
+            (2000, 3600, "CET"),
+            (i64::MAX, 3600, "CET"),
+        ] {
             let (offset, found) = offset_at(&file, at).unwrap();
             assert_eq!((offset.whole_seconds(), found), (seconds, name), "{at}");
         }

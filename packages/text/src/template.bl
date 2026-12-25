@@ -3,7 +3,9 @@
 pub struct Parts(&'static str);
 
 impl Parts {
-    pub const fn new(template: &'static str) -> Self { Self(template) }
+    pub const fn new(template: &'static str) -> Self {
+        Self(template)
+    }
     /// Return the text before the next hole and its options, without the colon.
     pub const fn next(&mut self) -> Option<(&'static str, &'static str)> {
         let text = self.0;
@@ -97,7 +99,7 @@ pub(crate) const fn layout(mut parts: Parts, count: usize) -> Layout {
 
 #[cfg(test)]
 mod tests {
-    use super::{Parts, Layout, layout};
+    use super::{Layout, Parts, layout};
 
     const TWO: Layout = layout(Parts::new("{{λ}} {} has {:>4?}!"), 2);
     const NONE: Layout = layout(Parts::new("{{}}"), 0);

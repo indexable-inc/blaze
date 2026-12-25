@@ -42,9 +42,13 @@ fn unpack_word<const N: usize>(bytes: &[u8]) -> [u8; N] {
 
 impl Pack for u8 {
     #[inline]
-    fn packed_len(&self) -> usize { size_of::<Self>() }
+    fn packed_len(&self) -> usize {
+        size_of::<Self>()
+    }
     #[inline]
-    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    fn pack(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
+    }
     #[inline]
     fn unpack(bytes: &[u8]) -> (Self, usize) {
         (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
@@ -53,9 +57,13 @@ impl Pack for u8 {
 
 impl Pack for u16 {
     #[inline]
-    fn packed_len(&self) -> usize { size_of::<Self>() }
+    fn packed_len(&self) -> usize {
+        size_of::<Self>()
+    }
     #[inline]
-    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    fn pack(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
+    }
     #[inline]
     fn unpack(bytes: &[u8]) -> (Self, usize) {
         (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
@@ -64,9 +72,13 @@ impl Pack for u16 {
 
 impl Pack for u32 {
     #[inline]
-    fn packed_len(&self) -> usize { size_of::<Self>() }
+    fn packed_len(&self) -> usize {
+        size_of::<Self>()
+    }
     #[inline]
-    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    fn pack(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
+    }
     #[inline]
     fn unpack(bytes: &[u8]) -> (Self, usize) {
         (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
@@ -75,9 +87,13 @@ impl Pack for u32 {
 
 impl Pack for u64 {
     #[inline]
-    fn packed_len(&self) -> usize { size_of::<Self>() }
+    fn packed_len(&self) -> usize {
+        size_of::<Self>()
+    }
     #[inline]
-    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    fn pack(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
+    }
     #[inline]
     fn unpack(bytes: &[u8]) -> (Self, usize) {
         (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
@@ -86,9 +102,13 @@ impl Pack for u64 {
 
 impl Pack for i8 {
     #[inline]
-    fn packed_len(&self) -> usize { size_of::<Self>() }
+    fn packed_len(&self) -> usize {
+        size_of::<Self>()
+    }
     #[inline]
-    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    fn pack(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
+    }
     #[inline]
     fn unpack(bytes: &[u8]) -> (Self, usize) {
         (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
@@ -97,9 +117,13 @@ impl Pack for i8 {
 
 impl Pack for i16 {
     #[inline]
-    fn packed_len(&self) -> usize { size_of::<Self>() }
+    fn packed_len(&self) -> usize {
+        size_of::<Self>()
+    }
     #[inline]
-    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    fn pack(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
+    }
     #[inline]
     fn unpack(bytes: &[u8]) -> (Self, usize) {
         (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
@@ -108,9 +132,13 @@ impl Pack for i16 {
 
 impl Pack for i32 {
     #[inline]
-    fn packed_len(&self) -> usize { size_of::<Self>() }
+    fn packed_len(&self) -> usize {
+        size_of::<Self>()
+    }
     #[inline]
-    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    fn pack(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
+    }
     #[inline]
     fn unpack(bytes: &[u8]) -> (Self, usize) {
         (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
@@ -119,9 +147,13 @@ impl Pack for i32 {
 
 impl Pack for i64 {
     #[inline]
-    fn packed_len(&self) -> usize { size_of::<Self>() }
+    fn packed_len(&self) -> usize {
+        size_of::<Self>()
+    }
     #[inline]
-    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    fn pack(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
+    }
     #[inline]
     fn unpack(bytes: &[u8]) -> (Self, usize) {
         (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
@@ -190,7 +222,9 @@ impl<T: Pack, A: Allocator, const K: usize> Packed<T, A, K> {
     pub fn try_push(&mut self, value: &T) -> Result<(), AllocFailure> {
         // A zero-byte encoding can exhaust the value count without filling the buffer.
         let next_len = self.len.checked_add(1).ok_or(AllocFailure::CapacityOverflow {
-            what: type_name::<T>(), len: self.len, additional: 1,
+            what: type_name::<T>(),
+            len: self.len,
+            additional: 1,
         })?;
         let size = value.packed_len();
         let checkpoint = K > 0 && self.len % K == 0;
@@ -204,7 +238,9 @@ impl<T: Pack, A: Allocator, const K: usize> Packed<T, A, K> {
         let mut bytes = DropGuard::new(&mut self.bytes, |bytes: &mut Vec<u8, A>| bytes.truncate(start));
         bytes.resize(start + size, 0);
         let out = bytes.as_mut_slice().get_mut(start..).ok_or(AllocFailure::CapacityOverflow {
-            what: type_name::<T>(), len: start, additional: size,
+            what: type_name::<T>(),
+            len: start,
+            additional: size,
         })?;
         value.pack(out);
         if checkpoint {

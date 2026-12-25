@@ -2,33 +2,28 @@
 
 use crate::{
     SyntaxKind::{
-        self, ABI, ARG_LIST, ARRAY_EXPR, ARRAY_TYPE, ASM_CLOBBER_ABI, ASM_CONST, ASM_DIR_SPEC,
-        ASM_EXPR, ASM_LABEL, ASM_OPERAND_EXPR, ASM_OPERAND_NAMED, ASM_OPTION, ASM_OPTIONS,
-        ASM_REG_OPERAND, ASM_REG_SPEC, ASM_SYM, ASSOC_ITEM_LIST, ASSOC_TYPE_ARG, ATTR, AWAIT_EXPR,
-        BECOME_EXPR, BIN_EXPR, BLOCK_EXPR, BOX_PAT, BREAK_EXPR, CALL_EXPR, CAST_EXPR, CFG_ATOM,
-        CFG_ATTR_META, CFG_COMPOSITE, CFG_META, CFG_PRED_EXPR, CFG_PRED_PAT, CLOSURE_EXPR, CONST,
-        CONST_ARG, CONST_BLOCK_PAT, CONST_PARAM, CONTINUE_EXPR, DEREF_PAT, DOC_COMMENT,
-        DYN_TRAIT_TYPE, EFFECT_ROW, ENUM, EXPR_STMT, EXTERN_BLOCK, EXTERN_CRATE, EXTERN_ITEM_LIST,
-        FIELD_EXPR, FN, FN_PTR_TYPE, FORMAT_ARGS_ARG, FORMAT_ARGS_EXPR, FOR_BINDER, FOR_EXPR,
-        FOR_TYPE, GENERIC_ARG_LIST, GENERIC_PARAM_LIST, GUARD_PAT, IDENT_PAT, IF_EXPR, IMPL,
-        IMPL_RESTRICTION, IMPL_TRAIT_TYPE, INCLUDE_BYTES_EXPR, INDEX_EXPR, INFER_TYPE, ITEM_LIST,
-        KEY_VALUE_META, LABEL, LET_ELSE, LET_EXPR, LET_STMT, LIFETIME, LIFETIME_ARG, LIFETIME_PARAM,
-        LITERAL, LITERAL_PAT, LOOP_EXPR, MACRO_CALL, MACRO_DEF, MACRO_EXPR, MACRO_ITEMS, MACRO_PAT,
-        MACRO_RULES, MACRO_STMTS, MACRO_TYPE, MATCH_ARM, MATCH_ARM_LIST, MATCH_EXPR, MATCH_GUARD,
-        METHOD_CALL_EXPR, MODULE, MUT_RESTRICTION, NAME, NAME_REF, NEVER_TYPE, NOT_NULL,
-        OFFSET_OF_EXPR, OR_PAT, PARAM, PARAM_LIST, PARENTHESIZED_ARG_LIST, PAREN_EXPR, PAREN_PAT,
-        PAREN_TYPE, PATH, PATH_EXPR, PATH_META, PATH_PAT, PATH_SEGMENT, PATH_TYPE, PATTERN_TYPE,
-        PREFIX_EXPR, PTR_TYPE, RANGE_EXPR, RANGE_PAT, RECORD_EXPR, RECORD_EXPR_FIELD,
-        RECORD_EXPR_FIELD_LIST, RECORD_FIELD, RECORD_FIELD_LIST, RECORD_PAT, RECORD_PAT_FIELD,
-        RECORD_PAT_FIELD_LIST, RECORD_TYPE, REF_EXPR, REF_PAT, REF_TYPE, RENAME, REST_PAT,
-        RETURN_EXPR, RETURN_TYPE_SYNTAX, RET_TYPE, SELF_PARAM, SLICE_PAT, SLICE_TYPE, SOURCE_FILE,
-        SPEC_CLAUSE, STATIC, STMT_LIST, STRUCT, TOKEN_TREE, TOKEN_TREE_META, TRAIT,
-        TRY_BLOCK_MODIFIER, TRY_EXPR, TUPLE_EXPR, TUPLE_FIELD, TUPLE_FIELD_LIST, TUPLE_PAT,
-        TUPLE_STRUCT_PAT, TUPLE_TYPE, TYPE_ALIAS, TYPE_ANCHOR, TYPE_ARG, TYPE_BOUND,
-        TYPE_BOUND_LIST, TYPE_PARAM, UNDERSCORE_EXPR, UNION, UNION_TYPE, UNSAFE_BINDER_CAST_EXPR,
-        UNSAFE_BINDER_TYPE, UNSAFE_META, USE, USE_BOUND_GENERIC_ARGS, USE_TREE, USE_TREE_LIST,
-        VARIANT, VARIANT_LIST, VISIBILITY, VISIBILITY_INNER, WHERE_CLAUSE, WHERE_PRED, WHILE_EXPR,
-        WILDCARD_PAT, WITH_EXPR, YEET_EXPR, YIELD_EXPR,
+        self, ABI, ARG_LIST, ARRAY_EXPR, ARRAY_TYPE, ASM_CLOBBER_ABI, ASM_CONST, ASM_DIR_SPEC, ASM_EXPR, ASM_LABEL,
+        ASM_OPERAND_EXPR, ASM_OPERAND_NAMED, ASM_OPTION, ASM_OPTIONS, ASM_REG_OPERAND, ASM_REG_SPEC, ASM_SYM,
+        ASSOC_ITEM_LIST, ASSOC_TYPE_ARG, ATTR, AWAIT_EXPR, BECOME_EXPR, BIN_EXPR, BLOCK_EXPR, BOX_PAT, BREAK_EXPR,
+        CALL_EXPR, CAST_EXPR, CFG_ATOM, CFG_ATTR_META, CFG_COMPOSITE, CFG_META, CFG_PRED_EXPR, CFG_PRED_PAT,
+        CLOSURE_EXPR, CONST, CONST_ARG, CONST_BLOCK_PAT, CONST_PARAM, CONTINUE_EXPR, DEREF_PAT, DOC_COMMENT,
+        DYN_TRAIT_TYPE, EFFECT_ROW, ENUM, EXPR_STMT, EXTERN_BLOCK, EXTERN_CRATE, EXTERN_ITEM_LIST, FIELD_EXPR, FN,
+        FN_PTR_TYPE, FOR_BINDER, FOR_EXPR, FOR_TYPE, FORMAT_ARGS_ARG, FORMAT_ARGS_EXPR, GENERIC_ARG_LIST,
+        GENERIC_PARAM_LIST, GUARD_PAT, IDENT_PAT, IF_EXPR, IMPL, IMPL_RESTRICTION, IMPL_TRAIT_TYPE, INCLUDE_BYTES_EXPR,
+        INDEX_EXPR, INFER_TYPE, ITEM_LIST, KEY_VALUE_META, LABEL, LET_ELSE, LET_EXPR, LET_STMT, LIFETIME, LIFETIME_ARG,
+        LIFETIME_PARAM, LITERAL, LITERAL_PAT, LOOP_EXPR, MACRO_CALL, MACRO_DEF, MACRO_EXPR, MACRO_ITEMS, MACRO_PAT,
+        MACRO_RULES, MACRO_STMTS, MACRO_TYPE, MATCH_ARM, MATCH_ARM_LIST, MATCH_EXPR, MATCH_GUARD, METHOD_CALL_EXPR,
+        MODULE, MUT_RESTRICTION, NAME, NAME_REF, NEVER_TYPE, NOT_NULL, OFFSET_OF_EXPR, OR_PAT, PARAM, PARAM_LIST,
+        PAREN_EXPR, PAREN_PAT, PAREN_TYPE, PARENTHESIZED_ARG_LIST, PATH, PATH_EXPR, PATH_META, PATH_PAT, PATH_SEGMENT,
+        PATH_TYPE, PATTERN_TYPE, PREFIX_EXPR, PTR_TYPE, RANGE_EXPR, RANGE_PAT, RECORD_EXPR, RECORD_EXPR_FIELD,
+        RECORD_EXPR_FIELD_LIST, RECORD_FIELD, RECORD_FIELD_LIST, RECORD_PAT, RECORD_PAT_FIELD, RECORD_PAT_FIELD_LIST,
+        RECORD_TYPE, REF_EXPR, REF_PAT, REF_TYPE, RENAME, REST_PAT, RET_TYPE, RETURN_EXPR, RETURN_TYPE_SYNTAX,
+        SELF_PARAM, SLICE_PAT, SLICE_TYPE, SOURCE_FILE, SPEC_CLAUSE, STATIC, STMT_LIST, STRUCT, TOKEN_TREE,
+        TOKEN_TREE_META, TRAIT, TRY_BLOCK_MODIFIER, TRY_EXPR, TUPLE_EXPR, TUPLE_FIELD, TUPLE_FIELD_LIST, TUPLE_PAT,
+        TUPLE_STRUCT_PAT, TUPLE_TYPE, TYPE_ALIAS, TYPE_ANCHOR, TYPE_ARG, TYPE_BOUND, TYPE_BOUND_LIST, TYPE_PARAM,
+        UNDERSCORE_EXPR, UNION, UNION_TYPE, UNSAFE_BINDER_CAST_EXPR, UNSAFE_BINDER_TYPE, UNSAFE_META, USE,
+        USE_BOUND_GENERIC_ARGS, USE_TREE, USE_TREE_LIST, VARIANT, VARIANT_LIST, VISIBILITY, VISIBILITY_INNER,
+        WHERE_CLAUSE, WHERE_PRED, WHILE_EXPR, WILDCARD_PAT, WITH_EXPR, YEET_EXPR, YIELD_EXPR,
     },
     view::{self as ast, AstChildren, AstNode, Node, Token, support},
 };
@@ -64,11 +59,7 @@ impl<'t> AstNode<'t> for Abi<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -120,11 +111,7 @@ impl<'t> AstNode<'t> for ArgList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -178,11 +165,7 @@ impl<'t> AstNode<'t> for ArrayExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -249,11 +232,7 @@ impl<'t> AstNode<'t> for ArrayType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -322,11 +301,7 @@ impl<'t> AstNode<'t> for AsmClobberAbi<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -388,11 +363,7 @@ impl<'t> AstNode<'t> for AsmConst<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -444,11 +415,7 @@ impl<'t> AstNode<'t> for AsmDirSpec<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -517,11 +484,7 @@ impl<'t> AstNode<'t> for AsmExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -613,11 +576,7 @@ impl<'t> AstNode<'t> for AsmLabel<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -669,11 +628,7 @@ impl<'t> AstNode<'t> for AsmOperandExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -733,11 +688,7 @@ impl<'t> AstNode<'t> for AsmOperandNamed<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -789,11 +740,7 @@ impl<'t> AstNode<'t> for AsmOption<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -882,11 +829,7 @@ impl<'t> AstNode<'t> for AsmOptions<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -953,11 +896,7 @@ impl<'t> AstNode<'t> for AsmRegOperand<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1024,11 +963,7 @@ impl<'t> AstNode<'t> for AsmRegSpec<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1080,11 +1015,7 @@ impl<'t> AstNode<'t> for AsmSym<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1138,11 +1069,7 @@ impl<'t> AstNode<'t> for AssocItemList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1202,11 +1129,7 @@ impl<'t> AstNode<'t> for AssocTypeArg<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1283,11 +1206,7 @@ impl<'t> AstNode<'t> for Attr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1356,11 +1275,7 @@ impl<'t> AstNode<'t> for AwaitExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1419,11 +1334,7 @@ impl<'t> AstNode<'t> for BecomeExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1477,11 +1388,7 @@ impl<'t> AstNode<'t> for BinExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1523,11 +1430,7 @@ impl<'t> AstNode<'t> for BlockExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1619,11 +1522,7 @@ impl<'t> AstNode<'t> for BoxPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1677,11 +1576,7 @@ impl<'t> AstNode<'t> for BreakExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1741,11 +1636,7 @@ impl<'t> AstNode<'t> for CallExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1794,11 +1685,7 @@ impl<'t> AstNode<'t> for CastExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1855,11 +1742,7 @@ impl<'t> AstNode<'t> for CfgAtom<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -1931,11 +1814,7 @@ impl<'t> AstNode<'t> for CfgAttrMeta<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2007,11 +1886,7 @@ impl<'t> AstNode<'t> for CfgComposite<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2073,11 +1948,7 @@ impl<'t> AstNode<'t> for CfgMeta<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2144,11 +2015,7 @@ impl<'t> AstNode<'t> for CfgPredExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2225,11 +2092,7 @@ impl<'t> AstNode<'t> for CfgPredPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2308,11 +2171,7 @@ impl<'t> AstNode<'t> for ClosureExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2404,11 +2263,7 @@ impl<'t> AstNode<'t> for Const<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2490,11 +2345,7 @@ impl<'t> AstNode<'t> for ConstArg<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2541,11 +2392,7 @@ impl<'t> AstNode<'t> for ConstBlockPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2600,11 +2447,7 @@ impl<'t> AstNode<'t> for ConstParam<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2673,11 +2516,7 @@ impl<'t> AstNode<'t> for ContinueExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2729,11 +2568,7 @@ impl<'t> AstNode<'t> for DerefPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2805,11 +2640,7 @@ impl<'t> AstNode<'t> for DocComment<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2861,11 +2692,7 @@ impl<'t> AstNode<'t> for DynTraitType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -2917,11 +2744,7 @@ impl<'t> AstNode<'t> for EffectRow<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3014,11 +2837,7 @@ impl<'t> AstNode<'t> for Enum<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3070,11 +2889,7 @@ impl<'t> AstNode<'t> for ExprStmt<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3128,11 +2943,7 @@ impl<'t> AstNode<'t> for ExternBlock<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3192,11 +3003,7 @@ impl<'t> AstNode<'t> for ExternCrate<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3265,11 +3072,7 @@ impl<'t> AstNode<'t> for ExternItemList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3328,11 +3131,7 @@ impl<'t> AstNode<'t> for FieldExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3394,11 +3193,7 @@ impl<'t> AstNode<'t> for Fn<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3525,11 +3320,7 @@ impl<'t> AstNode<'t> for FnPtrType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3616,11 +3407,7 @@ impl<'t> AstNode<'t> for ForBinder<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3674,11 +3461,7 @@ impl<'t> AstNode<'t> for ForExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3740,11 +3523,7 @@ impl<'t> AstNode<'t> for ForType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3798,11 +3577,7 @@ impl<'t> AstNode<'t> for FormatArgsArg<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3856,11 +3631,7 @@ impl<'t> AstNode<'t> for FormatArgsExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -3937,11 +3708,7 @@ impl<'t> AstNode<'t> for GenericArgList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4003,11 +3770,7 @@ impl<'t> AstNode<'t> for GenericParamList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4064,11 +3827,7 @@ impl<'t> AstNode<'t> for GuardPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4123,11 +3882,7 @@ impl<'t> AstNode<'t> for IdentPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4191,11 +3946,7 @@ impl<'t> AstNode<'t> for IfExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4251,11 +4002,7 @@ impl<'t> AstNode<'t> for Impl<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4332,11 +4079,7 @@ impl<'t> AstNode<'t> for ImplRestriction<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4388,11 +4131,7 @@ impl<'t> AstNode<'t> for ImplTraitType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4444,11 +4183,7 @@ impl<'t> AstNode<'t> for IncludeBytesExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4507,11 +4242,7 @@ impl<'t> AstNode<'t> for IndexExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4568,11 +4299,7 @@ impl<'t> AstNode<'t> for InferType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4622,11 +4349,7 @@ impl<'t> AstNode<'t> for ItemList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4678,11 +4401,7 @@ impl<'t> AstNode<'t> for KeyValueMeta<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4739,11 +4458,7 @@ impl<'t> AstNode<'t> for Label<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4795,11 +4510,7 @@ impl<'t> AstNode<'t> for LetElse<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4853,11 +4564,7 @@ impl<'t> AstNode<'t> for LetExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -4921,11 +4628,7 @@ impl<'t> AstNode<'t> for LetStmt<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5017,11 +4720,7 @@ impl<'t> AstNode<'t> for Lifetime<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5068,11 +4767,7 @@ impl<'t> AstNode<'t> for LifetimeArg<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5122,11 +4817,7 @@ impl<'t> AstNode<'t> for LifetimeParam<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5175,11 +4866,7 @@ impl<'t> AstNode<'t> for Literal<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5219,11 +4906,7 @@ impl<'t> AstNode<'t> for LiteralPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5278,11 +4961,7 @@ impl<'t> AstNode<'t> for LoopExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5336,11 +5015,7 @@ impl<'t> AstNode<'t> for MacroCall<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5406,11 +5081,7 @@ impl<'t> AstNode<'t> for MacroDef<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5457,11 +5128,7 @@ impl<'t> AstNode<'t> for MacroExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5510,11 +5177,7 @@ impl<'t> AstNode<'t> for MacroItems<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5554,11 +5217,7 @@ impl<'t> AstNode<'t> for MacroPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5609,11 +5268,7 @@ impl<'t> AstNode<'t> for MacroRules<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5670,11 +5325,7 @@ impl<'t> AstNode<'t> for MacroStmts<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5726,11 +5377,7 @@ impl<'t> AstNode<'t> for MacroType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5779,11 +5426,7 @@ impl<'t> AstNode<'t> for MatchArm<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5852,11 +5495,7 @@ impl<'t> AstNode<'t> for MatchArmList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5915,11 +5554,7 @@ impl<'t> AstNode<'t> for MatchExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -5981,11 +5616,7 @@ impl<'t> AstNode<'t> for MatchGuard<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6036,11 +5667,7 @@ impl<'t> AstNode<'t> for MethodCallExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6101,11 +5728,7 @@ impl<'t> AstNode<'t> for Module<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6167,11 +5790,7 @@ impl<'t> AstNode<'t> for MutRestriction<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6223,11 +5842,7 @@ impl<'t> AstNode<'t> for Name<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6279,11 +5894,7 @@ impl<'t> AstNode<'t> for NameRef<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6355,11 +5966,7 @@ impl<'t> AstNode<'t> for NeverType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6406,11 +6013,7 @@ impl<'t> AstNode<'t> for NotNull<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6464,11 +6067,7 @@ impl<'t> AstNode<'t> for OffsetOfExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6550,11 +6149,7 @@ impl<'t> AstNode<'t> for OrPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6608,11 +6203,7 @@ impl<'t> AstNode<'t> for Param<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6679,11 +6270,7 @@ impl<'t> AstNode<'t> for ParamList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6757,11 +6344,7 @@ impl<'t> AstNode<'t> for ParenExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6818,11 +6401,7 @@ impl<'t> AstNode<'t> for ParenPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6879,11 +6458,7 @@ impl<'t> AstNode<'t> for ParenType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -6940,11 +6515,7 @@ impl<'t> AstNode<'t> for ParenthesizedArgList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7006,11 +6577,7 @@ impl<'t> AstNode<'t> for Path<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7069,11 +6636,7 @@ impl<'t> AstNode<'t> for PathExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7120,11 +6683,7 @@ impl<'t> AstNode<'t> for PathMeta<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7171,11 +6730,7 @@ impl<'t> AstNode<'t> for PathPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7224,11 +6779,7 @@ impl<'t> AstNode<'t> for PathSegment<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7305,11 +6856,7 @@ impl<'t> AstNode<'t> for PathType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7356,11 +6903,7 @@ impl<'t> AstNode<'t> for PatternType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7444,11 +6987,7 @@ impl<'t> AstNode<'t> for PrefixExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7495,11 +7034,7 @@ impl<'t> AstNode<'t> for PtrType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7563,11 +7098,7 @@ impl<'t> AstNode<'t> for RangeExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7607,11 +7138,7 @@ impl<'t> AstNode<'t> for RangePat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7653,11 +7180,7 @@ impl<'t> AstNode<'t> for RecordExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7711,11 +7234,7 @@ impl<'t> AstNode<'t> for RecordExprField<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7774,11 +7293,7 @@ impl<'t> AstNode<'t> for RecordExprFieldList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7849,11 +7364,7 @@ impl<'t> AstNode<'t> for RecordField<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7925,11 +7436,7 @@ impl<'t> AstNode<'t> for RecordFieldList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -7986,11 +7493,7 @@ impl<'t> AstNode<'t> for RecordPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8044,11 +7547,7 @@ impl<'t> AstNode<'t> for RecordPatField<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8105,11 +7604,7 @@ impl<'t> AstNode<'t> for RecordPatFieldList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8173,11 +7668,7 @@ impl<'t> AstNode<'t> for RefExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8244,11 +7735,7 @@ impl<'t> AstNode<'t> for RefPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8315,11 +7802,7 @@ impl<'t> AstNode<'t> for RefType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8383,11 +7866,7 @@ impl<'t> AstNode<'t> for Rename<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8441,11 +7920,7 @@ impl<'t> AstNode<'t> for RestPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8492,11 +7967,7 @@ impl<'t> AstNode<'t> for RetType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8555,11 +8026,7 @@ impl<'t> AstNode<'t> for ReturnExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8611,11 +8078,7 @@ impl<'t> AstNode<'t> for ReturnTypeSyntax<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8675,11 +8138,7 @@ impl<'t> AstNode<'t> for SelfParam<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8746,11 +8205,7 @@ impl<'t> AstNode<'t> for SlicePat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8807,11 +8262,7 @@ impl<'t> AstNode<'t> for SliceType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8868,11 +8319,7 @@ impl<'t> AstNode<'t> for SpecClause<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -8947,11 +8394,7 @@ impl<'t> AstNode<'t> for SourceFile<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9007,11 +8450,7 @@ impl<'t> AstNode<'t> for Static<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9095,11 +8534,7 @@ impl<'t> AstNode<'t> for StmtList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9166,11 +8601,7 @@ impl<'t> AstNode<'t> for Struct<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9227,11 +8658,7 @@ impl<'t> AstNode<'t> for TokenTree<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9303,11 +8730,7 @@ impl<'t> AstNode<'t> for TokenTreeMeta<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9365,11 +8788,7 @@ impl<'t> AstNode<'t> for Trait<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9446,11 +8865,7 @@ impl<'t> AstNode<'t> for TryBlockModifier<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9509,11 +8924,7 @@ impl<'t> AstNode<'t> for TryExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9567,11 +8978,7 @@ impl<'t> AstNode<'t> for TupleExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9631,11 +9038,7 @@ impl<'t> AstNode<'t> for TupleField<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9687,11 +9090,7 @@ impl<'t> AstNode<'t> for TupleFieldList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9748,11 +9147,7 @@ impl<'t> AstNode<'t> for TuplePat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9809,11 +9204,7 @@ impl<'t> AstNode<'t> for TupleStructPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9875,11 +9266,7 @@ impl<'t> AstNode<'t> for TupleType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -9942,11 +9329,7 @@ impl<'t> AstNode<'t> for TypeAlias<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10013,11 +9396,7 @@ impl<'t> AstNode<'t> for TypeAnchor<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10084,11 +9463,7 @@ impl<'t> AstNode<'t> for TypeArg<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10135,11 +9510,7 @@ impl<'t> AstNode<'t> for TypeBound<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10246,11 +9617,7 @@ impl<'t> AstNode<'t> for TypeBoundList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10301,11 +9668,7 @@ impl<'t> AstNode<'t> for TypeParam<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10359,11 +9722,7 @@ impl<'t> AstNode<'t> for UnderscoreExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10415,11 +9774,7 @@ impl<'t> AstNode<'t> for Union<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10473,11 +9828,7 @@ impl<'t> AstNode<'t> for UnsafeBinderCastExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10564,11 +9915,7 @@ impl<'t> AstNode<'t> for UnionType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10608,11 +9955,7 @@ impl<'t> AstNode<'t> for RecordType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10652,11 +9995,7 @@ impl<'t> AstNode<'t> for UnsafeBinderType<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10713,11 +10052,7 @@ impl<'t> AstNode<'t> for UnsafeMeta<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10782,11 +10117,7 @@ impl<'t> AstNode<'t> for Use<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10843,11 +10174,7 @@ impl<'t> AstNode<'t> for UseBoundGenericArgs<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10904,11 +10231,7 @@ impl<'t> AstNode<'t> for UseTree<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -10975,11 +10298,7 @@ impl<'t> AstNode<'t> for UseTreeList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11040,11 +10359,7 @@ impl<'t> AstNode<'t> for Variant<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11106,11 +10421,7 @@ impl<'t> AstNode<'t> for VariantList<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11167,11 +10478,7 @@ impl<'t> AstNode<'t> for Visibility<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11223,11 +10530,7 @@ impl<'t> AstNode<'t> for VisibilityInner<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11289,11 +10592,7 @@ impl<'t> AstNode<'t> for WhereClause<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11347,11 +10646,7 @@ impl<'t> AstNode<'t> for WherePred<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11410,11 +10705,7 @@ impl<'t> AstNode<'t> for WhileExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11466,11 +10757,7 @@ impl<'t> AstNode<'t> for WildcardPat<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11519,11 +10806,7 @@ impl<'t> AstNode<'t> for YeetExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11579,11 +10862,7 @@ impl<'t> AstNode<'t> for WithExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11625,11 +10904,7 @@ impl<'t> AstNode<'t> for YieldExpr<'t> {
 
     #[inline]
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(Self { syntax })
-        } else {
-            None
-        }
+        if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
     }
 
     #[inline]
@@ -11814,10 +11089,7 @@ impl<'t> AstNode<'t> for AsmOperand<'t> {
     fn can_cast(kind: SyntaxKind) -> bool {
         matches!(
             kind,
-            SyntaxKind::ASM_CONST
-                | SyntaxKind::ASM_LABEL
-                | SyntaxKind::ASM_REG_OPERAND
-                | SyntaxKind::ASM_SYM
+            SyntaxKind::ASM_CONST | SyntaxKind::ASM_LABEL | SyntaxKind::ASM_REG_OPERAND | SyntaxKind::ASM_SYM
         )
     }
 
@@ -11900,12 +11172,7 @@ impl<'t> ast::HasAttrs<'t> for AsmPiece<'t> {}
 impl<'t> AstNode<'t> for AsmPiece<'t> {
     #[inline]
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(
-            kind,
-            SyntaxKind::ASM_CLOBBER_ABI
-                | SyntaxKind::ASM_OPERAND_NAMED
-                | SyntaxKind::ASM_OPTIONS
-        )
+        matches!(kind, SyntaxKind::ASM_CLOBBER_ABI | SyntaxKind::ASM_OPERAND_NAMED | SyntaxKind::ASM_OPTIONS)
     }
 
     #[inline]
@@ -11977,13 +11244,7 @@ impl<'t> ast::HasAttrs<'t> for AssocItem<'t> {}
 impl<'t> AstNode<'t> for AssocItem<'t> {
     #[inline]
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(
-            kind,
-            SyntaxKind::CONST
-                | SyntaxKind::FN
-                | SyntaxKind::MACRO_CALL
-                | SyntaxKind::TYPE_ALIAS
-        )
+        matches!(kind, SyntaxKind::CONST | SyntaxKind::FN | SyntaxKind::MACRO_CALL | SyntaxKind::TYPE_ALIAS)
     }
 
     #[inline]
@@ -12689,13 +11950,7 @@ impl<'t> ast::HasAttrs<'t> for ExternItem<'t> {}
 impl<'t> AstNode<'t> for ExternItem<'t> {
     #[inline]
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(
-            kind,
-            SyntaxKind::FN
-                | SyntaxKind::MACRO_CALL
-                | SyntaxKind::STATIC
-                | SyntaxKind::TYPE_ALIAS
-        )
+        matches!(kind, SyntaxKind::FN | SyntaxKind::MACRO_CALL | SyntaxKind::STATIC | SyntaxKind::TYPE_ALIAS)
     }
 
     #[inline]
@@ -12846,10 +12101,7 @@ impl<'t> AstNode<'t> for GenericArg<'t> {
     fn can_cast(kind: SyntaxKind) -> bool {
         matches!(
             kind,
-            SyntaxKind::ASSOC_TYPE_ARG
-                | SyntaxKind::CONST_ARG
-                | SyntaxKind::LIFETIME_ARG
-                | SyntaxKind::TYPE_ARG
+            SyntaxKind::ASSOC_TYPE_ARG | SyntaxKind::CONST_ARG | SyntaxKind::LIFETIME_ARG | SyntaxKind::TYPE_ARG
         )
     }
 
@@ -12932,12 +12184,7 @@ impl<'t> ast::HasAttrs<'t> for GenericParam<'t> {}
 impl<'t> AstNode<'t> for GenericParam<'t> {
     #[inline]
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(
-            kind,
-            SyntaxKind::CONST_PARAM
-                | SyntaxKind::LIFETIME_PARAM
-                | SyntaxKind::TYPE_PARAM
-        )
+        matches!(kind, SyntaxKind::CONST_PARAM | SyntaxKind::LIFETIME_PARAM | SyntaxKind::TYPE_PARAM)
     }
 
     #[inline]
@@ -15270,15 +14517,7 @@ impl<'t> AnyHasTypeBounds<'t> {
 impl<'t> AstNode<'t> for AnyHasTypeBounds<'t> {
     #[inline]
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(
-            kind,
-            ASSOC_TYPE_ARG
-                | LIFETIME_PARAM
-                | TRAIT
-                | TYPE_ALIAS
-                | TYPE_PARAM
-                | WHERE_PRED
-        )
+        matches!(kind, ASSOC_TYPE_ARG | LIFETIME_PARAM | TRAIT | TYPE_ALIAS | TYPE_PARAM | WHERE_PRED)
     }
 
     #[inline]
@@ -15554,11 +14793,15 @@ impl<'t> From<LetStmt<'t>> for Stmt<'t> {
 impl<'t> UnionType<'t> {
     /// The members, as written (`#![blaze::error_unions]`).
     #[inline]
-    pub fn types(self) -> AstChildren<'t, Type<'t>> { support::children(self.syntax) }
+    pub fn types(self) -> AstChildren<'t, Type<'t>> {
+        support::children(self.syntax)
+    }
 }
 
 impl<'t> RecordType<'t> {
     /// The fields, as written (`#![blaze::records]`).
     #[inline]
-    pub fn record_field_list(self) -> Option<RecordFieldList<'t>> { support::child(self.syntax) }
+    pub fn record_field_list(self) -> Option<RecordFieldList<'t>> {
+        support::child(self.syntax)
+    }
 }

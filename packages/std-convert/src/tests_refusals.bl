@@ -27,10 +27,9 @@ pub fn pick(flag: bool) -> Result<String, String> {
             assert_eq!(return_type, "Result<String, String>");
         }
         Err(other) => panic!("expected a missing return, got {other}"),
-        Ok(machines) => panic!(
-            "lifted with an invented return: {:?}",
-            machines.iter().map(|m| &m.sans_io_code).collect::<Vec<_>>()
-        ),
+        Ok(machines) => {
+            panic!("lifted with an invented return: {:?}", machines.iter().map(|m| &m.sans_io_code).collect::<Vec<_>>())
+        }
     }
 
     // A function of `()` that ends with no value returns `()`: lifted.
@@ -41,7 +40,8 @@ pub fn touch(path: &str) {
     let _ = fs::read_to_string(path);
 }
 "#;
-    let lifted = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(unit, None) }.expect("a function of () ends with ()");
+    let lifted = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(unit, None) }
+        .expect("a function of () ends with ()");
     assert_eq!(lifted.len(), 1);
     assert!(!lifted[0].sans_io_code.contains("Done(Ok(()))"), "{}", lifted[0].sans_io_code);
 }
@@ -59,12 +59,18 @@ pub fn nap(path: &str) -> Result<String, String> {
     Ok(text)
 }
 "#;
-    let machines = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(returns_result, None) }.expect("nap lifts");
+    let machines = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(returns_result, None) }
+        .expect("nap lifts");
     assert!(machines[0].sans_io_code.contains("Sleep { duration: core::time::Duration }"));
     let driver = &machines[0].runtime_driver_code;
     assert!(driver.contains("clock.sleep(cx, duration)"), "{driver}");
     assert!(!driver.contains("let _ = out.line") && !driver.contains("let _ = clock.sleep"), "{driver}");
-    assert!(driver.contains("if let Err(e) = out.line(cx, text.as_str()) { return Err(format!(\"write to out: {e}\").into()); }"), "{driver}");
+    assert!(
+        driver.contains(
+            "if let Err(e) = out.line(cx, text.as_str()) { return Err(format!(\"write to out: {e}\").into()); }"
+        ),
+        "{driver}"
+    );
     assert!(driver.contains("return Err(format!(\"sleep: {e}\").into());"), "{driver}");
 
     // A function that returns no `Result` fails as `println!` does: a panic naming the effect.
@@ -74,7 +80,8 @@ pub fn say(path: &str) {
     println!("{text}");
 }
 "#;
-    let machines = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(returns_unit, None) }.expect("say lifts");
+    let machines = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(returns_unit, None) }
+        .expect("say lifts");
     let driver = &machines[0].runtime_driver_code;
     assert!(driver.contains("panic!(\"Say driver: write to out: {e}\");"), "{driver}");
 }
@@ -83,7 +90,9 @@ pub fn say(path: &str) {
 fn generated_locals_cannot_shadow_source_bindings() {
     for name in ["__for_items_0", "__for_item_0", "__res", "__effect"] {
         let source = format!("fn load({name}: &str) -> Result<String, String> {{ std::fs::read_to_string({name}) }}");
-        let refusal = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(&source, None) }.err().expect("generated name collision");
+        let refusal = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(&source, None) }
+            .err()
+            .expect("generated name collision");
         assert!(refusal.is_unsupported(), "{refusal}");
     }
 }
@@ -97,7 +106,9 @@ fn analysis_labels_do_not_authorize_different_effects() {
         r#"fn deferred() { let _read = || std::fs::read("a"); }"#,
         r#"fn guarded(flag: bool) { let _ = flag && std::fs::read("a").is_ok(); }"#,
     ] {
-        let refusal = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(source, None) }.err().expect("non-equivalent lift");
+        let refusal = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(source, None) }
+            .err()
+            .expect("non-equivalent lift");
         assert!(refusal.is_unsupported(), "{refusal}");
     }
 }

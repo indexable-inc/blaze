@@ -9,22 +9,18 @@
 use core::fmt;
 use core::fmt::Write as _;
 
-use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith as _, LinearGuard};
-use blaze_site_gen::{BuildInputs, RenderBuffer, SiteGenError, generate_site};
-use blaze_runtime::cx::Cx;
 use blaze_args::Args;
 use blaze_entry::entry::{Error, Status};
 use blaze_file_system::{Content, Dir, EntryKind, FsError, FsKind, ReadWrite, Unsynced, WalkError, WalkLimits};
-use blaze_runtime::mem::Bytes;
 use blaze_output::out::{Out, OutError};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith as _, LinearGuard};
 use blaze_path::{Path, PathError};
+use blaze_runtime::cx::Cx;
+use blaze_runtime::mem::Bytes;
+use blaze_site_gen::{BuildInputs, RenderBuffer, SiteGenError, generate_site};
 
-const STATIC_WALK_LIMITS: WalkLimits = WalkLimits {
-    folders: 4096,
-    entries: 32_768,
-    depth: 32,
-};
+const STATIC_WALK_LIMITS: WalkLimits = WalkLimits { folders: 4096, entries: 32_768, depth: 32 };
 
 #[derive(Debug)]
 enum GenCliError {
@@ -76,12 +72,7 @@ impl From<SiteGenError> for GenCliError {
     }
 }
 
-fn read_asset<'a>(
-    cx: &'a Cx,
-    dir: &Dir<ReadWrite>,
-    rel: &str,
-    required: bool,
-) -> Result<Bytes<'a>, GenCliError> {
+fn read_asset<'a>(cx: &'a Cx, dir: &Dir<ReadWrite>, rel: &str, required: bool) -> Result<Bytes<'a>, GenCliError> {
     let p = Path::new(rel)?;
     let mut buf = Bytes::new_in(cx.frame(), "site asset");
     match dir.read_all(cx, &p, &mut buf) {
@@ -116,10 +107,7 @@ fn copy_tree<'a>(
                         rel_files.try_push(path).map_err(|r| SiteGenError::Alloc(r.why))?;
                     }
                 }
-                EntryKind::Link
-                | EntryKind::Other
-                | EntryKind::Gone
-                | EntryKind::Unknown => {}
+                EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => {}
             }
         }
         Ok::<(), GenCliError>(())
@@ -199,16 +187,13 @@ fn generate(
     let shim_bytes = read_asset(cx, root, "packages/site-web/static/blaze_shim.js", false)?;
 
     let inputs = BuildInputs {
-        yc_svg: core::str::from_utf8(yc_bytes.as_slice())
-            .map_err(|e| GenCliError::Utf8("yc.svg", e))?.trim(),
+        yc_svg: core::str::from_utf8(yc_bytes.as_slice()).map_err(|e| GenCliError::Utf8("yc.svg", e))?.trim(),
         signature_svg: core::str::from_utf8(sig_bytes.as_slice())
-            .map_err(|e| GenCliError::Utf8("signature.svg", e))?.trim(),
-        tweets_json: core::str::from_utf8(tweets_bytes.as_slice())
-            .map_err(|e| GenCliError::Utf8("tweets.json", e))?,
-        github_json: core::str::from_utf8(github_bytes.as_slice())
-            .map_err(|e| GenCliError::Utf8("github.json", e))?,
-        brand_json: core::str::from_utf8(brand_bytes.as_slice())
-            .map_err(|e| GenCliError::Utf8("brand.json", e))?,
+            .map_err(|e| GenCliError::Utf8("signature.svg", e))?
+            .trim(),
+        tweets_json: core::str::from_utf8(tweets_bytes.as_slice()).map_err(|e| GenCliError::Utf8("tweets.json", e))?,
+        github_json: core::str::from_utf8(github_bytes.as_slice()).map_err(|e| GenCliError::Utf8("github.json", e))?,
+        brand_json: core::str::from_utf8(brand_bytes.as_slice()).map_err(|e| GenCliError::Utf8("brand.json", e))?,
         shim_js_bytes: shim_bytes.as_slice(),
         wasm_bytes,
     };
@@ -260,13 +245,7 @@ fn publish(
 }
 
 #[blaze_entry::main(root = dir("."))]
-fn main(
-    cx: &Cx,
-    out: Out,
-    args: Args,
-    heap: blaze_runtime::mem::Heap,
-    root: Dir<ReadWrite>,
-) -> Result<Status, Error> {
+fn main(cx: &Cx, out: Out, args: Args, heap: blaze_runtime::mem::Heap, root: Dir<ReadWrite>) -> Result<Status, Error> {
     let Some(options) = options(&args)? else {
         let msg = "usage: blaze-site-gen [--out <dist-dir>] [--gen <gen-dir>] [--wasm <wasm-path>]\n";
         out.write_all(cx, msg.as_bytes()).map_err(GenCliError::from)?;
@@ -278,10 +257,9 @@ fn main(
     writeln!(
         summary,
         "blaze-site-gen: wrote {} generated files and copied {} static assets into {}",
-        generated,
-        copied,
-        options.out_dir
-    ).map_err(GenCliError::Format)?;
+        generated, copied, options.out_dir
+    )
+    .map_err(GenCliError::Format)?;
     let summary = summary.as_str().map_err(SiteGenError::Alloc).map_err(GenCliError::from)?;
     out.write_all(cx, summary.as_bytes()).map_err(GenCliError::from)?;
     Ok(Status::OK)

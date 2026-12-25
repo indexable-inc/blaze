@@ -22,12 +22,10 @@
 
 use std::collections::HashMap;
 
-use crate::strings::CowStr;
 use crate::Event::*;
+use crate::escape::{Quotes, StrWrite, escape_href};
+use crate::strings::CowStr;
 use crate::{Alignment, BlockQuoteKind, CodeBlockKind, Event, LinkType, Tag, TagEnd};
-use crate::escape::{
-    escape_href, Quotes, StrWrite,
-};
 
 enum TableState {
     Head,
@@ -170,19 +168,8 @@ where
     fn start_tag(&mut self, tag: Tag<'a>) -> Result<(), W::Error> {
         match tag {
             Tag::HtmlBlock => Ok(()),
-            Tag::Paragraph => {
-                if self.end_newline {
-                    self.write("<p>")
-                } else {
-                    self.write("\n<p>")
-                }
-            }
-            Tag::Heading {
-                level,
-                id,
-                classes,
-                attrs,
-            } => {
+            Tag::Paragraph => if self.end_newline { self.write("<p>") } else { self.write("\n<p>") },
+            Tag::Heading { level, id, classes, attrs } => {
                 if self.end_newline {
                     self.write("<")?;
                 } else {
@@ -281,13 +268,7 @@ where
                     CodeBlockKind::Indented => self.write("<pre><code>"),
                 }
             }
-            Tag::List(Some(1)) => {
-                if self.end_newline {
-                    self.write("<ol>\n")
-                } else {
-                    self.write("\n<ol>\n")
-                }
-            }
+            Tag::List(Some(1)) => if self.end_newline { self.write("<ol>\n") } else { self.write("\n<ol>\n") },
             Tag::List(Some(start)) => {
                 if self.end_newline {
                     self.write("<ol start=\"")?;
@@ -297,52 +278,17 @@ where
                 write!(&mut self.writer, "{}", start)?;
                 self.write("\">\n")
             }
-            Tag::List(None) => {
-                if self.end_newline {
-                    self.write("<ul>\n")
-                } else {
-                    self.write("\n<ul>\n")
-                }
-            }
-            Tag::Item => {
-                if self.end_newline {
-                    self.write("<li>")
-                } else {
-                    self.write("\n<li>")
-                }
-            }
-            Tag::DefinitionList => {
-                if self.end_newline {
-                    self.write("<dl>\n")
-                } else {
-                    self.write("\n<dl>\n")
-                }
-            }
-            Tag::DefinitionListTitle => {
-                if self.end_newline {
-                    self.write("<dt>")
-                } else {
-                    self.write("\n<dt>")
-                }
-            }
-            Tag::DefinitionListDefinition => {
-                if self.end_newline {
-                    self.write("<dd>")
-                } else {
-                    self.write("\n<dd>")
-                }
-            }
+            Tag::List(None) => if self.end_newline { self.write("<ul>\n") } else { self.write("\n<ul>\n") },
+            Tag::Item => if self.end_newline { self.write("<li>") } else { self.write("\n<li>") },
+            Tag::DefinitionList => if self.end_newline { self.write("<dl>\n") } else { self.write("\n<dl>\n") },
+            Tag::DefinitionListTitle => if self.end_newline { self.write("<dt>") } else { self.write("\n<dt>") },
+            Tag::DefinitionListDefinition => if self.end_newline { self.write("<dd>") } else { self.write("\n<dd>") },
             Tag::Subscript => self.write("<sub>"),
             Tag::Superscript => self.write("<sup>"),
             Tag::Emphasis => self.write("<em>"),
             Tag::Strong => self.write("<strong>"),
             Tag::Strikethrough => self.write("<del>"),
-            Tag::Link {
-                link_type: LinkType::Email,
-                dest_url,
-                title,
-                id: _,
-            } => {
+            Tag::Link { link_type: LinkType::Email, dest_url, title, id: _ } => {
                 self.write("<a href=\"mailto:")?;
                 escape_href(&mut self.writer, &dest_url)?;
                 if !title.is_empty() {
@@ -351,12 +297,7 @@ where
                 }
                 self.write("\">")
             }
-            Tag::Link {
-                link_type: _,
-                dest_url,
-                title,
-                id: _,
-            } => {
+            Tag::Link { link_type: _, dest_url, title, id: _ } => {
                 self.write("<a href=\"")?;
                 escape_href(&mut self.writer, &dest_url)?;
                 if !title.is_empty() {
@@ -365,12 +306,7 @@ where
                 }
                 self.write("\">")
             }
-            Tag::Image {
-                link_type: _,
-                dest_url,
-                title,
-                id: _,
-            } => {
+            Tag::Image { link_type: _, dest_url, title, id: _ } => {
                 self.write("<img src=\"")?;
                 escape_href(&mut self.writer, &dest_url)?;
                 self.write("\" alt=\"")?;
@@ -639,7 +575,8 @@ fn specified_html_streams_escaped_text_and_propagates_errors() {
 #[test]
 fn tight_list_events_and_source_ranges() {
     let input = "- *α&β*\n- [élan](doc \"a&b\")\n\noutside\n";
-    let expected = "<ul>\n<li><em>α&amp;β</em></li>\n<li><a href=\"doc\" title=\"a&amp;b\">élan</a></li>\n</ul>\n<p>outside</p>\n";
+    let expected =
+        "<ul>\n<li><em>α&amp;β</em></li>\n<li><a href=\"doc\" title=\"a&amp;b\">élan</a></li>\n</ul>\n<p>outside</p>\n";
     let mut html = String::new();
     push_html(&mut html, crate::Parser::new(input));
     assert_eq!(html, expected);

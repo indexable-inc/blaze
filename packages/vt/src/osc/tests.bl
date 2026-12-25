@@ -85,10 +85,7 @@ fn osc_2_change_window_title_with_2() {
 // change_window_title.zig:88 "OSC 2: change_window_title with utf8"
 #[test]
 fn osc_2_change_window_title_with_utf8() {
-    assert_eq!(
-        p(b"2;\xE2\x80\x94 \xE2\x80\x90"),
-        Some(Command::ChangeWindowTitle("— ‐".as_bytes()))
-    );
+    assert_eq!(p(b"2;\xE2\x80\x94 \xE2\x80\x90"), Some(Command::ChangeWindowTitle("— ‐".as_bytes())));
 }
 
 // change_window_title.zig:110 "OSC 2: change_window_title empty"
@@ -166,10 +163,7 @@ fn cursor_shape_from_string() {
 // rxvt_extension.zig:47 "OSC: OSC 777 show desktop notification with title"
 #[test]
 fn osc_777_show_desktop_notification_with_title() {
-    assert_eq!(
-        p(b"777;notify;Title;Body"),
-        Some(Command::ShowDesktopNotification { title: b"Title", body: b"Body" })
-    );
+    assert_eq!(p(b"777;notify;Title;Body"), Some(Command::ShowDesktopNotification { title: b"Title", body: b"Body" }));
     // Beyond ghostty's test: only `notify`, and the title needs its `;`.
     assert_eq!(p(b"777;other;Title;Body"), None);
     assert_eq!(p(b"777;notify;Title"), None);
@@ -180,10 +174,7 @@ fn osc_777_show_desktop_notification_with_title() {
 // hyperlink.zig:59 "OSC 8: hyperlink"
 #[test]
 fn osc_8_hyperlink() {
-    assert_eq!(
-        p(b"8;;http://example.com"),
-        Some(Command::HyperlinkStart { id: None, uri: b"http://example.com" })
-    );
+    assert_eq!(p(b"8;;http://example.com"), Some(Command::HyperlinkStart { id: None, uri: b"http://example.com" }));
 }
 
 // hyperlink.zig:72 "OSC 8: hyperlink with id set"
@@ -198,19 +189,13 @@ fn osc_8_hyperlink_with_id_set() {
 // hyperlink.zig:86 "OSC 8: hyperlink with empty id"
 #[test]
 fn osc_8_hyperlink_with_empty_id() {
-    assert_eq!(
-        p(b"8;id=;http://example.com"),
-        Some(Command::HyperlinkStart { id: None, uri: b"http://example.com" })
-    );
+    assert_eq!(p(b"8;id=;http://example.com"), Some(Command::HyperlinkStart { id: None, uri: b"http://example.com" }));
 }
 
 // hyperlink.zig:100 "OSC 8: hyperlink with incomplete key"
 #[test]
 fn osc_8_hyperlink_with_incomplete_key() {
-    assert_eq!(
-        p(b"8;id;http://example.com"),
-        Some(Command::HyperlinkStart { id: None, uri: b"http://example.com" })
-    );
+    assert_eq!(p(b"8;id;http://example.com"), Some(Command::HyperlinkStart { id: None, uri: b"http://example.com" }));
 }
 
 // hyperlink.zig:114 "OSC 8: hyperlink with empty key"
@@ -344,10 +329,7 @@ fn osc_1337_copy_with_question_mark() {
 // Skipped in ghostty (base64 is not checked); ours likewise passes the bytes on.
 #[test]
 fn osc_1337_copy_with_non_empty_value_that_is_invalid_base64() {
-    assert_eq!(
-        iterm(b"1337;Copy=:abc123"),
-        Some(Command::ClipboardContents { kind: b'c', data: b"abc123" })
-    );
+    assert_eq!(iterm(b"1337;Copy=:abc123"), Some(Command::ClipboardContents { kind: b'c', data: b"abc123" }));
 }
 
 // iterm2.zig:372 "OSC: 1337: test Copy with non-empty value that is valid base64 but not prefixed with a colon"
@@ -359,15 +341,9 @@ fn osc_1337_copy_valid_base64_not_prefixed_with_a_colon() {
 // iterm2.zig:384 "OSC: 1337: test Copy with non-empty value that is valid base64"
 #[test]
 fn osc_1337_copy_with_non_empty_value_that_is_valid_base64() {
-    assert_eq!(
-        iterm(b"1337;Copy=:YWJjMTIz"),
-        Some(Command::ClipboardContents { kind: b'c', data: b"YWJjMTIz" })
-    );
+    assert_eq!(iterm(b"1337;Copy=:YWJjMTIz"), Some(Command::ClipboardContents { kind: b'c', data: b"YWJjMTIz" }));
     // Keys are case-insensitive.
-    assert_eq!(
-        iterm(b"1337;copy=:YWJjMTIz"),
-        Some(Command::ClipboardContents { kind: b'c', data: b"YWJjMTIz" })
-    );
+    assert_eq!(iterm(b"1337;copy=:YWJjMTIz"), Some(Command::ClipboardContents { kind: b'c', data: b"YWJjMTIz" }));
 }
 
 // iterm2.zig:399 "OSC: 1337: test CurrentDir with no value"
@@ -420,10 +396,7 @@ fn osc_21_kitty_color_protocol() {
 #[test]
 fn osc_21_kitty_color_protocol_without_allocator() {
     let cmd = p(b"21;foreground=?").unwrap();
-    assert_eq!(
-        kitty_reqs(&cmd),
-        [KittyRequest::Query(KittyKey::Special(KittySpecial::Foreground))]
-    );
+    assert_eq!(kitty_reqs(&cmd), [KittyRequest::Query(KittyKey::Special(KittySpecial::Foreground))]);
 }
 
 // kitty_color.zig:163 "OSC 21: kitty color protocol double reset"
@@ -560,10 +533,7 @@ fn osc_104_empty_index() {
 // color.zig:635 "OSC 104: invalid index"
 #[test]
 fn osc_104_invalid_index() {
-    assert_eq!(
-        parse_color(Operation::ResetPalette, b"ffff;1"),
-        [Request::Reset(Target::Palette(1))]
-    );
+    assert_eq!(parse_color(Operation::ResetPalette, b"ffff;1"), [Request::Reset(Target::Palette(1))]);
 }
 
 // color.zig:648 "OSC 104: reset all"
@@ -588,10 +558,7 @@ fn osc_10_to_19_dynamic() {
         );
         // And through the prefix.
         let input = alloc::format!("{};red", d.code());
-        assert_eq!(
-            reqs(&p(input.as_bytes()).unwrap()),
-            [Request::Set { target: Target::Dynamic(d), color: RED }]
-        );
+        assert_eq!(reqs(&p(input.as_bytes()).unwrap()), [Request::Set { target: Target::Dynamic(d), color: RED }]);
     }
 }
 
@@ -701,10 +668,7 @@ fn osc_color_query_responses() {
     let mut c = Colors::default();
     assert_eq!(run(&mut c, b"\x1b]10;?\x1b\\").0, b"");
     assert_eq!(run(&mut c, b"\x1b]11;?\x1b\\").0, b"");
-    assert_eq!(
-        run(&mut c, b"\x1b]4;2;rgb:12/34/56;2;?\x1b\\").0,
-        b"\x1b]4;2;rgb:1212/3434/5656\x1b\\"
-    );
+    assert_eq!(run(&mut c, b"\x1b]4;2;rgb:12/34/56;2;?\x1b\\").0, b"\x1b]4;2;rgb:1212/3434/5656\x1b\\");
     run(&mut c, b"\x1b]10;rgb:01/02/03\x1b\\");
     run(&mut c, b"\x1b]11;rgb:04/05/06\x1b\\");
     run(&mut c, b"\x1b]12;rgb:07/08/09\x1b\\");
@@ -859,10 +823,7 @@ fn prefix_machine() {
 fn osc_105_is_reachable_here_unlike_ghostty() {
     assert_eq!(reqs(&p(b"105").unwrap()), [Request::ResetSpecial]);
     assert_eq!(reqs(&p(b"105;2;9;x").unwrap()), [Request::Reset(Target::Special(Special::Blink))]);
-    assert!(matches!(
-        p(b"105;1"),
-        Some(Command::ColorOperation(ColorOperation { op: Operation::ResetSpecial, .. }))
-    ));
+    assert!(matches!(p(b"105;1"), Some(Command::ColorOperation(ColorOperation { op: Operation::ResetSpecial, .. }))));
 }
 
 #[test]
@@ -947,15 +908,9 @@ fn inventory_osc_9_9_and_9_12() {
     assert_eq!(p(b"9;9;/tmp"), Some(Command::ReportPwd(b"/tmp")));
     assert_eq!(
         p(b"9;12"),
-        Some(Command::SemanticPrompt(SemanticPrompt {
-            action: PromptAction::FreshLineNewPrompt,
-            options: b""
-        }))
+        Some(Command::SemanticPrompt(SemanticPrompt { action: PromptAction::FreshLineNewPrompt, options: b"" }))
     );
-    assert_eq!(
-        p(b"9;hello"),
-        Some(Command::ShowDesktopNotification { title: b"", body: b"hello" })
-    );
+    assert_eq!(p(b"9;hello"), Some(Command::ShowDesktopNotification { title: b"", body: b"hello" }));
 }
 
 #[test]
@@ -977,18 +932,8 @@ fn inventory_osc_13_to_19_parsed_ignored() {
 #[test]
 fn inventory_rgb_spec_forms() {
     for spec in [
-        "rgb:f/0/0",
-        "rgb:ff/00/00",
-        "rgb:fff/000/000",
-        "rgb:ffff/0000/0000",
-        "rgbi:1/0/0",
-        "#f00",
-        "#ff0000",
-        "#fff000000",
-        "#ffff00000000",
-        "ff0000",
-        "red",
-        " Red ",
+        "rgb:f/0/0", "rgb:ff/00/00", "rgb:fff/000/000", "rgb:ffff/0000/0000", "rgbi:1/0/0", "#f00", "#ff0000",
+        "#fff000000", "#ffff00000000", "ff0000", "red", " Red ",
     ] {
         let input = alloc::format!("10;{spec}");
         assert_eq!(
@@ -1007,10 +952,7 @@ fn inventory_osc_21_applied_keys() {
     assert_eq!(c, before);
     run(&mut c, b"\x1b]21;255=red;foreground=red;background=red;cursor=red\x1b\\");
     assert_eq!(c.palette.current[255], RED);
-    assert_eq!(
-        (c.foreground.get(), c.background.get(), c.cursor.get()),
-        (Some(RED), Some(RED), Some(RED))
-    );
+    assert_eq!((c.foreground.get(), c.background.get(), c.cursor.get()), (Some(RED), Some(RED), Some(RED)));
 }
 
 #[test]
@@ -1079,10 +1021,7 @@ fn reply_terminators() {
 fn osc_7770_blaze_term_api() {
     assert!(unbounded(b"7770;"));
     assert!(!unbounded(b"7770"));
-    assert_eq!(
-        p(b"7770;{\"op\":\"ping\"}"),
-        Some(Command::BlazeTermApi(b"{\"op\":\"ping\"}"))
-    );
+    assert_eq!(p(b"7770;{\"op\":\"ping\"}"), Some(Command::BlazeTermApi(b"{\"op\":\"ping\"}")));
     assert_eq!(p(b"7770;"), None);
     assert_eq!(p(b"7770"), None);
     let big = repeat(b"7770;", b'x', MAX_BUF * 3);
@@ -1094,9 +1033,8 @@ fn osc_7770_blaze_term_api() {
 #[test]
 fn parse_never_panics() {
     const PREFIXES: [&[u8]; 27] = [
-        b"0;", b"1;", b"2;", b"4;", b"5;", b"7;", b"8;", b"9;", b"10;", b"12;", b"19;", b"21;",
-        b"22;", b"52;", b"66;", b"72;", b"104;", b"105;", b"110;", b"133;", b"777;", b"1337;",
-        b"3008;", b"5522;", b"7770;", b"9;4;", b"",
+        b"0;", b"1;", b"2;", b"4;", b"5;", b"7;", b"8;", b"9;", b"10;", b"12;", b"19;", b"21;", b"22;", b"52;", b"66;",
+        b"72;", b"104;", b"105;", b"110;", b"133;", b"777;", b"1337;", b"3008;", b"5522;", b"7770;", b"9;4;", b"",
     ];
     const ALPHABET: &[u8] = b";:=?0123459abfAILNPDCrgbi#/ .,-+_\x00\x1b\x7f\xc3\xa9\xff";
     blaze_sim::check(blaze_sim::Config::cases(3000), |tape| {

@@ -302,7 +302,9 @@ impl Runtime {
     }
 
     fn object_mut(&mut self, obj: u32) -> Result<&mut Object, String> {
-        self.objects.get_mut(crate::index(obj)).map(|entry| &mut entry.obj)
+        self.objects
+            .get_mut(crate::index(obj))
+            .map(|entry| &mut entry.obj)
             .ok_or_else(|| format!("blaze-check: unknown object {obj}"))
     }
 
@@ -311,11 +313,7 @@ impl Runtime {
     }
 
     /// The index of the object `id` names in this execution, made by `make` if it names none.
-    pub(crate) fn object(
-        &mut self,
-        id: &AtomicU64,
-        make: impl FnOnce(&mut Runtime) -> Object,
-    ) -> u32 {
+    pub(crate) fn object(&mut self, id: &AtomicU64, make: impl FnOnce(&mut Runtime) -> Object) -> u32 {
         let raw = id.load(Relaxed);
         if raw >> INDEX_BITS == self.epoch {
             let encoded = raw & ((1 << INDEX_BITS) - 1);
@@ -349,7 +347,9 @@ impl Runtime {
     pub(crate) fn tick(&mut self) -> Tid {
         let thread = self.current();
         match self.thread_mut(thread) {
-            Ok(th) => { th.clock.tick(thread); }
+            Ok(th) => {
+                th.clock.tick(thread);
+            }
             Err(found) => self.record_failure(found),
         }
         thread
@@ -383,13 +383,13 @@ impl Runtime {
         for (thread, th) in self.threads.iter().enumerate() {
             let Some(op) = th.op else { continue };
             for obj in op.objects() {
-                let entry = self.objects.get(crate::index(obj))
+                let entry = self
+                    .objects
+                    .get(crate::index(obj))
                     .ok_or_else(|| format!("blaze-check: unknown scheduled object {obj}"))?;
                 let Some(access) = entry.last else { continue };
                 let last = self.backtracked.get_mut(thread).ok_or("too many threads")?;
-                if access.point != 0 && *last != access.point
-                    && !access.dpor.le(&th.dpor)
-                {
+                if access.point != 0 && *last != access.point && !access.dpor.le(&th.dpor) {
                     *last = access.point;
                     self.path.backtrack(crate::index(access.point - 1), thread);
                 }
@@ -410,7 +410,10 @@ impl Runtime {
         }
         let initial = match current {
             Some(it) if self.thread(it)?.runnable() => Some(it),
-            Some(_) | None => self.threads.iter().enumerate()
+            Some(_) | None => self
+                .threads
+                .iter()
+                .enumerate()
                 .filter(|(_, th)| th.runnable())
                 .min_by_key(|(_, th)| th.yields)
                 .map(|(it, _)| it),
@@ -521,9 +524,7 @@ impl Runtime {
     pub(crate) fn block_others(&mut self, obj: u32, blocks: impl Fn(Kind) -> bool) {
         let me = self.current();
         for (thread, th) in self.threads.iter_mut().enumerate() {
-            if thread != me && th.runnable()
-                && th.op.is_some_and(|op| op.obj == obj && blocks(op.kind))
-            {
+            if thread != me && th.runnable() && th.op.is_some_and(|op| op.obj == obj && blocks(op.kind)) {
                 th.state = State::Blocked(Wait::Object(obj));
             }
         }
@@ -779,7 +780,8 @@ pub(crate) fn join(at: At, thread: Tid) -> Option<()> {
         dest.clock.join(&clock);
         dest.dpor.join(&dpor);
         Ok::<(), String>(())
-    })?.unwrap_or_else(|found| stop(found));
+    })?
+    .unwrap_or_else(|found| stop(found));
     Some(())
 }
 
@@ -868,8 +870,9 @@ pub(crate) fn unpark(at: At, thread: Tid, epoch: u64) -> Option<()> {
                     th.state = State::Runnable;
                 }
                 State::Terminated => {}
-                State::Runnable | State::Yield
-                | State::Blocked(Wait::Object(_) | Wait::Notify(_) | Wait::Join(_)) => th.token = true,
+                State::Runnable | State::Yield | State::Blocked(Wait::Object(_) | Wait::Notify(_) | Wait::Join(_)) => {
+                    th.token = true
+                }
             }
             Ok(())
         },

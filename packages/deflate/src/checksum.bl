@@ -159,7 +159,9 @@ const fn multiply(mut a: u32, mut b: u32) -> u32 {
 /// The register after the rounds of three streams of `WORDS` words that `words` begins with, and the words after them.
 #[inline(always)]
 fn crc_streams<const WORDS: usize>(mut c: u32, words: &[[u8; 8]], past: u32) -> (u32, &[[u8; 8]]) {
-    const { assert!(WORDS % 4 == 0); }
+    const {
+        assert!(WORDS % 4 == 0);
+    }
     let mut rest = words;
     while let Some((first, after)) = rest.split_first_chunk::<WORDS>() {
         let Some((second, after)) = after.split_first_chunk::<WORDS>() else { break };

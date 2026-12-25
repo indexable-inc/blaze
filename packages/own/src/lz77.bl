@@ -137,12 +137,7 @@ fn hash8_tagged(val: u64, pos: usize, log: u32) -> (usize, u32) {
 /// All pointers must come from one readable byte slice of at least eight bytes.
 /// `b_end` is its exclusive end, `b_end8 = b_end - 8`, and `a <= b <= b_end`.
 #[inline(always)]
-unsafe fn match_len_ptr(
-    mut a: *const u8,
-    mut b: *const u8,
-    b_end8: *const u8,
-    b_end: *const u8,
-) -> usize {
+unsafe fn match_len_ptr(mut a: *const u8, mut b: *const u8, b_end8: *const u8, b_end: *const u8) -> usize {
     let b_start = b;
     // SAFETY: Caller guarantees `a <= b <= b_end` within the same input slice and
     // `b_end8 == b_end.sub(8)` (which holds whenever `'scan` enters since `end >= 34`).
@@ -160,8 +155,7 @@ unsafe fn match_len_ptr(
                 if b > b_end8 {
                     break;
                 }
-                let diff =
-                    ptr::read_unaligned(a.cast::<u64>()) ^ ptr::read_unaligned(b.cast::<u64>());
+                let diff = ptr::read_unaligned(a.cast::<u64>()) ^ ptr::read_unaligned(b.cast::<u64>());
                 if diff != 0 {
                     let tz = (diff.to_le().trailing_zeros() >> 3).widen_to::<usize>();
                     return b.offset_from(b_start).unsigned_abs() + tz;
@@ -336,9 +330,7 @@ unsafe fn lz77_scan_fast_leaf(
             let can_check_r0 = off_in_bounds(r0, win, pos + 1);
             let (mut hit_pos, cur8, prev_entry) = loop {
                 let c0 = read_u64_unaligned(base.add(pos));
-                if can_check_r0
-                    && (c0 >> 8).truncate_to::<u32>() == read_u32_unaligned(base.add(pos + 1 - r0))
-                {
+                if can_check_r0 && (c0 >> 8).truncate_to::<u32>() == read_u32_unaligned(base.add(pos + 1 - r0)) {
                     break (pos + 1, 0u64, 0u32);
                 }
                 let (h0, e0) = hash7_tagged(c0, pos, LZ77_FAST_HASH_LOG);
@@ -370,8 +362,7 @@ unsafe fn lz77_scan_fast_leaf(
                 // (`hit_pos > lit_anchor`, `1 <= r0 <= hit_pos`, `r0 <= win`, first 4 bytes
                 // already verified equal).
                 let pp = hit_pos - r0;
-                let d =
-                    read_u64_unaligned(base.add(hit_pos)) ^ read_u64_unaligned(base.add(pp));
+                let d = read_u64_unaligned(base.add(hit_pos)) ^ read_u64_unaligned(base.add(pp));
                 (r0, pp, d)
             } else {
                 let off = offset_from_entry(hit_pos, prev_entry);
@@ -397,15 +388,8 @@ unsafe fn lz77_scan_fast_leaf(
             };
 
             // Preserve `lit_len >= 1` on `rep[0]` matches so `ov = 1` stays valid (RFC 8878 §3.1.1.5).
-            let back_floor = if off == r0 && hit_pos > lit_anchor {
-                lit_anchor + 1
-            } else {
-                lit_anchor
-            };
-            while hit_pos > back_floor
-                && prev_pos > 0
-                && *base.add(hit_pos - 1) == *base.add(prev_pos - 1)
-            {
+            let back_floor = if off == r0 && hit_pos > lit_anchor { lit_anchor + 1 } else { lit_anchor };
+            while hit_pos > back_floor && prev_pos > 0 && *base.add(hit_pos - 1) == *base.add(prev_pos - 1) {
                 hit_pos -= 1;
                 prev_pos -= 1;
                 ml += 1;
@@ -459,11 +443,7 @@ unsafe fn lz77_scan_fast_leaf(
             lit_dst = lit_dst.add(lit_len);
             ptr::write(
                 seq_dst,
-                SeqOp {
-                    lit_len: lit_len.truncate_to::<u32>(),
-                    match_len: ml.truncate_to::<u32>(),
-                    offset: ov,
-                },
+                SeqOp { lit_len: lit_len.truncate_to::<u32>(), match_len: ml.truncate_to::<u32>(), offset: ov },
             );
             seq_dst = seq_dst.add(1);
 
@@ -495,14 +475,7 @@ unsafe fn lz77_scan_fast_leaf(
                 } else {
                     8 + match_len_ptr(base.add(rprev0 + 8), base.add(pos + 8), b_end8, b_end)
                 };
-                ptr::write(
-                    seq_dst,
-                    SeqOp {
-                        lit_len: 0,
-                        match_len: rml.truncate_to::<u32>(),
-                        offset: 1,
-                    },
-                );
+                ptr::write(seq_dst, SeqOp { lit_len: 0, match_len: rml.truncate_to::<u32>(), offset: 1 });
                 seq_dst = seq_dst.add(1);
                 pos += rml;
                 lit_anchor = pos;
@@ -516,11 +489,7 @@ unsafe fn lz77_scan_fast_leaf(
         }
 
         *rep = [r0, r1, r2];
-        (
-            lit_dst.offset_from(lit_start).unsigned_abs(),
-            seq_dst.offset_from(seq_start).unsigned_abs(),
-            lit_anchor,
-        )
+        (lit_dst.offset_from(lit_start).unsigned_abs(), seq_dst.offset_from(seq_start).unsigned_abs(), lit_anchor)
     }
 }
 
@@ -616,12 +585,7 @@ unsafe fn insert_dfast_short(base: *const u8, ht_short: *mut u32, pos: usize) {
 /// Meet [`insert_dfast_short`]'s requirements and supply a separate exclusive,
 /// aligned `DFAST_LONG_U32S`-entry table at `ht_long`.
 #[inline(always)]
-unsafe fn insert_dfast_both(
-    base: *const u8,
-    ht_long: *mut u32,
-    ht_short: *mut u32,
-    pos: usize,
-) {
+unsafe fn insert_dfast_both(base: *const u8, ht_long: *mut u32, ht_short: *mut u32, pos: usize) {
     // SAFETY: Caller guarantees `pos + 8 <= input.len()`, `ht_long` has
     // `1 << DFAST_LONG_LOG` entries, and `ht_short` has `1 << DFAST_SHORT_LOG` entries.
     unsafe {
@@ -790,12 +754,7 @@ unsafe fn lz77_scan_default_leaf(
                                 let ml1 = if diff1 != 0 {
                                     (diff1.trailing_zeros() >> 3).widen_to::<usize>()
                                 } else {
-                                    8 + match_len_ptr(
-                                        base.add(cl1 + 8),
-                                        base.add(p1 + 8),
-                                        b_end8,
-                                        b_end,
-                                    )
+                                    8 + match_len_ptr(base.add(cl1 + 8), base.add(p1 + 8), b_end8, b_end)
                                 };
                                 if ml1 > m_ml + 1 || (ml1 > m_ml && off1 < (m_off >> 2)) {
                                     m_pos = p1;
@@ -848,12 +807,7 @@ unsafe fn lz77_scan_default_leaf(
                                 let ml1 = if diff1 != 0 {
                                     (diff1.trailing_zeros() >> 3).widen_to::<usize>()
                                 } else {
-                                    8 + match_len_ptr(
-                                        base.add(cl1 + 8),
-                                        base.add(p1 + 8),
-                                        b_end8,
-                                        b_end,
-                                    )
+                                    8 + match_len_ptr(base.add(cl1 + 8), base.add(p1 + 8), b_end8, b_end)
                                 };
                                 if ml1 > m_ml + 1 || (ml1 > m_ml && off1 < (m_off >> 2)) {
                                     m_pos = p1;
@@ -879,12 +833,7 @@ unsafe fn lz77_scan_default_leaf(
                             let rml = if rdiff != 0 {
                                 (rdiff.trailing_zeros() >> 3).widen_to::<usize>()
                             } else {
-                                8 + match_len_ptr(
-                                    base.add(rprev + 8),
-                                    base.add(p1 + 8),
-                                    b_end8,
-                                    b_end,
-                                )
+                                8 + match_len_ptr(base.add(rprev + 8), base.add(p1 + 8), b_end8, b_end)
                             };
                             if rml + 1 >= m_ml {
                                 m_pos = p1;
@@ -910,12 +859,7 @@ unsafe fn lz77_scan_default_leaf(
                                     let ml1 = if diff1 != 0 {
                                         (diff1.trailing_zeros() >> 3).widen_to::<usize>()
                                     } else {
-                                        8 + match_len_ptr(
-                                            base.add(cs1 + 8),
-                                            base.add(p1 + 8),
-                                            b_end8,
-                                            b_end,
-                                        )
+                                        8 + match_len_ptr(base.add(cs1 + 8), base.add(p1 + 8), b_end8, b_end)
                                     };
                                     if ml1 >= m_ml + 2 || (ml1 == m_ml + 1 && off1 < (m_off >> 2)) {
                                         m_pos = p1;
@@ -931,15 +875,8 @@ unsafe fn lz77_scan_default_leaf(
             }
 
             // Preserve `lit_len >= 1` on `rep[0]` matches so `ov = 1` stays valid (RFC 8878 §3.1.1.5).
-            let back_floor = if m_off == r0 && m_pos > lit_anchor {
-                lit_anchor + 1
-            } else {
-                lit_anchor
-            };
-            while m_pos > back_floor
-                && m_prev > 0
-                && *base.add(m_pos - 1) == *base.add(m_prev - 1)
-            {
+            let back_floor = if m_off == r0 && m_pos > lit_anchor { lit_anchor + 1 } else { lit_anchor };
+            while m_pos > back_floor && m_prev > 0 && *base.add(m_pos - 1) == *base.add(m_prev - 1) {
                 m_pos -= 1;
                 m_prev -= 1;
                 m_ml += 1;
@@ -993,11 +930,7 @@ unsafe fn lz77_scan_default_leaf(
             lit_dst = lit_dst.add(lit_len);
             ptr::write(
                 seq_dst,
-                SeqOp {
-                    lit_len: lit_len.truncate_to::<u32>(),
-                    match_len: m_ml.truncate_to::<u32>(),
-                    offset: ov,
-                },
+                SeqOp { lit_len: lit_len.truncate_to::<u32>(), match_len: m_ml.truncate_to::<u32>(), offset: ov },
             );
             seq_dst = seq_dst.add(1);
 
@@ -1072,11 +1005,7 @@ unsafe fn lz77_scan_default_leaf(
                 }
                 ptr::write(
                     seq_dst,
-                    SeqOp {
-                        lit_len: r_lits.truncate_to::<u32>(),
-                        match_len: rml.truncate_to::<u32>(),
-                        offset: r_ov,
-                    },
+                    SeqOp { lit_len: r_lits.truncate_to::<u32>(), match_len: rml.truncate_to::<u32>(), offset: r_ov },
                 );
                 seq_dst = seq_dst.add(1);
                 pos = rp + rml;
@@ -1088,11 +1017,7 @@ unsafe fn lz77_scan_default_leaf(
         }
 
         *rep = [r0, r1, r2];
-        (
-            lit_dst.offset_from(lit_start).unsigned_abs(),
-            seq_dst.offset_from(seq_start).unsigned_abs(),
-            lit_anchor,
-        )
+        (lit_dst.offset_from(lit_start).unsigned_abs(), seq_dst.offset_from(seq_start).unsigned_abs(), lit_anchor)
     }
 }
 
@@ -1171,12 +1096,7 @@ pub fn lz77_scan_default<A: Allocator>(
 /// 256 readable, aligned `u32` entries with `entry >> 16 <= 11`. Provide
 /// `len + (len >> 1) + 24` exclusive output bytes disjoint from both inputs.
 #[inline(never)]
-unsafe fn huff_encode_stream_leaf(
-    src_base: *const u8,
-    len: usize,
-    codes_ptr: *const u32,
-    out_start: *mut u8,
-) -> usize {
+unsafe fn huff_encode_stream_leaf(src_base: *const u8, len: usize, codes_ptr: *const u32, out_start: *mut u8) -> usize {
     let mut out_ptr = out_start;
     let mut buf: u64 = 0;
     let mut bits: u32 = 0;
@@ -1285,12 +1205,7 @@ pub fn huff_encode_stream_raw<A: Allocator>(
     // SAFETY: The validated widths and reservation cover the encoded prefix and flush slack.
     unsafe {
         let out_start = dst.as_mut_ptr().add(start_len);
-        let written = huff_encode_stream_leaf(
-            segment.as_ptr(),
-            segment.len(),
-            packed_codes.as_ptr(),
-            out_start,
-        );
+        let written = huff_encode_stream_leaf(segment.as_ptr(), segment.len(), packed_codes.as_ptr(), out_start);
         dst.set_len(start_len + written);
     }
 
@@ -1398,12 +1313,9 @@ pub fn huff_encode_stream_checked_raw<A: Allocator>(
     // return, `dst.set_len` is not called so `dst.len()` remains `start_len`.
     unsafe {
         let out_start = dst.as_mut_ptr().add(start_len);
-        let Some(written) = huff_encode_stream_checked_leaf(
-            segment.as_ptr(),
-            segment.len(),
-            packed_codes.as_ptr(),
-            out_start,
-        ) else {
+        let Some(written) =
+            huff_encode_stream_checked_leaf(segment.as_ptr(), segment.len(), packed_codes.as_ptr(), out_start)
+        else {
             return Ok(false);
         };
         dst.set_len(start_len + written);
@@ -1594,8 +1506,7 @@ unsafe fn fse_pack_sequences_leaf(
             // Stage 2: Execute all 3 FSE state transitions back-to-back in one branch-free basic
             // block so OoO overlaps all 6 table loads and `next_{of,ml,ll}` stay back-edge-only
             // for in-place co-coloring with zero back-edge state moves.
-            let (next_of, of_st_bits, of_st_nb) =
-                fse_step_indexed::<8>(&tables.of_tt, &tables.of_st, of_b, of_state);
+            let (next_of, of_st_bits, of_st_nb) = fse_step_indexed::<8>(&tables.of_tt, &tables.of_st, of_b, of_state);
             let (next_ml, ml_st_bits, ml_st_nb) =
                 fse_step_indexed::<9>(&tables.ml_tt, &tables.ml_st, ml_code, ml_state);
             let (next_ll, ll_st_bits, ll_st_nb) =
@@ -1685,14 +1596,11 @@ pub fn fse_pack_sequences_fast<A: Allocator>(
     for seq in raw_seqs.iter().take(n - 1) {
         assert!(seq.lit_len < 131_072 && seq.match_len >= 3 && seq.match_len < 131_075);
     }
-    let max_bytes = n
-        .checked_mul(12)
-        .and_then(|bytes| bytes.checked_add(48))
-        .ok_or(AllocFailure::CapacityOverflow {
-            what: "u8",
-            len: comp_buf.len(),
-            additional: n,
-        })?;
+    let max_bytes = n.checked_mul(12).and_then(|bytes| bytes.checked_add(48)).ok_or(AllocFailure::CapacityOverflow {
+        what: "u8",
+        len: comp_buf.len(),
+        additional: n,
+    })?;
     comp_buf.try_reserve(max_bytes)?;
 
     let start_len = comp_buf.len();
@@ -1817,12 +1725,10 @@ mod tests {
         );
 
         codes[255] = 12 << 16;
-        assert!(catch_unwind(|| {
-            huff_encode_stream_raw(&segment, &codes, &mut Vec::new_in(Global))
-        }).is_err());
-        assert!(catch_unwind(|| {
-            huff_encode_stream_checked_raw(&segment, &codes, &mut Vec::new_in(Global))
-        }).is_err());
+        assert!(catch_unwind(|| { huff_encode_stream_raw(&segment, &codes, &mut Vec::new_in(Global)) }).is_err());
+        assert!(
+            catch_unwind(|| { huff_encode_stream_checked_raw(&segment, &codes, &mut Vec::new_in(Global)) }).is_err()
+        );
     }
 
     const SEQ: SeqOp = SeqOp { lit_len: 0, match_len: 3, offset: 1 };
@@ -1839,8 +1745,7 @@ mod tests {
     ) -> Result<Vec<u8, Global>, AllocFailure> {
         let mut dst = Vec::new_in(Global);
         fse_pack_sequences_fast(
-            seqs, ll, ml, tables, init[0], init[1], init[2],
-            0, widths[0], 0, widths[1], 0, widths[2], &mut dst,
+            seqs, ll, ml, tables, init[0], init[1], init[2], 0, widths[0], 0, widths[1], 0, widths[2], &mut dst,
         )?;
         Ok(dst)
     }

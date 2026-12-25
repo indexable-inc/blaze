@@ -28,18 +28,20 @@ pub use system::{Event, ObserverBuilder, Phase, SystemBuilder, TableIter};
 pub use world::{ComponentView, World, WorldRef};
 
 use crate::engine::{ResolvedId, WorldCore};
-use blaze_ecs::Entity as EcsEntity;
 use ::core::marker::PhantomData;
+use blaze_ecs::Entity as EcsEntity;
 use hyperion_api_layouts::ApiComponent;
 use hyperion_layout::layout::Layout as LayoutTrait;
 
 #[doc(hidden)]
 pub mod __private {
-    pub use blaze_int::Cast;
     pub use crate::migrate::{GOLDENS, Golden, GoldenField};
-    pub use hyperion_api_layouts::ApiComponent;
-    pub use hyperion_layout::layout::{EnumKind, Field, Form, Layout, Prim, Proof, Recipe, Variant, raw_name, serialize};
+    pub use blaze_int::Cast;
     pub use blaze_registry::register;
+    pub use hyperion_api_layouts::ApiComponent;
+    pub use hyperion_layout::layout::{
+        EnumKind, Field, Form, Layout, Prim, Proof, Recipe, Variant, raw_name, serialize,
+    };
 
     /// Read the compiler's numeric tag in const recipes, even for padded enums.
     pub const fn discriminant<T: core::marker::DiscriminantKind>(value: &T) -> T::Discriminant {
@@ -57,8 +59,8 @@ pub mod __private {
 pub mod prelude {
     pub use crate::flecs;
     pub use crate::{
-        Component, ComponentId, Entity, EntityView, Get, IntoId, Layout, Phase, Prop, PropDef, PropKind,
-        PropValues, Query, QueryBuilder, ScriptString, TableIter, TemplateApplyFn, VarValue, World, WorldRef,
+        Component, ComponentId, Entity, EntityView, Get, IntoId, Layout, Phase, Prop, PropDef, PropKind, PropValues,
+        Query, QueryBuilder, ScriptString, TableIter, TemplateApplyFn, VarValue, World, WorldRef,
     };
 }
 
@@ -113,9 +115,7 @@ impl IntoId for u64 {
 impl<T: ComponentId> IntoId for Comp<T> {
     fn into_id(self, core: &mut WorldCore) -> ResolvedId {
         match core.resolve_comp::<T>().and_then(|idx| core.comps.get(idx)) {
-            Some(c) => {
-                ResolvedId::Component { cid: c.cid, entity: c.entity }
-            }
+            Some(c) => ResolvedId::Component { cid: c.cid, entity: c.entity },
             None => ResolvedId::Null,
         }
     }

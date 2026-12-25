@@ -14,12 +14,12 @@
 
 use core::fmt;
 
-use blaze_stop::Unfinished;
 use blaze_runtime::{
     cx::Cx,
     hosted::{self, Refused},
     io::Io,
 };
+use blaze_stop::Unfinished;
 
 /// The battery's state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,7 +65,8 @@ impl Power {
     }
 
     pub fn battery(&self, cx: &Cx) -> Result<Battery, PowerError> {
-        hosted::call(&self.io, cx, |host| Ok(host.script::<SimPower>().battery)).map_err(|kind| PowerError { op: PowerOp::Battery, kind })
+        hosted::call(&self.io, cx, |host| Ok(host.script::<SimPower>().battery))
+            .map_err(|kind| PowerError { op: PowerOp::Battery, kind })
     }
 
     /// The machine kept awake until the guard is ended.

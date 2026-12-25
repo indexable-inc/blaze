@@ -32,11 +32,11 @@ use core::{marker::PhantomData, ops::Range};
 
 use blaze_own::AllocFailure;
 
-use blaze_own::error::{fail, overflow};
-use blaze_typed_table::Id;
-use blaze_inline_vec::InlineVec;
 #[cfg(test)]
 use blaze_collection_check::plant::{self, Plant};
+use blaze_inline_vec::InlineVec;
+use blaze_own::error::{fail, overflow};
+use blaze_typed_table::Id;
 
 /// One run: `start..end`, never empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

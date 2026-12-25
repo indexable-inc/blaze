@@ -49,7 +49,8 @@ pub enum Mood {
 }
 
 impl Mood {
-    pub const ALL: [Self; 7] = [Self::Idle, Self::Thinking, Self::Working, Self::Happy, Self::Confused, Self::Sleeping, Self::Wave];
+    pub const ALL: [Self; 7] =
+        [Self::Idle, Self::Thinking, Self::Working, Self::Happy, Self::Confused, Self::Sleeping, Self::Wave];
 
     /// Its name in the scene (`mascot.<name>`).
     #[must_use]
@@ -617,7 +618,8 @@ impl Mascot {
             return None;
         }
         let springs = self.antenna.iter().flatten().chain(&self.arm).any(|o| !o.calm(0.0));
-        let look = self.look_v.iter().any(|v| v.abs() > 1e-3) || self.look.iter().zip(self.look_goal()).any(|(v, target)| (*v - target).abs() > 1e-3);
+        let look = self.look_v.iter().any(|v| v.abs() > 1e-3)
+            || self.look.iter().zip(self.look_goal()).any(|(v, target)| (*v - target).abs() > 1e-3);
         [
             ("breath", self.breathing()),
             ("travel", self.moving()),
@@ -657,11 +659,17 @@ impl Mascot {
 
     fn blink_gap(&self) -> f64 {
         let m = &self.tuning.motion;
-        self.t + f64::from(m.blink_min + (m.blink_max - m.blink_min).max(0.0) * chance(self.seed, self.blink_k.wrapping_mul(2)))
+        self.t
+            + f64::from(
+                m.blink_min + (m.blink_max - m.blink_min).max(0.0) * chance(self.seed, self.blink_k.wrapping_mul(2)),
+            )
     }
 
     fn fidget_gap(&self) -> f64 {
-        self.t + f64::from(self.tuning.motion.fidget_every.max(0.5) * (0.7 + 0.6 * chance(self.seed ^ 0xf1d6, self.fidget_k)))
+        self.t
+            + f64::from(
+                self.tuning.motion.fidget_every.max(0.5) * (0.7 + 0.6 * chance(self.seed ^ 0xf1d6, self.fidget_k)),
+            )
     }
 
     fn blink_span(&self) -> f64 {
@@ -735,7 +743,8 @@ impl Mascot {
     fn substep(&mut self, h: f32) {
         let m = self.tuning.motion;
         // The state machine: a doze, a one-shot's end, and a crossfade whenever the mood shown changes.
-        if self.base == Mood::Idle && !self.asleep && self.arrived() && self.t - self.poked >= f64::from(m.sleep_after) {
+        if self.base == Mood::Idle && !self.asleep && self.arrived() && self.t - self.poked >= f64::from(m.sleep_after)
+        {
             self.asleep = true;
         }
         if self.shot.is_some_and(|(s, at)| self.t - at >= f64::from(self.tuning.clip(s).length)) {
@@ -763,7 +772,10 @@ impl Mascot {
             }
             if self.shown.0 == Mood::Idle && self.target.is_none() && chance(self.seed ^ 0x61a7, self.fidget_k) < 0.65 {
                 let k = self.fidget_k.wrapping_mul(7);
-                let g = [chance(self.seed, k.wrapping_add(3)) * 1.6 - 0.8, chance(self.seed, k.wrapping_add(5)) * 0.8 - 0.5];
+                let g = [
+                    chance(self.seed, k.wrapping_add(3)) * 1.6 - 0.8,
+                    chance(self.seed, k.wrapping_add(5)) * 0.8 - 0.5,
+                ];
                 self.glance = Some((g, self.t));
             }
             self.fidget = self.fidget_gap();
@@ -771,7 +783,8 @@ impl Mascot {
         if self.glance.is_some_and(|(_, at)| self.t - at > 1.4) {
             self.glance = None;
         }
-        let breath = if self.t < self.breath_until { (TAU * elapsed((self.t - self.breath_t0) / period)).sin() } else { 0.0 };
+        let breath =
+            if self.t < self.breath_until { (TAU * elapsed((self.t - self.breath_t0) / period)).sin() } else { 0.0 };
 
         if self.t >= self.blink_next {
             self.blink_at = self.blink_next;
@@ -904,7 +917,13 @@ impl Mascot {
             match leg.gait {
                 Gait::Hop => {
                     let climb = ((y - ty) / cell).max(0.0);
-                    self.hop = Some(Hop { at: self.t, from: self.pos, to: leg.to, air: m.hop_time.max(0.1), height: m.hop_height * self.cells + climb });
+                    self.hop = Some(Hop {
+                        at: self.t,
+                        from: self.pos,
+                        to: leg.to,
+                        air: m.hop_time.max(0.1),
+                        height: m.hop_height * self.cells + climb,
+                    });
                     self.speed = 0.0;
                 }
                 Gait::Walk => {

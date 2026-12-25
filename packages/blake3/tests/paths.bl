@@ -10,11 +10,7 @@ use blaze_sim::{Config, Tape};
 
 /// Lengths: every one to 4,097 bytes; under Miri, those at each block and chunk boundary.
 fn lengths() -> Vec<usize> {
-    if cfg!(miri) {
-        vec![0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 1023, 1024, 1025, 2049]
-    } else {
-        (0..=4097).collect()
-    }
+    if cfg!(miri) { vec![0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 1023, 1024, 1025, 2049] } else { (0..=4097).collect() }
 }
 
 /// Offsets of the input from a 16-byte boundary: all 16; under Miri, three.
@@ -144,17 +140,9 @@ fn twin_at<const N: usize>(tape: &Tape) {
     for flag in &mut flags {
         *flag = tape.range(0..128, "flags").narrow_or_stop::<u32>();
     }
-    let got = lanes::compress_each(
-        &cv_columns,
-        &block_columns,
-        low,
-        high,
-        lens,
-        flags,
-    );
+    let got = lanes::compress_each(&cv_columns, &block_columns, low, high, lens, flags);
     for lane in 0..N {
-        let want =
-            blaze_blake3::compress(&cvs[lane], &blocks[lane], counters[lane], lens[lane], flags[lane]);
+        let want = blaze_blake3::compress(&cvs[lane], &blocks[lane], counters[lane], lens[lane], flags[lane]);
         for word in 0..8 {
             assert_eq!(got[word][lane], want[word], "lane {lane} of {N}, word {word}");
         }

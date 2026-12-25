@@ -9,18 +9,19 @@ pub type How { Text | Glob | Regex }
 pub type Pattern(kind: Kind, fold: bool)
 
 type Kind {
-    All
-    | /// It is a part of the name.
-      Text(Vec<u8>)
-    | Glob(String)
-    | Regex(Regex<Global>)
+    All |
+    /// It is a part of the name.
+    Text(Vec<u8>) |
+    Glob(String) |
+    Regex(Regex<Global>)
 }
 
 impl Pattern {
     /// With `fold` capitals and small letters are the same.
     pub fn new(text: &str, how: How, fold: bool) -> Result<Pattern, String> {
         // Such an expression matches what is written, and nothing else.
-        let plain = how == .Text || how == .Regex && !text.contains(['\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$']);
+        let plain = how == .Text
+            || how == .Regex && !text.contains(['\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$']);
         let kind = if text.is_empty() && how != .Glob {
             Kind::All
         } else if plain && (text.is_ascii() || !fold) {
@@ -72,7 +73,8 @@ fn escaped(text: &str) -> String {
 
 #[test]
 fn names_that_match() {
-    let is = |text: &str, how: How, fold: bool, name: &str| Pattern::new(text, how, fold).unwrap().is_in(name.as_bytes());
+    let is =
+        |text: &str, how: How, fold: bool, name: &str| Pattern::new(text, how, fold).unwrap().is_in(name.as_bytes());
     assert!(is("", How::Regex, false, "any"));
     assert!(is("oo", How::Regex, true, "FOO") && !is("oo", How::Regex, false, "FOO"));
     assert!(is(r"^f.*\.log$", How::Regex, false, "foo.log") && !is(r"^f.*\.log$", How::Regex, false, "foo_log"));

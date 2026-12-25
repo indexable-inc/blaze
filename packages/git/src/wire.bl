@@ -26,7 +26,8 @@ use blaze_hash::BuildKeyHasher;
 use blaze_hash::cap::{Map, Set};
 // Packet framing and pack compression write directly to allocator-generic codec buffers.
 use blaze_own::{
-    Alloc, Vec as CodecVec, cap::Vec,
+    Alloc, Vec as CodecVec,
+    cap::Vec,
     planted::{NoPlant, Planted},
 };
 
@@ -34,13 +35,10 @@ use crate::{
     ErrorKind, GitError, GitFile,
     guarded::{Scratch, Text, guard},
     objects::{TreeIter, parse_commit},
-    pack_write::{PackWriteOpts, format_usize_dec, UnpackStats, unpack_pack_into_store_planted, write_pack_bounded},
+    pack_write::{PackWriteOpts, UnpackStats, format_usize_dec, unpack_pack_into_store_planted, write_pack_bounded},
     plant::GitEnginePlant,
     refs::valid_ref_name,
-    storage::{
-        ObjectStore, RefEntry, RefTarget, RefUpdate, RefUpdateStatus, RepoStore, ZERO_OID, parse_tag,
-        peel_tag,
-    },
+    storage::{ObjectStore, RefEntry, RefTarget, RefUpdate, RefUpdateStatus, RepoStore, ZERO_OID, parse_tag, peel_tag},
 };
 
 pub const SERVER_AGENT: &[u8] = b"agent=blaze-git/1";
@@ -125,9 +123,7 @@ fn queue_object(
         if let Some(want) = expected {
             if let Some(got) = *known {
                 if got != want {
-                    return Err(GitError {
-                        file: GitFile::Wire, at: 0, kind: ErrorKind::WrongObjectKind { want, got },
-                    });
+                    return Err(GitError { file: GitFile::Wire, at: 0, kind: ErrorKind::WrongObjectKind { want, got } });
                 }
             }
             *known = Some(want);
@@ -137,8 +133,7 @@ fn queue_object(
             return Err(wire_budget(0));
         }
         seen.try_insert(oid, expected).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
-        current.try_push(oid)
-            .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
+        current.try_push(oid).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
     }
     Ok(())
 }
@@ -205,7 +200,9 @@ fn collect_with_boundary<'a, S: ObjectStore<'a> + ?Sized>(
                 if let Some(want) = *expected {
                     if kind != want {
                         return Err(GitError {
-                            file: GitFile::Wire, at: 0, kind: ErrorKind::WrongObjectKind { want, got: kind },
+                            file: GitFile::Wire,
+                            at: 0,
+                            kind: ErrorKind::WrongObjectKind { want, got: kind },
                         });
                     }
                 }
@@ -214,22 +211,25 @@ fn collect_with_boundary<'a, S: ObjectStore<'a> + ?Sized>(
                     ObjectKind::Commit => {
                         let c = parse_commit(oid, &buf)?;
                         if emit {
-                            commits.try_push(oid)
-                                .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
+                            commits.try_push(oid).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                         }
                         queue_object(&mut seen.0, &mut current, c.tree, Some(ObjectKind::Tree), limit)?;
                         if !excluding && deepen.is_some_and(|d| depth >= d) {
                             if c.parents().next().is_some() {
-                                boundary.try_push(oid)
-                                    .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
+                                boundary.try_push(oid).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                             }
                         } else {
                             for parent in c.parents() {
-                                if queued_parents.0.try_insert(parent).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))? {
+                                if queued_parents
+                                    .0
+                                    .try_insert(parent)
+                                    .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?
+                                {
                                     if queued_parents.0.len() > most {
                                         return Err(wire_budget(0));
                                     }
-                                    parents.try_push(parent)
+                                    parents
+                                        .try_push(parent)
                                         .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                                 }
                             }
@@ -238,15 +238,13 @@ fn collect_with_boundary<'a, S: ObjectStore<'a> + ?Sized>(
                     ObjectKind::Tag => {
                         let tag = parse_tag(oid, &buf)?;
                         if emit {
-                            tags.try_push(oid)
-                                .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
+                            tags.try_push(oid).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                         }
                         queue_object(&mut seen.0, &mut current, tag.object, Some(tag.target_kind), limit)?;
                     }
                     ObjectKind::Tree => {
                         if emit {
-                            trees.try_push(oid)
-                                .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
+                            trees.try_push(oid).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                         }
                         let mut iter = TreeIter::new(oid, &buf);
                         while let Some(e) = iter.next_entry()? {
@@ -262,8 +260,7 @@ fn collect_with_boundary<'a, S: ObjectStore<'a> + ?Sized>(
                             return Err(GitError { file: GitFile::Wire, at: 0, kind: ErrorKind::ChecksumMismatch });
                         }
                         if emit {
-                            blobs.try_push(oid)
-                                .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
+                            blobs.try_push(oid).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                         }
                     }
                 }
@@ -290,16 +287,10 @@ fn collect_with_boundary<'a, S: ObjectStore<'a> + ?Sized>(
 // The dependency's pkt-line codec writes into a stored-allocator vector. Keep that
 // buffer local to framing and drain sideband packets as we go, even for large packs.
 fn append_wire(out: &mut Vec<u8>, bytes: &[u8], alloc: Alloc<'_>) -> Result<(), GitError> {
-    with alloc = alloc { out.try_extend_from_slice(bytes) }
-        .map_err(|why| packet_error(out.len(), PktWhy::Alloc(why)))
+    with alloc = alloc { out.try_extend_from_slice(bytes) }.map_err(|why| packet_error(out.len(), PktWhy::Alloc(why)))
 }
 
-fn write_sideband(
-    band: u8,
-    payload: &[u8],
-    out: &mut Vec<u8>,
-    alloc: Alloc<'_>,
-) -> Result<(), GitError> {
+fn write_sideband(band: u8, payload: &[u8], out: &mut Vec<u8>, alloc: Alloc<'_>) -> Result<(), GitError> {
     // Max pkt-line payload is 65516; reserve 1 byte for band prefix.
     const CHUNK: usize = 65_500;
     let mut packet = CodecVec::new_in(alloc);
@@ -349,9 +340,9 @@ fn wire_budget(at: usize) -> GitError {
 fn packet_error(at: usize, why: PktWhy) -> GitError {
     match why {
         PktWhy::Alloc(why) => GitError::allocation(GitFile::Wire, at, why),
-        PktWhy::Remote | PktWhy::Unexpected => GitError {
-            file: GitFile::Wire, at: crate::offset(at), kind: ErrorKind::UnexpectedReply,
-        },
+        PktWhy::Remote | PktWhy::Unexpected => {
+            GitError { file: GitFile::Wire, at: crate::offset(at), kind: ErrorKind::UnexpectedReply }
+        }
         PktWhy::Length | PktWhy::Truncated | PktWhy::Band { .. } => pkt_err(at),
     }
 }
@@ -367,11 +358,7 @@ fn wire_text(bytes: &[u8], at: usize) -> Result<&str, GitError> {
 }
 
 fn number_error(at: usize, error: core::num::ParseIntError) -> GitError {
-    if matches!(error.kind(), core::num::IntErrorKind::PosOverflow) {
-        wire_budget(at)
-    } else {
-        pkt_err(at)
-    }
+    if matches!(error.kind(), core::num::IntErrorKind::PosOverflow) { wire_budget(at) } else { pkt_err(at) }
 }
 
 fn pkt_err(at: usize) -> GitError {
@@ -490,7 +477,8 @@ impl UploadPackServer {
                                     if prefixes.len() >= limits.most_commands || pfx.len() > crate::MAX_PATH_BYTES {
                                         return Err(wire_budget(lines.offset()));
                                     }
-                                    prefixes.try_push(wire_text(pfx, lines.offset() - arg.len() + b"ref-prefix ".len())?)
+                                    prefixes
+                                        .try_push(wire_text(pfx, lines.offset() - arg.len() + b"ref-prefix ".len())?)
                                         .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                                 }
                             }
@@ -521,15 +509,13 @@ impl UploadPackServer {
                                         return Err(wire_budget(lines.offset()));
                                     }
                                     let oid = Oid::parse_hex(hex).ok_or_else(|| pkt_err(lines.offset()))?;
-                                    wants.try_push(oid)
-                                        .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
+                                    wants.try_push(oid).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                                 } else if let Some(hex) = t.strip_prefix(b"have ") {
                                     if haves.len() >= limits.most_haves {
                                         return Err(wire_budget(lines.offset()));
                                     }
                                     let oid = Oid::parse_hex(hex).ok_or_else(|| pkt_err(lines.offset()))?;
-                                    haves.try_push(oid)
-                                        .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
+                                    haves.try_push(oid).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                                 } else if t == b"done" {
                                     done = true;
                                 } else if t == b"wait-for-done" {
@@ -538,8 +524,8 @@ impl UploadPackServer {
                                     ofs_delta = true;
                                 } else if let Some(bytes) = t.strip_prefix(b"deepen ") {
                                     let at = lines.offset() - arg.len() + b"deepen ".len();
-                                    let d = wire_text(bytes, at)?.parse::<u32>()
-                                        .map_err(|error| number_error(at, error))?;
+                                    let d =
+                                        wire_text(bytes, at)?.parse::<u32>().map_err(|error| number_error(at, error))?;
                                     if deepen.is_some() || d == 0 || !bytes.iter().all(u8::is_ascii_digit) {
                                         return Err(pkt_err(lines.offset()));
                                     }
@@ -558,7 +544,8 @@ impl UploadPackServer {
                         let mut common_haves = Scratch::new();
                         for &h in haves.iter() {
                             if store.has_object(&h) {
-                                common_haves.try_push(h)
+                                common_haves
+                                    .try_push(h)
                                     .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                             }
                         }
@@ -623,9 +610,8 @@ impl UploadPackServer {
         alloc: Alloc<'a>,
         out: &mut CodecVec<u8, impl Allocator>,
     ) -> Result<(), GitError> {
-        let matches_prefix = |name: &str| -> bool {
-            prefixes.is_empty() || prefixes.iter().any(|p| name.starts_with(p))
-        };
+        let matches_prefix =
+            |name: &str| -> bool { prefixes.is_empty() || prefixes.iter().any(|p| name.starts_with(p)) };
 
         // Emit HEAD first if it matches prefixes.
         let head = if matches_prefix("HEAD") { store.read_head(alloc)? } else { None };
@@ -646,22 +632,15 @@ impl UploadPackServer {
                             return Err(pkt_err(0));
                         }
                         if symrefs {
-                            pkt::line(
-                                &[&resolved.hex(), b" HEAD symref-target:", sym.as_str().as_bytes(), b"\n"],
-                                out,
-                            )
-                            .map_err(|why| packet_error(out.len(), why))?;
-                        } else {
-                            pkt::line(&[&resolved.hex(), b" HEAD\n"], out)
+                            pkt::line(&[&resolved.hex(), b" HEAD symref-target:", sym.as_str().as_bytes(), b"\n"], out)
                                 .map_err(|why| packet_error(out.len(), why))?;
+                        } else {
+                            pkt::line(&[&resolved.hex(), b" HEAD\n"], out).map_err(|why| packet_error(out.len(), why))?;
                         }
                     } else if unborn {
                         if symrefs {
-                            pkt::line(
-                                &[b"unborn HEAD symref-target:", sym.as_str().as_bytes(), b"\n"],
-                                out,
-                            )
-                            .map_err(|why| packet_error(out.len(), why))?;
+                            pkt::line(&[b"unborn HEAD symref-target:", sym.as_str().as_bytes(), b"\n"], out)
+                                .map_err(|why| packet_error(out.len(), why))?;
                         } else {
                             pkt::data(b"unborn HEAD\n", out).map_err(|why| packet_error(out.len(), why))?;
                         }
@@ -688,7 +667,11 @@ impl UploadPackServer {
                     RefTarget::Symbolic(sym) => sym.len(),
                     RefTarget::Direct(_) => 0,
                 };
-                let capacity = r.name.len().checked_add(symbolic_len).and_then(|n| n.checked_add(128))
+                let capacity = r
+                    .name
+                    .len()
+                    .checked_add(symbolic_len)
+                    .and_then(|n| n.checked_add(128))
                     .ok_or(wire_budget(out.len()))?;
                 line.try_reserve(capacity).map_err(|why| GitError::allocation(GitFile::Wire, out.len(), why))?;
                 line.extend_from_slice(&oid.hex());
@@ -727,8 +710,7 @@ impl UploadPackServer {
 // Git Push Receive-Pack Server (`git push` wire v1)
 // ---------------------------------------------------------------------------
 
-const RECEIVE_CAPS: &[u8] =
-    b"report-status delete-refs ofs-delta side-band-64k atomic quiet agent=blaze-git/1";
+const RECEIVE_CAPS: &[u8] = b"report-status delete-refs ofs-delta side-band-64k atomic quiet agent=blaze-git/1";
 
 /// Summary of one push handled by [`ReceivePackServer::handle_push`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -770,11 +752,8 @@ impl ReceivePackServer {
                 continue;
             };
             if emitted == 0 {
-                pkt::line(
-                    &[&oid.hex(), b" ", r.name.as_str().as_bytes(), b"\0", RECEIVE_CAPS, b"\n"],
-                    out,
-                )
-                .map_err(|why| packet_error(out.len(), why))?;
+                pkt::line(&[&oid.hex(), b" ", r.name.as_str().as_bytes(), b"\0", RECEIVE_CAPS, b"\n"], out)
+                    .map_err(|why| packet_error(out.len(), why))?;
             } else {
                 pkt::line(&[&oid.hex(), b" ", r.name.as_str().as_bytes(), b"\n"], out)
                     .map_err(|why| packet_error(out.len(), why))?;
@@ -857,22 +836,20 @@ impl ReceivePackServer {
                         let old_oid = Oid::parse_hex(old).ok_or_else(bad)?;
                         let new_oid = Oid::parse_hex(new).ok_or_else(bad)?;
                         let ref_str = wire_text(name, lines.offset() - line.len() + cmd_part.len() - name.len())?;
-                        if !valid_ref_name(ref_str.as_bytes()) || !names.0.try_insert(ref_str).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))? {
+                        if !valid_ref_name(ref_str.as_bytes())
+                            || !names
+                                .0
+                                .try_insert(ref_str)
+                                .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?
+                        {
                             return Err(pkt_err(lines.offset()));
                         }
                         if new_oid != ZERO_OID {
                             any_non_delete = true;
                         }
-                        let cas_old = if plant.has(GitEnginePlant::SkipCasOldOidCheck) {
-                            None
-                        } else {
-                            Some(old_oid)
-                        };
-                        updates.try_push(RefUpdate {
-                            name: owned_wire_text(ref_str, alloc)?,
-                            old: cas_old,
-                            new: new_oid,
-                        })
+                        let cas_old = if plant.has(GitEnginePlant::SkipCasOldOidCheck) { None } else { Some(old_oid) };
+                        updates
+                            .try_push(RefUpdate { name: owned_wire_text(ref_str, alloc)?, old: cas_old, new: new_oid })
                             .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                     }
                     Pkt::Delim | Pkt::End => return Err(pkt_err(lines.offset())),
@@ -905,9 +882,9 @@ impl ReceivePackServer {
                 // before even a non-atomic push can publish a ref.
                 let mut closure = Scratch::new();
                 let mut boundary = Scratch::new();
-                if let Err(e) = collect_with_boundary(
-                    store, &[], &[], &updates, None, limits, &mut closure, &mut boundary,
-                ) {
+                if let Err(e) =
+                    collect_with_boundary(store, &[], &[], &updates, None, limits, &mut closure, &mut boundary)
+                {
                     unpack_ok = false;
                     unpack_err_msg = b"unpack error invalid target object\n";
                     handled.unpack_error = Some(e);
@@ -931,9 +908,7 @@ impl ReceivePackServer {
                                 && u.name.as_str().starts_with("refs/heads/")
                                 && u.new != ZERO_OID
                             {
-                                store.write_head(&RefTarget::Symbolic(owned_wire_text(
-                                    u.name.as_str(),
-                                    alloc)?))?;
+                                store.write_head(&RefTarget::Symbolic(owned_wire_text(u.name.as_str(), alloc)?))?;
                             }
                             pkt::line(&[b"ok ", u.name.as_str().as_bytes(), b"\n"], &mut report_raw)
                                 .map_err(|why| packet_error(report_raw.len(), why))?;
@@ -948,19 +923,13 @@ impl ReceivePackServer {
                         }
                         RefUpdateStatus::InvalidName => {
                             handled.rejected_refs += 1;
-                            pkt::line(
-                                &[b"ng ", u.name.as_str().as_bytes(), b" invalid ref name\n"],
-                                &mut report_raw,
-                            )
-                            .map_err(|why| packet_error(report_raw.len(), why))?;
+                            pkt::line(&[b"ng ", u.name.as_str().as_bytes(), b" invalid ref name\n"], &mut report_raw)
+                                .map_err(|why| packet_error(report_raw.len(), why))?;
                         }
                         RefUpdateStatus::RejectedAtomic => {
                             handled.rejected_refs += 1;
-                            pkt::line(
-                                &[b"ng ", u.name.as_str().as_bytes(), b" atomic push failed\n"],
-                                &mut report_raw,
-                            )
-                            .map_err(|why| packet_error(report_raw.len(), why))?;
+                            pkt::line(&[b"ng ", u.name.as_str().as_bytes(), b" atomic push failed\n"], &mut report_raw)
+                                .map_err(|why| packet_error(report_raw.len(), why))?;
                         }
                     }
                 }
@@ -1031,8 +1000,8 @@ pub struct WireClient;
 
 impl WireClient {
     /// Collect fetch wants or haves once per object, retaining advertisement order.
-    pub fn unique_tips<'a>(tips: impl Iterator<Item = Oid>) -> Result<Scratch<'a, Oid>, GitError>
-    using alloc: Alloc<'a> {
+    pub fn unique_tips<'a>(tips: impl Iterator<Item = Oid>) -> Result<Scratch<'a, Oid>, GitError> using alloc: Alloc<'a>
+    {
         let mut seen = guard(Set::with_hasher(BuildKeyHasher::default()), alloc);
         let mut out = Scratch::new();
         for tip in tips {
@@ -1071,9 +1040,7 @@ impl WireClient {
     }
 
     /// Parses a Protocol v2 `ls-refs` response into structured [`RemoteRef`] entries.
-    pub fn parse_ls_refs<'a>(
-        body: &[u8],
-    ) -> Result<Scratch<'a, RemoteRef<'a>>, GitError> using alloc: Alloc<'a> {
+    pub fn parse_ls_refs<'a>(body: &[u8]) -> Result<Scratch<'a, RemoteRef<'a>>, GitError> using alloc: Alloc<'a> {
         if body.len() > MAX_CONTROL_BYTES {
             return Err(wire_budget(0));
         }
@@ -1090,7 +1057,11 @@ impl WireClient {
                     let oid = if first == b"unborn" {
                         None
                     } else {
-                        Some(Oid::parse_hex(first).filter(|oid| *oid != ZERO_OID).ok_or_else(|| pkt_err(lines.offset()))?)
+                        Some(
+                            Oid::parse_hex(first)
+                                .filter(|oid| *oid != ZERO_OID)
+                                .ok_or_else(|| pkt_err(lines.offset()))?,
+                        )
                     };
                     let name_b = parts.next().ok_or_else(|| pkt_err(lines.offset()))?;
                     let name_at = lines.offset() - line.len() + first.len() + 1;
@@ -1121,15 +1092,14 @@ impl WireClient {
                             if peeled.is_some() || oid.is_none() {
                                 return Err(pkt_err(lines.offset()));
                             }
-                            peeled = Some(Oid::parse_hex(hex).filter(|oid| *oid != ZERO_OID).ok_or_else(|| pkt_err(lines.offset()))?);
+                            peeled = Some(
+                                Oid::parse_hex(hex)
+                                    .filter(|oid| *oid != ZERO_OID)
+                                    .ok_or_else(|| pkt_err(lines.offset()))?,
+                            );
                         }
                     }
-                    out.try_push(RemoteRef {
-                        name: owned_wire_text(name_s, alloc)?,
-                        oid,
-                        symref_target,
-                        peeled,
-                    })
+                    out.try_push(RemoteRef { name: owned_wire_text(name_s, alloc)?, oid, symref_target, peeled })
                         .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                 }
                 Pkt::Delim | Pkt::End => return Err(pkt_err(lines.offset())),
@@ -1217,15 +1187,13 @@ impl WireClient {
     ) -> Result<UnpackStats, GitError> {
         let limits = limits.bounded();
         let mut pack = CodecVec::new_in(alloc);
-        blaze_git_fetch::fetched_pack(body, limits.most_pack_bytes, &mut pack)
-            .map_err(|why| packet_error(0, why))?;
+        blaze_git_fetch::fetched_pack(body, limits.most_pack_bytes, &mut pack).map_err(|why| packet_error(0, why))?;
         unpack_pack_into_store_planted(&pack, store, limits.pack_limits(), alloc, NoPlant)
     }
 
     /// Parses a `git-receive-pack` advertisement (Smart HTTP or Stream).
-    pub fn parse_receive_pack_advert<'a>(
-        body: &[u8],
-    ) -> Result<ReceivePackAdvert<'a>, GitError> using alloc: Alloc<'a> {
+    pub fn parse_receive_pack_advert<'a>(body: &[u8]) -> Result<ReceivePackAdvert<'a>, GitError> using alloc: Alloc<'a>
+    {
         if body.len() > MAX_CONTROL_BYTES {
             return Err(wire_budget(0));
         }
@@ -1277,8 +1245,7 @@ impl WireClient {
                             return Err(pkt_err(lines.offset()));
                         }
                     } else if ref_part.len() >= 42 && ref_part.get(40) == Some(&b' ') {
-                        let oid = ref_part.get(..40).and_then(Oid::parse_hex)
-                            .ok_or_else(|| pkt_err(lines.offset()))?;
+                        let oid = ref_part.get(..40).and_then(Oid::parse_hex).ok_or_else(|| pkt_err(lines.offset()))?;
                         let name = ref_part.get(41..).ok_or_else(|| pkt_err(lines.offset()))?;
                         let name_s = wire_text(name, lines.offset() - line.len() + 41)?;
                         if name_s == "capabilities^{}" {
@@ -1296,12 +1263,14 @@ impl WireClient {
                             if advert.refs.len() >= WireLimits::SHIPPED.most_commands {
                                 return Err(wire_budget(lines.offset()));
                             }
-                            advert.refs.try_push(RemoteRef {
-                                name: owned_wire_text(name_s, alloc)?,
-                                oid: Some(oid),
-                                symref_target: None,
-                                peeled: None,
-                            })
+                            advert
+                                .refs
+                                .try_push(RemoteRef {
+                                    name: owned_wire_text(name_s, alloc)?,
+                                    oid: Some(oid),
+                                    symref_target: None,
+                                    peeled: None,
+                                })
                                 .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                         }
                     } else {
@@ -1372,8 +1341,7 @@ impl WireClient {
                 }
                 let old = u.old.unwrap_or(ZERO_OID);
                 if u.new != ZERO_OID {
-                    wants.try_push(u.new)
-                        .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
+                    wants.try_push(u.new).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                 }
                 if i == 0 {
                     pkt::line(
@@ -1382,11 +1350,8 @@ impl WireClient {
                     )
                     .map_err(|why| packet_error(out.len(), why))?;
                 } else {
-                    pkt::line(
-                        &[&old.hex(), b" ", &u.new.hex(), b" ", u.name.as_str().as_bytes(), b"\n"],
-                        out,
-                    )
-                    .map_err(|why| packet_error(out.len(), why))?;
+                    pkt::line(&[&old.hex(), b" ", &u.new.hex(), b" ", u.name.as_str().as_bytes(), b"\n"], out)
+                        .map_err(|why| packet_error(out.len(), why))?;
                 }
                 if out.len() + 4 > MAX_CONTROL_BYTES {
                     return Err(wire_budget(0));
@@ -1402,8 +1367,7 @@ impl WireClient {
                         if haves.len() >= limits.most_haves {
                             return Err(wire_budget(0));
                         }
-                        haves.try_push(o)
-                            .map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
+                        haves.try_push(o).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?;
                     }
                 }
                 let mut closure = Scratch::new();
@@ -1419,10 +1383,8 @@ impl WireClient {
     }
 
     /// Parses a `git-receive-pack` push response (`report-status`, raw or side-band-64k).
-    pub fn parse_push_response<'a>(
-        body: &[u8],
-        sideband: bool,
-    ) -> Result<PushReport<'a>, GitError> using alloc: Alloc<'a> {
+    pub fn parse_push_response<'a>(body: &[u8], sideband: bool) -> Result<PushReport<'a>, GitError>
+    using alloc: Alloc<'a> {
         if body.len() > MAX_CONTROL_BYTES {
             return Err(wire_budget(0));
         }
@@ -1441,9 +1403,8 @@ impl WireClient {
         };
         let message = pkt::text(first).strip_prefix(b"unpack ").ok_or_else(|| pkt_err(lines.offset()))?;
         let unpack_ok = message == b"ok";
-        let unpack_message = owned_wire_text(
-            wire_text(message, lines.offset() - first.len() + b"unpack ".len())?,
-            alloc)?;
+        let unpack_message =
+            owned_wire_text(wire_text(message, lines.offset() - first.len() + b"unpack ".len())?, alloc)?;
         let mut refs = Scratch::new();
         let mut names = guard(Set::with_hasher(BuildKeyHasher::default()), alloc);
 
@@ -1463,7 +1424,9 @@ impl WireClient {
                     } else {
                         return Err(pkt_err(lines.offset()));
                     };
-                    if !valid_ref_name(name.as_bytes()) || !names.0.try_insert(name).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))? {
+                    if !valid_ref_name(name.as_bytes())
+                        || !names.0.try_insert(name).map_err(|err| GitError::allocation(GitFile::Wire, 0, err.why))?
+                    {
                         return Err(pkt_err(lines.offset()));
                     }
                     refs.try_push(PushRefReport { name: owned_wire_text(name, alloc)?, ok, message })
@@ -1501,10 +1464,7 @@ pub enum HttpParse<'a> {
 
 /// Parses one HTTP/1.1 request (supporting both `Content-Length` and `Transfer-Encoding: chunked`,
 /// which real `git push` sends!).
-pub fn parse_http_request<'a>(
-    bytes: &[u8],
-    max_body: usize,
-) -> Result<HttpParse<'a>, GitError> using alloc: Alloc<'a> {
+pub fn parse_http_request<'a>(bytes: &[u8], max_body: usize) -> Result<HttpParse<'a>, GitError> using alloc: Alloc<'a> {
     let max_body = max_body.min(usize::try_from(WireLimits::SHIPPED.most_pack_bytes).unwrap_or(usize::MAX));
     let Some(hdr_end) = find_subslice(bytes, b"\r\n\r\n") else {
         if bytes.len() > 64 * 1024 {
@@ -1522,8 +1482,10 @@ pub fn parse_http_request<'a>(
     let mut parts = req_line.split(' ');
     let method = parts.next().ok_or_else(|| pkt_err(0))?;
     let target = parts.next().ok_or_else(|| pkt_err(0))?;
-    if method.is_empty() || target.is_empty()
-        || !matches!(parts.next(), Some("HTTP/1.1") | Some("HTTP/1.0")) || parts.next().is_some()
+    if method.is_empty()
+        || target.is_empty()
+        || !matches!(parts.next(), Some("HTTP/1.1") | Some("HTTP/1.0"))
+        || parts.next().is_some()
     {
         return Err(pkt_err(0));
     }
@@ -1576,8 +1538,7 @@ pub fn parse_http_request<'a>(
             if !size_hex.as_bytes().iter().all(u8::is_ascii_hexdigit) {
                 return Err(pkt_err(pos));
             }
-            let chunk_len = usize::from_str_radix(size_hex, 16)
-                .map_err(|error| number_error(body_start + pos, error))?;
+            let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|error| number_error(body_start + pos, error))?;
             pos += crlf + 2;
             if chunk_len == 0 {
                 // Consume final `\r\n` after 0-chunk (and any optional trailers).
@@ -1654,24 +1615,12 @@ pub fn handle_smart_http<'a, S: RepoStore<'a> + ?Sized>(
     if req.method.as_str() == "GET" && path.ends_with("/info/refs") {
         if query.contains("service=git-upload-pack") {
             UploadPackServer::advertise(Transport::Http, alloc, &mut payload)?;
-            write_http_response(
-                200,
-                "OK",
-                "application/x-git-upload-pack-advertisement",
-                &payload,
-                out,
-            )?;
+            write_http_response(200, "OK", "application/x-git-upload-pack-advertisement", &payload, out)?;
             return Ok(());
         }
         if query.contains("service=git-receive-pack") {
             ReceivePackServer::advertise(Transport::Http, store, alloc, &mut payload)?;
-            write_http_response(
-                200,
-                "OK",
-                "application/x-git-receive-pack-advertisement",
-                &payload,
-                out,
-            )?;
+            write_http_response(200, "OK", "application/x-git-receive-pack-advertisement", &payload, out)?;
             return Ok(());
         }
         write_http_response(403, "Forbidden", "text/plain", b"dumb http unsupported\n", out)?;
@@ -1679,14 +1628,7 @@ pub fn handle_smart_http<'a, S: RepoStore<'a> + ?Sized>(
     }
 
     if req.method.as_str() == "POST" && path.ends_with("/git-upload-pack") {
-        UploadPackServer::handle_request(
-            &req.body,
-            store,
-            limits,
-            pack_opts,
-            alloc,
-            &mut payload,
-        )?;
+        UploadPackServer::handle_request(&req.body, store, limits, pack_opts, alloc, &mut payload)?;
         write_http_response(200, "OK", "application/x-git-upload-pack-result", &payload, out)?;
         return Ok(());
     }
@@ -1709,7 +1651,9 @@ fn write_http_response(
     out: &mut Vec<u8>,
 ) -> Result<(), GitError> using alloc: Alloc<'_> {
     out.clear();
-    let needed = body.len().checked_add(160)
+    let needed = body
+        .len()
+        .checked_add(160)
         .and_then(|n| n.checked_add(reason.len()))
         .and_then(|n| n.checked_add(content_type.len()))
         .ok_or(wire_budget(0))?;

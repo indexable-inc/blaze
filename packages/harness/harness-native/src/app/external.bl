@@ -1,6 +1,6 @@
 //! External transcripts use the normal chat view, but own no daemon session and cannot send agent commands.
-use super::*;
 use super::library::{Parsed, Session};
+use super::*;
 use std::collections::BTreeMap;
 
 const FIRST_EXTERNAL: u64 = 1 << 63;
@@ -35,7 +35,12 @@ impl App {
 
     fn update_external(&mut self, parsed: Parsed, select: bool) {
         let Parsed { session, events, .. } = parsed;
-        let known = self.external.by_sid.iter().find(|(_, open)| open.session.key.as_str() == session.key.as_str()).map(|(&sid, open)| (sid, open.entity));
+        let known = self
+            .external
+            .by_sid
+            .iter()
+            .find(|(_, open)| open.session.key.as_str() == session.key.as_str())
+            .map(|(&sid, open)| (sid, open.entity));
         if !select && known.is_none() {
             // The read may have completed after the person closed its view.
             return;
@@ -56,7 +61,10 @@ impl App {
                     Some((&sid, _)) => match sid.checked_add(1) {
                         Some(sid) => sid,
                         None => {
-                            eprintln!("harness-native: external chat {}: the window exhausted its external view ids", session.key);
+                            eprintln!(
+                                "harness-native: external chat {}: the window exhausted its external view ids",
+                                session.key
+                            );
                             return;
                         }
                     },
@@ -93,7 +101,9 @@ impl App {
 
     /// Close only our view. No signal, archive request or filesystem write reaches the external conversation.
     pub(super) fn close_external(&mut self, entity: u64) -> bool {
-        let Some(sid) = self.session_of(entity).filter(|sid| self.external.by_sid.contains_key(sid)) else { return false };
+        let Some(sid) = self.session_of(entity).filter(|sid| self.external.by_sid.contains_key(sid)) else {
+            return false
+        };
         if self.selected() == Some(entity) {
             self.select(None);
         }
@@ -113,7 +123,9 @@ impl App {
         let w = self.world.world_ref();
         let Some(foot) = pane.part("foot") else { return };
         if let Some(card) = foot.part("card") {
-            if let Some(source) = view::prefab(w, "hn.ChatPane").and_then(|p| View::of(p).part("foot")).and_then(|p| p.part("card")) {
+            if let Some(source) =
+                view::prefab(w, "hn.ChatPane").and_then(|p| View::of(p).part("foot")).and_then(|p| p.part("card"))
+            {
                 if let Some(mut size) = source.entity().try_cloned::<&Size>() {
                     if session.is_some() {
                         size.h = Sizing::fixed(0.0);
@@ -139,7 +151,12 @@ impl App {
                 card.entity().add(harness_native_ui_node_api::Offscreen::id());
                 card.entity().add(harness_native_ui_node_api::Hidden::id());
             } else {
-                for tag in [w.component_id::<harness_native_ui_node_api::Clip>().0, w.component_id::<harness_native_ui_node_api::Placed>().0, w.component_id::<harness_native_ui_node_api::Offscreen>().0, w.component_id::<harness_native_ui_node_api::Hidden>().0] {
+                for tag in [
+                    w.component_id::<harness_native_ui_node_api::Clip>().0,
+                    w.component_id::<harness_native_ui_node_api::Placed>().0,
+                    w.component_id::<harness_native_ui_node_api::Offscreen>().0,
+                    w.component_id::<harness_native_ui_node_api::Hidden>().0,
+                ] {
                     if card.entity().has(tag) {
                         card.entity().remove(tag);
                     }
@@ -156,7 +173,15 @@ impl App {
                         None => format!("{provider} chat · read-only"),
                     });
                     words.entity().set(harness_native_ui_input_api::Tooltip {
-                        text: format!("{}\n{}\n{}\n{}", session.title, session.chat_id, session.path, error.unwrap_or("Opened from another app. Continue chatting in its original terminal.")).as_str().into(),
+                        text: format!(
+                            "{}\n{}\n{}\n{}",
+                            session.title,
+                            session.chat_id,
+                            session.path,
+                            error.unwrap_or("Opened from another app. Continue chatting in its original terminal.")
+                        )
+                        .as_str()
+                        .into(),
                     });
                 }
             });
@@ -166,7 +191,11 @@ impl App {
             for name in ["activity", "activity_pop", "aside", "queued"] {
                 if let Some(slot) = foot.part(name) {
                     view::for_each_of(slot, core::iter::empty::<(&str, &str, ())>(), |_, (), _| {});
-                    if slot.entity().try_cloned::<&harness_native_ui_layout_api::Padding>().is_some_and(|p| p != harness_native_ui_layout_api::Padding::default()) {
+                    if slot
+                        .entity()
+                        .try_cloned::<&harness_native_ui_layout_api::Padding>()
+                        .is_some_and(|p| p != harness_native_ui_layout_api::Padding::default())
+                    {
                         slot.set(harness_native_ui_layout_api::Padding::default());
                     }
                 }
@@ -191,7 +220,12 @@ impl App {
                 return;
             }
             let w = e.world();
-            for tag in [w.component_id::<harness_native_ui_input_api::Action>().0, w.component_id::<harness_native_ui_input_api::Pressable>().0, w.component_id::<harness_native_ui_input_api::Focusable>().0, w.component_id::<chat::GenOn>().0] {
+            for tag in [
+                w.component_id::<harness_native_ui_input_api::Action>().0,
+                w.component_id::<harness_native_ui_input_api::Pressable>().0,
+                w.component_id::<harness_native_ui_input_api::Focusable>().0,
+                w.component_id::<chat::GenOn>().0,
+            ] {
                 if e.has(tag) {
                     e.remove(tag);
                 }

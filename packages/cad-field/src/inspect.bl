@@ -129,7 +129,13 @@ pub enum Class {
 /// cube around the ball is bisected, cells that cannot hold the other sign or miss the ball are
 /// dropped, and a cell centre of the other sign in the ball proves the surface; no cell left
 /// proves its absence.
-pub fn classify(t: &Tape<'_>, p: Vec3, within: f64, most_boxes: u32, s: &mut Scratch<'_>) -> Result<Class, InspectError> {
+pub fn classify(
+    t: &Tape<'_>,
+    p: Vec3,
+    within: f64,
+    most_boxes: u32,
+    s: &mut Scratch<'_>,
+) -> Result<Class, InspectError> {
     if !(within > 0.0 && within.is_finite()) {
         return Err(InspectError::Argument { arg: "within", value: within, accepted: "a finite distance above zero" });
     }
@@ -289,7 +295,12 @@ pub fn distance_between(a: &Tape<'_>, b: &Tape<'_>, o: DistanceOpts, s: &mut Scr
 /// [`distance_between`] with optional early-exit bounds (`stop_below` / `stop_above`): returns
 /// `Gap::Settled([lb, ub])` immediately once `lb >= stop_above` or `ub < stop_below`, in
 /// addition to the standard `ub - lb <= tolerance` stopping rule.
-pub fn distance_between_stopping(a: &Tape<'_>, b: &Tape<'_>, o: DistanceStopOpts, s: &mut Scratch<'_>) -> Result<Gap, InspectError> {
+pub fn distance_between_stopping(
+    a: &Tape<'_>,
+    b: &Tape<'_>,
+    o: DistanceStopOpts,
+    s: &mut Scratch<'_>,
+) -> Result<Gap, InspectError> {
     let most_boxes = o.most_boxes.min(a.limits().most_boxes).min(b.limits().most_boxes);
     for (arg, limit) in [("tolerance", Some(o.tolerance)), ("stop_below", o.stop_below), ("stop_above", o.stop_above)] {
         if let Some(value) = limit {
@@ -378,9 +389,9 @@ pub fn section<'a>(t: &Tape<'_>, frame: &Placement, alloc: Alloc<'a>) -> Result<
         Op::X => Rw::Row([xx, xy, xz, x]),
         Op::Y => Rw::Row([yx, yy, yz, y]),
         Op::Z => Rw::Row([zx, zy, zz, z]),
-        Op::Const | Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos | Op::Round
-        | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min | Op::Max | Op::Atan2 | Op::PowConst
-        | Op::Select | Op::Row | Op::BoxBound | Op::Path2 | Op::Grid3 => Rw::Keep,
+        Op::Const | Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos | Op::Round | Op::Add | Op::Sub
+        | Op::Mul | Op::Div | Op::Min | Op::Max | Op::Atan2 | Op::PowConst | Op::Select | Op::Row | Op::BoxBound
+        | Op::Path2 | Op::Grid3 => Rw::Keep,
     };
     tape::rebuild(Source::of(t), t.root(), rewrite, Level::Bound, aabb, *t.limits(), alloc, blaze_own::planted::NoPlant)
 }
@@ -516,7 +527,13 @@ pub fn ray(t: &Tape<'_>, o: RayOpts, s: &mut Scratch<'_>) -> Result<Option<Hit>,
 }
 
 /// The bracket `(lo above zero, hi at or below)` narrowed until no float lies between.
-fn bisect(t: &Tape<'_>, at: &impl Fn(f64) -> Vec3, mut lo: f64, mut hi: f64, s: &mut Scratch<'_>) -> Result<f64, InspectError> {
+fn bisect(
+    t: &Tape<'_>,
+    at: &impl Fn(f64) -> Vec3,
+    mut lo: f64,
+    mut hi: f64,
+    s: &mut Scratch<'_>,
+) -> Result<f64, InspectError> {
     // Even halving from f64::MAX to the smallest subnormal takes fewer
     // than 2,100 halvings. Leave room for rounding near adjacent values.
     const MAX_BISECTIONS: u64 = 2_176;

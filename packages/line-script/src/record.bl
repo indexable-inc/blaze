@@ -29,13 +29,13 @@ pub type Record(
 /// What stands between fields.
 pub type Split {
     /// Blanks, tabs and newlines, and none of them at the ends counts.
-    Blanks
-    | Byte(u8)
-    | /// Either a byte or a newline.
-      Line(u8)
-    | /// Every character is a field.
-      Each
-    | Pattern(Finder<'static>)
+    Blanks |
+    Byte(u8) |
+    /// Either a byte or a newline.
+    Line(u8) |
+    /// Every character is a field.
+    Each |
+    Pattern(Finder<'static>)
 }
 
 impl Split {
@@ -53,7 +53,7 @@ impl Split {
                 // It is kept as long as the program runs, as any other pattern.
                 let pattern = Pattern::new(&text, Dialect::Awk, With::default())?;
                 Split::Pattern(Box::leak(Box::new(move pattern)).finder(false))
-            },
+            }
         })
     }
 
@@ -68,7 +68,9 @@ impl Split {
                     at += 1;
                 }
                 let start = at;
-                while let Some(&byte) = text.get(at) && !matches!(byte, b' ' | b'\t' | b'\n') {
+                while let Some(&byte) = text.get(at)
+                    && !matches!(byte, b' ' | b'\t' | b'\n')
+                {
                     at += 1;
                 }
                 if at == start {
@@ -97,7 +99,7 @@ impl Split {
                         return Some(at);
                     }
                 }
-            },
+            }
             Split::Each => {
                 while at < text.len() {
                     let end = at + posix_patterns::width(&text[at..]);
@@ -107,13 +109,13 @@ impl Split {
                     at = end;
                 }
                 None
-            },
+            }
             Split::Pattern(finder) => {
                 apart(mut finder, text, |start, end| {
                     each(start, end);
                 });
                 None
-            },
+            }
         }
     }
 }
@@ -232,7 +234,9 @@ impl Record {
         }
         let Some(first) = self.left else { return };
         let mut from = first;
-        if let (Some((start, to)), Some(source), Split::Byte(_)) = (self.place, &self.source, &self.split) && start < to {
+        if let (Some((start, to)), Some(source), Split::Byte(_)) = (self.place, &self.source, &self.split)
+            && start < to
+        {
             // The line lies among others, so what is seen of them is used for more than one.
             let text = source.buffer();
             let fields = &mut self.fields;
@@ -298,7 +302,7 @@ impl Record {
             None => {
                 self.know(usize::MAX);
                 self.fields.len()
-            },
+            }
         }
     }
 

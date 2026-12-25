@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use crate::crypto::{
-    ed25519_verify, noise_ik_open_0rtt, noise_ik_seal_0rtt, CryptoError, Identity, NoiseSession,
-    PeerId, noise_ik_seal_0rtt_with_ephemeral,
+    CryptoError, Identity, NoiseSession, PeerId, ed25519_verify, noise_ik_open_0rtt, noise_ik_seal_0rtt,
+    noise_ik_seal_0rtt_with_ephemeral,
 };
 use crate::wal::{ChannelId, Envelope, LiveDatagram, ValId};
 use std::collections::{HashMap, VecDeque};
@@ -17,15 +17,8 @@ pub const FRAME_RELAY_FORWARD: u8 = 3;
 pub enum ProtoMsg {
     EnvelopePush(Envelope),
     LiveDatagram(LiveDatagram),
-    HaveHeads {
-        channel_id: ChannelId,
-        heads: Vec<ValId>,
-    },
-    WantEnvelopes {
-        channel_id: ChannelId,
-        missing_ids: Vec<ValId>,
-        have_heads: Vec<ValId>,
-    },
+    HaveHeads { channel_id: ChannelId, heads: Vec<ValId> },
+    WantEnvelopes { channel_id: ChannelId, missing_ids: Vec<ValId>, have_heads: Vec<ValId> },
     JoinAnnounce {
         invite_token: String,
         joiner_ed25519_pk: [u8; 32],
@@ -65,16 +58,8 @@ fn transcript(token: &str, ed: &[u8; 32], x: &[u8; 32], addr: &str) -> Vec<u8> {
 pub fn sign_join_announce(identity: &Identity, invite_token: String, udp_addr: String) -> ProtoMsg {
     let joiner_ed25519_pk = identity.ed25519_pk;
     let joiner_x25519_pk = identity.x25519_pk;
-    let joiner_sig = identity.sign(&transcript(
-        &invite_token, &joiner_ed25519_pk, &joiner_x25519_pk, &udp_addr,
-    ));
-    ProtoMsg::JoinAnnounce {
-        invite_token,
-        joiner_ed25519_pk,
-        joiner_x25519_pk,
-        udp_addr,
-        joiner_sig,
-    }
+    let joiner_sig = identity.sign(&transcript(&invite_token, &joiner_ed25519_pk, &joiner_x25519_pk, &udp_addr));
+    ProtoMsg::JoinAnnounce { invite_token, joiner_ed25519_pk, joiner_x25519_pk, udp_addr, joiner_sig }
 }
 pub fn verify_join_announce(
     invite_token: &str,
@@ -105,7 +90,9 @@ impl<'a> Reader<'a> {
         }
         Ok(field)
     }
-    fn len(&mut self) -> Result<usize, CryptoError> { Ok(u32::from_le_bytes(self.field::<4>()?) as usize) }
+    fn len(&mut self) -> Result<usize, CryptoError> {
+        Ok(u32::from_le_bytes(self.field::<4>()?) as usize)
+    }
     fn string(&mut self) -> Result<String, CryptoError> {
         let n = self.len()?;
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| CryptoError::SilentDrop)
@@ -139,23 +126,13 @@ impl ProtoMsg {
                 out.extend(channel_id.0);
                 ids(&mut out, heads)
             }
-            Self::WantEnvelopes {
-                channel_id,
-                missing_ids,
-                have_heads,
-            } => {
+            Self::WantEnvelopes { channel_id, missing_ids, have_heads } => {
                 out.push(0x12);
                 out.extend(channel_id.0);
                 ids(&mut out, missing_ids);
                 ids(&mut out, have_heads)
             }
-            Self::JoinAnnounce {
-                invite_token,
-                joiner_ed25519_pk,
-                joiner_x25519_pk,
-                udp_addr,
-                joiner_sig,
-            } => {
+            Self::JoinAnnounce { invite_token, joiner_ed25519_pk, joiner_x25519_pk, udp_addr, joiner_sig } => {
                 out.push(0x13);
                 join_fields(&mut out, invite_token, joiner_ed25519_pk, joiner_x25519_pk, udp_addr);
                 out.extend_from_slice(joiner_sig)
@@ -164,10 +141,7 @@ impl ProtoMsg {
                 out.push(0x14);
                 out.extend(nonce.to_le_bytes())
             }
-            Self::HolePunchAck {
-                nonce,
-                observed_addr,
-            } => {
+            Self::HolePunchAck { nonce, observed_addr } => {
                 out.push(0x15);
                 out.extend(nonce.to_le_bytes());
                 string(&mut out, observed_addr)
@@ -178,20 +152,9 @@ impl ProtoMsg {
     pub fn decode(bytes: &[u8]) -> Result<Self, CryptoError> {
         let mut r = Reader(bytes);
         let msg = match r.field::<1>()?[0] {
-            0x16 => {
-                return LiveDatagram::decode(r.0)
-                    .map(Self::LiveDatagram)
-                    .map_err(|_| CryptoError::SilentDrop)
-            }
-            0x10 => {
-                return Envelope::decode(r.0)
-                    .map(Self::EnvelopePush)
-                    .map_err(|_| CryptoError::SilentDrop)
-            }
-            0x11 => Self::HaveHeads {
-                channel_id: ChannelId(r.field::<32>()?),
-                heads: r.ids()?,
-            },
+            0x16 => return LiveDatagram::decode(r.0).map(Self::LiveDatagram).map_err(|_| CryptoError::SilentDrop),
+            0x10 => return Envelope::decode(r.0).map(Self::EnvelopePush).map_err(|_| CryptoError::SilentDrop),
+            0x11 => Self::HaveHeads { channel_id: ChannelId(r.field::<32>()?), heads: r.ids()? },
             0x12 => Self::WantEnvelopes {
                 channel_id: ChannelId(r.field::<32>()?),
                 missing_ids: r.ids()?,
@@ -204,13 +167,8 @@ impl ProtoMsg {
                 udp_addr: r.string()?,
                 joiner_sig: r.field::<64>()?,
             },
-            0x14 => Self::HolePunchProbe {
-                nonce: u64::from_le_bytes(r.field::<8>()?),
-            },
-            0x15 => Self::HolePunchAck {
-                nonce: u64::from_le_bytes(r.field::<8>()?),
-                observed_addr: r.string()?,
-            },
+            0x14 => Self::HolePunchProbe { nonce: u64::from_le_bytes(r.field::<8>()?) },
+            0x15 => Self::HolePunchAck { nonce: u64::from_le_bytes(r.field::<8>()?), observed_addr: r.string()? },
             _ => return Err(CryptoError::SilentDrop),
         };
         if !r.0.is_empty() {
@@ -250,7 +208,9 @@ pub struct RelayRouter {
     routes: HashMap<u64, [Option<PeerAddr>; 2]>,
 }
 impl RelayRouter {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
     pub fn route(&mut self, from: PeerAddr, packet: &[u8]) -> Option<(PeerAddr, Vec<u8>)> {
         let (id, opaque) = unwrap_relay_forward(packet)?;
         if opaque.is_empty() {
@@ -339,18 +299,21 @@ pub fn open_incoming_packet(
 }
 
 pub fn seal_0rtt_frame(
-    identity: &Identity, peer_x25519_pk: &[u8; 32], msg: &ProtoMsg,
+    identity: &Identity,
+    peer_x25519_pk: &[u8; 32],
+    msg: &ProtoMsg,
 ) -> Result<(Vec<u8>, NoiseSession), CryptoError> {
     let (body, session) = noise_ik_seal_0rtt(identity, peer_x25519_pk, &msg.encode())?;
     Ok((wrap_noise_0rtt(&body), session))
 }
 
 pub fn seal_0rtt_frame_with_ephemeral(
-    identity: &Identity, peer_x25519_pk: &[u8; 32], ephemeral: &[u8; 32], msg: &ProtoMsg,
+    identity: &Identity,
+    peer_x25519_pk: &[u8; 32],
+    ephemeral: &[u8; 32],
+    msg: &ProtoMsg,
 ) -> Result<(Vec<u8>, NoiseSession), CryptoError> {
-    let (body, session) = noise_ik_seal_0rtt_with_ephemeral(
-        identity, peer_x25519_pk, ephemeral, &msg.encode(),
-    )?;
+    let (body, session) = noise_ik_seal_0rtt_with_ephemeral(identity, peer_x25519_pk, ephemeral, &msg.encode())?;
     Ok((wrap_noise_0rtt(&body), session))
 }
 
@@ -363,7 +326,10 @@ pub fn seal_transport_frame(session: &mut NoiseSession, msg: &ProtoMsg) -> Vec<u
 }
 
 pub fn seal_0rtt_relay_frame(
-    identity: &Identity, peer_x25519_pk: &[u8; 32], session_id: u64, msg: &ProtoMsg,
+    identity: &Identity,
+    peer_x25519_pk: &[u8; 32],
+    session_id: u64,
+    msg: &ProtoMsg,
 ) -> Result<(Vec<u8>, NoiseSession), CryptoError> {
     let (packet, session) = seal_0rtt_frame(identity, peer_x25519_pk, msg)?;
     Ok((wrap_relay_forward(session_id, &packet), session))
@@ -371,15 +337,21 @@ pub fn seal_0rtt_relay_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{CryptoError, HashMap, Identity, PeerAddr, ProtoMsg, RelayRouter,
-        open_incoming_packet, seal_0rtt_frame_with_ephemeral, seal_transport_frame,
-        sign_join_announce, verify_join_announce, wrap_relay_forward};
+    use super::{
+        CryptoError, HashMap, Identity, PeerAddr, ProtoMsg, RelayRouter, open_incoming_packet,
+        seal_0rtt_frame_with_ephemeral, seal_transport_frame, sign_join_announce, verify_join_announce,
+        wrap_relay_forward,
+    };
     use crate::wal::{ChannelId, Envelope, LiveDatagram, ValId};
 
     fn live() -> ProtoMsg {
         ProtoMsg::LiveDatagram(LiveDatagram {
-            channel_id: [3; 32], stream_id: 42, seq: 2, pts_us: 20_000,
-            media_tag: 1, payload: vec![5; 640],
+            channel_id: [3; 32],
+            stream_id: 42,
+            seq: 2,
+            pts_us: 20_000,
+            media_tag: 1,
+            payload: vec![5; 640],
         })
     }
 
@@ -389,16 +361,17 @@ mod tests {
         let channel_id = ChannelId([3; 32]);
         let join = sign_join_announce(&alice, "invite".into(), "[::1]:99".into());
         if let ProtoMsg::JoinAnnounce { joiner_sig, .. } = &join {
-            let check = |token| verify_join_announce(
-                token, &alice.ed25519_pk, &alice.x25519_pk, "[::1]:99", joiner_sig,
-            );
+            let check =
+                |token| verify_join_announce(token, &alice.ed25519_pk, &alice.x25519_pk, "[::1]:99", joiner_sig);
             assert!(check("invite") && !check("other"));
         }
         for msg in [
             ProtoMsg::EnvelopePush(Envelope::sign_new(&alice, channel_id.0, 1, &[], 0, vec![6])),
             ProtoMsg::HaveHeads { channel_id, heads: vec![ValId([4; 32])] },
             ProtoMsg::WantEnvelopes { channel_id, missing_ids: vec![ValId([5; 32])], have_heads: vec![] },
-            join, live(), ProtoMsg::HolePunchProbe { nonce: 77 },
+            join,
+            live(),
+            ProtoMsg::HolePunchProbe { nonce: 77 },
             ProtoMsg::HolePunchAck { nonce: 77, observed_addr: "[::1]:99".into() },
         ] {
             let mut bytes = msg.encode();

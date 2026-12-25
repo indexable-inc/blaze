@@ -10,7 +10,10 @@
 
 #![blaze::limit(io)]
 
-use blaze_cbor::{Reader, major, write::{Head, head_len as cbor_uint_len}};
+use blaze_cbor::{
+    Reader, major,
+    write::{Head, head_len as cbor_uint_len},
+};
 use blaze_own::{Alloc, cap::Vec};
 
 use crate::call::{Answer, Call, ClockKind, FileKind, Stream, SysError, Want, Words};
@@ -32,7 +35,8 @@ pub struct WireLimits {
 impl WireLimits {
     /// 256 MiB a frame (a macro's output may be 2^28 bytes: host.bl `Limits.output`), 4 KiB a
     /// name (`PATH_MAX`), 1 MiB a word list (`ARG_MAX` is of that order), 1 MiB of randomness.
-    pub const SHIPPED: WireLimits = WireLimits { most_frame: 256 << 20, most_name: 4096, most_words: 1 << 20, most_random: 1 << 20 };
+    pub const SHIPPED: WireLimits =
+        WireLimits { most_frame: 256 << 20, most_name: 4096, most_words: 1 << 20, most_random: 1 << 20 };
 
     /// Whether this call fits an empty send buffer, including its CBOR headers.
     pub fn call_fits(self, call: &Call<'_>) -> bool {
@@ -195,9 +199,11 @@ fn call_body_len(call: &Call<'_>, limits: WireLimits) -> Result<usize, WireError
     Ok(match *call {
         Call::Hello { protocol } => HEAD + cbor_uint_len(u64::from(protocol)),
         Call::Look { path, .. } => HEAD.saturating_add(name_len(path, limits)?).saturating_add(1),
-        Call::Env { name } | Call::CreateDir { path: name } | Call::Remove { path: name } | Call::TrackPath { path: name } | Call::Denied { name } => {
-            HEAD.saturating_add(name_len(name, limits)?)
-        }
+        Call::Env { name }
+        | Call::CreateDir { path: name }
+        | Call::Remove { path: name }
+        | Call::TrackPath { path: name }
+        | Call::Denied { name } => HEAD.saturating_add(name_len(name, limits)?),
         Call::EnvAll | Call::Args | Call::Cwd | Call::Thread | Call::Socket => HEAD,
         Call::Clock { .. } => HEAD + 1,
         Call::Random { len } => {
@@ -205,7 +211,10 @@ fn call_body_len(call: &Call<'_>, limits: WireLimits) -> Result<usize, WireError
             HEAD + cbor_uint_len(u64::from(len))
         }
         Call::Write { bytes, .. } => HEAD.saturating_add(1).saturating_add(cbor_bytes_len(bytes)),
-        Call::WriteFile { path, at, bytes } => HEAD.saturating_add(name_len(path, limits)?).saturating_add(cbor_uint_len(at)).saturating_add(cbor_bytes_len(bytes)),
+        Call::WriteFile { path, at, bytes } => HEAD
+            .saturating_add(name_len(path, limits)?)
+            .saturating_add(cbor_uint_len(at))
+            .saturating_add(cbor_bytes_len(bytes)),
         Call::SetLen { path, len } => HEAD.saturating_add(name_len(path, limits)?).saturating_add(cbor_uint_len(len)),
         Call::Rename { from, to } => HEAD.saturating_add(name_len(from, limits)?).saturating_add(name_len(to, limits)?),
         Call::Sleep { ns } => HEAD + cbor_uint_len(ns),
@@ -214,8 +223,12 @@ fn call_body_len(call: &Call<'_>, limits: WireLimits) -> Result<usize, WireError
             .saturating_add(words_len(args, limits)?)
             .saturating_add(words_len(env, limits)?)
             .saturating_add(name_len(cwd, limits)?),
-        Call::Bridge { method, args } => HEAD.saturating_add(cbor_uint_len(u64::from(method))).saturating_add(cbor_bytes_len(args)),
-        Call::TrackEnv { name, value } => HEAD.saturating_add(name_len(name, limits)?).saturating_add(cbor_maybe_len(value, limits)?),
+        Call::Bridge { method, args } => {
+            HEAD.saturating_add(cbor_uint_len(u64::from(method))).saturating_add(cbor_bytes_len(args))
+        }
+        Call::TrackEnv { name, value } => {
+            HEAD.saturating_add(name_len(name, limits)?).saturating_add(cbor_maybe_len(value, limits)?)
+        }
         Call::Return { output } => HEAD.saturating_add(cbor_bytes_len(output)),
         Call::Exit { code } => HEAD + cbor_uint_len(int_bits(code)),
     })
@@ -236,15 +249,17 @@ fn answer_body_len(answer: &Answer<'_>, limits: WireLimits) -> Result<usize, Wir
         Answer::Value { value } => HEAD.saturating_add(cbor_maybe_len(value, limits)?),
         Answer::Clock { ns } => HEAD + cbor_uint_len(ns),
         Answer::Done => HEAD,
-        Answer::Spawned { status, stdout, stderr } => {
-            HEAD.saturating_add(cbor_uint_len(int_bits(status))).saturating_add(cbor_bytes_len(stdout)).saturating_add(cbor_bytes_len(stderr))
-        }
+        Answer::Spawned { status, stdout, stderr } => HEAD
+            .saturating_add(cbor_uint_len(int_bits(status)))
+            .saturating_add(cbor_bytes_len(stdout))
+            .saturating_add(cbor_bytes_len(stderr)),
         Answer::Error(_) => HEAD + 1,
     })
 }
 
 /// `call` as one frame at the end of `out`; on an error `out` is as it was.
-pub fn write_call(call: &Call<'_>, out: &mut Vec<u8>, limits: WireLimits) -> Result<(), WireError> using alloc: Alloc<'_> {
+pub fn write_call(call: &Call<'_>, out: &mut Vec<u8>, limits: WireLimits) -> Result<(), WireError>
+using alloc: Alloc<'_> {
     let start = open(out, call_body_len(call, limits)?, limits)?;
     match *call {
         Call::Hello { protocol } => {
@@ -254,11 +269,15 @@ pub fn write_call(call: &Call<'_>, out: &mut Vec<u8>, limits: WireLimits) -> Res
         Call::Look { path, want } => {
             head(out, 1, 2);
             byte_string(out, path);
-            field(out, major::UINT, match want {
-                Want::Read => 0,
-                Want::Stat => 1,
-                Want::List => 2,
-            });
+            field(
+                out,
+                major::UINT,
+                match want {
+                    Want::Read => 0,
+                    Want::Stat => 1,
+                    Want::List => 2,
+                },
+            );
         }
         Call::Env { name } => {
             head(out, 2, 1);
@@ -269,10 +288,14 @@ pub fn write_call(call: &Call<'_>, out: &mut Vec<u8>, limits: WireLimits) -> Res
         Call::Cwd => head(out, 5, 0),
         Call::Clock { which } => {
             head(out, 6, 1);
-            field(out, major::UINT, match which {
-                ClockKind::Wall => 0,
-                ClockKind::Monotonic => 1,
-            });
+            field(
+                out,
+                major::UINT,
+                match which {
+                    ClockKind::Wall => 0,
+                    ClockKind::Monotonic => 1,
+                },
+            );
         }
         Call::Random { len } => {
             head(out, 7, 1);
@@ -280,10 +303,14 @@ pub fn write_call(call: &Call<'_>, out: &mut Vec<u8>, limits: WireLimits) -> Res
         }
         Call::Write { stream, bytes } => {
             head(out, 8, 2);
-            field(out, major::UINT, match stream {
-                Stream::Out => 1,
-                Stream::Err => 2,
-            });
+            field(
+                out,
+                major::UINT,
+                match stream {
+                    Stream::Out => 1,
+                    Stream::Err => 2,
+                },
+            );
             byte_string(out, bytes);
         }
         Call::WriteFile { path, at, bytes } => {
@@ -569,7 +596,8 @@ const SYS_ERRORS: [SysError; 10] = [
 ];
 
 /// `answer` as one frame at the end of `out`; on an error `out` is as it was.
-pub fn write_answer(answer: &Answer<'_>, out: &mut Vec<u8>, limits: WireLimits) -> Result<(), WireError> using alloc: Alloc<'_> {
+pub fn write_answer(answer: &Answer<'_>, out: &mut Vec<u8>, limits: WireLimits) -> Result<(), WireError>
+using alloc: Alloc<'_> {
     let start = open(out, answer_body_len(answer, limits)?, limits)?;
     match *answer {
         Answer::Hello { protocol } => {
@@ -582,10 +610,14 @@ pub fn write_answer(answer: &Answer<'_>, out: &mut Vec<u8>, limits: WireLimits) 
         }
         Answer::Stat { kind, len } => {
             head(out, 2, 2);
-            field(out, major::UINT, match kind {
-                FileKind::File => 0,
-                FileKind::Dir => 1,
-            });
+            field(
+                out,
+                major::UINT,
+                match kind {
+                    FileKind::File => 0,
+                    FileKind::Dir => 1,
+                },
+            );
             field(out, major::UINT, len);
         }
         Answer::Listing { names } => {
@@ -699,10 +731,7 @@ mod tests {
         let hello = &[0x82, 0, 1];
         assert!(matches!(read_call(hello, limits), Err(WireError::Frame { .. })));
         assert!(matches!(read_answer(hello, limits), Err(WireError::Frame { .. })));
-        for body in [
-            &[0x82, 0][..], &[0x82, 0, 1, 0], &[0x82, 0, 0x40],
-            &[0x82, 0x18, 0, 1], &[0x82, 0x18, 24, 0],
-        ] {
+        for body in [&[0x82, 0][..], &[0x82, 0, 1, 0], &[0x82, 0, 0x40], &[0x82, 0x18, 0, 1], &[0x82, 0x18, 24, 0]] {
             assert!(read_call(body, WireLimits::SHIPPED).is_err());
             assert!(read_answer(body, WireLimits::SHIPPED).is_err());
         }

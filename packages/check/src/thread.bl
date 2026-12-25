@@ -287,10 +287,7 @@ pub struct LocalKey<T: 'static> {
 /// Pair a native key with the same initializer for each model thread.
 /// Store the result in a distinct `static` per key. Its address identifies
 /// the slot in a model, while accesses outside a model use `std_key` directly.
-pub const fn thread_local_slot<T: 'static>(
-    std_key: &'static std::thread::LocalKey<T>,
-    init: fn() -> T,
-) -> LocalKey<T> {
+pub const fn thread_local_slot<T: 'static>(std_key: &'static std::thread::LocalKey<T>, init: fn() -> T) -> LocalKey<T> {
     LocalKey { std: std_key, init }
 }
 
@@ -375,7 +372,7 @@ impl<T: 'static> LocalKey<T> {
             Ok(out) => out,
             Err(AccessError) => crate::fail(
                 "cannot access a Thread Local Storage value during or after destruction: \
-                 AccessError"
+                 AccessError",
             ),
         }
     }
@@ -432,9 +429,14 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     }
 
     pub fn set(&'static self, value: T) {
-        self.set_cell(value, |key, value| key.set(value), RefCell::new, |cell, value| {
-            *cell.borrow_mut() = value;
-        });
+        self.set_cell(
+            value,
+            |key, value| key.set(value),
+            RefCell::new,
+            |cell, value| {
+                *cell.borrow_mut() = value;
+            },
+        );
     }
 
     pub fn take(&'static self) -> T

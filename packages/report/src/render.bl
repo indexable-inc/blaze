@@ -214,9 +214,16 @@ fn agent_text(out: &mut String, text: &Text, roots: &Roots<'_>) {
     for span in &text.0 {
         match span {
             Span::Plain(words) => out.push_str(&safe(words)),
-            Span::Code(_) | Span::Var(_) | Span::Path(_) | Span::Package { .. }
-            | Span::Version(_) | Span::Hash(_) | Span::Command(_) | Span::Strong(_)
-            | Span::Count(_) | Span::Took(_) => piece(out, span, Caps::PLAIN, roots),
+            Span::Code(_)
+            | Span::Var(_)
+            | Span::Path(_)
+            | Span::Package { .. }
+            | Span::Version(_)
+            | Span::Hash(_)
+            | Span::Command(_)
+            | Span::Strong(_)
+            | Span::Count(_)
+            | Span::Took(_) => piece(out, span, Caps::PLAIN, roots),
         }
     }
 }
@@ -251,9 +258,10 @@ pub(crate) fn witness_lines(out: &mut String, chain: &WitnessChain, before: &str
 }
 
 /// Validate the whole fix before exposing even its first edit.
-fn patch_rows<'a>(patches: &'a [PatchEdit], roots: &Roots<'_>)
-    -> impl Iterator<Item = Result<&'a PatchEdit, crate::PatchError>>
-{
+fn patch_rows<'a>(
+    patches: &'a [PatchEdit],
+    roots: &Roots<'_>,
+) -> impl Iterator<Item = Result<&'a PatchEdit, crate::PatchError>> {
     let (edits, refusal): (&[PatchEdit], _) = match PatchEdit::validate_group_with_root(patches, roots.workspace) {
         Ok(()) => (patches, None),
         Err(error) => (&[], Some(Err(error))),
@@ -367,10 +375,8 @@ fn headline(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>) {
 /// The box (where, the facts, what it blocks), each line `indent` columns in.
 fn body(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, indent: usize) {
     let blocks = report.blocks.as_ref().map(crate::Blocks::text);
-    let witness: Vec<Text> = report.witness.iter()
-        .flat_map(|chain| witness_rows(chain, false))
-        .map(Text::plain)
-        .collect();
+    let witness: Vec<Text> =
+        report.witness.iter().flat_map(|chain| witness_rows(chain, false)).map(Text::plain).collect();
     // alloc: a report's lines, once
     let items: Vec<&Text> = report
         .at
@@ -392,15 +398,7 @@ fn body(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, indent
 }
 
 /// One line of the box, `glyph` before it and `rest` before each line it wraps onto.
-fn boxed(
-    out: &mut String,
-    text: &Text,
-    caps: Caps,
-    roots: &Roots<'_>,
-    indent: usize,
-    glyph: &str,
-    rest: &str,
-) {
+fn boxed(out: &mut String, text: &Text, caps: Caps, roots: &Roots<'_>, indent: usize, glyph: &str, rest: &str) {
     spaces(out, indent + 2);
     painted(out, caps, DIM, glyph);
     out.push(' ');
@@ -453,9 +451,9 @@ fn fixes(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inden
     for (at, fix) in report.fixes.iter().enumerate() {
         let label = if at == 0 { "fix" } else { " or" };
         let mut first = true;
-        if let Some(cols) = width.filter(|&cols| cols < prefix + 2 && fix.note.is_none()
-            && fix.lines.is_empty() && !fix.patches().is_empty())
-        {
+        if let Some(cols) = width.filter(|&cols| {
+            cols < prefix + 2 && fix.note.is_none() && fix.lines.is_empty() && !fix.patches().is_empty()
+        }) {
             let heap = blaze_own::Erased::new(std::alloc::Global);
             with alloc = heap.handle() {
                 wrap_preserving_spaces(label.trim_start(), cols, |row, _| {
@@ -521,8 +519,8 @@ fn fixes(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inden
 fn footer(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, indent: usize) {
     // The package's full list of what it blocks when the box names only some, else the rule's
     // long text.
-    let more = report.blocks.as_ref().filter(|blocks| blocks.more())
-        .and_then(|_| report.subject()).or(report.rule.as_deref());
+    let more =
+        report.blocks.as_ref().filter(|blocks| blocks.more()).and_then(|_| report.subject()).or(report.rule.as_deref());
     if report.log.is_none() && more.is_none() {
         return;
     }
@@ -750,9 +748,16 @@ impl<'t> Atoms<'t> {
                         space = 0;
                     }
                 }
-                Span::Code(_) | Span::Path(_) | Span::Package { .. } | Span::Version(_)
-                | Span::Hash(_) | Span::Var(_) | Span::Count(_) | Span::Took(_)
-                | Span::Command(_) | Span::Strong(_) => {
+                Span::Code(_)
+                | Span::Path(_)
+                | Span::Package { .. }
+                | Span::Version(_)
+                | Span::Hash(_)
+                | Span::Var(_)
+                | Span::Count(_)
+                | Span::Took(_)
+                | Span::Command(_)
+                | Span::Strong(_) => {
                     self.scratch.clear();
                     piece(&mut self.scratch, span, Atoms::caps(caps), roots);
                     let width = visible_width(&self.scratch);
@@ -864,9 +869,9 @@ mod tests {
                 let report = Report::text("issue", None).fix(Fix::patch(edit)?);
                 let tty = render(&report, caps, &Roots::NONE);
                 assert!(tty.lines().all(|line| visible_width(line) <= 24));
-                let plain = |text: &str| crate::frame::text::chunks(text)
-                    .filter(|part| !part.starts_with('\x1b'))
-                    .collect::<String>();
+                let plain = |text: &str| {
+                    crate::frame::text::chunks(text).filter(|part| !part.starts_with('\x1b')).collect::<String>()
+                };
                 let full = render(&report, Caps { width: None, ..caps }, &Roots::NONE);
                 assert_eq!(plain(&tty).replace("\n        ", ""), plain(&full));
                 Ok(tty)
@@ -920,8 +925,7 @@ mod tests {
 
     #[test]
     fn witness_fields_cannot_inject_lines_or_terminal_commands() {
-        let report = Report::text("issue", None)
-            .witness_step(WitnessStep::note("detail\nforged", Some("x\x1b[2J\r")));
+        let report = Report::text("issue", None).witness_step(WitnessStep::note("detail\nforged", Some("x\x1b[2J\r")));
         assert!(!report.is_text());
         for text in [render(&report, Caps::PLAIN, &Roots::NONE), render_agent(&report, &Roots::NONE), report.flat()] {
             assert_eq!(text.lines().count(), 2);

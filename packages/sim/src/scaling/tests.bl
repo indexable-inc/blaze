@@ -1,8 +1,8 @@
 use crate::board::u64_of;
 
 use super::{
-    Axis, AxisError, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, check_axis,
-    check_scaling, log2_q16_clamped, verify_scaling,
+    Axis, AxisError, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, check_axis, check_scaling,
+    log2_q16_clamped, verify_scaling,
 };
 
 /// Deterministic O(N) work + O(N) space workload, with an optional planted O(N^2) time bug.
@@ -154,9 +154,7 @@ fn the_oracle_catches_linear_under_ologn() {
     let Some(cfg) = ScalingCheck::new(64, 16384) else {
         panic!("valid sizes");
     };
-    let Err(err) = verify_scaling(ScalingBound::OLogN, ScalingBound::O1, cfg, |n| {
-        search_work(n, true)
-    }) else {
+    let Err(err) = verify_scaling(ScalingBound::OLogN, ScalingBound::O1, cfg, |n| search_work(n, true)) else {
         panic!("O(N) must violate O(log N)");
     };
     assert_eq!(err.axis, Axis::Time);
@@ -184,9 +182,7 @@ fn streaming_passes_on_time_o1_space() {
     if let Err(error) = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| streaming_work(n, false)) {
         panic!("scaling exceeded bounds: {error}");
     }
-    if let Err(error) = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| {
-        WorkSample::new(u64_of(n), 0)
-    }) {
+    if let Err(error) = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| WorkSample::new(u64_of(n), 0)) {
         panic!("scaling exceeded bounds: {error}");
     }
 }
@@ -197,9 +193,7 @@ fn the_oracle_catches_linear_space_under_o1() {
     let Some(cfg) = ScalingCheck::new(64, 256) else {
         panic!("valid sizes");
     };
-    let Err(err) = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| {
-        streaming_work(n, true)
-    }) else {
+    let Err(err) = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| streaming_work(n, true)) else {
         panic!("O(N) space must violate O(1) space");
     };
     assert_eq!(
@@ -236,10 +230,7 @@ fn the_oracle_catches_zero_to_nonzero_spill() {
     assert_eq!(err.observed_ratio_x100, u64::MAX);
     assert_eq!(err.max_allowed_ratio_x100, 150);
     let msg = format!("{err}");
-    assert!(
-        msg.contains("observed inf > max allowed 1.50x"),
-        "unexpected display: {msg}"
-    );
+    assert!(msg.contains("observed inf > max allowed 1.50x"), "unexpected display: {msg}");
 }
 
 /// `O(N^2)` passes `ON2`, and planted `O(N^3)` fails `ON2`.
@@ -341,9 +332,7 @@ fn non_power_of_two_log2_accuracy_and_monotonicity() {
 fn large_values_never_overflow() {
     // Huge work counts near u64::MAX under ON and ON2.
     assert!(check_scaling(ScalingBound::O1, 64, 256, u64::MAX, u64::MAX, 50).is_ok());
-    assert!(
-        check_scaling(ScalingBound::ON, 64, 256, u64::MAX / 4, u64::MAX, 50).is_ok()
-    );
+    assert!(check_scaling(ScalingBound::ON, 64, 256, u64::MAX / 4, u64::MAX, 50).is_ok());
     // (2^32 / 1)^2 = 2^64 > u64::MAX: passes ON2 without overflow.
     assert!(check_scaling(ScalingBound::ON2, 1, 1 << 32, 1, u64::MAX, 50).is_ok());
     // (2^30 / 2^20)^2 * 1.5 = 1_572_864 << u64::MAX: fails ON2 cleanly without overflow.

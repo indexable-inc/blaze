@@ -9,24 +9,24 @@
 //! (`Link::chat_aside`), its answer in a card over the composer ([`Aside`]) that Escape or its button closes; the
 //! conversation never has it.
 use super::*;
-use harness_native_ui_motion_api::{CopyFlash, Follow, Paced};
-use harness_native_ui_timeline_api::GlyphsArrive;
-use harness_native_scroll_physics::{Engine, Input, Mutation, Phase, Vec2};
-use harness_native_ui_layout_api::{ScrollState, ScrollerGrip, scroll_quietly};
-use harness_native_ui_text_api::{Highlight, TextEdit};
 use crate::pane::Unit;
-use harness_native_render::text::Layout;
-use harness_native_render::markdown;
-use harness_native_ui_input_api::Tooltip;
-use harness_native_ui_look_api::TextStyle;
-use harness_native_ui_text_api::{MarkdownText, Text};
-use model::chat::group::{self, Act};
-use wire::{Detail, Grouped, Item, Piece, Transcript};
-use blaze_own::Alloc;
 use crate::proto::Value;
+use blaze_own::Alloc;
+use harness_native_render::markdown;
+use harness_native_render::text::Layout;
+use harness_native_scroll_physics::{Engine, Input, Mutation, Phase, Vec2};
+use harness_native_ui_input_api::Tooltip;
+use harness_native_ui_layout_api::{ScrollState, ScrollerGrip, scroll_quietly};
+use harness_native_ui_look_api::TextStyle;
+use harness_native_ui_motion_api::{CopyFlash, Follow, Paced};
+use harness_native_ui_text_api::{Highlight, TextEdit};
+use harness_native_ui_text_api::{MarkdownText, Text};
+use harness_native_ui_timeline_api::GlyphsArrive;
+use model::chat::group::{self, Act};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
+use wire::{Detail, Grouped, Item, Piece, Transcript};
 
 /// What reading and drawing the transcript's words takes, handed to every function that reads inline markdown,
 /// typesets a displayed formula or reads a drawing's path: the inline components' vocabulary ([`App::forms`]), the
@@ -146,21 +146,21 @@ mod checks;
 mod context;
 mod genui;
 mod mention;
+mod palette;
 mod peek;
 mod pick;
 pub(super) mod plan;
 mod rename;
-mod palette;
 mod steps;
 
+pub(super) use pick::{effort_meter, model_icon};
 pub(super) use rename::Rename;
 pub(super) use steps::{LiveFace, live_item};
-pub(super) use pick::{effort_meter, model_icon};
 
 pub(super) use genui::Live as GenLive;
-pub(super) use peek::Live as PeekLive;
-pub(crate) use genui::{GenFeel, GenOn};
 pub(super) use genui::Prims as GenPrims;
+pub(crate) use genui::{GenFeel, GenOn};
+pub(super) use peek::Live as PeekLive;
 
 /// A completed `@` mention in a [`Draft`]: one thing, not words. In the draft's text it is the chip as drawn (a
 /// [`HOLE`] its icon stands in, then its label, the path's last part) from byte `at` for `len`; the caret is never
@@ -284,7 +284,10 @@ impl Draft {
         let mut d = Self::default();
         let mut at = 0;
         for (start, path) in mentions {
-            let there = *start >= at && wire.get(*start..).is_some_and(|w| w.strip_prefix('@').is_some_and(|w| w.starts_with(path.as_str())));
+            let there = *start >= at
+                && wire
+                    .get(*start..)
+                    .is_some_and(|w| w.strip_prefix('@').is_some_and(|w| w.starts_with(path.as_str())));
             if !there {
                 continue;
             }
@@ -334,7 +337,11 @@ impl Draft {
     pub fn insert(&mut self, s: &str) {
         let (a, b) = self.sel();
         let clean: std::borrow::Cow<'_, str> = if s.chars().any(marks) {
-            s.chars().filter(|c| !matches!(*c, markdown::ATOM | markdown::PLAIN)).map(|c| if c == HOLE { ' ' } else { c }).collect::<String>().into()
+            s.chars()
+                .filter(|c| !matches!(*c, markdown::ATOM | markdown::PLAIN))
+                .map(|c| if c == HOLE { ' ' } else { c })
+                .collect::<String>()
+                .into()
         } else {
             s.into()
         };
@@ -433,7 +440,13 @@ impl Draft {
         if let Some(m) = Move::named(name) {
             let to = self.target(m).unwrap_or(match m {
                 Move::Up | Move::LineStart | Move::DocStart => 0,
-                Move::Left | Move::Right | Move::Down | Move::WordLeft | Move::WordRight | Move::LineEnd | Move::DocEnd => self.text.len(),
+                Move::Left
+                | Move::Right
+                | Move::Down
+                | Move::WordLeft
+                | Move::WordRight
+                | Move::LineEnd
+                | Move::DocEnd => self.text.len(),
             });
             self.go(m, to, select);
             return true;
@@ -495,7 +508,11 @@ impl Draft {
     /// `unit` takes at `i`, so the pressed word or line stays whole whichever way the drag goes.
     fn drag_to(&mut self, i: usize, unit: Unit, held: (usize, usize)) {
         let s = self.span(i, unit);
-        (self.anchor, self.caret) = if s.0 < held.0 { (held.1, self.atom_over(s.0).map_or(s.0, |t| t.0)) } else { (held.0, self.atom_over(s.1).map_or(s.1, |t| t.1)) };
+        (self.anchor, self.caret) = if s.0 < held.0 {
+            (held.1, self.atom_over(s.0).map_or(s.0, |t| t.0))
+        } else {
+            (held.0, self.atom_over(s.1).map_or(s.1, |t| t.1))
+        };
     }
 
     /// The words shown (the marked text in at the caret) and the TextEdit's units: caret, anchor, marked range (UTF-16).
@@ -512,7 +529,15 @@ impl Draft {
                 let hi = lo.saturating_add(u(m));
                 (t, [hi, hi, lo, hi])
             }
-            None => (self.text.clone(), [u(self.text.get(..self.caret).unwrap_or_default()), u(self.text.get(..self.anchor).unwrap_or_default()), 0, 0]),
+            None => (
+                self.text.clone(),
+                [
+                    u(self.text.get(..self.caret).unwrap_or_default()),
+                    u(self.text.get(..self.anchor).unwrap_or_default()),
+                    0,
+                    0,
+                ],
+            ),
         }
     }
 
@@ -777,7 +802,16 @@ enum Row {
     Math(String),
     /// An agent's own tool call: its line (the tool's name, its main argument, how it is going: its `hn.chat_status`,
     /// running or no_result, while it has no result; a small mark when it failed) and, opened, its input and result.
-    Tool { block: String, name: String, arg: String, state: Option<&'static str>, shown: Shown, failed: bool, input: String, result: String },
+    Tool {
+        block: String,
+        name: String,
+        arg: String,
+        state: Option<&'static str>,
+        shown: Shown,
+        failed: bool,
+        input: String,
+        result: String,
+    },
     /// The one quiet line a run of calls or a lone harness REPL cell folds to ([`steps::Line`]).
     Steps(steps::Line),
     /// One output of an opened line's steps ([`steps::Out`]).
@@ -905,14 +939,19 @@ fn blocks(md: &str, live: bool, out: &mut Vec<Row>, fx: InlineCx<'_>) {
             let mut code = Vec::new();
             i += 1;
             while let Some(&next) = lines.get(i) {
-                if next.trim_start().starts_with(fence) { break; }
+                if next.trim_start().starts_with(fence) {
+                    break;
+                }
                 code.push(next);
                 i += 1;
             }
             // A ```math fence, once closed, is the formula it holds (its blank lines dropped: a formula is one paragraph);
             // a ```latex or ```tex one is source to show, code.
             if lang == "math" && i < lines.len() {
-                out.push(math_row(code.iter().filter(|l| !l.trim().is_empty()).copied().collect::<Vec<_>>().join("\n"), fx));
+                out.push(math_row(
+                    code.iter().filter(|l| !l.trim().is_empty()).copied().collect::<Vec<_>>().join("\n"),
+                    fx,
+                ));
             } else {
                 out.push(Row::Code { lang, text: code.join("\n") });
             }
@@ -931,7 +970,9 @@ fn blocks(md: &str, live: bool, out: &mut Vec<Row>, fx: InlineCx<'_>) {
             continue;
         }
         let hashes = t.chars().take_while(|&c| c == '#').count();
-        if let (Ok(level @ 1..=6), Some(title)) = (u8::try_from(hashes), t.get(hashes..).and_then(|s| s.strip_prefix(' '))) {
+        if let (Ok(level @ 1..=6), Some(title)) =
+            (u8::try_from(hashes), t.get(hashes..).and_then(|s| s.strip_prefix(' ')))
+        {
             flush(&mut para, out);
             out.push(Row::Heading(level, title.trim().trim_end_matches('#').trim().to_owned()));
             i += 1;
@@ -956,7 +997,9 @@ fn blocks(md: &str, live: bool, out: &mut Vec<Row>, fx: InlineCx<'_>) {
             flush(&mut para, out);
             let mut rows = Vec::new();
             while let Some(&next) = lines.get(i) {
-                if !next.trim_start().starts_with('|') { break; }
+                if !next.trim_start().starts_with('|') {
+                    break;
+                }
                 rows.push(next.trim());
                 i += 1;
             }
@@ -1027,7 +1070,9 @@ fn md_table(t: &harness_native_render::markdown::Table, fx: InlineCx<'_>) -> vie
     let rows = t
         .rows
         .iter()
-        .map(|r| r.iter().map(|c| Cell::new(if number(c) { Kind::Number } else { Kind::Markdown }, c.as_str())).collect())
+        .map(|r| {
+            r.iter().map(|c| Cell::new(if number(c) { Kind::Number } else { Kind::Markdown }, c.as_str())).collect()
+        })
         .collect();
     view::table::Table { cols, rows, head: true }
 }
@@ -1048,7 +1093,10 @@ fn alone_ref(words: &str, fx: InlineCx<'_>) -> bool {
 fn item(t: &str) -> Option<(String, &str)> {
     for b in ["- ", "* ", "+ "] {
         if let Some(r) = t.strip_prefix(b) {
-            let checkbox = r.strip_prefix("[ ] ").map(|r| ("\u{2610}", r)).or_else(|| r.strip_prefix("[x] ").map(|r| ("\u{2611}", r)));
+            let checkbox = r
+                .strip_prefix("[ ] ")
+                .map(|r| ("\u{2610}", r))
+                .or_else(|| r.strip_prefix("[x] ").map(|r| ("\u{2611}", r)));
             return Some(match checkbox {
                 Some((m, r)) => (m.to_owned(), r),
                 None => ("\u{2022}".to_owned(), r),
@@ -1101,7 +1149,11 @@ impl Shown {
 const CODE_ICON: &str = "\u{EAC4}";
 
 fn secs(ms: u64) -> String {
-    if ms >= 60_000 { format!("{}m {}s", ms / 60_000, (ms % 60_000) / 1000) } else { format!("{:.1}s", crate::app::wide(ms) / 1000.0) }
+    if ms >= 60_000 {
+        format!("{}m {}s", ms / 60_000, (ms % 60_000) / 1000)
+    } else {
+        format!("{:.1}s", crate::app::wide(ms) / 1000.0)
+    }
 }
 
 /// A shown scalar or cell as words: null as `null`, strings as they are.
@@ -1143,8 +1195,15 @@ fn empty_value(v: &wire::Value) -> bool {
         wire::Value::Null => true,
         wire::Value::List(a) => a.iter().all(empty_value),
         wire::Value::Map(o) if o.contains_key("type") => false, // a genui element
-        wire::Value::Map(_) | wire::Value::Bool(_) | wire::Value::Int(_) | wire::Value::Float(_) | wire::Value::Text(_) | wire::Value::Bytes(_) => match field(v, "t") {
-            "table" | "record" | "list" => v.get("rows").and_then(wire::Value::as_list).map_or(true, <[wire::Value]>::is_empty),
+        wire::Value::Map(_)
+        | wire::Value::Bool(_)
+        | wire::Value::Int(_)
+        | wire::Value::Float(_)
+        | wire::Value::Text(_)
+        | wire::Value::Bytes(_) => match field(v, "t") {
+            "table" | "record" | "list" => {
+                v.get("rows").and_then(wire::Value::as_list).map_or(true, <[wire::Value]>::is_empty)
+            }
             "text" => blank("v"),
             "error" => blank("stack") && blank("message"),
             "scalar" => false,
@@ -1211,7 +1270,12 @@ fn item_rows(t: &Transcript, n: usize, shows: Shows<'_>, out: &mut Vec<(String, 
         Item::Thinking { block, text, done } => {
             if !text.trim().is_empty() || !done {
                 let open = fold.get(block.as_str()).copied().unwrap_or(false);
-                part.push(Row::Thinking { block: block.as_str().to_owned(), open, text: text.as_str().to_owned(), live: !done });
+                part.push(Row::Thinking {
+                    block: block.as_str().to_owned(),
+                    open,
+                    text: text.as_str().to_owned(),
+                    live: !done,
+                });
             }
         }
         Item::Tool { block, name, input, partial, result, done } => {
@@ -1282,17 +1346,32 @@ fn rows_nested(t: &Transcript, shows: Shows<'_>) -> (Vec<(String, Row)>, HashSet
         };
         let ended = rest.iter().filter_map(item).find_map(|n| match t.items.get(n)? {
             Item::TurnEnd { duration_ms, .. } => Some(*duration_ms),
-            Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. } | Item::Note { .. } | Item::Error { .. } => None,
+            Item::User { .. }
+            | Item::Text { .. }
+            | Item::Thinking { .. }
+            | Item::Tool { .. }
+            | Item::Note { .. }
+            | Item::Error { .. } => None,
         });
         // Its answer: the last words it said; what always shows beside it: a view a cell drew (the view is the message),
         // a failure, a note.
         let answer = rest.iter().filter_map(item).filter(|&n| matches!(t.items.get(n), Some(Item::Text { .. }))).last();
         let draws = |n: usize| match t.items.get(n) {
             Some(Item::Tool { block, .. }) => t.details.get(block).is_some_and(|d| !empty_value(&d.ui)),
-            None | Some(Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }) => false,
+            None
+            | Some(
+                Item::User { .. }
+                | Item::Text { .. }
+                | Item::Thinking { .. }
+                | Item::Note { .. }
+                | Item::Error { .. }
+                | Item::TurnEnd { .. },
+            ) => false,
         };
         let shown = |n: usize| {
-            Some(n) == answer || draws(n) || matches!(t.items.get(n), Some(Item::Error { .. } | Item::Note { .. } | Item::TurnEnd { .. }))
+            Some(n) == answer
+                || draws(n)
+                || matches!(t.items.get(n), Some(Item::Error { .. } | Item::Note { .. } | Item::TurnEnd { .. }))
         };
         let folds = rest.iter().any(|p| item(p).map_or(true, |n| !shown(n)));
         let message = out.len();
@@ -1317,13 +1396,16 @@ fn rows_nested(t: &Transcript, shows: Shows<'_>) -> (Vec<(String, Row)>, HashSet
         // A finished turn's line stays folded away: its steps button on the message's row (hover-only) shows it, and
         // the steps under it; while the turn runs, its line says what it is doing.
         if !live {
-            if let Some((_, Row::User(_, _, steps))) = out.iter_mut().skip(message).find(|(_, r)| matches!(r, Row::User(..))) {
+            if let Some((_, Row::User(_, _, steps))) =
+                out.iter_mut().skip(message).find(|(_, r)| matches!(r, Row::User(..)))
+            {
                 *steps = Some((key.clone(), open));
             }
         }
         // Opened, the line heads the steps under it. While the turn runs (and it is not opened) its line comes last,
         // under the newest words, where the next thing will appear: the item marks where the work is.
-        let line = (live || open).then(|| (key.clone(), Row::Steps(steps::turn_line(&key, &calls, t, ended.flatten(), live, open))));
+        let line = (live || open)
+            .then(|| (key.clone(), Row::Steps(steps::turn_line(&key, &calls, t, ended.flatten(), live, open))));
         let last = live && !open;
         if !last {
             out.extend(line.clone());
@@ -1360,7 +1442,10 @@ fn rows_nested(t: &Transcript, shows: Shows<'_>) -> (Vec<(String, Row)>, HashSet
                 }
             }
             for (view, url, title) in pages {
-                out.push((format!("{key}.page{view}"), Row::Out(steps::Out::Page { verb: "Opened".into(), url, tip: title, view: Some(view) })));
+                out.push((
+                    format!("{key}.page{view}"),
+                    Row::Out(steps::Out::Page { verb: "Opened".into(), url, tip: title, view: Some(view) }),
+                ));
             }
         }
         if last {
@@ -1374,7 +1459,14 @@ fn rows_nested(t: &Transcript, shows: Shows<'_>) -> (Vec<(String, Row)>, HashSet
 /// it; opened, each cell's outputs ([`steps::outs`], set in by their own prefabs) and each agent tool call and reasoning
 /// between them as its own folded line, nested. `headless`: the run has no line of its own and shows opened (its turn's
 /// line stands for it). A text block shows as far as its cut says ([`Shows`]).
-fn piece_rows(t: &Transcript, piece: &Piece, shows: Shows<'_>, headless: bool, out: &mut Vec<(String, Row)>, nested: &mut HashSet<String>) {
+fn piece_rows(
+    t: &Transcript,
+    piece: &Piece,
+    shows: Shows<'_>,
+    headless: bool,
+    out: &mut Vec<(String, Row)>,
+    nested: &mut HashSet<String>,
+) {
     let fold = shows.fold;
     match piece {
         Piece::Item(n) => item_rows(t, *n, shows, out),
@@ -1391,7 +1483,15 @@ fn piece_rows(t: &Transcript, piece: &Piece, shows: Shows<'_>, headless: bool, o
                 let from = out.len();
                 let cell = match t.items.get(n) {
                     Some(Item::Tool { block, .. }) => t.details.get(block).map(|d| (block, d)),
-                    None | Some(Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }) => None,
+                    None
+                    | Some(
+                        Item::User { .. }
+                        | Item::Text { .. }
+                        | Item::Thinking { .. }
+                        | Item::Note { .. }
+                        | Item::Error { .. }
+                        | Item::TurnEnd { .. },
+                    ) => None,
                 };
                 match cell {
                     Some((block, d)) => {
@@ -1524,8 +1624,16 @@ fn word_around(s: &str, i: usize) -> (usize, usize) {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     match s.get(i..).unwrap_or_default().chars().next() {
         Some(c) if word(c) => {
-            let a = s.get(..i).unwrap_or_default().char_indices().rev().take_while(|&(_, c)| word(c)).last().map_or(i, |(k, _)| k);
-            let b = s.get(i..).unwrap_or_default().char_indices().find(|&(_, c)| !word(c)).map_or(s.len(), |(k, _)| i + k);
+            let a = s
+                .get(..i)
+                .unwrap_or_default()
+                .char_indices()
+                .rev()
+                .take_while(|&(_, c)| word(c))
+                .last()
+                .map_or(i, |(k, _)| k);
+            let b =
+                s.get(i..).unwrap_or_default().char_indices().find(|&(_, c)| !word(c)).map_or(s.len(), |(k, _)| i + k);
             (a, b)
         }
         Some(c) => (i, i + c.len_utf8()),
@@ -1574,7 +1682,9 @@ fn texts(r: &Row, fx: InlineCx<'_>) -> Vec<Words> {
     match r {
         Row::User(s, ..) => vec![Words::at("bubble/text", s.clone(), false)],
         Row::Prose(s) | Row::Heading(_, s) | Row::Quote(s) => vec![Words::at("text", s.clone(), true)],
-        Row::ListItem { mark, text, .. } => vec![Words::at("mark", mark.clone(), false), Words::at("text", text.clone(), true)],
+        Row::ListItem { mark, text, .. } => {
+            vec![Words::at("mark", mark.clone(), false), Words::at("text", text.clone(), true)]
+        }
         Row::Code { text, .. } => vec![Words::at("card/text", text.clone(), false)],
         Row::Tool { shown: Shown::Full, input, result, .. } => {
             vec![Words::at("body/input", input.clone(), false), Words::at("body/result", tool_result(result), false)]
@@ -1584,9 +1694,14 @@ fn texts(r: &Row, fx: InlineCx<'_>) -> Vec<Words> {
         Row::Out(o) => o.texts(),
         // What a cell drew: each element's own words (genui.rs `texts`).
         Row::Ui { v, .. } => genui::texts(v, fx),
-        Row::Steps(_) | Row::Tool { .. } | Row::Thinking { .. } | Row::Grid { .. } | Row::Table(_) | Row::Pictures(..) | Row::RefCard(_) | Row::Math(_) => {
-            Vec::new()
-        }
+        Row::Steps(_)
+        | Row::Tool { .. }
+        | Row::Thinking { .. }
+        | Row::Grid { .. }
+        | Row::Table(_)
+        | Row::Pictures(..)
+        | Row::RefCard(_)
+        | Row::Math(_) => Vec::new(),
     }
 }
 
@@ -1848,7 +1963,8 @@ impl App {
         if model.is_none() && effort.is_none() {
             return;
         }
-        self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).started = Some((model.map(str::to_owned), effort.map(str::to_owned)));
+        self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).started =
+            Some((model.map(str::to_owned), effort.map(str::to_owned)));
         let al = self.wire_alloc();
         self.chats.borrow_mut().entry(sid).or_insert_with(|| Transcript::new_in(al)).start_on(model, effort);
     }
@@ -1933,10 +2049,23 @@ impl App {
         // The pictures shown (a sent message's, the draft's): each one's size read once.
         let pics = rows.iter().flat_map(|(_, r)| match r {
             Row::Pictures(images, _) => images.as_slice(),
-            Row::User(..) | Row::RefCard(_) | Row::Prose(_) | Row::Heading(..) | Row::ListItem { .. }
-            | Row::Quote(_) | Row::Code { .. } | Row::Math(_) | Row::Tool { .. } | Row::Steps(_)
-            | Row::Out(_) | Row::Grid { .. } | Row::Table(_) | Row::Ui { .. } | Row::Thinking { .. }
-            | Row::Note(_) | Row::Error(_) => &[],
+            Row::User(..)
+            | Row::RefCard(_)
+            | Row::Prose(_)
+            | Row::Heading(..)
+            | Row::ListItem { .. }
+            | Row::Quote(_)
+            | Row::Code { .. }
+            | Row::Math(_)
+            | Row::Tool { .. }
+            | Row::Steps(_)
+            | Row::Out(_)
+            | Row::Grid { .. }
+            | Row::Table(_)
+            | Row::Ui { .. }
+            | Row::Thinking { .. }
+            | Row::Note(_)
+            | Row::Error(_) => &[],
         });
         for p in pics.chain(st.images.iter()) {
             if !st.sizes.contains_key(p) {
@@ -1949,9 +2078,9 @@ impl App {
         let mut arrives: HashMap<&str, GlyphsArrive> = HashMap::new(); // alloc: the frame's live rows, read by fresh_rows
         for (key, _) in &rows {
             let item = key.strip_prefix('i').and_then(|k| k.split_once('.')).and_then(|(n, _)| n.parse::<usize>().ok());
-            let live = item.and_then(|n| t.items.get(n)).is_some_and(|it| {
-                matches!(it, Item::Text { block, .. } if st.stream.get(block.as_str()).is_some_and(|s| s.live))
-            });
+            let live = item.and_then(|n| t.items.get(n)).is_some_and(
+                |it| matches!(it, Item::Text { block, .. } if st.stream.get(block.as_str()).is_some_and(|s| s.live)),
+            );
             if live {
                 let born = match st.row_born.get(key) {
                     Some(&b) => b,
@@ -1964,7 +2093,9 @@ impl App {
             }
         }
         // A run's rows sit in from its line by `chat_nest` (each row's own padding, from its prefab, plus that).
-        let nest_by = view::prefab(w, "hn.ChatNest").and_then(|p| p.try_cloned::<&harness_native_ui_layout_api::Padding>()).map_or(0.0, |p| p.l);
+        let nest_by = view::prefab(w, "hn.ChatNest")
+            .and_then(|p| p.try_cloned::<&harness_native_ui_layout_api::Padding>())
+            .map_or(0.0, |p| p.l);
         // The pull request and issue cards in view, filled after the stack (their rows' entities, their rows).
         let mut cards: Vec<(u64, usize)> = Vec::new();
         if let Some((list, stack)) = pv.part("list").and_then(|list| list.part("rows").map(|stack| (list, stack))) {
@@ -1988,12 +2119,23 @@ impl App {
                         h.set(HoverAmt::default());
                     }
                 }
-                let ctx = RowCtx { sid, sizes: Some(sizes), key, open: rows_open.get(key).copied(), ui: external.is_none().then_some(&self.genui), playing: t.busy, cells: Some(&t.details), fx: self.inline_cx() };
+                let ctx = RowCtx {
+                    sid,
+                    sizes: Some(sizes),
+                    key,
+                    open: rows_open.get(key).copied(),
+                    ui: external.is_none().then_some(&self.genui),
+                    playing: t.busy,
+                    cells: Some(&t.details),
+                    fx: self.inline_cx(),
+                };
                 fill_row(row, content, &ctx, &mut measure);
                 if external.is_some() && matches!(content, Row::Ui { .. }) {
                     Self::external_inert_cell(row);
                 }
-                if let Some(mut pad) = view::prefab(w, content.prefab()).and_then(|p| p.try_cloned::<&harness_native_ui_layout_api::Padding>()) {
+                if let Some(mut pad) = view::prefab(w, content.prefab())
+                    .and_then(|p| p.try_cloned::<&harness_native_ui_layout_api::Padding>())
+                {
                     if nested.contains(key) {
                         pad.l += nest_by;
                     }
@@ -2006,7 +2148,9 @@ impl App {
                 if matches!(content, Row::Tool { .. } | Row::Thinking { .. }) {
                     if let Some(g) = row.part("guide").and_then(|g| g.part("line")) {
                         let look = if nested.contains(key) { "hn.ChatGuide" } else { "hn.ChatGuideOff" };
-                        let want = view::prefab(w, look).and_then(|p| View::of(p).part("line")).and_then(|l| l.entity().try_cloned::<&Fill>());
+                        let want = view::prefab(w, look)
+                            .and_then(|p| View::of(p).part("line"))
+                            .and_then(|l| l.entity().try_cloned::<&Fill>());
                         if let Some(f) = want {
                             if g.entity().try_cloned::<&Fill>() != Some(f) {
                                 g.set(f);
@@ -2029,10 +2173,15 @@ impl App {
                         None if e.has(GlyphsArrive::id()) => _ = e.remove(GlyphsArrive::id()),
                         Some(_) | None => {}
                     }
-                    let range = sel.and_then(|(lo, hi)| covered(lo, hi, i, k, units(&shown(&t.src, t.md, self.inline_cx()))));
+                    let range =
+                        sel.and_then(|(lo, hi)| covered(lo, hi, i, k, units(&shown(&t.src, t.md, self.inline_cx()))));
                     match range.filter(|(a, b)| a < b) {
                         Some((a, b)) => {
-                            let te = TextEdit { caret: u32::try_from(b).unwrap_or(u32::MAX), anchor: u32::try_from(a).unwrap_or(u32::MAX), ..TextEdit::default() };
+                            let te = TextEdit {
+                                caret: u32::try_from(b).unwrap_or(u32::MAX),
+                                anchor: u32::try_from(a).unwrap_or(u32::MAX),
+                                ..TextEdit::default()
+                            };
                             if e.try_cloned::<&TextEdit>() != Some(te) {
                                 e.set(te);
                             }
@@ -2058,9 +2207,13 @@ impl App {
             st.shift += s.shift;
         }
         // The input: its words (the marked text in), caret and selection, focused while the pane has the keyboard.
-        let focused =
-            self.focused && self.focused_pane() == Some(pane) && !self.tree_focus && self.palette.is_none() && !self.genui_editing()
-                && !self.renaming() && st.pick.is_none();
+        let focused = self.focused
+            && self.focused_pane() == Some(pane)
+            && !self.tree_focus
+            && self.palette.is_none()
+            && !self.genui_editing()
+            && !self.renaming()
+            && st.pick.is_none();
         // Its chips: the one under the pointer, its card, and the live state of the pull requests, issues and places it
         // names (relative places from the session's directory, as a press opens them: chat_open_at).
         let cwd = self
@@ -2117,7 +2270,9 @@ impl App {
                 // While a turn runs, how to stop it (the bindings of act.ChatInterrupt, scene/20-keys.flecs).
                 let stop = self.hints("ChatInterrupt");
                 let hint = match (blank, ended) {
-                    _ if aside && st.draft.text.trim().is_empty() && st.draft.marked.is_none() => format!("Ask {agent} aside: the answer stays out of the conversation"),
+                    _ if aside && st.draft.text.trim().is_empty() && st.draft.marked.is_none() => {
+                        format!("Ask {agent} aside: the answer stays out of the conversation")
+                    }
                     (false, _) => String::new(),
                     // An empty field says nothing: a field under a chat needs no label. Only what is not obvious shows:
                     // how to stop a running turn.
@@ -2138,7 +2293,10 @@ impl App {
         }
         // The lantern, while nothing was sent in it yet.
         if let Some(sky) = pv.part("lantern") {
-            let on = harness_native_ui_text_api::Lantern { on: !t.items.iter().any(|i| matches!(i, Item::User { .. })), lit: self.relit };
+            let on = harness_native_ui_text_api::Lantern {
+                on: !t.items.iter().any(|i| matches!(i, Item::User { .. })),
+                lit: self.relit,
+            };
             if sky.entity().try_cloned::<&harness_native_ui_text_api::Lantern>() != Some(on) {
                 sky.set(on);
             }
@@ -2149,14 +2307,29 @@ impl App {
             let listed = o.try_cloned::<&model::AgentModel>().unwrap_or_default();
             let can_send = !st.draft.text.trim().is_empty() || !st.images.is_empty();
             let session = pick::PickSession {
-                sid, t, kind: model::kind_name(o), eff: &mut st.effort, listed: (listed.s.as_str(), listed.effort.as_str()), ended,
+                sid,
+                t,
+                kind: model::kind_name(o),
+                eff: &mut st.effort,
+                listed: (listed.s.as_str(), listed.effort.as_str()),
+                ended,
             };
-            self.fill_composer_bar(bar, session, pick::ComposerControls {
-                editable: true, ctx_open: st.ctx_open, menu_open: st.pick.is_some(), can_send, summary: o.try_cloned::<&model::AgentContext>(),
-            });
+            self.fill_composer_bar(
+                bar,
+                session,
+                pick::ComposerControls {
+                    editable: true,
+                    ctx_open: st.ctx_open,
+                    menu_open: st.pick.is_some(),
+                    can_send,
+                    summary: o.try_cloned::<&model::AgentContext>(),
+                },
+            );
         }
         // The model and effort menus hang off the bar's controls; hn.SideChat hosts them outside every clip.
-        if let Some(bar) = (self.focused_pane() == Some(pv.id())).then(|| View::of(w.entity_from_id(self.ids.side_chat))) {
+        if let Some(bar) =
+            (self.focused_pane() == Some(pv.id())).then(|| View::of(w.entity_from_id(self.ids.side_chat)))
+        {
             let o = w.entity_from_id(e);
             // The model and the effort it runs with, as den's picker (chat/pick.bl `Label`), the daemon's listing its last
             // say.
@@ -2195,18 +2368,30 @@ impl App {
             let status = self.status_of(id);
             let start = c.try_cloned::<&model::Created>().map(|c| c.ms).filter(|&m| m > 0);
             let end = c.try_cloned::<&model::Ended>().map(|c| c.ms);
-            let name = || c.try_cloned::<&model::Name>().map(|n| n.s.as_str().split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+            let name = || {
+                c.try_cloned::<&model::Name>()
+                    .map(|n| n.s.as_str().split_whitespace().collect::<Vec<_>>().join(" "))
+                    .unwrap_or_default()
+            };
             if self.run_of(id).is_some() {
                 if status != "running" {
                     return;
                 }
                 let cmd = c.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).unwrap_or_default();
                 let took = start.map(|s| ran_for(now.saturating_sub(s))).unwrap_or_default();
-                let mut pop = vec![PopLine::Head(super::short_cmd(&cmd)), PopLine::Meta(meta(&["Command", &running_for(&took)]))];
+                let mut pop =
+                    vec![PopLine::Head(super::short_cmd(&cmd)), PopLine::Meta(meta(&["Command", &running_for(&took)]))];
                 if cmd.trim() != super::short_cmd(&cmd) {
                     pop.push(PopLine::Text(clip_lines(cmd.trim(), POP_LINES, POP_CHARS)));
                 }
-                chips.push(Chip { key: format!("r{id}"), state: "running", words: super::short_cmd(&cmd), took, action: format!("select:{id}"), pop });
+                chips.push(Chip {
+                    key: format!("r{id}"),
+                    state: "running",
+                    words: super::short_cmd(&cmd),
+                    took,
+                    action: format!("select:{id}"),
+                    pop,
+                });
                 return;
             }
             if !c.has(model::Object::id()) {
@@ -2242,7 +2427,14 @@ impl App {
             let rest: Vec<String> = chips.iter().skip(ACTIVITY_MAX - 1).map(|c| c.words.clone()).collect();
             chips.truncate(ACTIVITY_MAX - 1);
             let pop = rest.into_iter().map(PopLine::Text).collect();
-            chips.push(Chip { key: "more".to_owned(), state: "more", words: format!("{more} more"), took: String::new(), action: String::new(), pop });
+            chips.push(Chip {
+                key: "more".to_owned(),
+                state: "more",
+                words: format!("{more} more"),
+                took: String::new(),
+                action: String::new(),
+                pop,
+            });
         }
         let air = if chips.is_empty() { 0.0 } else { crate::look::width(w, "chat_activity_air") };
         let pad = harness_native_ui_layout_api::Padding { l: 0.0, r: 0.0, t: 0.0, b: air };
@@ -2273,15 +2465,20 @@ impl App {
             // The running turn's item in the transcript (its line's head, hn.StepLineLive) opens the turn's card: what it
             // is on, for how long, and the steps so far.
             let turn = working.then(|| turn_chip(t, now, self.home_dir.as_str()));
-            let head = foot.entity().parent().and_then(|pane| View::of(pane).part("list")).and_then(|l| l.part("rows")).and_then(|rows| {
-                let mut found = None;
-                rows.entity().each_child(|c| {
-                    if found.is_none() && c.name().starts_with("turn:") {
-                        found = View::of(c).part("head").filter(|h| h.part("block").is_some());
-                    }
+            let head = foot
+                .entity()
+                .parent()
+                .and_then(|pane| View::of(pane).part("list"))
+                .and_then(|l| l.part("rows"))
+                .and_then(|rows| {
+                    let mut found = None;
+                    rows.entity().each_child(|c| {
+                        if found.is_none() && c.name().starts_with("turn:") {
+                            found = View::of(c).part("head").filter(|h| h.part("block").is_some());
+                        }
+                    });
+                    found
                 });
-                found
-            });
             fill_activity_pop(pop, strip, &chips, head.zip(turn.as_ref()));
         }
     }
@@ -2304,7 +2501,8 @@ impl App {
     fn watch_chats(&self) {
         let due = core::mem::take(&mut self.watched.borrow_mut().1);
         for sid in due {
-            if self.external_session(sid).is_some() || self.link.attached(sid) || self.chats.borrow().contains_key(&sid) {
+            if self.external_session(sid).is_some() || self.link.attached(sid) || self.chats.borrow().contains_key(&sid)
+            {
                 continue;
             }
             match self.shot_feed.get(&sid) {
@@ -2319,7 +2517,12 @@ impl App {
     fn fill_chat_queued(&self, foot: View<'_>, t: &Transcript) {
         let Some(slot) = foot.part("queued") else { return };
         let air = crate::look::width(self.world.world_ref(), "chat_activity_air");
-        let pad = harness_native_ui_layout_api::Padding { l: 0.0, r: 0.0, t: 0.0, b: if t.queued.is_empty() { 0.0 } else { air } };
+        let pad = harness_native_ui_layout_api::Padding {
+            l: 0.0,
+            r: 0.0,
+            t: 0.0,
+            b: if t.queued.is_empty() { 0.0 } else { air },
+        };
         if slot.entity().try_cloned::<&harness_native_ui_layout_api::Padding>() != Some(pad) {
             slot.set(pad);
         }
@@ -2332,7 +2535,12 @@ impl App {
                 };
                 Some((format!("q{n}"), words))
             }
-            Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => None,
+            Item::Text { .. }
+            | Item::Thinking { .. }
+            | Item::Tool { .. }
+            | Item::Note { .. }
+            | Item::Error { .. }
+            | Item::TurnEnd { .. } => None,
         });
         view::for_each(slot, "hn.ChatQueued", shown, |v, words, _| {
             if let Some(t) = v.part("bubble").and_then(|b| b.part("text")) {
@@ -2582,10 +2790,15 @@ impl App {
             let Some(area) = composer_area(View::of(w.entity_from_id(p))) else {
                 continue;
             };
-            let caret =
-                input_text(w, p).and_then(|t| words_caret(&mut self.paint.borrow_mut(), t.entity())).map(|[_, y, _, h]| [y, y + h]);
+            let caret = input_text(w, p)
+                .and_then(|t| words_caret(&mut self.paint.borrow_mut(), t.entity()))
+                .map(|[_, y, _, h]| [y, y + h]);
             let mut states = self.chat.borrow_mut();
-            moving |= states.entry(sid).or_insert_with(|| ChatState::new(self.alloc)).input_scroll.step(area.entity(), caret, points_per_pixel);
+            moving |= states.entry(sid).or_insert_with(|| ChatState::new(self.alloc)).input_scroll.step(
+                area.entity(),
+                caret,
+                points_per_pixel,
+            );
         }
         moving
     }
@@ -2607,13 +2820,13 @@ impl App {
             Some((self.session_of(o.id().0)?, area.entity()))
         });
         if let Some((sid, area)) = input {
-            let took = self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).input_scroll.wheel(
-                area,
-                [ev.dx * k, ev.dy * k],
-                ev.precise,
-                ev.phase,
-                ev.momentum,
-            );
+            let took = self
+                .chat
+                .borrow_mut()
+                .entry(sid)
+                .or_insert_with(|| ChatState::new(self.alloc))
+                .input_scroll
+                .wheel(area, [ev.dx * k, ev.dy * k], ev.precise, ev.phase, ev.momentum);
             if took {
                 self.poke();
                 return true;
@@ -2665,7 +2878,9 @@ impl App {
     /// A finished turn's steps button (`{sid}:{turn key}`): show its steps under its message, or fold them again. It names
     /// its chat, so it works in a pane that does not have the keyboard.
     pub(super) fn chat_turn_toggle(&mut self, rest: &str) {
-        let Some((sid, key)) = rest.split_once(':').and_then(|(s, k)| Some((s.parse::<u64>().ok()?, k))) else { return };
+        let Some((sid, key)) = rest.split_once(':').and_then(|(s, k)| Some((s.parse::<u64>().ok()?, k))) else {
+            return
+        };
         let mut states = self.chat.borrow_mut();
         let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
         let open = is_open(&st.fold, key);
@@ -2679,13 +2894,23 @@ impl App {
         let block = block.split('#').next().unwrap_or(block);
         let block = block.strip_prefix("run:").unwrap_or(block);
         let chats = self.chats.borrow();
-        let sid = chats.iter().filter(|(_, t)| t.items.iter().any(|i| matches!(i, Item::Tool { block: b, .. } | Item::Thinking { block: b, .. } if b == block))).map(|(sid, _)| sid).min()?;
+        let sid = chats
+            .iter()
+            .filter(|(_, t)| {
+                t.items
+                    .iter()
+                    .any(|i| matches!(i, Item::Tool { block: b, .. } | Item::Thinking { block: b, .. } if b == block))
+            })
+            .map(|(sid, _)| sid)
+            .min()?;
         Some((0, 0, *sid))
     }
 
     /// Run `f` on the focused chat's draft; true when there is one.
     fn with_draft(&mut self, f: impl FnOnce(&mut Draft)) -> bool {
-        if self.palette_editing() { return self.palette_draft(f); }
+        if self.palette_editing() {
+            return self.palette_draft(f);
+        }
         // A name being renamed takes them first (chat/rename.bl), then a cell's field that has the keys, then the input.
         if self.renaming() {
             return self.rename_draft(f);
@@ -2724,12 +2949,14 @@ impl App {
         let topic = if self.sent(sid) {
             None
         } else {
-            self.chat.borrow().get(&sid).filter(|st| st.images.is_empty()).and_then(|st| match harness_learn::intent::of(&st.draft.text) {
-                // The topic borrows the draft inside the `Ref` this statement drops, and the draft
-                // is spent below: owned here.
-                harness_learn::Intent::Learn { topic } => Some(topic.to_owned()),
-                harness_learn::Intent::Do => None,
-            })
+            self.chat.borrow().get(&sid).filter(|st| st.images.is_empty()).and_then(
+                |st| match harness_learn::intent::of(&st.draft.text) {
+                    // The topic borrows the draft inside the `Ref` this statement drops, and the draft
+                    // is spent below: owned here.
+                    harness_learn::Intent::Learn { topic } => Some(topic.to_owned()),
+                    harness_learn::Intent::Do => None,
+                },
+            )
         };
         if let Some(topic) = topic {
             if let Some(st) = self.chat.borrow_mut().get_mut(&sid) {
@@ -2772,7 +2999,8 @@ impl App {
             st.aside = Some(Aside { asked: text.clone(), slot: Arc::clone(&slot), answer: None });
             (text, slot)
         };
-        self.link.chat_aside(sid, &text, move |a| *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(a));
+        self.link
+            .chat_aside(sid, &text, move |a| *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(a));
         self.poke();
     }
 
@@ -2814,7 +3042,9 @@ impl App {
 
     /// An `act.Edit` on the focused chat's input (scene/20-keys.flecs ctx.Chat).
     pub(super) fn chat_edit(&mut self, op: &str) {
-        if self.palette_editing() { return self.palette_edit(op); }
+        if self.palette_editing() {
+            return self.palette_edit(op);
+        }
         // A name being renamed has the keys before anything in the pane (chat/rename.bl).
         if self.renaming() {
             return self.rename_edit(op);
@@ -2844,13 +3074,19 @@ impl App {
         }
         // Escape closes the picker's menu, what a cell floats over the transcript (a popover, a menu, a dialog), and an
         // aside's card, before it interrupts.
-        if op == "interrupt" && (self.chat_pick_close() || self.genui_escape() || self.chat_aside_close() || self.chat_ctx_close()) {
+        if op == "interrupt"
+            && (self.chat_pick_close() || self.genui_escape() || self.chat_aside_close() || self.chat_ctx_close())
+        {
             return;
         }
         // Then Escape leaves an aside being written, and so does Backspace with the caret before its space, where there
         // is nothing to erase and the space, unseen while the hint shows, could not be found: the draft is an ordinary
         // message again.
-        if matches!(op, "interrupt" | "backspace") && !self.renaming() && !self.genui_editing() && self.chat_leave_aside(op == "backspace") {
+        if matches!(op, "interrupt" | "backspace")
+            && !self.renaming()
+            && !self.genui_editing()
+            && self.chat_leave_aside(op == "backspace")
+        {
             return;
         }
         let Some((_, _, sid)) = self.focused_chat() else { return };
@@ -2901,7 +3137,11 @@ impl App {
         let changed: Vec<(u64, String, Vec<String>, (String, Vec<(usize, String)>))> = states
             .iter()
             .filter(|(sid, _)| self.external_session(**sid).is_none())
-            .filter(|(_, st)| st.draft_read && (st.draft.text.as_str(), st.images.as_slice()) != (st.draft_saved.0.as_str(), st.draft_saved.1.as_slice()))
+            .filter(|(_, st)| {
+                st.draft_read
+                    && (st.draft.text.as_str(), st.images.as_slice())
+                        != (st.draft_saved.0.as_str(), st.draft_saved.1.as_slice())
+            })
             .map(|(sid, st)| (*sid, st.draft.text.clone(), st.images.clone(), st.draft.wire()))
             .collect();
         if changed.is_empty() {
@@ -2965,10 +3205,15 @@ impl App {
             return;
         };
         // Loading this chat's normal view fetches its detailed breakdown; all other rows use small summaries.
-        if let Some(entity) = self.entity_of(sid) { self.select(Some(entity)); self.tree_focus = false; }
+        if let Some(entity) = self.entity_of(sid) {
+            self.select(Some(entity));
+            self.tree_focus = false;
+        }
         let mut states = self.chat.borrow_mut();
         let was = states.get(&sid).is_some_and(|st| st.ctx_open);
-        for st in states.values_mut() { st.ctx_open = false; }
+        for st in states.values_mut() {
+            st.ctx_open = false;
+        }
         states.entry(sid).or_insert_with(|| ChatState::new(self.alloc)).ctx_open = !was;
         drop(states);
         self.poke();
@@ -2977,14 +3222,20 @@ impl App {
     /// Escape or a device collapse closes every pinned inline context card, including another row's.
     pub(in crate::app) fn chat_ctx_close(&mut self) -> bool {
         let mut closed = false;
-        for st in self.chat.borrow_mut().values_mut() { closed |= core::mem::take(&mut st.ctx_open); }
-        if closed { self.poke(); }
+        for st in self.chat.borrow_mut().values_mut() {
+            closed |= core::mem::take(&mut st.ctx_open);
+        }
+        if closed {
+            self.poke();
+        }
         closed
     }
 
     /// A pasted picture's remove button (`chat:unattach:<sid>:<i>`): picture `i` out of chat `sid`'s message.
     pub(in crate::app) fn chat_unattach(&mut self, rest: &str) {
-        let Some((sid, i)) = rest.split_once(':').and_then(|(s, i)| Some((s.parse::<u64>().ok()?, i.parse::<usize>().ok()?))) else {
+        let Some((sid, i)) =
+            rest.split_once(':').and_then(|(s, i)| Some((s.parse::<u64>().ok()?, i.parse::<usize>().ok()?)))
+        else {
             eprintln!("harness-native: chat:unattach:{rest} names no session and picture");
             return;
         };
@@ -2999,7 +3250,10 @@ impl App {
     /// Text typed (a key no binding took), committed by an input method or pasted, into the focused chat's input.
     /// Whether a chat took it.
     pub(super) fn chat_type(&mut self, text: &str) -> bool {
-        if self.palette_editing() { self.palette_type(text); return true; }
+        if self.palette_editing() {
+            self.palette_type(text);
+            return true;
+        }
         if self.focused_chat().is_some_and(|(_, _, sid)| self.external_session(sid).is_some()) {
             return true;
         }
@@ -3011,7 +3265,10 @@ impl App {
         }
         // A pasteboard's line ends (CRLF from Windows text, a lone CR from old Mac text) as the input's newlines.
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let typed: String = text.chars().filter(|c| *c == '\n' || *c == '\t' || (!c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c))).collect();
+        let typed: String = text
+            .chars()
+            .filter(|c| *c == '\n' || *c == '\t' || (!c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c)))
+            .collect();
         if let Some((_, _, sid)) = self.focused_chat() {
             if let Some(st) = self.chat.borrow_mut().get_mut(&sid) {
                 st.reading = false;
@@ -3044,7 +3301,9 @@ impl App {
     }
 
     pub(super) fn chat_marked(&self) -> Option<Option<String>> {
-        if self.palette_editing() { return Some(self.palette.as_ref().and_then(|p| p.query.marked.clone())); }
+        if self.palette_editing() {
+            return Some(self.palette.as_ref().and_then(|p| p.query.marked.clone()));
+        }
         if let Some(r) = &self.rename {
             return Some(r.marked());
         }
@@ -3067,7 +3326,9 @@ impl App {
     /// What the focused chat has selected, for Command-C: its transcript's selection (a row taken whole as markdown),
     /// else its input's.
     pub(super) fn chat_copy(&self) -> Option<Option<(String, Copied)>> {
-        if self.palette_editing() { return self.palette_copy(); }
+        if self.palette_editing() {
+            return self.palette_copy();
+        }
         if let Some(c) = self.rename_copy() {
             return Some(c);
         }
@@ -3126,7 +3387,9 @@ impl App {
                 if let Some(list) = list {
                     let root = list.id();
                     w.new_query::<&TextEdit>().each_entity(|e, te| {
-                        if te.anchor != te.caret && core::iter::successors(e.parent(), |n| n.parent()).take(32).any(|n| n.id().0 == root) {
+                        if te.anchor != te.caret
+                            && core::iter::successors(e.parent(), |n| n.parent()).take(32).any(|n| n.id().0 == root)
+                        {
                             hit.push(e.id().0);
                         }
                     });
@@ -3142,7 +3405,10 @@ impl App {
             return;
         }
         crate::audio::cue("copy");
-        let pulse = CopyFlash { whole: matches!(what, Copied::TableRow(..)), ..harness_native_render::select::Look::of(w).kick() };
+        let pulse = CopyFlash {
+            whole: matches!(what, Copied::TableRow(..)),
+            ..harness_native_render::select::Look::of(w).kick()
+        };
         for id in hit {
             w.entity_from_id(id).set(pulse);
         }
@@ -3153,9 +3419,9 @@ impl App {
         let w = self.world.world_ref();
         let t = w.entity_named(APP).target(Hovered::id(), 0)?;
         let (table, r) = view::table::row_under(t)?;
-        let row = core::iter::successors(Some(table), |n| n.parent())
-            .take(8)
-            .find(|n| n.parent().is_some_and(|p| p.name() == "rows" && p.parent().is_some_and(|l| l.name() == "list")))?;
+        let row = core::iter::successors(Some(table), |n| n.parent()).take(8).find(|n| {
+            n.parent().is_some_and(|p| p.name() == "rows" && p.parent().is_some_and(|l| l.name() == "list"))
+        })?;
         Some((row.name().to_string(), r))
     }
 
@@ -3193,7 +3459,9 @@ impl App {
     /// Command-A in the focused chat: the whole transcript after a press in it, else the input's draft. Whether a chat
     /// took it.
     pub(super) fn chat_select_all(&mut self) -> bool {
-        if self.palette_editing() { return self.palette_draft(|d| (d.anchor, d.caret) = (0, d.text.len())); }
+        if self.palette_editing() {
+            return self.palette_draft(|d| (d.anchor, d.caret) = (0, d.text.len()));
+        }
         if self.renaming() || self.learn_editing() {
             return self.with_draft(|d| (d.anchor, d.caret) = (0, d.text.len()));
         }
@@ -3304,7 +3572,10 @@ impl App {
                 .collect(); // alloc: one row's words, for this press or move
             // Words side by side (a table's cells, a list item's mark and text): of those on the pointer's line, the ones
             // under it, else the nearest across.
-            let on_line = parts.iter().filter(|p| p.2.y <= y && y < p.2.y + p.2.h).min_by(|a, b| across(&a.2, x).total_cmp(&across(&b.2, x)));
+            let on_line = parts
+                .iter()
+                .filter(|p| p.2.y <= y && y < p.2.y + p.2.h)
+                .min_by(|a, b| across(&a.2, x).total_cmp(&across(&b.2, x)));
             if let Some(&(k, node, ..)) = on_line {
                 let (lay, l) = words_layout(&mut self.paint.borrow_mut(), node.entity())?;
                 return Some(Spot { row: i, part: k, at: lay.index_at(x - l.x, y - l.y) });
@@ -3325,13 +3596,17 @@ impl App {
             let whole = (Spot { at: 0, ..s }, Spot { at: 1, ..s });
             return if unit == Unit::Cell { (s, s) } else { whole };
         }
-        let text = rows.get(s.row).and_then(|(_, r)| texts(r, fx).into_iter().nth(s.part)).map(|t| shown(&t.src, t.md, fx));
+        let text =
+            rows.get(s.row).and_then(|(_, r)| texts(r, fx).into_iter().nth(s.part)).map(|t| shown(&t.src, t.md, fx));
         let Some(t) = text else { return (s, s) };
         match unit {
             Unit::Cell => (s, s),
             Unit::Word => {
                 let (a, b) = word_around(&t, byte_of(&t, s.at));
-                (Spot { at: units(t.get(..a).unwrap_or_default()), ..s }, Spot { at: units(t.get(..b).unwrap_or_default()), ..s })
+                (
+                    Spot { at: units(t.get(..a).unwrap_or_default()), ..s },
+                    Spot { at: units(t.get(..b).unwrap_or_default()), ..s },
+                )
             }
             Unit::Line => (Spot { at: 0, ..s }, Spot { at: units(&t), ..s }),
         }
@@ -3350,7 +3625,8 @@ impl App {
         let unit = Unit::of_clicks(clicks);
         let w = self.world.world_ref();
         let pv = View::of(w.entity_from_id(p));
-        let over = |v: Option<View<'_>>| v.and_then(|v| v.entity().try_cloned::<&Laid>()).is_some_and(|l| l.contains(x, y));
+        let over =
+            |v: Option<View<'_>>| v.and_then(|v| v.entity().try_cloned::<&Laid>()).is_some_and(|l| l.contains(x, y));
         // On the composer's card is on the words (its insets too): the controls are the status bar's, under it.
         let in_input = over(composer(pv));
         let in_list = over(pv.part("list"));
@@ -3409,7 +3685,12 @@ impl App {
         match drag {
             Drag::Input { unit, span } => {
                 if let Some(i) = self.input_index(x, y) {
-                    self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).draft.drag_to(i, unit, span);
+                    self.chat
+                        .borrow_mut()
+                        .entry(sid)
+                        .or_insert_with(|| ChatState::new(self.alloc))
+                        .draft
+                        .drag_to(i, unit, span);
                 }
             }
             Drag::List { unit, span: (a0, a1) } => {
@@ -3456,7 +3737,11 @@ impl App {
     /// Option-press opens it outside ([`App::open_target`]). A component that cannot open says why in the log, naming it.
     fn chat_open_at(&mut self, sid: u64, s: Spot) {
         let rows = self.chat_rows(sid);
-        let Some(t) = rows.get(s.row).and_then(|(_, r)| texts(r, self.inline_cx()).into_iter().nth(s.part)).filter(|t| t.md) else { return };
+        let Some(t) =
+            rows.get(s.row).and_then(|(_, r)| texts(r, self.inline_cx()).into_iter().nth(s.part)).filter(|t| t.md)
+        else {
+            return
+        };
         let m = self.inline_cx().inline(&t.src);
         let w = self.world.world_ref();
         let target = if let Some(t) = m.tags.iter().find(|t| (t.start..t.end).contains(&s.at)) {
@@ -3488,7 +3773,10 @@ impl App {
         let empty = Transcript::new_in(self.wire_alloc());
         let states = self.chat.borrow();
         let none = ChatState::new(self.alloc);
-        rows(chats.get(&sid).unwrap_or(&empty), Shows::of(states.get(&sid).unwrap_or(&none), self.steps_all, self.inline_cx()))
+        rows(
+            chats.get(&sid).unwrap_or(&empty),
+            Shows::of(states.get(&sid).unwrap_or(&none), self.steps_all, self.inline_cx()),
+        )
     }
 }
 
@@ -3525,7 +3813,9 @@ fn along_lines(d: &mut Draft, lay: &Layout, m: Move) -> Option<usize> {
             let space = d.text.get(..b)?.chars().next_back().is_some_and(char::is_whitespace);
             if space { line.end - 1 } else { line.end }
         }
-        Move::LineEnd | Move::Left | Move::Right | Move::WordLeft | Move::WordRight | Move::DocStart | Move::DocEnd => line.end,
+        Move::LineEnd | Move::Left | Move::Right | Move::WordLeft | Move::WordRight | Move::DocStart | Move::DocEnd => {
+            line.end
+        }
     };
     Some(byte_of(&d.text, u))
 }
@@ -3567,10 +3857,19 @@ type Measure<'m> = dyn FnMut(&str, &TextStyle, bool) -> f32 + 'm;
 /// Keep `strip`'s pictures (one `prefab` each, its `pic` part or itself the picture) in step with `images`: each `h` tall at
 /// its own aspect, no wider than chat_attach_max_w for a draft's. With `remove` (the chat's session), each one's remove
 /// button takes it out of the draft (`chat:unattach:<sid>:<i>`).
-fn fill_pictures(strip: View<'_>, images: &[String], sizes: Option<&HashMap<String, Option<(u32, u32)>>>, h: f32, prefab: &str, remove: Option<u64>) {
+fn fill_pictures(
+    strip: View<'_>,
+    images: &[String],
+    sizes: Option<&HashMap<String, Option<(u32, u32)>>>,
+    h: f32,
+    prefab: &str,
+    remove: Option<u64>,
+) {
     let w = strip.entity().world();
     let widest = if remove.is_some() { crate::look::width(w, "chat_attach_wide") } else { f32::INFINITY };
-    let shows = images.iter().enumerate().filter_map(|(i, p)| sizes.and_then(|s| s.get(p).copied().flatten()).map(|wh| (format!("p{i}"), prefab, (i, p, wh))));
+    let shows = images.iter().enumerate().filter_map(|(i, p)| {
+        sizes.and_then(|s| s.get(p).copied().flatten()).map(|wh| (format!("p{i}"), prefab, (i, p, wh)))
+    });
     view::for_each_of(strip, shows, |v, (i, path, (iw, ih)), new| {
         // Its hover spring (a HoverGroup's): what shows its remove button only while the pointer is on it.
         if new && remove.is_some() {
@@ -3641,7 +3940,12 @@ enum PopLine {
 
 /// Where the turn in flight's items begin: after the newest message the agent took (one still queued is not its yet).
 fn turn_start(t: &Transcript) -> usize {
-    t.items.iter().enumerate().rev().find(|(k, item)| matches!(item, Item::User { .. }) && !t.is_queued(*k)).map_or(0, |(k, _)| k + 1)
+    t.items
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(k, item)| matches!(item, Item::User { .. }) && !t.is_queued(*k))
+        .map_or(0, |(k, _)| k + 1)
 }
 
 /// About how many tokens `text` is (four characters each), in a few figures: `240`, `1.2k`, `18k`.
@@ -3722,7 +4026,8 @@ fn turn_chip(t: &Transcript, now: u64, home: &str) -> Chip {
                     },
                     None => {
                         let arg = model::chat::main_arg(input).to_string();
-                        let bash = ["bash", "shell", "exec", "command"].iter().any(|k| name.to_ascii_lowercase().contains(k));
+                        let bash =
+                            ["bash", "shell", "exec", "command"].iter().any(|k| name.to_ascii_lowercase().contains(k));
                         words = match (bash, arg.is_empty()) {
                             (true, false) => super::short_cmd(&arg),
                             // What it works on, never the tool's name ("ts", "exec"): a name says nothing to a person.
@@ -3744,8 +4049,13 @@ fn turn_chip(t: &Transcript, now: u64, home: &str) -> Chip {
                 from = t.step_since.or(from);
                 break;
             }
-            Item::User { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }
-            | Item::Tool { result: Some(_), .. } | Item::Thinking { done: true, .. } | Item::Text { done: true, .. } => {}
+            Item::User { .. }
+            | Item::Note { .. }
+            | Item::Error { .. }
+            | Item::TurnEnd { .. }
+            | Item::Tool { result: Some(_), .. }
+            | Item::Thinking { done: true, .. }
+            | Item::Text { done: true, .. } => {}
         }
     }
     let took = from.map(|s| ran_for(now.saturating_sub(s))).unwrap_or_default();
@@ -3792,9 +4102,11 @@ impl StepWords {
             .or_else(|| (!what.is_empty()).then(|| words.find(what.as_str())).flatten())
             .or_else(|| (!first.is_empty()).then(|| words.find(&format!(" {first}")).map(|i| i + 1)).flatten());
         match at {
-            Some(i) if !what.is_empty() => {
-                StepWords { verb: words.get(..i).unwrap_or_default().trim().trim_end_matches(':').to_owned(), what, path: !exec && target.contains('/') }
-            }
+            Some(i) if !what.is_empty() => StepWords {
+                verb: words.get(..i).unwrap_or_default().trim().trim_end_matches(':').to_owned(),
+                what,
+                path: !exec && target.contains('/'),
+            },
             Some(_) | None => StepWords { verb: words.trim().to_owned(), what: String::new(), path: false },
         }
     }
@@ -3802,7 +4114,10 @@ impl StepWords {
 
 /// `p` from the home directory as `~` when it is under it.
 fn tilde_path(p: &str, home: &str) -> String {
-    match p.strip_prefix(home.trim_end_matches('/')).filter(|r| !home.is_empty() && (r.is_empty() || r.starts_with('/'))) {
+    match p
+        .strip_prefix(home.trim_end_matches('/'))
+        .filter(|r| !home.is_empty() && (r.is_empty() || r.starts_with('/')))
+    {
         Some(r) => format!("~{r}"),
         None => p.to_owned(),
     }
@@ -3823,7 +4138,10 @@ fn turn_steps(t: &Transcript, since: usize, home: &str) -> Vec<PopLine> {
                 _ if e.done.is_empty() => step_words(e),
                 _ => e.done.as_str().to_owned(),
             };
-            all.push(PopLine::Step(kind, StepWords::of(&words, &e.target, e.kind == "exec" || e.kind == "build", home)));
+            all.push(PopLine::Step(
+                kind,
+                StepWords::of(&words, &e.target, e.kind == "exec" || e.kind == "build", home),
+            ));
         }
     }
     if all.is_empty() {
@@ -3840,10 +4158,20 @@ fn turn_steps(t: &Transcript, since: usize, home: &str) -> Vec<PopLine> {
 
 /// A sub-agent's card: its name, its model and effort and how long it ran, then what it does now, else the last thing
 /// it said (a few lines).
-fn agent_pop(name: &str, state: &str, t: Option<&Transcript>, model: &str, effort: &str, ran: Option<u64>, fx: InlineCx<'_>) -> Vec<PopLine> {
+fn agent_pop(
+    name: &str,
+    state: &str,
+    t: Option<&Transcript>,
+    model: &str,
+    effort: &str,
+    ran: Option<u64>,
+    fx: InlineCx<'_>,
+) -> Vec<PopLine> {
     let model = t.map(|t| t.model.as_str()).filter(|m| !m.is_empty()).unwrap_or(model);
     // Its name as the agent lists it ("Opus 5.5"), when it did.
-    let model = t.and_then(|t| t.models.iter().find(|c| c.is(model))).map_or(model, |c| if c.name.is_empty() { model } else { c.name.as_str() });
+    let model = t
+        .and_then(|t| t.models.iter().find(|c| c.is(model)))
+        .map_or(model, |c| if c.name.is_empty() { model } else { c.name.as_str() });
     let effort = t.map(|t| t.effort.as_str()).filter(|e| !e.is_empty()).unwrap_or(effort);
     let ran = ran.map(ran_for).unwrap_or_default();
     let how = match state {
@@ -3857,7 +4185,13 @@ fn agent_pop(name: &str, state: &str, t: Option<&Transcript>, model: &str, effor
     let doing = (state == "running").then(|| turn_chip_words(t)).flatten();
     let said = t.items.iter().rev().find_map(|i| match i {
         Item::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
-        Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => None,
+        Item::User { .. }
+        | Item::Text { .. }
+        | Item::Thinking { .. }
+        | Item::Tool { .. }
+        | Item::Note { .. }
+        | Item::Error { .. }
+        | Item::TurnEnd { .. } => None,
     });
     match (doing, said) {
         (Some(d), _) => out.push(PopLine::Text(d)),
@@ -3878,9 +4212,20 @@ fn said_lines(md: &str, fx: InlineCx<'_>) -> Vec<PopLine> {
             Row::Prose(s) | Row::Quote(s) => Some(s),
             Row::Heading(_, s) => Some(format!("**{s}**")),
             Row::ListItem { mark, text, .. } => Some(format!("{mark} {text}")),
-            Row::User(..) | Row::Pictures(..) | Row::RefCard(_) | Row::Code { .. } | Row::Math(_)
-            | Row::Tool { .. } | Row::Steps(_) | Row::Out(_) | Row::Grid { .. } | Row::Table(_)
-            | Row::Ui { .. } | Row::Thinking { .. } | Row::Note(_) | Row::Error(_) => None,
+            Row::User(..)
+            | Row::Pictures(..)
+            | Row::RefCard(_)
+            | Row::Code { .. }
+            | Row::Math(_)
+            | Row::Tool { .. }
+            | Row::Steps(_)
+            | Row::Out(_)
+            | Row::Grid { .. }
+            | Row::Table(_)
+            | Row::Ui { .. }
+            | Row::Thinking { .. }
+            | Row::Note(_)
+            | Row::Error(_) => None,
         })
         .take(POP_LINES)
         .map(PopLine::Said)
@@ -3890,19 +4235,33 @@ fn said_lines(md: &str, fx: InlineCx<'_>) -> Vec<PopLine> {
 /// What a sub-agent's turn in flight does now, in a few words ("Now: cargo build"), None when it says nothing yet.
 fn turn_chip_words(t: &Transcript) -> Option<String> {
     let since = turn_start(t);
-    t.items.iter().skip(since).rev().find_map(|i| match i {
-        Item::Tool { block, input, name, result: None, .. } => Some(match t.details.get(block).and_then(|d| d.effects.iter().rev().find(|e| e.status == "running")) {
-            Some(e) => step_words(e),
-            None => {
-                let arg = model::chat::main_arg(input).to_string();
-                if arg.is_empty() { name.as_str().to_owned() } else { arg }
+    t.items
+        .iter()
+        .skip(since)
+        .rev()
+        .find_map(|i| match i {
+            Item::Tool { block, input, name, result: None, .. } => {
+                Some(match t.details.get(block).and_then(|d| d.effects.iter().rev().find(|e| e.status == "running")) {
+                    Some(e) => step_words(e),
+                    None => {
+                        let arg = model::chat::main_arg(input).to_string();
+                        if arg.is_empty() { name.as_str().to_owned() } else { arg }
+                    }
+                })
             }
-        }),
-        Item::Thinking { done: false, .. } => Some("Thinking".to_owned()),
-        Item::Text { done: false, text, .. } => Some(clip_lines(text.trim(), POP_LINES, POP_CHARS)).filter(|s| !s.is_empty()).or(Some("Writing".to_owned())),
-        Item::User { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }
-        | Item::Tool { result: Some(_), .. } | Item::Thinking { done: true, .. } | Item::Text { done: true, .. } => None,
-    }).map(|s| if s.contains('\n') { s } else { format!("Now: {s}") })
+            Item::Thinking { done: false, .. } => Some("Thinking".to_owned()),
+            Item::Text { done: false, text, .. } => Some(clip_lines(text.trim(), POP_LINES, POP_CHARS))
+                .filter(|s| !s.is_empty())
+                .or(Some("Writing".to_owned())),
+            Item::User { .. }
+            | Item::Note { .. }
+            | Item::Error { .. }
+            | Item::TurnEnd { .. }
+            | Item::Tool { result: Some(_), .. }
+            | Item::Thinking { done: true, .. }
+            | Item::Text { done: true, .. } => None,
+        })
+        .map(|s| if s.contains('\n') { s } else { format!("Now: {s}") })
 }
 
 /// The card of the activity chip under the pointer (or the one whose card the pointer crossed onto), over it in
@@ -3911,9 +4270,14 @@ fn fill_activity_pop<'v>(pop: View<'v>, strip: View<'v>, chips: &[Chip], item: O
     let w = pop.entity().world();
     let hovered = w.entity_named(APP).target(Hovered::id(), 0);
     let plate = pop.part("plate");
-    let under = |id: u64| hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| n.id().0 == id));
+    let under = |id: u64| {
+        hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| n.id().0 == id))
+    };
     // The chip its card is open on, while the pointer is on the card.
-    let held = plate.filter(|p| under(p.id())).and_then(|p| p.entity().target(harness_native_ui_layout_api::AnchoredTo::id(), 0)).map(|t| t.id().0);
+    let held = plate
+        .filter(|p| under(p.id()))
+        .and_then(|p| p.entity().target(harness_native_ui_layout_api::AnchoredTo::id(), 0))
+        .map(|t| t.id().0);
     let on = |chip: View<'_>| {
         let id = chip.id();
         under(id) || held == Some(id) || plate.is_some_and(|p| view::bridged(w.entity_from_id(id), p.entity()))
@@ -3963,7 +4327,13 @@ fn fill_activity_pop<'v>(pop: View<'v>, strip: View<'v>, chips: &[Chip], item: O
             }
             if let Some(t) = v.part("what") {
                 t.text(&s.what);
-                let mode = harness_native_ui_text_api::Truncate { mode: if s.path { harness_native_ui_text_api::TruncateMode::Middle } else { harness_native_ui_text_api::TruncateMode::Tail } };
+                let mode = harness_native_ui_text_api::Truncate {
+                    mode: if s.path {
+                        harness_native_ui_text_api::TruncateMode::Middle
+                    } else {
+                        harness_native_ui_text_api::TruncateMode::Tail
+                    },
+                };
                 if t.entity().try_cloned::<&harness_native_ui_text_api::Truncate>() != Some(mode) {
                     t.entity().set(mode);
                 }
@@ -3981,7 +4351,9 @@ pub(super) fn fill_markdown(v: View<'_>, source: &str, measure: &mut Measure<'_>
     blocks(source, false, &mut rows, fx);
     // Reference cards need live transcript context; a standalone preview keeps their inline links visible.
     for row in &mut rows {
-        if let Row::RefCard(text) = row { *row = Row::Prose(core::mem::take(text)); }
+        if let Row::RefCard(text) = row {
+            *row = Row::Prose(core::mem::take(text));
+        }
     }
     view::for_each_of(v, rows.iter().enumerate().map(|(i, r)| (format!("m{i}"), r.prefab(), r)), |row, r, _| {
         fill_row(row, r, &RowCtx::nowhere(fx), measure);
@@ -4076,7 +4448,13 @@ fn fill_row(row: View<'_>, r: &Row, ctx: &RowCtx<'_>, measure: &mut Measure<'_>)
         Row::Table(t) => {
             if let Some(grid) = row.part("card").and_then(|c| c.part("grid")) {
                 let action = ctx.row_action();
-                let opts = view::table::Opts { look: "hn.ChatTable", shown: t.rows.len(), action: action.as_deref(), open: ctx.open, ..view::table::Opts::default() };
+                let opts = view::table::Opts {
+                    look: "hn.ChatTable",
+                    shown: t.rows.len(),
+                    action: action.as_deref(),
+                    open: ctx.open,
+                    ..view::table::Opts::default()
+                };
                 view::table(grid, t, opts, measure);
             }
         }
@@ -4127,7 +4505,11 @@ fn grid_table(v: &Value) -> view::table::Table {
             let null = Value::Null;
             for (c, (_, ty)) in cols.iter().enumerate() {
                 let x = row.at(c).unwrap_or(&null);
-                out.push(if kind == "record" && c == 0 { Cell::new(Kind::Dim, cell_text(x)) } else { value_cell(x, ty) });
+                out.push(if kind == "record" && c == 0 {
+                    Cell::new(Kind::Dim, cell_text(x))
+                } else {
+                    value_cell(x, ty)
+                });
             }
             out
         })
@@ -4140,9 +4522,21 @@ fn row_table(r: &Row) -> Option<view::table::Table> {
     match r {
         Row::Table(t) => Some((**t).clone()),
         Row::Grid { v, .. } => Some(grid_table(v)),
-        Row::User(..) | Row::Pictures(..) | Row::RefCard(_) | Row::Prose(_) | Row::Heading(..)
-        | Row::ListItem { .. } | Row::Quote(_) | Row::Code { .. } | Row::Math(_) | Row::Tool { .. }
-        | Row::Steps(_) | Row::Out(_) | Row::Ui { .. } | Row::Thinking { .. } | Row::Note(_)
+        Row::User(..)
+        | Row::Pictures(..)
+        | Row::RefCard(_)
+        | Row::Prose(_)
+        | Row::Heading(..)
+        | Row::ListItem { .. }
+        | Row::Quote(_)
+        | Row::Code { .. }
+        | Row::Math(_)
+        | Row::Tool { .. }
+        | Row::Steps(_)
+        | Row::Out(_)
+        | Row::Ui { .. }
+        | Row::Thinking { .. }
+        | Row::Note(_)
         | Row::Error(_) => None,
     }
 }
@@ -4160,7 +4554,9 @@ fn value_cell(x: &Value, ty: &str) -> view::table::Cell {
         Value::Float(f) => Cell::new(Kind::Number, format!("{f:?}")),
         Value::Text(s) if url(s.as_str()) => Cell::new(Kind::Url, s.as_str()),
         // A reference written as the chat's inline component (a row's source): drawn as its chip, as in a reply.
-        Value::Text(s) if ["<Path ", "<Symbol ", "<Link ", "<PR ", "<Issue "].iter().any(|t| s.contains(t)) => Cell::new(Kind::Markdown, s.as_str()),
+        Value::Text(s) if ["<Path ", "<Symbol ", "<Link ", "<PR ", "<Issue "].iter().any(|t| s.contains(t)) => {
+            Cell::new(Kind::Markdown, s.as_str())
+        }
         Value::Text(s) if ty == "number" => Cell::new(Kind::Number, s.as_str()),
         Value::Text(s) if ty == "nested" || ty == "date" || codeish(s.as_str()) => Cell::new(Kind::Code, s.as_str()),
         Value::Text(s) => Cell::new(Kind::Text, s.as_str()),
@@ -4201,15 +4597,28 @@ fn foot(f: View<'_>, s: &str) {
 fn fill_grid(row: View<'_>, v: &Value, cap: usize, ctx: &RowCtx<'_>, measure: &mut Measure<'_>) {
     let kind = field(v, "t");
     let data = grid_table(v);
-    let total = v.get("total").and_then(Value::as_u64).map_or(data.rows.len(), |t| usize::try_from(t).unwrap_or(usize::MAX));
+    let total =
+        v.get("total").and_then(Value::as_u64).map_or(data.rows.len(), |t| usize::try_from(t).unwrap_or(usize::MAX));
     let shown = data.rows.len().min(cap);
     if let Some(grid) = row.part("card").and_then(|c| c.part("grid")) {
         let action = ctx.row_action().filter(|_| kind != "record");
-        let opts = view::table::Opts { look: "hn.ChatTable", shown, action: action.as_deref(), open: ctx.open, ..view::table::Opts::default() };
+        let opts = view::table::Opts {
+            look: "hn.ChatTable",
+            shown,
+            action: action.as_deref(),
+            open: ctx.open,
+            ..view::table::Opts::default()
+        };
         view::table(grid, &data, opts, measure);
     }
     if let Some(f) = row.part("foot") {
-        let unit = if kind == "record" { "fields" } else if kind == "list" { "items" } else { "rows" };
+        let unit = if kind == "record" {
+            "fields"
+        } else if kind == "list" {
+            "items"
+        } else {
+            "rows"
+        };
         foot(f, &if shown < total { format!("{shown} of {total} {unit}") } else { String::new() });
     }
 }
@@ -4223,7 +4632,8 @@ fn select_all_words(e: EntityView<'_>, on: bool, fx: InlineCx<'_>) {
             let len = units(&shown(t.s.as_str(), n.has(MarkdownText::id()), fx));
             match on && len > 0 {
                 true => {
-                    let te = TextEdit { anchor: 0, caret: u32::try_from(len).unwrap_or(u32::MAX), ..TextEdit::default() };
+                    let te =
+                        TextEdit { anchor: 0, caret: u32::try_from(len).unwrap_or(u32::MAX), ..TextEdit::default() };
                     if n.try_cloned::<&TextEdit>() != Some(te) {
                         n.set(te);
                     }
@@ -4240,7 +4650,15 @@ fn select_all_words(e: EntityView<'_>, on: bool, fx: InlineCx<'_>) {
 /// its hover-only chevron turned to `open` (None: a step, which opens nothing), and `status` (the line part that shows it,
 /// `glyph` leading or `state` trailing, and its `hn.chat_status` name; the other part takes no room). On hover its
 /// tooltip: the status's words, then `tip` (how long it took; none when both are empty).
-fn line(h: View<'_>, words: &str, arg: &str, detail: &str, tip: &str, open: Option<bool>, status: Option<(&str, &str)>) {
+fn line(
+    h: View<'_>,
+    words: &str,
+    arg: &str,
+    detail: &str,
+    tip: &str,
+    open: Option<bool>,
+    status: Option<(&str, &str)>,
+) {
     if let (Some(p), Some(open)) = (h.part("chevron"), open) {
         p.icon(crate::look::CHEVRON);
         crate::look::disclose(p.entity(), open);
@@ -4390,11 +4808,18 @@ impl App {
         let [caret, anchor, mark_lo, mark_hi] = units;
         let moved = [old.caret, old.anchor, old.mark_lo, old.mark_hi] != units || (focused && !old.focused);
         let next = TextEdit {
-            caret, anchor, mark_lo, mark_hi, focused,
+            caret,
+            anchor,
+            mark_lo,
+            mark_hi,
+            focused,
             blink: self.look.themes.get(usize::from(self.dark)).map_or(old.blink, |theme| theme.blink),
-            since: if moved { self.time } else { old.since }, ..old
+            since: if moved { self.time } else { old.since },
+            ..old
         };
-        if next != old { text.set(next); }
+        if next != old {
+            text.set(next);
+        }
     }
 }
 
@@ -4432,7 +4857,8 @@ mod tests {
     #[test]
     fn a_page_draws_nothing_in_the_transcript() {
         let a = wire::test_al();
-        let page = blaze_data::value!(in a; {"t": "browser", "view": "4", "url": "https://x", "title": "", "pane": true});
+        let page =
+            blaze_data::value!(in a; {"t": "browser", "view": "4", "url": "https://x", "title": "", "pane": true});
         assert!(empty_value(&page));
         assert_eq!(steps::pane_view(&page), Some(4), "the browser pane's to show");
     }
@@ -4455,7 +4881,10 @@ mod tests {
         let on = |t: &str| t[..settled_len_with(t, false, |n| n == "Cite" || n == "Path")].to_owned();
         assert_eq!(on("Use <Cite loc=\"/a.md\" line={3}>as few "), "Use ");
         assert_eq!(on("Use <Cite loc=\"/a.md\" "), "Use ");
-        assert_eq!(on("Use <Cite loc=\"/a.md\">as few</Cite> agents no"), "Use <Cite loc=\"/a.md\">as few</Cite> agents ");
+        assert_eq!(
+            on("Use <Cite loc=\"/a.md\">as few</Cite> agents no"),
+            "Use <Cite loc=\"/a.md\">as few</Cite> agents "
+        );
         assert_eq!(on("See <Path loc=\"/a\" /> and mo"), "See <Path loc=\"/a\" /> and ");
         assert_eq!(on("a Vec<T> is fi"), "a Vec<T> is ");
     }
@@ -4485,8 +4914,13 @@ mod tests {
         lines.extend(cell("a", exec(1, "boom"), Value::Null, Value::Null));
         lines.extend(cell("b", exec(0, "abc|t"), table, Value::Null));
         lines.extend(cell("c", exec(0, "ok"), Value::Null, Value::Null));
-        lines.extend(cell("d", blaze_data::value!(in a; {"kind": "exec", "done": "Ran y", "status": "ok", "detail": "exit 0",
-            "value": {"t": "text", "v": ""}}), Value::Null, view));
+        lines.extend(cell(
+            "d",
+            blaze_data::value!(in a; {"kind": "exec", "done": "Ran y", "status": "ok", "detail": "exit 0",
+            "value": {"t": "text", "v": ""}}),
+            Value::Null,
+            view,
+        ));
         lines.push(blaze_data::value!(in a; {"ev": "block", "block": "m", "kind": "text", "text": "Done."}));
         lines.push(blaze_data::value!(in a; {"ev": "turn_end", "ok": true, "stop": "end_turn"}));
         let t = transcript_of(&lines)?;
@@ -4494,14 +4928,18 @@ mod tests {
         let (rows, nested) = rows_nested(&t, Shows { fold: &fold, cut: &cut, all: true, fx: memo().cx() });
         let kinds: Vec<(&str, &str)> = rows.iter().map(|(k, r)| (k.as_str(), r.prefab())).collect();
         assert_eq!(kinds[1].1, "hn.StepLineFailed", "{kinds:?}");
-        assert!(matches!(&rows[1].1, Row::Steps(l) if !l.open && !l.why.is_empty() && l.words.contains("couldn't")), "{kinds:?}");
+        assert!(
+            matches!(&rows[1].1, Row::Steps(l) if !l.open && !l.why.is_empty() && l.words.contains("couldn't")),
+            "{kinds:?}"
+        );
         // Nothing under the folded run: no failure, no table, no output.
         assert!(nested.is_empty(), "{kinds:?}");
         assert!(matches!(&rows[2].1, Row::Ui { block, code: false, .. } if block == "d"), "{kinds:?}");
         assert_eq!(rows.len(), 4, "user, run, view, prose: {kinds:?}");
         // Opened, its cells' outputs show; the table only as its folded preview.
         let key = rows[1].0.clone();
-        let opened = super::rows(&t, Shows { fold: &HashMap::from([(key, true)]), cut: &cut, all: true, fx: memo().cx() });
+        let opened =
+            super::rows(&t, Shows { fold: &HashMap::from([(key, true)]), cut: &cut, all: true, fx: memo().cx() });
         let shown: Vec<&str> = opened.iter().map(|(_, r)| r.prefab()).collect();
         assert!(opened.iter().any(|(_, r)| matches!(r, Row::Out(steps::Out::Value { open: false, .. }))), "{shown:?}");
         assert!(!opened.iter().any(|(_, r)| matches!(r, Row::Grid { .. })), "{shown:?}");
@@ -4509,24 +4947,42 @@ mod tests {
         let code = HashMap::from([(code_key("d"), true)]);
         let cut = HashMap::new();
         let shown = super::rows(&t, Shows { fold: &code, cut: &cut, all: true, fx: memo().cx() });
-        assert!(matches!(&shown[3].1, Row::Code { lang, .. } if lang == "ts"), "{:?}", shown.iter().map(|(_, r)| r.prefab()).collect::<Vec<_>>());
+        assert!(
+            matches!(&shown[3].1, Row::Code { lang, .. } if lang == "ts"),
+            "{:?}",
+            shown.iter().map(|(_, r)| r.prefab()).collect::<Vec<_>>()
+        );
         // By default a finished turn is its message (its steps button standing for how it got there), the view a cell drew,
         // and its answer; opened, its line (naming what failed) shows, and the steps nested under it.
         let fold = HashMap::new();
         let (turned, nested) = rows_nested(&t, Shows { fold: &fold, cut: &cut, all: false, fx: memo().cx() });
         let kinds: Vec<&str> = turned.iter().map(|(_, r)| r.prefab()).collect();
         assert_eq!(turned.len(), 3, "message, view, answer (the turn's line folded away): {kinds:?}");
-        assert!(matches!(&turned[0].1, Row::User(_, _, Some((k, false))) if k == "turn:0"), "its steps button: {kinds:?}");
+        assert!(
+            matches!(&turned[0].1, Row::User(_, _, Some((k, false))) if k == "turn:0"),
+            "its steps button: {kinds:?}"
+        );
         assert!(matches!(&turned[1].1, Row::Ui { block, .. } if block == "d"), "{kinds:?}");
         assert!(matches!(&turned[2].1, Row::Prose(s) if s == "Done."), "{kinds:?}");
         assert!(nested.is_empty());
         let open = HashMap::from([("turn:0".to_owned(), true)]);
         let (all, nested) = rows_nested(&t, Shows { fold: &open, cut: &cut, all: false, fx: memo().cx() });
-        assert!(matches!(&all[1].1, Row::Steps(l) if l.key == "turn:0" && l.open && l.words.contains("couldn't")), "opened, its line names what failed");
+        assert!(
+            matches!(&all[1].1, Row::Steps(l) if l.key == "turn:0" && l.open && l.words.contains("couldn't")),
+            "opened, its line names what failed"
+        );
         // Its steps are one run, whose line the turn's already is: the run's outputs show under the turn's line, with no
         // second line of the same marks inside it.
-        assert_eq!(all.iter().filter(|(_, r)| matches!(r, Row::Steps(_))).count(), 1, "opened, one line: {:?}", all.iter().map(|(_, r)| r.prefab()).collect::<Vec<_>>());
-        assert!(all.iter().any(|(k, r)| matches!(r, Row::Out(_)) && nested.contains(k)), "opened, its run's outputs show nested");
+        assert_eq!(
+            all.iter().filter(|(_, r)| matches!(r, Row::Steps(_))).count(),
+            1,
+            "opened, one line: {:?}",
+            all.iter().map(|(_, r)| r.prefab()).collect::<Vec<_>>()
+        );
+        assert!(
+            all.iter().any(|(k, r)| matches!(r, Row::Out(_)) && nested.contains(k)),
+            "opened, its run's outputs show nested"
+        );
         assert_eq!(all.last().map(|(_, r)| r.prefab()), Some("hn.ChatProse"), "the answer stays last");
         Ok(())
     }
@@ -4536,7 +4992,10 @@ mod tests {
     #[test]
     fn the_turn_chip_names_the_step_and_its_time() -> Result<(), String> {
         let a = wire::test_al();
-        assert_eq!([ran_for(12_000), ran_for(80_000), ran_for(360_000), ran_for(3_900_000)], ["12 s", "1 min 20 s", "6 min", "1 h 5 min"]);
+        assert_eq!(
+            [ran_for(12_000), ran_for(80_000), ran_for(360_000), ran_for(3_900_000)],
+            ["12 s", "1 min 20 s", "6 min", "1 h 5 min"]
+        );
         let lines = [
             blaze_data::value!(in a; {"ev": "session", "agent": "claude", "model": "m"}),
             blaze_data::value!(in a; {"ev": "user", "text": "check it", "ts": 1_000}),
@@ -4552,13 +5011,22 @@ mod tests {
         let home = "/home/t";
         let c = turn_chip(&t, 4_000 + 360_000, home);
         assert_eq!((c.words.as_str(), c.took.as_str()), ("blaze check", "6 min"));
-        assert!(c.pop.iter().any(|l| matches!(l, PopLine::Step(_, s) if s.verb == "Read a.rs")), "its card lists the steps so far");
         assert!(
-            c.pop.iter().any(|l| matches!(l, PopLine::Step(_, s) if s.verb == "Running" && s.what == "blaze check" && !s.path)),
+            c.pop.iter().any(|l| matches!(l, PopLine::Step(_, s) if s.verb == "Read a.rs")),
+            "its card lists the steps so far"
+        );
+        assert!(
+            c.pop
+                .iter()
+                .any(|l| matches!(l, PopLine::Step(_, s) if s.verb == "Running" && s.what == "blaze check" && !s.path)),
             "a command: its verb in words, what it runs in the code face"
         );
         let read = StepWords::of("Read /Volumes/x/crates/a.rs", "/Volumes/x/crates/a.rs", false, home);
-        assert_eq!((read.verb.as_str(), read.what.as_str(), read.path), ("Read", "/Volumes/x/crates/a.rs", true), "a path, cut in its middle");
+        assert_eq!(
+            (read.verb.as_str(), read.what.as_str(), read.path),
+            ("Read", "/Volumes/x/crates/a.rs", true),
+            "a path, cut in its middle"
+        );
         let failed = StepWords::of("Couldn't run git -C /x fetch", "git -C /x fetch", true, home);
         assert_eq!((failed.verb.as_str(), failed.what.as_str()), ("Couldn't run", "git -C /x fetch"));
         // The message sent meanwhile waits over the composer, not in the transcript, until Claude takes it.
@@ -4574,33 +5042,52 @@ mod tests {
     #[test]
     fn a_ref_alone_is_its_card() {
         let mut out = Vec::new();
-        blocks("Landed it:\n\n<PR repo=\"indexable-inc/blaze\" n={1904} />\n\nSee <PR repo=\"a/b\" n={2} /> too.", false, &mut out, memo().cx());
+        blocks(
+            "Landed it:\n\n<PR repo=\"indexable-inc/blaze\" n={1904} />\n\nSee <PR repo=\"a/b\" n={2} /> too.",
+            false,
+            &mut out,
+            memo().cx(),
+        );
         let kinds: Vec<&str> = out.iter().map(Row::prefab).collect();
         assert_eq!(kinds, ["hn.ChatProse", "hn.ChatRefCard", "hn.ChatProse"], "{kinds:?}");
         let held = memo();
-                let fx = held.cx();
+        let fx = held.cx();
         assert!(alone_ref("<Issue repo=\"a/b\" n={3}>the bug</Issue>", fx));
         assert!(!alone_ref("<PR repo=\"a/b\" n={1} /> and <PR repo=\"a/b\" n={2} />", fx));
         assert!(!alone_ref("<Path loc=\"/x\" />", fx), "only a pull request or issue has a card");
         let mut live = Vec::new();
         blocks("<PR repo=\"a/b\" n={1} />", true, &mut live, memo().cx());
-        assert_eq!(live.iter().map(Row::prefab).collect::<Vec<_>>(), ["hn.ChatProse"], "still streaming, a chip until it is whole");
+        assert_eq!(
+            live.iter().map(Row::prefab).collect::<Vec<_>>(),
+            ["hn.ChatProse"],
+            "still streaming, a chip until it is whole"
+        );
     }
 
     #[test]
     fn markdown_splits_into_rows() {
         let mut out = Vec::new();
-        blocks("# Title\n\nSome *words*\nwrapped.\n\n- one\n  more\n- two\n\n```ts\nconst x = 1;\n```\n> quoted", false, &mut out, memo().cx());
+        blocks(
+            "# Title\n\nSome *words*\nwrapped.\n\n- one\n  more\n- two\n\n```ts\nconst x = 1;\n```\n> quoted",
+            false,
+            &mut out,
+            memo().cx(),
+        );
         let kinds: Vec<&str> = out.iter().map(Row::prefab).collect();
         assert_eq!(kinds, ["hn.ChatH1", "hn.ChatProse", "hn.ChatItem", "hn.ChatItem", "hn.ChatCode", "hn.ChatQuote"]);
         assert!(matches!(&out[1], Row::Prose(s) if s == "Some *words*\nwrapped."));
         assert!(matches!(&out[2], Row::ListItem { text, .. } if text == "one\nmore"));
         // An ordered item and a task take their own markers' prefabs (a number and a box at the words' size).
         let mut out = Vec::new();
-        blocks("1. first
+        blocks(
+            "1. first
         2. second
         - [ ] todo
-        - [x] done", false, &mut out, memo().cx());
+        - [x] done",
+            false,
+            &mut out,
+            memo().cx(),
+        );
         let kinds: Vec<&str> = out.iter().map(Row::prefab).collect();
         assert_eq!(kinds, ["hn.ChatItemNumber", "hn.ChatItemNumber", "hn.ChatItemTask", "hn.ChatItemTask"]);
     }
@@ -4614,14 +5101,35 @@ mod tests {
         let mut out = Vec::new();
         blocks(src, false, &mut out, memo().cx());
         let kinds: Vec<&str> = out.iter().map(Row::prefab).collect();
-        assert_eq!(kinds, ["hn.ChatProse", "hn.ChatMath", "hn.ChatProse", "hn.ChatMath", "hn.ChatMath", "hn.ChatCode", "hn.ChatCode", "hn.ChatProse"]);
-        let tex: Vec<&str> = out.iter().filter_map(|r| if let Row::Math(t) = r { Some(t.as_str()) } else { None }).collect();
+        assert_eq!(
+            kinds,
+            [
+                "hn.ChatProse",
+                "hn.ChatMath",
+                "hn.ChatProse",
+                "hn.ChatMath",
+                "hn.ChatMath",
+                "hn.ChatCode",
+                "hn.ChatCode",
+                "hn.ChatProse"
+            ]
+        );
+        let tex: Vec<&str> =
+            out.iter().filter_map(|r| if let Row::Math(t) = r { Some(t.as_str()) } else { None }).collect();
         assert_eq!(tex, ["\\frac{a}{b}", "x^2", "\\sum_i i"]);
-        assert!(matches!(&out[6], Row::Code { lang, text } if lang == "latex" && text == "\\frac{1}{"), "{:?}", out[6].prefab());
+        assert!(
+            matches!(&out[6], Row::Code { lang, text } if lang == "latex" && text == "\\frac{1}{"),
+            "{:?}",
+            out[6].prefab()
+        );
         assert_eq!(out[1].markdown(memo().cx()).as_deref(), Some("$$\n\\frac{a}{b}\n$$"), "copied whole as its source");
         let mut live = Vec::new();
         blocks("so\n\n$$\n\\frac{a}{", true, &mut live, memo().cx());
-        assert_eq!(live.iter().map(Row::prefab).collect::<Vec<_>>(), ["hn.ChatProse", "hn.ChatProse"], "unclosed, its words for now");
+        assert_eq!(
+            live.iter().map(Row::prefab).collect::<Vec<_>>(),
+            ["hn.ChatProse", "hn.ChatProse"],
+            "unclosed, its words for now"
+        );
     }
 
     /// A markdown table becomes one table row: typed cells, its alignment, numbers at the end; while it streams, its last
@@ -4739,7 +5247,7 @@ mod tests {
         .collect();
         let at = |row, part, at| Spot { row, part, at };
         let held = memo();
-                let fx = held.cx();
+        let fx = held.cx();
         assert_eq!(transcript_text(&rows, at(0, 0, 4), at(2, 1, 3), fx), "h\u{e9}llo there\n\n- one\n- two");
         assert_eq!(transcript_text(&rows, at(1, 0, 0), at(3, 0, 2), fx), "- one\n- two\n\nfn");
         assert_eq!(transcript_text(&rows, at(3, 0, 0), at(3, 0, 12), fx), "```rs\nfn main() {}\n```");
@@ -4760,14 +5268,34 @@ mod tests {
         let fx = held.cx();
         let words = genui::texts(&ui, fx);
         let paths: Vec<&str> = words.iter().map(|t| &*t.path).collect();
-        assert_eq!(paths[..3], ["body/g0/g0", "body/g0/g1/card/grid/scroll/inner/head/c0/text", "body/g0/g1/card/grid/scroll/inner/head/c1/text"]);
+        assert_eq!(
+            paths[..3],
+            [
+                "body/g0/g0",
+                "body/g0/g1/card/grid/scroll/inner/head/c0/text",
+                "body/g0/g1/card/grid/scroll/inner/head/c1/text"
+            ]
+        );
         assert_eq!(&*words[4].path, "body/g0/g1/card/grid/scroll/inner/body/r0/c0/text");
-        assert_eq!((&*words[4].alt, &*words[5].alt), ("body/g0/g1/card/grid/stack/s0/title", "body/g0/g1/card/grid/stack/s0/fields/f1/value"));
-        assert_eq!(words.last().map(|t| (&*t.path, t.src.as_str())), Some(("", "More")), "a control's label is copied, not placed");
-        let rows = vec![("i0".to_owned(), Row::Ui { v: blaze_own::Arc::new_in(ui, a), cell: String::new(), block: String::new(), code: false })];
+        assert_eq!(
+            (&*words[4].alt, &*words[5].alt),
+            ("body/g0/g1/card/grid/stack/s0/title", "body/g0/g1/card/grid/stack/s0/fields/f1/value")
+        );
+        assert_eq!(
+            words.last().map(|t| (&*t.path, t.src.as_str())),
+            Some(("", "More")),
+            "a control's label is copied, not placed"
+        );
+        let rows = vec![(
+            "i0".to_owned(),
+            Row::Ui { v: blaze_own::Arc::new_in(ui, a), cell: String::new(), block: String::new(), code: false },
+        )];
         let at = |part, at| Spot { row: 0, part, at };
         // From the header's second cell to the middle of the last row's first.
-        assert_eq!(transcript_text(&rows, at(2, 0), at(7, 2), fx), "away\tsite\nOnda\t\thttps://www.onda.example/menu\nTi");
+        assert_eq!(
+            transcript_text(&rows, at(2, 0), at(7, 2), fx),
+            "away\tsite\nOnda\t\thttps://www.onda.example/menu\nTi"
+        );
         // Inside the url cell: its host, as it shows.
         assert_eq!(transcript_text(&rows, at(6, 0), at(6, 4), fx), "onda");
         // Everything: the same words, whole.
@@ -4776,7 +5304,8 @@ mod tests {
             "Cafes\nplace\taway\tsite\nOnda\t\thttps://www.onda.example/menu\nTide\t4 min\tnull\nMore"
         );
         let button = blaze_data::value!(in a; {"type": "Button", "props": {"label": "Go"}, "children": []});
-        let only = Row::Ui { v: blaze_own::Arc::new_in(button, a), cell: String::new(), block: String::new(), code: false };
+        let only =
+            Row::Ui { v: blaze_own::Arc::new_in(button, a), cell: String::new(), block: String::new(), code: false };
         assert!(atomic(&only, fx), "no words of its own to place a selection in");
         assert_eq!(only.markdown(fx).as_deref(), Some("Go"));
     }

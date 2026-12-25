@@ -8,10 +8,10 @@
 //!   Metal UI redraws smoothly without blocking a single frame.
 
 use crate::{CaptureLimit, capture_command};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -85,9 +85,7 @@ static AVATAR_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static REMOTE_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<(String, String)>>>> = OnceLock::new();
 
 fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// Local persistent disk cache directory for GitHub avatars (`~/Library/Caches/blaze-shell/avatars`).
@@ -138,10 +136,10 @@ fn persist_avatar_index(index: &HashMap<String, AvatarIndexEntry>) {
     };
     let alloc = Alloc::global();
     let encoded = with alloc = alloc {
-        let mut rows = LinearGuard::new(
-            cap::Vec::<AvatarIndexRow>::with_capacity(index.len().min(MAX_AVATAR_ENTRIES)),
-            |v| v.drop_with_alloc_elems(alloc),
-        );
+        let mut rows =
+            LinearGuard::new(cap::Vec::<AvatarIndexRow>::with_capacity(index.len().min(MAX_AVATAR_ENTRIES)), |v| {
+                v.drop_with_alloc_elems(alloc)
+            });
         for (k, v) in index {
             rows.push(AvatarIndexRow {
                 email_key: cap::String::from_str(k.as_str()),
@@ -173,10 +171,7 @@ pub fn github_repo_for_dir(dir: &Path) -> Option<(String, String)> {
         }
     }
     let mut command = Command::new("git");
-    command.arg("-C")
-        .arg(dir)
-        .args(["config", "--get", "remote.origin.url"])
-        .stdin(Stdio::null());
+    command.arg("-C").arg(dir).args(["config", "--get", "remote.origin.url"]).stdin(Stdio::null());
     let out = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(64 * 1024))
         .ok()
         .filter(|o| o.status.success())
@@ -217,14 +212,12 @@ pub fn request_dir_commits(dir_path: &Path) -> Option<Arc<DirCommitSnapshot>> {
 
     if should_spawn {
         let root = dir_path.to_path_buf();
-        let spawn_res = std::thread::Builder::new()
-            .name("blaze-git-meta".to_owned())
-            .spawn(move || {
-                run_dir_commit_scan(&root);
-                if let Ok(mut s) = inflight.lock() {
-                    s.remove(&root);
-                }
-            });
+        let spawn_res = std::thread::Builder::new().name("blaze-git-meta".to_owned()).spawn(move || {
+            run_dir_commit_scan(&root);
+            if let Ok(mut s) = inflight.lock() {
+                s.remove(&root);
+            }
+        });
         if spawn_res.is_err() {
             if let Ok(mut s) = inflight.lock() {
                 s.remove(dir_path);
@@ -232,18 +225,12 @@ pub fn request_dir_commits(dir_path: &Path) -> Option<Arc<DirCommitSnapshot>> {
         }
     }
 
-    cache
-        .lock()
-        .ok()
-        .and_then(|g| g.get(dir_path).and_then(|e| e.snapshot.clone()))
+    cache.lock().ok().and_then(|g| g.get(dir_path).and_then(|e| e.snapshot.clone()))
 }
 
 fn run_dir_commit_scan(dir: &Path) {
     let mut command = Command::new("git");
-    command.arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--show-prefix"])
-        .stdin(Stdio::null());
+    command.arg("-C").arg(dir).args(["rev-parse", "--show-prefix"]).stdin(Stdio::null());
     let prefix_out = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(64 * 1024));
     let Ok(prefix_out) = prefix_out else {
         publish_dir_commits(dir, None);
@@ -257,17 +244,10 @@ fn run_dir_commit_scan(dir: &Path) {
     let github_repo = github_repo_for_dir(dir);
 
     let mut command = Command::new("git");
-    command.arg("-C")
+    command
+        .arg("-C")
         .arg(dir)
-        .args([
-            "log",
-            "-n",
-            "512",
-            "--format=%x1e%H%x1f%h%x1f%an%x1f%ae%x1f%at%x1f%s%x1f",
-            "--name-only",
-            "--",
-            ".",
-        ])
+        .args(["log", "-n", "512", "--format=%x1e%H%x1f%h%x1f%an%x1f%ae%x1f%at%x1f%s%x1f", "--name-only", "--", "."])
         .stdin(Stdio::null());
     let log_out = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(16 * 1024 * 1024));
 
@@ -308,11 +288,7 @@ fn run_dir_commit_scan(dir: &Path) {
     }
 
     parsed.drop_with_alloc_elems(alloc);
-    let snap = Arc::new(DirCommitSnapshot {
-        github_repo: github_repo.clone(),
-        entries,
-        done: true,
-    });
+    let snap = Arc::new(DirCommitSnapshot { github_repo: github_repo.clone(), entries, done: true });
     publish_dir_commits(dir, Some(snap));
 
     // Pre-warm GitHub avatar cache in background for the unique authors seen in this directory.
@@ -327,13 +303,7 @@ fn publish_dir_commits(dir: &Path, snapshot: Option<Arc<DirCommitSnapshot>>) {
         if guard.len() > 128 {
             guard.clear();
         }
-        guard.insert(
-            dir.to_path_buf(),
-            CachedDirCommits {
-                updated_at: Instant::now(),
-                snapshot,
-            },
-        );
+        guard.insert(dir.to_path_buf(), CachedDirCommits { updated_at: Instant::now(), snapshot });
     }
     REVISION.fetch_add(1, Ordering::Relaxed);
 }
@@ -402,20 +372,12 @@ pub fn request_avatar(
             let key_owned = key.clone();
             let sha_owned = sample_sha.map(str::to_owned);
             let repo_owned = github_repo.cloned();
-            let spawn_res = std::thread::Builder::new()
-                .name("blaze-avatar".to_owned())
-                .spawn(move || {
-                    fetch_avatar_bg(
-                        &email_owned,
-                        &key_owned,
-                        sha_owned.as_deref(),
-                        repo_owned.as_ref(),
-                        &dir,
-                    );
-                    if let Ok(mut s) = inflight.lock() {
-                        s.remove(&key_owned);
-                    }
-                });
+            let spawn_res = std::thread::Builder::new().name("blaze-avatar".to_owned()).spawn(move || {
+                fetch_avatar_bg(&email_owned, &key_owned, sha_owned.as_deref(), repo_owned.as_ref(), &dir);
+                if let Ok(mut s) = inflight.lock() {
+                    s.remove(&key_owned);
+                }
+            });
             if spawn_res.is_err() {
                 if let Ok(mut s) = inflight.lock() {
                     s.remove(&key);
@@ -424,10 +386,7 @@ pub fn request_avatar(
         }
     }
 
-    CachedAvatar {
-        image_path: ready_path,
-        github_login: cached_login,
-    }
+    CachedAvatar { image_path: ready_path, github_login: cached_login }
 }
 
 fn fetch_avatar_bg(
@@ -439,24 +398,21 @@ fn fetch_avatar_bg(
 ) {
     let alloc = Alloc::global();
     let source = with alloc = alloc { Scoped::new(resolve_avatar_source(email), alloc) };
-    let (mut login, mut avatar_url): (String, Option<String>) =
-        match source.inner() {
-            AvatarSource::GitHubUserId { id, login } => (
-                login.as_str().to_owned(),
-                Some(format!("https://avatars.githubusercontent.com/u/{id}?s=64&v=4")),
-            ),
-            AvatarSource::GitHubLogin(login) => {
-                let l = login.as_str().to_owned();
-                let url = format!("https://github.com/{l}.png?size=64");
-                (l, Some(url))
-            }
-            AvatarSource::NeedsCommitLookup => (String::new(), None),
-        };
+    let (mut login, mut avatar_url): (String, Option<String>) = match source.inner() {
+        AvatarSource::GitHubUserId { id, login } => {
+            (login.as_str().to_owned(), Some(format!("https://avatars.githubusercontent.com/u/{id}?s=64&v=4")))
+        }
+        AvatarSource::GitHubLogin(login) => {
+            let l = login.as_str().to_owned();
+            let url = format!("https://github.com/{l}.png?size=64");
+            (l, Some(url))
+        }
+        AvatarSource::NeedsCommitLookup => (String::new(), None),
+    };
 
     // For regular non-noreply emails inside a GitHub repo, resolve via `gh api` (works on private
     // repos too!) with a fallback to the public GitHub commits API.
-    if let (None, Some((owner, repo)), Some(sha)) =
-        (&avatar_url, github_repo, sample_sha.filter(|sha| sha.len() >= 7))
+    if let (None, Some((owner, repo)), Some(sha)) = (&avatar_url, github_repo, sample_sha.filter(|sha| sha.len() >= 7))
     {
         if let Some((l, u)) = lookup_github_commit_author(owner, repo, sha) {
             login = l;
@@ -467,11 +423,7 @@ fn fetch_avatar_bg(
     let mut status = AvatarCacheStatus::Miss;
     if let Some(url) = avatar_url {
         let sized_url = if url.contains('?') {
-            if url.contains("s=") || url.contains("size=") {
-                url
-            } else {
-                format!("{url}&s=64")
-            }
+            if url.contains("s=") || url.contains("size=") { url } else { format!("{url}&s=64") }
         } else {
             format!("{url}?s=64")
         };
@@ -495,14 +447,7 @@ fn fetch_avatar_bg(
                 }
             }
         }
-        guard.insert(
-            key.to_owned(),
-            AvatarIndexEntry {
-                fetched_secs: now_unix_secs(),
-                github_login: login,
-                status,
-            },
-        );
+        guard.insert(key.to_owned(), AvatarIndexEntry { fetched_secs: now_unix_secs(), github_login: login, status });
         persist_avatar_index(&guard);
     }
     REVISION.fetch_add(1, Ordering::Relaxed);
@@ -512,16 +457,8 @@ fn lookup_github_commit_author(owner: &str, repo: &str, sha: &str) -> Option<(St
     let endpoint = format!("repos/{owner}/{repo}/commits/{sha}");
     // 1. Authenticated `gh api` (works seamlessly on private repos & avoids 60/hr anon cap).
     let mut command = Command::new("gh");
-    command
-        .args([
-            "api",
-            &endpoint,
-            "--jq",
-            "{author: .author}",
-        ])
-        .stdin(Stdio::null());
-    if let Ok(out) = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(64 * 1024))
-    {
+    command.args(["api", &endpoint, "--jq", "{author: .author}"]).stdin(Stdio::null());
+    if let Ok(out) = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(64 * 1024)) {
         if out.status.success() {
             if let Some(author) = parse_commit_author(&out.stdout) {
                 return Some(author);
@@ -546,8 +483,7 @@ fn lookup_github_commit_author(owner: &str, repo: &str, sha: &str) -> Option<(St
             &api_url,
         ])
         .stdin(Stdio::null());
-    let out = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(4 * 1024 * 1024))
-        .ok()?;
+    let out = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(4 * 1024 * 1024)).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -562,7 +498,8 @@ fn parse_commit_author(bytes: &[u8]) -> Option<(String, String)> {
     let url = author.get("avatar_url")?.as_str()?;
     let login = author.get("login")?.as_str()?;
     // The login goes into a TSV row and the URL becomes one curl argument.
-    if !url.starts_with("https://") || login.len() > 100
+    if !url.starts_with("https://")
+        || login.len() > 100
         || login.chars().chain(url.chars()).any(|c| c.is_control() || c.is_whitespace())
     {
         return None;

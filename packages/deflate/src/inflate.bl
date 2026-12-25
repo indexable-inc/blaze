@@ -42,14 +42,18 @@ use core::{alloc::Allocator, hint::select_unpredictable};
 
 use blaze_int::Int;
 use blaze_own::{
-    Erased, Vec, cap, copy_back, replace_linear,
+    Erased, Vec, cap, copy_back,
     planted::{NoPlant, Planted},
+    replace_linear,
 };
 
 use crate::{
     byte_count,
     error::{Error, Format, Tree, Why},
-    huffman::{COMMON, Distances, END, LANE, LITERAL, Literals, MATCH, Precode, RESERVED, VALUE, base, code_len, extra_bits, field, step, written},
+    huffman::{
+        COMMON, Distances, END, LANE, LITERAL, Literals, MATCH, Precode, RESERVED, VALUE, base, code_len, extra_bits,
+        field, step, written,
+    },
     plant::DeflatePlant,
     tables::{FIXED_DIST_LENS, FIXED_LIT_LENS, MAX_MATCH, PRECODE_ORDER, WINDOW},
 };
@@ -256,10 +260,13 @@ impl<P: Planted<DeflatePlant>> Core<P> {
         match self.state {
             State::Done => Ok(()),
             State::Failed(why) => Err(Error::new(Format::Deflate, self.taken, why)),
-            State::Header | State::StoredHeader | State::Stored { .. } | State::TableHeader
-            | State::Precode { .. } | State::Lengths { .. } | State::Codes => {
-                Err(Error::new(Format::Deflate, self.taken, Why::Truncated))
-            }
+            State::Header
+            | State::StoredHeader
+            | State::Stored { .. }
+            | State::TableHeader
+            | State::Precode { .. }
+            | State::Lengths { .. }
+            | State::Codes => Err(Error::new(Format::Deflate, self.taken, Why::Truncated)),
         }
     }
 
@@ -480,7 +487,11 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                             _ => 0,
                         };
                         let from = usize::from(have);
-                        self.tables.lens.get_mut(from..from + usize::from(count)).ok_or(Why::RepeatPastEnd)?.fill(value);
+                        self.tables
+                            .lens
+                            .get_mut(from..from + usize::from(count))
+                            .ok_or(Why::RepeatPastEnd)?
+                            .fill(value);
                         have += count;
                     }
                     let t = &mut self.tables;
@@ -582,7 +593,13 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                 }
                 let [_, _, _, _, byte, ..] = entry.to_le_bytes();
                 if w >= allowed {
-                    match self.allow(buffer.from, w + 1, before + byte_count(pos) - u64::from((nbits - len) / 8), out.len(), buffer.grows) {
+                    match self.allow(
+                        buffer.from,
+                        w + 1,
+                        before + byte_count(pos) - u64::from((nbits - len) / 8),
+                        out.len(),
+                        buffer.grows,
+                    ) {
                         Ok(Some(more)) => allowed = more,
                         Ok(None) => break Ok(Pause::Room(1)),
                         Err(why) => break Err(why),
@@ -626,7 +643,13 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                 }
             }
             if w + length > allowed {
-                match self.allow(buffer.from, w + length, before + byte_count(pos) - u64::from((nbits - used) / 8), out.len(), buffer.grows) {
+                match self.allow(
+                    buffer.from,
+                    w + length,
+                    before + byte_count(pos) - u64::from((nbits - used) / 8),
+                    out.len(),
+                    buffer.grows,
+                ) {
                     Ok(Some(more)) => allowed = more,
                     Ok(None) => break Ok(Pause::Room(length)),
                     Err(why) => break Err(why),

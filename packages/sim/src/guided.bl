@@ -173,10 +173,8 @@ impl Layout {
             choices: config.tape_choices,
             coverage_words: config.coverage_words,
         };
-        let slot_words = words(config.tape_choices)
-            .checked_mul(2)
-            .and_then(|pairs| pairs.checked_add(1))
-            .ok_or(too_large)?;
+        let slot_words =
+            words(config.tape_choices).checked_mul(2).and_then(|pairs| pairs.checked_add(1)).ok_or(too_large)?;
         let seen_at = slot_words.checked_mul(words(config.corpus_tapes)).ok_or(too_large)?;
         let scratch_at = seen_at.checked_add(words(config.coverage_words)).ok_or(too_large)?;
         let total = scratch_at.checked_add(words(config.tape_choices)).ok_or(too_large)?;
@@ -231,14 +229,12 @@ impl core::fmt::Display for GuidedError {
                 f,
                 "blaze-sim guided phase: a case's coverage is {got} words, and this phase counts {expected} (`GuidedConfig::coverage_words`): every case reports the same points"
             ),
-            GuidedError::NotProposed => write!(
-                f,
-                "blaze-sim guided phase: `Guided::ran` with no case proposed: call `next` first"
-            ),
-            GuidedError::RanWhenDone => write!(
-                f,
-                "blaze-sim guided phase: `Guided::ran` after the phase was done: no case was proposed"
-            ),
+            GuidedError::NotProposed => {
+                write!(f, "blaze-sim guided phase: `Guided::ran` with no case proposed: call `next` first")
+            }
+            GuidedError::RanWhenDone => {
+                write!(f, "blaze-sim guided phase: `Guided::ran` after the phase was done: no case was proposed")
+            }
             GuidedError::Corpus(error) => {
                 write!(f, "blaze-sim guided phase: corpus: {error}")
             }
@@ -273,10 +269,9 @@ impl core::fmt::Display for CorpusError {
             CorpusError::NotWords { len } => {
                 write!(f, "{len} bytes are not a whole number of 8-byte words")
             }
-            CorpusError::Cut { at, len } => write!(
-                f,
-                "the bytes are cut: the form needs a word at byte {at}, and there are {len} bytes"
-            ),
+            CorpusError::Cut { at, len } => {
+                write!(f, "the bytes are cut: the form needs a word at byte {at}, and there are {len} bytes")
+            }
             CorpusError::Form { found } => write!(
                 f,
                 "its first word is {found:#018x}, not the corpus form {CORPUS_FORM:#018x} (version 1); another form is refused, never read"
@@ -292,10 +287,9 @@ impl core::fmt::Display for CorpusError {
             CorpusError::Trailing { bytes } => {
                 write!(f, "{bytes} bytes follow its last tape")
             }
-            CorpusError::Short { needs, has } => write!(
-                f,
-                "the buffer holds {has} bytes, and the corpus's form needs {needs} (`Guided::corpus_bytes`)"
-            ),
+            CorpusError::Short { needs, has } => {
+                write!(f, "the buffer holds {has} bytes, and the corpus's form needs {needs} (`Guided::corpus_bytes`)")
+            }
         }
     }
 }
@@ -418,11 +412,7 @@ impl<'m> Guided<'m> {
     /// `new` with the corpus `bytes` hold (the form [`Guided::write_corpus`] writes), replayed
     /// first.
     #[blaze::limit(alloc, block)]
-    pub fn with_corpus(
-        config: GuidedConfig,
-        memory: &'m mut [u64],
-        bytes: &[u8],
-    ) -> Result<Guided<'m>, GuidedError> {
+    pub fn with_corpus(config: GuidedConfig, memory: &'m mut [u64], bytes: &[u8]) -> Result<Guided<'m>, GuidedError> {
         let mut guided = Guided::new(config, memory)?;
         guided.load(bytes).map_err(GuidedError::Corpus)?;
         if guided.kept > 0 && matches!(guided.stage, Stage::Guide) {
@@ -491,12 +481,7 @@ impl<'m> Guided<'m> {
     /// What the case `next` proposed drew, how it ended, and what it covered (`coverage_words`
     /// words; read only before a failure: a shrink's cases are judged by their end alone).
     #[blaze::limit(block)]
-    pub fn ran(
-        &mut self,
-        record: &Record,
-        ended: Ended,
-        coverage: &[u64],
-    ) -> Result<(), GuidedError> {
+    pub fn ran(&mut self, record: &Record, ended: Ended, coverage: &[u64]) -> Result<(), GuidedError> {
         match &mut self.stage {
             Stage::Shrink(search) => {
                 if search.is_done() {
@@ -554,9 +539,7 @@ impl<'m> Guided<'m> {
                         Stage::Guide => self.kept.min(self.config.corpus_tapes - 1),
                         Stage::Shrink(_) | Stage::Done(_) => return Err(GuidedError::NotProposed),
                     };
-                    return Err(GuidedError::Corpus(CorpusError::TapeTooLong {
-                        tape, len: count_of(len), cap,
-                    }));
+                    return Err(GuidedError::Corpus(CorpusError::TapeTooLong { tape, len: count_of(len), cap }));
                 }
             }
         }
@@ -564,20 +547,15 @@ impl<'m> Guided<'m> {
         self.ran += 1;
         // Mutations may change the draw shape. A stored corpus replay must fit exactly.
         if matches!(self.stage, Stage::Replay { .. }) && (record.clamped != 0 || record.unused != 0) {
-            self.stage = Stage::Done(Verdict::Misfit {
-                clamped: record.clamped,
-                unused: record.unused,
-                ended,
-            });
+            self.stage = Stage::Done(Verdict::Misfit { clamped: record.clamped, unused: record.unused, ended });
             return Ok(());
         }
         self.choices += count_of(record.choices.len());
         self.drew |= !record.choices.is_empty();
         match ended {
             Ended::Failed(failure) => {
-                let config = Config::cases(self.ran)
-                    .shrink_runs(self.config.shrink_runs)
-                    .most_choices(self.config.most_choices);
+                let config =
+                    Config::cases(self.ran).shrink_runs(self.config.shrink_runs).most_choices(self.config.most_choices);
                 self.stage = Stage::Shrink(Search::after_failure(config, record, failure, self.ran));
                 return Ok(());
             }
@@ -643,8 +621,7 @@ impl<'m> Guided<'m> {
             let len = self.len_at(base);
             put(out, &mut at, count_of(len))?;
             for choice in 0..len {
-                let value = self.corpus.get(base + 1 + 2 * choice)
-                    .ok_or(CorpusError::Cut { at, len: needs })?;
+                let value = self.corpus.get(base + 1 + 2 * choice).ok_or(CorpusError::Cut { at, len: needs })?;
                 put(out, &mut at, *value)?;
             }
         }
@@ -677,7 +654,9 @@ impl<'m> Guided<'m> {
             }
             let base = self.layout.slot_words * words(tape);
             let len = words(blaze_own::low_u32(len));
-            let slot = self.corpus.get_mut(base..base + 1 + 2 * len)
+            let slot = self
+                .corpus
+                .get_mut(base..base + 1 + 2 * len)
                 .and_then(|slot| slot.split_first_mut())
                 .ok_or(CorpusError::TapeTooLong { tape, len: count_of(len), cap: most })?;
             *slot.0 = count_of(len);
@@ -826,8 +805,7 @@ impl<'m> Guided<'m> {
 
     /// The first word of the corpus's tape `index`, oldest first.
     fn slot(&self, index: u32) -> usize {
-        let physical =
-            (words(self.oldest) + words(index)) % words(self.config.corpus_tapes);
+        let physical = (words(self.oldest) + words(index)) % words(self.config.corpus_tapes);
         physical * self.layout.slot_words
     }
 
@@ -846,10 +824,7 @@ impl<'m> Guided<'m> {
             seed: None,
             case: self.ran.saturating_add(1),
             cases: self.config.cases,
-            failure: crate::search::Failure {
-                origin: crate::search::Origin::Harness,
-                text: String::from(message),
-            },
+            failure: crate::search::Failure { origin: crate::search::Origin::Harness, text: String::from(message) },
             first_len: 0,
             least: Record::new(),
             shrink_runs: 0,

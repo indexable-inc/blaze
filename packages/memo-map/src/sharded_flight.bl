@@ -24,8 +24,8 @@ use core::{
 use blaze_hash::FixedState;
 use blaze_own::Vec as OwnVec;
 
-use blaze_work_queue::CachePadded;
 use blaze_core::lock::{Lock, Signal};
+use blaze_work_queue::CachePadded;
 
 /// Outcome of probing a [`ShardedFlight`] table via [`ShardedFlight::claim_or_wait`] or
 /// [`ShardedFlight::claim_token`].
@@ -107,10 +107,7 @@ impl<K, A: Allocator + Copy, const SHARDS: usize> Drop for FlightGuard<'_, K, A,
 
 impl<K, A: Allocator + Copy, const SHARDS: usize> fmt::Debug for FlightGuard<'_, K, A, SHARDS> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FlightGuard")
-            .field("shard_idx", &self.shard_idx)
-            .field("token", &self.token)
-            .finish()
+        f.debug_struct("FlightGuard").field("shard_idx", &self.shard_idx).field("token", &self.token).finish()
     }
 }
 
@@ -126,17 +123,9 @@ impl<K, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A, SHARDS> {
     /// tracking at most `per_shard_cap` concurrent in-flight keys (Rule 18).
     ///
     /// Compile-time asserts that `SHARDS` is a non-zero power of two.
-    pub fn new_in(
-        lock_name: &'static str,
-        wait_name: &'static str,
-        per_shard_cap: usize,
-        alloc: A,
-    ) -> Self {
+    pub fn new_in(lock_name: &'static str, wait_name: &'static str, per_shard_cap: usize, alloc: A) -> Self {
         const {
-            assert!(
-                SHARDS > 0 && SHARDS.is_power_of_two(),
-                "ShardedFlight: SHARDS must be a non-zero power of two"
-            );
+            assert!(SHARDS > 0 && SHARDS.is_power_of_two(), "ShardedFlight: SHARDS must be a non-zero power of two");
         }
         let mut shards = OwnVec::with_capacity_in(SHARDS, alloc);
         for _ in 0..SHARDS {
@@ -147,11 +136,7 @@ impl<K, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A, SHARDS> {
                 signal: Signal::new(wait_name),
             }));
         }
-        Self {
-            shards,
-            per_shard_cap,
-            next_token: CachePadded::new(AtomicU64::new(0)),
-        }
+        Self { shards, per_shard_cap, next_token: CachePadded::new(AtomicU64::new(0)) }
     }
 
     /// Number of cache-line-padded shards.
@@ -221,9 +206,7 @@ impl<K: Eq + Hash, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A,
         match self.claim_token_in_shard(shard_idx, key, may_wait, max_wait, probe_ready) {
             ClaimResult::Hit(v) => ClaimResult::Hit(v),
             ClaimResult::WaitedHit(v) => ClaimResult::WaitedHit(v),
-            ClaimResult::Claimed(token) => {
-                ClaimResult::Claimed(FlightGuard { flight: self, shard_idx, token })
-            }
+            ClaimResult::Claimed(token) => ClaimResult::Claimed(FlightGuard { flight: self, shard_idx, token }),
             ClaimResult::TimedOut => ClaimResult::TimedOut,
             ClaimResult::Bypassed => ClaimResult::Bypassed,
         }
@@ -366,8 +349,7 @@ mod tests {
     #[test]
     fn claim_hit_bypass_and_token_release_invariants() {
         let h = heap();
-        let flight: ShardedFlight<u64, _, 64> =
-            ShardedFlight::new_in("test.sf.lock", "test.sf.wait", 16, h.alloc());
+        let flight: ShardedFlight<u64, _, 64> = ShardedFlight::new_in("test.sf.lock", "test.sf.wait", 16, h.alloc());
         assert_eq!(flight.shard_count(), 64);
         assert_eq!(flight.per_shard_cap(), 16);
         assert_eq!(flight.active(), 0);
@@ -375,9 +357,7 @@ mod tests {
         let backing: Lock<Option<u64>> = Lock::new("test.sf.backing", None);
 
         // Cold claim returns RAII guard.
-        let guard = match flight.claim_or_wait(7u64, true, Duration::from_secs(1), || {
-            *backing.lock()
-        }) {
+        let guard = match flight.claim_or_wait(7u64, true, Duration::from_secs(1), || *backing.lock()) {
             ClaimResult::Claimed(g) => g,
             other => panic!("expected Claimed, got {other:?}"),
         };
@@ -385,9 +365,7 @@ mod tests {
         assert_eq!(flight.active(), 1);
 
         // While in flight, `may_wait = false` (acyclicity guard) bypasses without deadlocking.
-        let bypassed = flight.claim_or_wait(7u64, false, Duration::from_secs(1), || {
-            *backing.lock()
-        });
+        let bypassed = flight.claim_or_wait(7u64, false, Duration::from_secs(1), || *backing.lock());
         assert!(matches!(bypassed, ClaimResult::Bypassed));
 
         // Publish into backing store and release via explicit `release`.
@@ -396,9 +374,7 @@ mod tests {
         assert_eq!(flight.active(), 0);
 
         // Subsequent probe takes fast-path Hit.
-        let hit = flight.claim_or_wait(7u64, true, Duration::from_secs(1), || {
-            *backing.lock()
-        });
+        let hit = flight.claim_or_wait(7u64, true, Duration::from_secs(1), || *backing.lock());
         assert!(matches!(hit, ClaimResult::Hit(777)));
 
         // Token API: wrong token does not release, matching token releases once.
@@ -456,9 +432,7 @@ mod tests {
             ShardedFlight::new_in("test.sf.unwind.lock", "test.sf.unwind.wait", 8, h.alloc());
 
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = match flight.claim_or_wait(11u64, true, Duration::from_secs(1), || {
-                None::<u64>
-            }) {
+            let _guard = match flight.claim_or_wait(11u64, true, Duration::from_secs(1), || None::<u64>) {
                 ClaimResult::Claimed(g) => g,
                 other => panic!("expected Claimed, got {other:?}"),
             };
@@ -487,12 +461,7 @@ mod tests {
         }
         let state = Arc::new_in(
             State {
-                flight: ShardedFlight::new_in(
-                    "test.sf.conc.lock",
-                    "test.sf.conc.wait",
-                    16,
-                    shared,
-                ),
+                flight: ShardedFlight::new_in("test.sf.conc.lock", "test.sf.conc.wait", 16, shared),
                 backing: Lock::new("test.sf.conc.backing", None),
                 computes: AtomicUsize::new(0),
                 waited_hits: AtomicUsize::new(0),
@@ -508,9 +477,7 @@ mod tests {
                 while !st.ready_gate.load(Ordering::Acquire) {
                     core::hint::spin_loop();
                 }
-                match st.flight.claim_or_wait(42u64, true, Duration::from_secs(5), || {
-                    *st.backing.lock()
-                }) {
+                match st.flight.claim_or_wait(42u64, true, Duration::from_secs(5), || *st.backing.lock()) {
                     ClaimResult::Hit(v) => v,
                     ClaimResult::WaitedHit(v) => {
                         st.waited_hits.fetch_add(1, Ordering::Relaxed);
@@ -543,22 +510,14 @@ mod tests {
     fn waiter_times_out_or_takes_over_after_abandonment() {
         let h = heap();
         let shared = h.shared();
-        let flight = Arc::new_in(
-            ShardedFlight::<u64, _, 8>::new_in(
-                "test.sf.to.lock",
-                "test.sf.to.wait",
-                8,
-                shared,
-            ),
-            shared,
-        );
+        let flight =
+            Arc::new_in(ShardedFlight::<u64, _, 8>::new_in("test.sf.to.lock", "test.sf.to.wait", 8, shared), shared);
 
         // Timeout when owner holds past `max_wait`.
-        let owner_guard =
-            match flight.claim_or_wait(5u64, true, Duration::from_secs(1), || None::<u64>) {
-                ClaimResult::Claimed(g) => g,
-                other => panic!("expected owner Claimed, got {other:?}"),
-            };
+        let owner_guard = match flight.claim_or_wait(5u64, true, Duration::from_secs(1), || None::<u64>) {
+            ClaimResult::Claimed(g) => g,
+            other => panic!("expected owner Claimed, got {other:?}"),
+        };
         let f_to = Arc::clone(&flight);
         let timeout_thread = std::thread::spawn(move || {
             matches!(f_to.claim_or_wait(5u64, true, Duration::from_millis(5), || None::<u64>), ClaimResult::TimedOut)
@@ -576,7 +535,9 @@ mod tests {
                     drop(g);
                     true
                 }
-                ClaimResult::Hit(_) | ClaimResult::WaitedHit(_) | ClaimResult::TimedOut | ClaimResult::Bypassed => false,
+                ClaimResult::Hit(_) | ClaimResult::WaitedHit(_) | ClaimResult::TimedOut | ClaimResult::Bypassed => {
+                    false
+                }
             }
         });
         std::thread::sleep(Duration::from_millis(10));

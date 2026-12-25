@@ -96,8 +96,7 @@ impl<T: 'static> AnyValueCell for TypedCell<T> {
 
 trait AnyMemoCompute<'a> {
     /// Recompute into `cell` and return `true` iff the output value changed (`new != old`).
-    fn recompute(&mut self, cx: &mut ReadCx<'_, 'a>, cell: &mut dyn AnyValueCell) -> bool
-    using alloc: Alloc<'_>;
+    fn recompute(&mut self, cx: &mut ReadCx<'_, 'a>, cell: &mut dyn AnyValueCell) -> bool using alloc: Alloc<'_>;
 }
 
 struct TypedMemoCompute<T: PartialEq + 'static, F> {
@@ -105,11 +104,8 @@ struct TypedMemoCompute<T: PartialEq + 'static, F> {
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<'a, T: PartialEq + 'static, F: FnMut(&mut ReadCx<'_, 'a>) -> T> AnyMemoCompute<'a>
-    for TypedMemoCompute<T, F>
-{
-    fn recompute(&mut self, cx: &mut ReadCx<'_, 'a>, cell: &mut dyn AnyValueCell) -> bool
-    using alloc: Alloc<'_> {
+impl<'a, T: PartialEq + 'static, F: FnMut(&mut ReadCx<'_, 'a>) -> T> AnyMemoCompute<'a> for TypedMemoCompute<T, F> {
+    fn recompute(&mut self, cx: &mut ReadCx<'_, 'a>, cell: &mut dyn AnyValueCell) -> bool using alloc: Alloc<'_> {
         let _ = alloc;
         let next = (self.f)(cx);
         if cx.error.is_some() || cx.deferred_dep.is_some() {
@@ -258,11 +254,9 @@ impl<'a> ReactiveGraph<'a> {
     }
 
     /// Create a new fine-grained reactive [`Signal<T>`].
-    pub fn signal<T: 'static>(&mut self, initial: T) -> Result<Signal<T>, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn signal<T: 'static>(&mut self, initial: T) -> Result<Signal<T>, EcsError> using alloc: Alloc<'a> {
         let id = NodeId(usize_to_u32(self.nodes.len()).ok_or(EcsError::EntityCapacityExceeded)?);
-        let boxed =
-            OwnBox::try_new_in(TypedCell { val: initial }, alloc).map_err(|r| EcsError::Alloc(r.why))?;
+        let boxed = OwnBox::try_new_in(TypedCell { val: initial }, alloc).map_err(|r| EcsError::Alloc(r.why))?;
         let cell: OwnBox<dyn AnyValueCell + 'a, Alloc<'a>> = boxed;
         let node = ReactiveNode {
             kind: NodeKind::Signal,
@@ -289,11 +283,7 @@ impl<'a> ReactiveGraph<'a> {
     }
 
     /// Equality-guarded write to a [`Signal<T>`].
-    pub fn set<T: PartialEq + 'static>(
-        &mut self,
-        sig: Signal<T>,
-        value: T,
-    ) -> Result<bool, EcsError>
+    pub fn set<T: PartialEq + 'static>(&mut self, sig: Signal<T>, value: T) -> Result<bool, EcsError>
     using alloc: Alloc<'_> {
         self.update(sig, |cur| {
             if *cur == value {
@@ -305,11 +295,7 @@ impl<'a> ReactiveGraph<'a> {
     }
 
     /// Mutate a [`Signal<T>`] in place; `f` returns `true` iff the value changed.
-    pub fn update<T: 'static, F: FnOnce(&mut T) -> bool>(
-        &mut self,
-        sig: Signal<T>,
-        f: F,
-    ) -> Result<bool, EcsError>
+    pub fn update<T: 'static, F: FnOnce(&mut T) -> bool>(&mut self, sig: Signal<T>, f: F) -> Result<bool, EcsError>
     using alloc: Alloc<'_> {
         let idx = u32_to_usize(sig.id.0);
         let changed = {
@@ -341,18 +327,13 @@ impl<'a> ReactiveGraph<'a> {
     pub fn memo<T: PartialEq + 'static, F: FnMut(&mut ReadCx<'_, 'a>) -> T + 'a>(
         &mut self,
         compute: F,
-    ) -> Result<Memo<T>, EcsError>
-    using alloc: Alloc<'a> {
+    ) -> Result<Memo<T>, EcsError> using alloc: Alloc<'a> {
         let id = NodeId(usize_to_u32(self.nodes.len()).ok_or(EcsError::EntityCapacityExceeded)?);
         self.reserve_propagation()?;
-        let boxed_cell = OwnBox::try_new_in(TypedCell { val: None::<T> }, alloc)
-            .map_err(|r| EcsError::Alloc(r.why))?;
+        let boxed_cell = OwnBox::try_new_in(TypedCell { val: None::<T> }, alloc).map_err(|r| EcsError::Alloc(r.why))?;
         let cell: OwnBox<dyn AnyValueCell + 'a, Alloc<'a>> = boxed_cell;
-        let boxed_fn = OwnBox::try_new_in(
-            TypedMemoCompute::<T, F> { f: compute, _marker: PhantomData },
-            alloc,
-        )
-        .map_err(|r| EcsError::Alloc(r.why))?;
+        let boxed_fn = OwnBox::try_new_in(TypedMemoCompute::<T, F> { f: compute, _marker: PhantomData }, alloc)
+            .map_err(|r| EcsError::Alloc(r.why))?;
         let memo_fn: OwnBox<dyn AnyMemoCompute<'a> + 'a, Alloc<'a>> = boxed_fn;
 
         let node = ReactiveNode {
@@ -375,8 +356,7 @@ impl<'a> ReactiveGraph<'a> {
     }
 
     /// Ensure `memo` is up to date and borrow its value.
-    pub fn get_memo<T: 'static>(&mut self, memo: Memo<T>) -> Result<Option<&T>, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn get_memo<T: 'static>(&mut self, memo: Memo<T>) -> Result<Option<&T>, EcsError> using alloc: Alloc<'a> {
         self.ensure_fresh(memo.id)?;
         let Some(node) = self.nodes.get(u32_to_usize(memo.id.0)) else {
             return Ok(None);
@@ -384,18 +364,11 @@ impl<'a> ReactiveGraph<'a> {
         if node.kind != NodeKind::Memo {
             return Ok(None);
         }
-        Ok(node
-            .cell
-            .as_ref()
-            .and_then(|c| c.as_any().downcast_ref::<Option<T>>())
-            .and_then(|opt| opt.as_ref()))
+        Ok(node.cell.as_ref().and_then(|c| c.as_any().downcast_ref::<Option<T>>()).and_then(|opt| opt.as_ref()))
     }
 
     /// Register a reactive side-effect (`$effect`) and run it once immediately.
-    pub fn effect<F: FnMut(&mut ReadCx<'_, 'a>) + 'a>(
-        &mut self,
-        f: F,
-    ) -> Result<EffectId, EcsError>
+    pub fn effect<F: FnMut(&mut ReadCx<'_, 'a>) + 'a>(&mut self, f: F) -> Result<EffectId, EcsError>
     using alloc: Alloc<'a> {
         let id = NodeId(usize_to_u32(self.nodes.len()).ok_or(EcsError::EntityCapacityExceeded)?);
         self.prepare_memos()?;
@@ -611,9 +584,7 @@ impl<'a> ReactiveGraph<'a> {
             }
             if let Some(missing_dep) = deferred {
                 self.eval_stack.try_push((nid, usize::MAX)).map_err(|r| EcsError::Alloc(r.why))?;
-                self.eval_stack
-                    .try_push((missing_dep, 0))
-                    .map_err(|r| EcsError::Alloc(r.why))?;
+                self.eval_stack.try_push((missing_dep, 0)).map_err(|r| EcsError::Alloc(r.why))?;
                 continue;
             }
 
@@ -770,8 +741,7 @@ pub struct IncrementalCount<K: Ord + Copy> {
 }
 
 impl<K: Ord + Copy> IncrementalCount<K> {
-    pub fn new<'a>(graph: &mut ReactiveGraph<'a>) -> Result<Self, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn new<'a>(graph: &mut ReactiveGraph<'a>) -> Result<Self, EcsError> using alloc: Alloc<'a> {
         let signal = graph.signal(0usize)?;
         Ok(Self { flags: BTreeMap::new(), count: 0, signal })
     }
@@ -791,12 +761,7 @@ impl<K: Ord + Copy> IncrementalCount<K> {
         self.flags.get(&key).copied().unwrap_or(false)
     }
 
-    pub fn upsert<'a>(
-        &mut self,
-        graph: &mut ReactiveGraph<'a>,
-        key: K,
-        matches: bool,
-    ) -> Result<bool, EcsError>
+    pub fn upsert<'a>(&mut self, graph: &mut ReactiveGraph<'a>, key: K, matches: bool) -> Result<bool, EcsError>
     using alloc: Alloc<'_> {
         if graph.get(self.signal).is_none() {
             return Ok(false);
@@ -815,12 +780,8 @@ impl<K: Ord + Copy> IncrementalCount<K> {
         graph.set(self.signal, self.count)
     }
 
-    pub fn remove<'a>(
-        &mut self,
-        graph: &mut ReactiveGraph<'a>,
-        key: K,
-    ) -> Result<bool, EcsError>
-    using alloc: Alloc<'_> {
+    pub fn remove<'a>(&mut self, graph: &mut ReactiveGraph<'a>, key: K) -> Result<bool, EcsError> using alloc: Alloc<'_>
+    {
         if graph.get(self.signal).is_none() {
             return Ok(false);
         }
@@ -860,8 +821,7 @@ pub struct IncrementalFilter<K: Ord + Copy> {
 }
 
 impl<K: Ord + Copy> IncrementalFilter<K> {
-    pub fn new<'a>(graph: &mut ReactiveGraph<'a>) -> Result<Self, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn new<'a>(graph: &mut ReactiveGraph<'a>) -> Result<Self, EcsError> using alloc: Alloc<'a> {
         let version = graph.signal(0u64)?;
         Ok(Self { pos_by_key: BTreeMap::new(), matched: cap::Vec::new(), version })
     }
@@ -886,12 +846,7 @@ impl<K: Ord + Copy> IncrementalFilter<K> {
         self.matched.is_empty()
     }
 
-    pub fn set_match<'a>(
-        &mut self,
-        graph: &mut ReactiveGraph<'a>,
-        key: K,
-        matches: bool,
-    ) -> Result<bool, EcsError>
+    pub fn set_match<'a>(&mut self, graph: &mut ReactiveGraph<'a>, key: K, matches: bool) -> Result<bool, EcsError>
     using alloc: Alloc<'_> {
         let Some(&version) = graph.get(self.version) else {
             return Ok(false);

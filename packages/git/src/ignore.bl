@@ -8,7 +8,11 @@
 #![blaze::limit(io)]
 
 use blaze_memchr::memchr;
-use blaze_own::{Alloc, cap::{String, Vec}, planted::Planted};
+use blaze_own::{
+    Alloc,
+    cap::{String, Vec},
+    planted::Planted,
+};
 
 use crate::guarded::{Guarded, Scratch, guard};
 use crate::{GitStatusPlant, Limits};
@@ -69,12 +73,7 @@ impl<'a> IgnoreStack<'a> {
         self.global_exclude = Some(rules);
     }
 
-    pub fn add_folder_gitignore(
-        &mut self,
-        base_dir: &str,
-        bytes: &[u8],
-        plant: impl Planted<GitStatusPlant>,
-    ) {
+    pub fn add_folder_gitignore(&mut self, base_dir: &str, bytes: &[u8], plant: impl Planted<GitStatusPlant>) {
         if !base_dir.is_empty() && !crate::valid_entry_path(base_dir.as_bytes(), 0o040000) {
             self.rules_capped = true;
             return;
@@ -96,23 +95,16 @@ impl<'a> IgnoreStack<'a> {
                         return;
                     }
                     self.remaining_bytes -= base_dir.len();
-                    self.folders.0.insert_shift(
-                        at,
-                        IgnoreFile {
-                            base_dir: guard(String::from_str(base_dir), alloc),
-                            rules,
-                        },
-                    );
+                    self.folders
+                        .0
+                        .insert_shift(at, IgnoreFile { base_dir: guard(String::from_str(base_dir), alloc), rules });
                 }
             }
         }
     }
 
-    fn parse_rules(
-        &mut self,
-        bytes: &[u8],
-        plant: impl Planted<GitStatusPlant>,
-    ) -> Scratch<'a, IgnoreRule<'a>> using alloc: Alloc<'a> {
+    fn parse_rules(&mut self, bytes: &[u8], plant: impl Planted<GitStatusPlant>) -> Scratch<'a, IgnoreRule<'a>>
+    using alloc: Alloc<'a> {
         let mut out = Scratch::new();
         for line in crate::metadata_lines(bytes) {
             if line.len() > self.remaining_bytes {
@@ -147,8 +139,7 @@ impl<'a> IgnoreStack<'a> {
         // Root first, then each directory prefix in increasing order of precedence.
         for end in core::iter::once(0).chain(blaze_memchr::memchr_iter(b'/', path.as_bytes())) {
             let Some(base) = path.get(..end) else { return ignored };
-            if let Ok(idx) = self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(base.as_bytes()))
-            {
+            if let Ok(idx) = self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(base.as_bytes())) {
                 let Some(folder) = self.folders.0.get(idx) else { return ignored };
                 if let Some(val) = eval_rules(&folder.rules, base, path, is_dir) {
                     ignored = val;
@@ -160,11 +151,7 @@ impl<'a> IgnoreStack<'a> {
 }
 
 fn eval_rules(rules: &[IgnoreRule<'_>], base: &str, path: &str, is_dir: bool) -> Option<bool> {
-    let rel = if base.is_empty() {
-        path
-    } else {
-        path.strip_prefix(base)?.strip_prefix('/')?
-    };
+    let rel = if base.is_empty() { path } else { path.strip_prefix(base)?.strip_prefix('/')? };
     let mut matched = None;
     for rule in rules {
         if rule.only_dir && !is_dir {
@@ -177,10 +164,8 @@ fn eval_rules(rules: &[IgnoreRule<'_>], base: &str, path: &str, is_dir: bool) ->
     matched
 }
 
-fn parse_rule_line<'a>(
-    raw: &[u8],
-    plant: impl Planted<GitStatusPlant>,
-) -> Option<IgnoreRule<'a>> using alloc: Alloc<'a> {
+fn parse_rule_line<'a>(raw: &[u8], plant: impl Planted<GitStatusPlant>) -> Option<IgnoreRule<'a>> using alloc: Alloc<'a>
+{
     // Strip UTF-8 BOM on line 1 if present.
     let raw = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw);
     if *raw.first()? == b'#' {
@@ -225,22 +210,12 @@ fn parse_rule_line<'a>(
     let literal = !stripped.iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\'));
     let mut pattern = Scratch::with_capacity(stripped.len());
     pattern.extend_from_slice(stripped);
-    Some(IgnoreRule {
-        negated,
-        only_dir,
-        anchored,
-        literal,
-        pattern,
-    })
+    Some(IgnoreRule { negated, only_dir, anchored, literal, pattern })
 }
 
 fn rule_matches(rule: &IgnoreRule<'_>, rel: &str) -> bool {
     let pat = rule.pattern.as_slice();
-    let target = if rule.anchored {
-        rel.as_bytes()
-    } else {
-        rel.rsplit('/').next().unwrap_or(rel).as_bytes()
-    };
+    let target = if rule.anchored { rel.as_bytes() } else { rel.rsplit('/').next().unwrap_or(rel).as_bytes() };
     if rule.literal { target == pat } else { glob_match(pat, target) }
 }
 

@@ -27,14 +27,14 @@ use core::{fmt, marker::PhantomData};
 use blaze_core::{Done, Effect, Tag, wait::Deadline};
 use blaze_own::Vec;
 
-use blaze_stop::Stopped;
-use blaze_stop::Unfinished;
 use crate::{
     Plant,
     cx::Cx,
     io::{Ends, Io},
     trace::RecordKind,
 };
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 
 /// How a [`Pending`] turns its driver completion into its caller's outcome, inline with zero
 /// heap allocation (no `Box<dyn FnOnce>` per op in flight).
@@ -77,8 +77,74 @@ impl Drop for Settle {
         let Some(tag) = self.tag else { return };
         let until = Deadline::after(self.io.now(), self.io.limits().abandon_wait);
         let what = match self.io.settle(tag, until, self.span) {
-            Ok(Done::Read(..) | Done::ReadInto { .. } | Done::ReadMany(..) | Done::Appended | Done::Synced | Done::Ordered | Done::WrittenBack | Done::Prewarmed { .. } | Done::Truncated | Done::Written | Done::Listed(..) | Done::Renamed | Done::Moded | Done::Private(..) | Done::Timed | Done::Cloned | Done::Copied { .. } | Done::Linked | Done::Stat(..) | Done::Removed | Done::Locked | Done::Contended | Done::Unlocked | Done::Changed { .. } | Done::Journaled(..) | Done::Stamped(..) | Done::Entries(..) | Done::Unwatched | Done::Pressed { .. } | Done::Flushed | Done::Fired | Done::Mapped(..) | Done::MappedWrite(..) | Done::Exited(..) | Done::Accepted { .. } | Done::Connected { .. } | Done::Unlistened | Done::Sent(..) | Done::HungUp | Done::Broken { .. } | Done::Bound { .. } | Done::Datagrams(..) | Done::SentDatagrams(..) | Done::DatagramsFailed { .. } | Done::Unbound | Done::Resolved(..) | Done::Unresolved(..) | Done::Wall(..) | Done::Random(..) | Done::Roots(..) | Done::Untrusted(..) | Done::MadeDir | Done::RemovedDir | Done::Ancestors(..) | Done::Allocated | Done::Discarded | Done::Advised | Done::Swapped | Done::WrittenMany { .. } | Done::Failed(..)) => "pending: abandoned, ended",
-            Err(Stopped::Deadline { .. } | Stopped::Cancelled { .. } | Stopped::OutOfMemory { .. } | Stopped::Stalled { .. }) => "pending: abandoned, still in flight",
+            Ok(
+                Done::Read(..)
+                | Done::ReadInto { .. }
+                | Done::ReadMany(..)
+                | Done::Appended
+                | Done::Synced
+                | Done::Ordered
+                | Done::WrittenBack
+                | Done::Prewarmed { .. }
+                | Done::Truncated
+                | Done::Written
+                | Done::Listed(..)
+                | Done::Renamed
+                | Done::Moded
+                | Done::Private(..)
+                | Done::Timed
+                | Done::Cloned
+                | Done::Copied { .. }
+                | Done::Linked
+                | Done::Stat(..)
+                | Done::Removed
+                | Done::Locked
+                | Done::Contended
+                | Done::Unlocked
+                | Done::Changed { .. }
+                | Done::Journaled(..)
+                | Done::Stamped(..)
+                | Done::Entries(..)
+                | Done::Unwatched
+                | Done::Pressed { .. }
+                | Done::Flushed
+                | Done::Fired
+                | Done::Mapped(..)
+                | Done::MappedWrite(..)
+                | Done::Exited(..)
+                | Done::Accepted { .. }
+                | Done::Connected { .. }
+                | Done::Unlistened
+                | Done::Sent(..)
+                | Done::HungUp
+                | Done::Broken { .. }
+                | Done::Bound { .. }
+                | Done::Datagrams(..)
+                | Done::SentDatagrams(..)
+                | Done::DatagramsFailed { .. }
+                | Done::Unbound
+                | Done::Resolved(..)
+                | Done::Unresolved(..)
+                | Done::Wall(..)
+                | Done::Random(..)
+                | Done::Roots(..)
+                | Done::Untrusted(..)
+                | Done::MadeDir
+                | Done::RemovedDir
+                | Done::Ancestors(..)
+                | Done::Allocated
+                | Done::Discarded
+                | Done::Advised
+                | Done::Swapped
+                | Done::WrittenMany { .. }
+                | Done::Failed(..),
+            ) => "pending: abandoned, ended",
+            Err(
+                Stopped::Deadline { .. }
+                | Stopped::Cancelled { .. }
+                | Stopped::OutOfMemory { .. }
+                | Stopped::Stalled { .. },
+            ) => "pending: abandoned, still in flight",
         };
         self.io.record_trace(self.span, RecordKind::Event(what));
     }
@@ -209,7 +275,8 @@ pub fn select2<'a, 'b, A: Complete<'a>, B: Complete<'b>>(
     cx: &Cx,
     first: Pending<'a, A>,
     second: Pending<'b, B>,
-) -> Result<Either<(A::Output, Pending<'b, B>), (Pending<'a, A>, B::Output)>, (Stopped, Pending<'a, A>, Pending<'b, B>)> {
+) -> Result<Either<(A::Output, Pending<'b, B>), (Pending<'a, A>, B::Output)>, (Stopped, Pending<'a, A>, Pending<'b, B>)>
+{
     let Some(tag_a) = first.settle.tag else {
         let span = first.settle.span;
         return Ok(Either::First((first.finish_with(Err(Stopped::Cancelled { span })), second)));
@@ -292,11 +359,7 @@ impl<'f, 'buf, C: Complete<'buf>> WaitSet<'f, 'buf, C> {
         let frame = cx.frame();
         WaitSet {
             slots: Vec::new_in(frame),
-            settle: SettleMany {
-                io: cx.io().clone(),
-                tags: Vec::new_in(frame),
-                tag_to_slot: Vec::new_in(frame),
-            },
+            settle: SettleMany { io: cx.io().clone(), tags: Vec::new_in(frame), tag_to_slot: Vec::new_in(frame) },
             unfinished: Unfinished::new("pending::WaitSet", "drain(cx, on_done) or cancel_all(cx, give_up)"),
         }
     }
@@ -307,7 +370,8 @@ impl<'f, 'buf, C: Complete<'buf>> WaitSet<'f, 'buf, C> {
     /// another driver world returns `Stopped::Stalled` with zero polls and the same pending op.
     pub fn push(&mut self, id: usize, pending: Pending<'buf, C>) -> Result<(), (Stopped, Pending<'buf, C>)> {
         if pending.settle.tag.is_some() && !self.settle.io.shares_world(&pending.settle.io) {
-            let stopped = Stopped::Stalled { span: "blaze_runtime::pending::WaitSet: distinct driver worlds", polls: 0 };
+            let stopped =
+                Stopped::Stalled { span: "blaze_runtime::pending::WaitSet: distinct driver worlds", polls: 0 };
             return Err((stopped, pending));
         }
         let oom = |asked| Stopped::OutOfMemory { arena: "blaze_runtime::pending::WaitSet", asked };
@@ -379,7 +443,8 @@ impl<'f, 'buf, C: Complete<'buf>> WaitSet<'f, 'buf, C> {
             match step {
                 Ok((id, out)) => on_done(id, out),
                 Err(stopped) => {
-                    let give_up = cx.deadline().max(Deadline::after(self.settle.io.now(), self.settle.io.limits().abandon_wait));
+                    let give_up =
+                        cx.deadline().max(Deadline::after(self.settle.io.now(), self.settle.io.limits().abandon_wait));
                     self.cancel_all(cx, give_up);
                     return Err(stopped);
                 }

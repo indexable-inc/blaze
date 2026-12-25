@@ -6,11 +6,10 @@ use core::{ascii, fmt, str};
 
 use crate::ast::ByteSymbol;
 use crate::span::{Span, Symbol, kw};
-use syntax::unescape::{
-    EscapeError, MixedUnit, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char,
-    unescape_str,
-};
 use blaze_trace::debug;
+use syntax::unescape::{
+    EscapeError, MixedUnit, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char, unescape_str,
+};
 
 use crate::ast::token::{self, Token};
 use crate::ast::{self, LitKind, MetaItemLit, StrStyle};
@@ -83,11 +82,7 @@ pub enum LitError {
 impl LitKind {
     /// Converts literal token into a semantic literal.
     pub fn from_token_lit(lit: token::Lit) -> Result<LitKind, LitError> {
-        let token::Lit {
-            kind,
-            symbol,
-            suffix,
-        } = lit;
+        let token::Lit { kind, symbol, suffix } = lit;
         if !kind.may_have_suffix() {
             if let Some(suffix) = suffix {
                 return Err(LitError::InvalidSuffix(suffix));
@@ -109,14 +104,10 @@ impl LitKind {
                 LitKind::Bool(symbol == kw::True)
             }
             token::Byte => {
-                return unescape_byte(symbol.as_str())
-                    .map(LitKind::Byte)
-                    .map_err(LitError::InvalidEscape);
+                return unescape_byte(symbol.as_str()).map(LitKind::Byte).map_err(LitError::InvalidEscape);
             }
             token::Char => {
-                return unescape_char(symbol.as_str())
-                    .map(LitKind::Char)
-                    .map_err(LitError::InvalidEscape);
+                return unescape_char(symbol.as_str()).map(LitKind::Char).map_err(LitError::InvalidEscape);
             }
 
             // There are some valid suffixes for integer and float literals,
@@ -178,9 +169,7 @@ impl LitKind {
                 let s = symbol.as_str();
                 let mut buf = Vec::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
                 unescape_c_str(s, |_span, res| match res {
-                    Ok(MixedUnit::Char(c)) => {
-                        buf.extend_from_slice(c.get().encode_utf8(&mut [0; 4]).as_bytes())
-                    }
+                    Ok(MixedUnit::Char(c)) => buf.extend_from_slice(c.get().encode_utf8(&mut [0; 4]).as_bytes()),
                     Ok(MixedUnit::HighByte(b)) => buf.push(b.get()),
                     Err(err) => report(err),
                 });
@@ -298,8 +287,7 @@ impl MetaItemLit {
 
     /// Converts an arbitrary token into meta item literal.
     pub fn from_token(token: &Token) -> Option<MetaItemLit> {
-        token::Lit::from_token(token)
-            .and_then(|token_lit| MetaItemLit::from_token_lit(token_lit, token.span).ok())
+        token::Lit::from_token(token).and_then(|token_lit| MetaItemLit::from_token_lit(token_lit, token.span).ok())
     }
 }
 
@@ -314,11 +302,7 @@ fn strip_underscores(symbol: Symbol) -> Symbol {
     symbol
 }
 
-fn filtered_float_lit(
-    symbol: Symbol,
-    suffix: Option<Symbol>,
-    base: u32,
-) -> Result<LitKind, LitError> {
+fn filtered_float_lit(symbol: Symbol, suffix: Option<Symbol>, base: u32) -> Result<LitKind, LitError> {
     debug!("filtered_float_lit: {:?}, {:?}, {:?}", symbol, suffix, base);
     if base != 10 {
         return Err(LitError::NonDecimalFloat(base));
@@ -326,9 +310,7 @@ fn filtered_float_lit(
     Ok(match suffix {
         Some(suffix) => LitKind::Float(
             symbol,
-            ast::LitFloatType::Suffixed(
-                ast::FloatTy::from_suffix(suffix).ok_or(LitError::InvalidFloatSuffix(suffix))?,
-            ),
+            ast::LitFloatType::Suffixed(ast::FloatTy::from_suffix(suffix).ok_or(LitError::InvalidFloatSuffix(suffix))?),
         ),
         None => LitKind::Float(symbol, ast::LitFloatType::Unsuffixed),
     })

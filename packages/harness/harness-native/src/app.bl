@@ -5,13 +5,13 @@
 //!
 //! The frame loop is den's (den-native ui/native.rs): write `Viewport`, `PointerState` and `Paint`, typeset, `progress`,
 //! typeset again while sizes move, then turn the painted nodes into Metal instances (`emit`).
-use blaze_int::Int as _;
 use crate::draw::Draw;
 use crate::link::Link;
 use crate::pack::Frame;
 use crate::pane::TermNode;
 use crate::term::{self, Button, Grid, KeyAction, MouseAct, Sel};
 use crate::text::TypeLook;
+use blaze_int::Int as _;
 use harness_native_api::spring::Spring;
 use harness_native_api::{APP, Clock, HoverAmt, HoverSteered, Lit, moving, settle};
 use harness_native_flecs::prelude::*;
@@ -30,13 +30,13 @@ use std::sync::{Arc, Mutex};
 pub(crate) mod archive;
 pub(crate) mod browser;
 pub(crate) mod chat;
-mod external;
 pub(crate) mod emotion;
-mod library;
+mod external;
 mod floats;
 mod fold;
 mod keys;
 mod learn;
+mod library;
 pub(crate) mod maps;
 pub use floats::Float;
 #[cfg(target_os = "macos")]
@@ -50,8 +50,8 @@ pub(crate) mod stats;
 mod tooltip;
 pub use stats::TICK as STATS_TICK;
 mod ghostty;
-mod world;
 pub(crate) mod script;
+mod world;
 pub use keys::{MenuLine, Outcome};
 pub use sidebar::Wheel;
 
@@ -489,11 +489,8 @@ impl App {
     /// The app on `main`'s `grants` (its heap and the configuration it read), waking its host through `wake`.
     pub fn new(wake: Wake, grants: crate::Grants) -> Result<Self, String> {
         let crate::Grants { alloc, shared, config } = grants;
-        let explorer = if config.is(crate::config::Var::Explorer, "1") {
-            script::Explorer::On
-        } else {
-            script::Explorer::Off
-        };
+        let explorer =
+            if config.is(crate::config::Var::Explorer, "1") { script::Explorer::On } else { script::Explorer::Off };
         let world = scene_world_with(explorer)?;
         // The live face chat's cards draw starts at its first (src/app/chat.bl `LiveFace`, a world singleton).
         world.set(chat::LiveFace::first());
@@ -561,12 +558,10 @@ impl App {
         let device = side.child("hn.DeviceRow");
         // Its count shows on its hover (scene/widgets/parts.flecs).
         device.set(HoverAmt::default());
-        let side_w = crate::prefs::get("sidebar_width", shared)
-            .and_then(|v| v.as_f64())
-            .map(|v| {
-                let t = crate::look::side_drag(w);
-                scalar(v).max(t.min).min(t.max)
-            });
+        let side_w = crate::prefs::get("sidebar_width", shared).and_then(|v| v.as_f64()).map(|v| {
+            let t = crate::look::side_drag(w);
+            scalar(v).max(t.min).min(t.max)
+        });
         if let Some(w) = side_w {
             set_side_width(side.entity(), w);
         }
@@ -576,9 +571,7 @@ impl App {
         let foot = side.child("hn.SideFoot");
         let link_note = foot.child("hn.LinkNote");
         let status = foot.child("hn.SideStatus");
-        let archive_row = status
-            .child("hn.ArchiveRow")
-            .props("hn.ArchiveRow", &[("selected", Prop::Bool(false))]);
+        let archive_row = status.child("hn.ArchiveRow").props("hn.ArchiveRow", &[("selected", Prop::Bool(false))]);
         archive_row.set(HoverAmt::default());
         let side_chat = status.child("hn.SideChat");
         let side_plan = status.child("hn.SidePlan");
@@ -725,7 +718,8 @@ impl App {
         app.load_keys()?;
         // The browser pane's width as it was last dragged (native.json `web_width`).
         app.web_restore_width();
-        let stats = stats_asked.unwrap_or_else(|| crate::prefs::get("stats", app.shared).and_then(|v| v.as_bool()).unwrap_or(false));
+        let stats = stats_asked
+            .unwrap_or_else(|| crate::prefs::get("stats", app.shared).and_then(|v| v.as_bool()).unwrap_or(false));
         app.set_stats(stats);
         Ok(app)
     }
@@ -856,7 +850,11 @@ impl App {
                 Value::Map(m) => {
                     for (k, x) in m.values_mut() {
                         match x.as_i64() {
-                            Some(n) if n < 0 && ["ts", "started_ms", "created_ms", "ended_ms", "start_ms", "end_ms"].contains(&k) => {
+                            Some(n)
+                                if n < 0
+                                    && ["ts", "started_ms", "created_ms", "ended_ms", "start_ms", "end_ms"]
+                                        .contains(&k) =>
+                            {
                                 *x = Value::Int(blaze_data::Int::from_i64(now + n));
                             }
                             Some(_) | None => rel(x, now),
@@ -869,8 +867,10 @@ impl App {
         }
         let a = self.shared;
         let bytes = std::fs::read(path).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
-        let mut f = blaze_json::read_in(&bytes, blaze_json::Limits::SHIPPED, a).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        let mut f = blaze_json::read_in(&bytes, blaze_json::Limits::SHIPPED, a)
+            .map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         rel(&mut f, now);
         // Stage both snapshots and every chat before publishing any part of the fixture.
@@ -885,16 +885,24 @@ impl App {
         let sessions = snapshot(model::Answer::List, "list")?;
         let runs = snapshot(model::Answer::Runs, "runs")?;
         let mut feeds = HashMap::new();
-        let chats = fixture.get("chats").map(|value| {
-            value.as_map().ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chats must be an object"))
-        }).transpose()?;
+        let chats = fixture
+            .get("chats")
+            .map(|value| {
+                value.as_map().ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chats must be an object"))
+            })
+            .transpose()?;
         for (id, evs) in chats.into_iter().flat_map(|m| m.iter()) {
-            let id: u64 = id.parse().map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat id {id} is not a number: {e}"))?;
+            let id: u64 = id
+                .parse()
+                .map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat id {id} is not a number: {e}"))?;
             let mut bytes = Vec::new();
-            let events = evs.as_list().ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat {id} must be an event list"))?;
+            let events = evs
+                .as_list()
+                .ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat {id} must be an event list"))?;
             for v in events {
-                let ev = harness_proto::event::Event::<crate::proto::H>::from_json(v, a)
-                    .ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {}", crate::proto::describe(v, a)))?;
+                let ev = harness_proto::event::Event::<crate::proto::H>::from_json(v, a).ok_or_else(|| {
+                    format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {}", crate::proto::describe(v, a))
+                })?;
                 bytes.extend_from_slice(ev.frame(a).map_err(|e| format!("framing fixture event: {e}"))?.as_slice());
             }
             // Reject a bad recording while the fixture loader can still stop the shot.
@@ -1024,7 +1032,8 @@ impl App {
             .map(|(e, _)| *e)
             .filter(|e| {
                 let o = w.entity_from_id(*e);
-                !o.has(model::Closed::id()) && o.try_cloned::<&model::Name>().is_some_and(|n| n.s.as_str() == learn::TUTOR_NAME)
+                !o.has(model::Closed::id())
+                    && o.try_cloned::<&model::Name>().is_some_and(|n| n.s.as_str() == learn::TUTOR_NAME)
             })
             .collect();
         let mut closed_some = false;
@@ -1053,11 +1062,7 @@ impl App {
         }
         // Nothing selected (or it went), and not at home: the first running object, else the first.
         if !self.home && self.restore.is_none() && self.selected().is_none() && !rows.is_empty() {
-            let first = rows
-                .iter()
-                .find(|(e, _)| self.status_of(*e) == "running")
-                .or(rows.first())
-                .map(|(e, _)| *e);
+            let first = rows.iter().find(|(e, _)| self.status_of(*e) == "running").or(rows.first()).map(|(e, _)| *e);
             model::select(w, first);
         }
         // A spawn's or a deep link's session, once the list has it (and after the restore, which it overrides).
@@ -1115,10 +1120,7 @@ impl App {
         // The device row.
         let dev = w.lookup(model::LOCAL);
         let device = View::of(w.entity_from_id(self.ids.device));
-        let host = dev
-            .try_cloned::<&model::Device>()
-            .map(|d| d.host.as_str().to_owned())
-            .unwrap_or_default();
+        let host = dev.try_cloned::<&model::Device>().map(|d| d.host.as_str().to_owned()).unwrap_or_default();
         let link = dev.target(model::Link::id(), 0).map_or(0, |t| t.id().0);
         let link_word = if link == w.component_id::<model::Up>().0 {
             format!("{}", rows.len())
@@ -1131,7 +1133,15 @@ impl App {
         };
         let collapsed = model::folded(dev);
         device.action(&format!("device:toggle:{}", dev.id().0));
-        device.set(harness_native_ui_input_api::Tooltip { text: format!("{} {host} · {} this device's sessions and agents", if collapsed { "Expand" } else { "Collapse" }, if collapsed { "Show" } else { "Hide" }).as_str().into() });
+        device.set(harness_native_ui_input_api::Tooltip {
+            text: format!(
+                "{} {host} · {} this device's sessions and agents",
+                if collapsed { "Expand" } else { "Collapse" },
+                if collapsed { "Show" } else { "Hide" }
+            )
+            .as_str()
+            .into(),
+        });
         if let Some(disclosure) = device.part("disclosure") {
             disclosure.icon(if collapsed { "" } else { "" });
         }
@@ -1151,8 +1161,7 @@ impl App {
         }
         self.fill_side_courses(self.ids.side_new);
         let tree = View::of(w.entity_from_id(self.ids.tree));
-        let hint: HashMap<u64, usize> =
-            rows.iter().enumerate().map(|(i, &(e, _))| (e, i)).collect();
+        let hint: HashMap<u64, usize> = rows.iter().enumerate().map(|(i, &(e, _))| (e, i)).collect();
         let visible = match model::rows_in(w, self.now_ms(), self.alloc) {
             Ok(rows) => rows,
             Err(cause) => {
@@ -1160,7 +1169,10 @@ impl App {
                 return;
             }
         };
-        let info: Vec<(String, &str, model::Row)> = visible.as_slice().iter().copied()
+        let info: Vec<(String, &str, model::Row)> = visible
+            .as_slice()
+            .iter()
+            .copied()
             // A chat nothing was ever asked in is no row: it says nothing a person would come back to (only the one in
             // front shows).
             .filter(|r| {
@@ -1246,11 +1258,8 @@ impl App {
                     .try_cloned::<&model::Name>()
                     .map(|n| n.s.as_str().split_whitespace().collect::<Vec<_>>().join(" "))
                     .unwrap_or_default();
-                let hint = hint
-                    .get(&e)
-                    .filter(|&&i| i < 9)
-                    .map(|i| me.hint(&format!("Select{}", i + 1)))
-                    .unwrap_or_default();
+                let hint =
+                    hint.get(&e).filter(|&&i| i < 9).map(|i| me.hint(&format!("Select{}", i + 1))).unwrap_or_default();
                 // At work: its program wrote output lately (the daemon's busy), or its chat's agent is mid-turn.
                 let busy = status == "running"
                     && (o.has(model::Busy::id())
@@ -1261,12 +1270,22 @@ impl App {
                 // What it is doing while it works (the command or file trailing it, its words first in the tooltip), or
                 // how it went wrong; else nothing, the title has the row (its name mostly is its folder already). Where
                 // it works and when it started or ended are the row's tooltip.
-                let doing = if busy { o.try_cloned::<&model::Object>().and_then(|ob| me.chats.borrow().get(&ob.id).and_then(doing_of)) } else { None };
+                let doing = if busy {
+                    o.try_cloned::<&model::Object>().and_then(|ob| me.chats.borrow().get(&ob.id).and_then(doing_of))
+                } else {
+                    None
+                };
                 let when = ago(now.saturating_sub(model::when(o)));
-                let folder = o.try_cloned::<&model::Cwd>().map(|c| folder_of(me.config.home(), c.s.as_str())).unwrap_or_default();
+                let folder = o
+                    .try_cloned::<&model::Cwd>()
+                    .map(|c| folder_of(me.config.home(), c.s.as_str()))
+                    .unwrap_or_default();
                 // What it is (its icon on the row) and its number, which its name never carries: the tooltip's last words.
                 let kind = model::kind_name(o);
-                let number = o.try_cloned::<&model::Object>().map(|ob| format!(" \u{b7} {} s{}", capitalised(kind), ob.id)).unwrap_or_default();
+                let number = o
+                    .try_cloned::<&model::Object>()
+                    .map(|ob| format!(" \u{b7} {} s{}", capitalised(kind), ob.id))
+                    .unwrap_or_default();
                 // Folded (as every row starts), what is at work under it is counted here rather than opening it.
                 let under = match model::hidden_active(w, e) {
                     0 => String::new(),
@@ -1275,7 +1294,9 @@ impl App {
                 let (meta, why) = match (status, code) {
                     ("ready", _) => (String::new(), format!("{folder} · Ready to resume · conversation saved")),
                     ("killed", _) => ("killed".to_owned(), format!("{folder} \u{b7} killed {when} ago")),
-                    (_, Some(c)) if stopped => ("stopped".to_owned(), format!("{folder} \u{b7} stopped (exit {c}) {when} ago")),
+                    (_, Some(c)) if stopped => {
+                        ("stopped".to_owned(), format!("{folder} \u{b7} stopped (exit {c}) {when} ago"))
+                    }
                     (_, Some(c)) => (format!("exit {c}"), format!("{folder} \u{b7} exited with code {c} {when} ago")),
                     ("lost", _) => ("lost".to_owned(), format!("{folder} \u{b7} lost (the daemon restarted under it)")),
                     ("running", _) => match &doing {
@@ -1324,7 +1345,9 @@ impl App {
                             Some(icon) if busy || failed => icon.glyph.as_str(),
                             Some(_) => "",
                             None => {
-                                eprintln!("harness-native: hn.chat_status.running has no Icon (scene/widgets/chat_status.flecs)");
+                                eprintln!(
+                                    "harness-native: hn.chat_status.running has no Icon (scene/widgets/chat_status.flecs)"
+                                );
                                 ""
                             }
                         };
@@ -1332,7 +1355,16 @@ impl App {
                     } else {
                         crate::look::kind_mark(w, i.entity(), kind);
                     }
-                    let f = tone(w, if failed && agent { "error" } else if busy { "ink_strong" } else { "ink_faint" });
+                    let f = tone(
+                        w,
+                        if failed && agent {
+                            "error"
+                        } else if busy {
+                            "ink_strong"
+                        } else {
+                            "ink_faint"
+                        },
+                    );
                     if i.entity().try_cloned::<&Fill>() != Some(f) {
                         i.entity().set(f);
                     }
@@ -1342,10 +1374,7 @@ impl App {
                 }
             }
         });
-        self.fold.animate(
-            self.world.entity_from_id(self.ids.tree),
-            crate::look::fold_in(self.world.world_ref()),
-        );
+        self.fold.animate(self.world.entity_from_id(self.ids.tree), crate::look::fold_in(self.world.world_ref()));
         self.sync_panes();
         self.sync_title();
         self.sync_archive();
@@ -1362,20 +1391,13 @@ impl App {
             Some(o) => {
                 let e = o.id().0;
                 let kind = model::kind_name(o);
-                let name = o
-                    .try_cloned::<&model::Name>()
-                    .map(|n| n.s.as_str().to_owned())
-                    .unwrap_or_default();
-                let t = o
-                    .try_cloned::<&model::Title>()
-                    .map(|n| n.s.as_str().to_owned())
-                    .unwrap_or_default();
+                let name = o.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).unwrap_or_default();
+                let t = o.try_cloned::<&model::Title>().map(|n| n.s.as_str().to_owned()).unwrap_or_default();
                 let cwd =
                     o.try_cloned::<&model::Cwd>().map(|n| tilde(self.config.home(), n.s.as_str())).unwrap_or_default();
                 let code = o.try_cloned::<&model::ExitCode>().map(|c| c.code);
-                let join = |v: Vec<String>| {
-                    v.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  \u{00B7}  ")
-                };
+                let join =
+                    |v: Vec<String>| v.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  \u{00B7}  ");
                 match (self.run_of(e), model::pane_kind(o)) {
                     // A run: its id and command (one line), then where and how it stands.
                     (Some((n, stage)), _) => {
@@ -1387,8 +1409,7 @@ impl App {
                     (None, model::PaneKind::Term | model::PaneKind::Run | model::PaneKind::Chat) => {
                         // The program-set title (OSC 0/2) never names anything (agents' titles are spinner frames and
                         // "Claude Code"): only a shell's shows, in place of its directory.
-                        let place =
-                            if kind == "shell" && !t.is_empty() && t != name { t } else { cwd };
+                        let place = if kind == "shell" && !t.is_empty() && t != name { t } else { cwd };
                         let state = match (self.status_of(e), code) {
                             ("exited", Some(c)) => format!("exited {c}"),
                             (s, _) => s.to_owned(),
@@ -1399,11 +1420,8 @@ impl App {
             }
             None => ("harness".to_owned(), String::new()),
         };
-        self.title = if sel.is_some() {
-            format!("{} \u{2014} harness", clip_text(&title, 60))
-        } else {
-            "harness".to_owned()
-        };
+        self.title =
+            if sel.is_some() { format!("{} \u{2014} harness", clip_text(&title, 60)) } else { "harness".to_owned() };
         // The back chevron, while the focused pane has somewhere to go back to.
         if let Some(b) = View::of(w.entity_from_id(self.ids.bar)).part("back") {
             let on = self.back_target().is_some();
@@ -1445,16 +1463,12 @@ impl App {
     fn sync_marks(&mut self, up: bool) {
         let w = self.world.world_ref();
         let mut objs: Vec<(u64, String)> = Vec::new();
-        self.world
-            .new_query::<&model::Object>()
-            .each_entity(|e, o| {
-                if self.external_session(o.id).is_none() {
-                    objs.push((e.id().0, format!("s{}", o.id)));
-                }
-            });
-        self.world
-            .new_query::<&model::Run>()
-            .each_entity(|e, r| objs.push((e.id().0, format!("r{}", r.n))));
+        self.world.new_query::<&model::Object>().each_entity(|e, o| {
+            if self.external_session(o.id).is_none() {
+                objs.push((e.id().0, format!("s{}", o.id)));
+            }
+        });
+        self.world.new_query::<&model::Run>().each_entity(|e, r| objs.push((e.id().0, format!("r{}", r.n))));
         for (e, key) in &objs {
             let e = w.entity_from_id(*e);
             for (on, tag) in [
@@ -1496,11 +1510,10 @@ impl App {
     /// selected.
     fn sync_archive(&mut self) {
         let w = self.world.world_ref();
-        let lit = self.selected().is_some_and(|s| {
-            s == model::archive_view(w) || w.entity_from_id(s).has(model::Archived::id())
-        });
-        View::of(w.entity_from_id(self.ids.archive_row))
-            .props("hn.ArchiveRow", &[("selected", Prop::Bool(lit))]);
+        let lit = self
+            .selected()
+            .is_some_and(|s| s == model::archive_view(w) || w.entity_from_id(s).has(model::Archived::id()));
+        View::of(w.entity_from_id(self.ids.archive_row)).props("hn.ArchiveRow", &[("selected", Prop::Bool(lit))]);
     }
 
     /// Close object `e` (cmd+W, a Kill): it goes to the Archive whatever the rule says (and loses its pin); the archive
@@ -1635,9 +1648,7 @@ impl App {
             return self
                 .picks()
                 .into_iter()
-                .map(|p| {
-                    (format!("a{}", p.act), PalGlyph::Kind(p.mark), p.title, p.hint, Do::Act(p.act))
-                })
+                .map(|p| (format!("a{}", p.act), PalGlyph::Kind(p.mark), p.title, p.hint, Do::Act(p.act)))
                 .collect();
         }
         let w = self.world.world_ref();
@@ -1646,23 +1657,14 @@ impl App {
         let mut out: Vec<(String, PalGlyph, String, String, Do)> = self
             .spawns()
             .into_iter()
-            .map(|p| {
-                (format!("new-{}", p.kind), PalGlyph::Kind(p.mark), p.menu, p.hint, Do::Act(p.act))
-            })
+            .map(|p| (format!("new-{}", p.kind), PalGlyph::Kind(p.mark), p.menu, p.hint, Do::Act(p.act)))
             .collect();
         let Some(objects) = self.objects() else { return out };
         for (i, &(e, _)) in objects.as_slice().iter().enumerate() {
             let o = w.entity_from_id(e);
-            let name =
-                o.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).unwrap_or_default();
+            let name = o.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).unwrap_or_default();
             let hint = if i < 9 { self.hint(&format!("Select{}", i + 1)) } else { String::new() };
-            out.push((
-                format!("obj{e}"),
-                PalGlyph::Kind(model::kind_name(o).into()),
-                name,
-                hint,
-                Do::Select(e),
-            ));
+            out.push((format!("obj{e}"), PalGlyph::Kind(model::kind_name(o).into()), name, hint, Do::Select(e)));
         }
         // The Archive, then what is in it (newest first; a run by its id and command).
         let view = model::archive_view(w);
@@ -1739,7 +1741,13 @@ impl App {
             .filter(|o| o.has(model::Object::id()));
         if let Some(o) = renamable {
             let what = if o.has(model::ChatMode::id()) { "Rename chat" } else { "Rename session" };
-            out.push(("rename".into(), PalGlyph::Char(crate::look::RENAME_ICON), what.into(), self.hint("Rename"), Do::Rename));
+            out.push((
+                "rename".into(),
+                PalGlyph::Char(crate::look::RENAME_ICON),
+                what.into(),
+                self.hint("Rename"),
+                Do::Rename,
+            ));
         }
         out.push((
             "sidebar".into(),
@@ -1821,16 +1829,14 @@ impl App {
             self.sync_chat_library(card, at, &query);
             return;
         }
-        if let Some(card) = card { self.sync_palette_field(card, "Search objects and commands…"); }
+        if let Some(card) = card {
+            self.sync_palette_field(card, "Search objects and commands…");
+        }
         let entries = self.entries();
         let at = at.min(entries.len().saturating_sub(1));
         let (clear, chosen) = (tone(w, "clear"), tone(w, "selection"));
         if let Some(items) = card.and_then(|c| c.part("items")) {
-            let rows = entries
-                .into_iter()
-                .enumerate()
-                .take(12)
-                .map(|(i, (k, g, n, h, _))| (k, (i, g, n, h)));
+            let rows = entries.into_iter().enumerate().take(12).map(|(i, (k, g, n, h, _))| (k, (i, g, n, h)));
             for_each(items, "hn.PalRow", rows, |row, (i, g, n, h), new| {
                 if new {
                     row.set(HoverAmt::default());
@@ -1903,12 +1909,9 @@ impl App {
                     None if !title.is_empty() => format!("New {title}"),
                     None => format!("New {}", capitalised(&kind)),
                 };
-                let hint =
-                    self.keymap.primary(a.id).map(crate::keys::Chord::hint).unwrap_or_default();
-                let cap = ctx
-                    .and_then(|c| self.keymap.in_context(a.id, c))
-                    .map(crate::keys::Chord::hint)
-                    .unwrap_or_default();
+                let hint = self.keymap.primary(a.id).map(crate::keys::Chord::hint).unwrap_or_default();
+                let cap =
+                    ctx.and_then(|c| self.keymap.in_context(a.id, c)).map(crate::keys::Chord::hint).unwrap_or_default();
                 Some(Pick { act: a.id, kind, mark, title, menu, hint, cap })
             })
             .collect()
@@ -1973,7 +1976,9 @@ impl App {
             let v = crate::prefs::get("chat_choice", self.shared).and_then(|v| v.get(kind).cloned());
             let s = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_str()).map(str::to_owned);
             match (v.is_some(), FIRST_CHOICE.iter().find(|(k, ..)| *k == kind)) {
-                (false, Some(&(_, model, effort))) => Choice { model: Some(model.to_owned()), effort: Some(effort.to_owned()) },
+                (false, Some(&(_, model, effort))) => {
+                    Choice { model: Some(model.to_owned()), effort: Some(effort.to_owned()) }
+                }
                 (true, Some(_)) | (_, None) => Choice { model: s("model"), effort: s("effort") },
             }
         })
@@ -1996,7 +2001,14 @@ impl App {
             }
         };
         self.with_chat_plan(&kind, |windows| {
-            chat::plan::fill_plan(View::of(w.entity_from_id(self.ids.side_plan)), windows, &kind, tone(w, "ink_muted"), model::now_ms() / 1000, false);
+            chat::plan::fill_plan(
+                View::of(w.entity_from_id(self.ids.side_plan)),
+                windows,
+                &kind,
+                tone(w, "ink_muted"),
+                model::now_ms() / 1000,
+                false,
+            );
         });
     }
 
@@ -2012,7 +2024,15 @@ impl App {
             return Ok(());
         }
         let (level, music, ambient, rain, cues, moods, songs) = scene_sound(self.world.world_ref())?;
-        crate::audio::start(level, if on("music") { music } else { 0.0 }, if on("ambient") { ambient } else { 0.0 }, &rain, cues, moods, songs)
+        crate::audio::start(
+            level,
+            if on("music") { music } else { 0.0 },
+            if on("ambient") { ambient } else { 0.0 },
+            &rain,
+            cues,
+            moods,
+            songs,
+        )
     }
 
     /// How long a turn takes, by the turns already finished in every chat: their middle length (ms), once there are at
@@ -2025,8 +2045,12 @@ impl App {
             .flat_map(|t| t.items.iter())
             .filter_map(|i| match i {
                 Item::TurnEnd { duration_ms, .. } => duration_ms.filter(|ms| *ms > 0),
-                Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. }
-                | Item::Note { .. } | Item::Error { .. } => None,
+                Item::User { .. }
+                | Item::Text { .. }
+                | Item::Thinking { .. }
+                | Item::Tool { .. }
+                | Item::Note { .. }
+                | Item::Error { .. } => None,
             })
             .collect();
         if took.len() < 3 {
@@ -2046,7 +2070,9 @@ impl App {
         let bar = View::of(w.entity_from_id(self.ids.work_bar));
         let Some(track) = bar.part("track") else { return };
         let whole = track.entity().try_cloned::<&Laid>().map_or(0.0, |l| l.w);
-        let since = self.focused_chat().and_then(|(_, _, sid)| self.chats.borrow().get(&sid).filter(|t| t.busy).map(|t| t.turn_since));
+        let since = self
+            .focused_chat()
+            .and_then(|(_, _, sid)| self.chats.borrow().get(&sid).filter(|t| t.busy).map(|t| t.turn_since));
         let busy = since.is_some() && whole >= 1.0;
         let still = harness_native_api::reduced(w);
         // How far along it is. A step that says so itself ("Checking blaze-core \u{b7} 132/388": a build, a test, a
@@ -2107,7 +2133,10 @@ impl App {
 
     /// Whether the chat `sid` has had a message sent in it: a chat with none is still the new chat Cmd-N would make.
     pub(in crate::app) fn sent(&self, sid: u64) -> bool {
-        self.chats.borrow().get(&sid).is_some_and(|t| t.items.iter().any(|i| matches!(i, model::chat::Item::User { .. })))
+        self.chats
+            .borrow()
+            .get(&sid)
+            .is_some_and(|t| t.items.iter().any(|i| matches!(i, model::chat::Item::User { .. })))
     }
 
     /// cmd+N and the sidebar's New row: the start page, its field taking the keys. One place where everything starts:
@@ -2136,7 +2165,9 @@ impl App {
         let entry = c.model.as_deref().and_then(|m| listed.map(|l| l.iter().find(|x| x.is(m))));
         let title = self.agent_titles().remove(&kind).unwrap_or_else(|| kind.clone());
         let why = match (&c.model, entry, &c.effort) {
-            (Some(m), Some(None), _) => Some(format!("{m}, the model last used, is no longer offered by {title}. Pick one.")),
+            (Some(m), Some(None), _) => {
+                Some(format!("{m}, the model last used, is no longer offered by {title}. Pick one."))
+            }
             (Some(m), Some(Some(x)), Some(e)) if !x.efforts.iter().any(|f| *f == e.as_str()) => {
                 Some(format!("{m} no longer takes effort {e}, the effort last used. Pick a model."))
             }
@@ -2200,7 +2231,12 @@ impl App {
         if t.busy {
             return (chat::live_item(self.world.world_ref()), true);
         }
-        let failed = t.items.iter().rev().find(|i| !matches!(i, model::chat::Item::TurnEnd { .. })).is_some_and(|i| matches!(i, model::chat::Item::Error { .. }));
+        let failed = t
+            .items
+            .iter()
+            .rev()
+            .find(|i| !matches!(i, model::chat::Item::TurnEnd { .. }))
+            .is_some_and(|i| matches!(i, model::chat::Item::Error { .. }));
         (if failed { "fail" } else { "done" }, false)
     }
 
@@ -2243,7 +2279,10 @@ impl App {
         // attach, so their `busy` flags are not completion evidence. A lost link or vanished session is silent.
         {
             let w = self.world.world_ref();
-            let up = w.lookup(model::LOCAL).target(model::Link::id(), 0).is_some_and(|s| s.id().0 == w.component_id::<model::Up>().0);
+            let up = w
+                .lookup(model::LOCAL)
+                .target(model::Link::id(), 0)
+                .is_some_and(|s| s.id().0 == w.component_id::<model::Up>().0);
             let chats = self.chats.borrow();
             let mut snapshot = Vec::new(); // alloc: this frame's complete daemon chat snapshot
             if up {
@@ -2259,12 +2298,19 @@ impl App {
                         || e.try_cloned::<&model::ExitCode>().is_some_and(|code| code.code != 0)
                         || chats.get(&object.id).is_some_and(|t| {
                             use model::chat::Item;
-                            t.items.iter().rev().find_map(|item| match item {
-                                Item::TurnEnd { ok, .. } => Some(!ok),
-                                Item::Error { .. } => Some(true),
-                                Item::User { .. } | Item::Text { .. } | Item::Thinking { .. }
-                                | Item::Tool { .. } | Item::Note { .. } => None,
-                            }).unwrap_or(false)
+                            t.items
+                                .iter()
+                                .rev()
+                                .find_map(|item| match item {
+                                    Item::TurnEnd { ok, .. } => Some(!ok),
+                                    Item::Error { .. } => Some(true),
+                                    Item::User { .. }
+                                    | Item::Text { .. }
+                                    | Item::Thinking { .. }
+                                    | Item::Tool { .. }
+                                    | Item::Note { .. } => None,
+                                })
+                                .unwrap_or(false)
                         });
                     snapshot.push((object.id, status == "running" && e.has(model::Busy::id()), failed));
                 });
@@ -2554,10 +2600,8 @@ impl App {
                 if again && fold::has_kids(self.world.entity_from_id(e)) {
                     self.toggle_fold_of(e, alt);
                 }
-            } else if let Some(e) = a
-                .strip_prefix("toggle:")
-                .or_else(|| a.strip_prefix("collapse:"))
-                .and_then(|s| s.parse().ok())
+            } else if let Some(e) =
+                a.strip_prefix("toggle:").or_else(|| a.strip_prefix("collapse:")).and_then(|s| s.parse().ok())
             {
                 self.tree_focus = true;
                 self.toggle_fold_of(e, alt);
@@ -2689,8 +2733,7 @@ impl App {
             let e = w.entity_from_id(id);
             let Some(laid) = e.try_cloned::<&Laid>() else { continue };
             // Where the draw pass says it goes (moved by a transition, mid-slide on a MatchedGeometry), before its scale.
-            let laid =
-                if p.w > 0.0 || p.h > 0.0 { Laid { x: p.x, y: p.y, w: p.w, h: p.h } } else { laid };
+            let laid = if p.w > 0.0 || p.h > 0.0 { Laid { x: p.x, y: p.y, w: p.w, h: p.h } } else { laid };
             // A breath dims and brightens; a hover-only part fades with its row's hover.
             p.alpha *= crate::look::alpha(w, e);
             let is_term = e.has(TermNode::id());
@@ -2743,7 +2786,7 @@ impl App {
                     *offset = 0.0;
                 }
             }
-            let turn =matches!(p.kind, PaintKind::Icon | PaintKind::Mark).then(|| crate::look::turn(e)).flatten();
+            let turn = matches!(p.kind, PaintKind::Icon | PaintKind::Mark).then(|| crate::look::turn(e)).flatten();
             if is_term && p.kind == PaintKind::Plate {
                 let cells = (d.panels.len(), d.glyphs.len(), d.sprites.len());
                 self.emit_term(id, d, sc, upload);
@@ -2778,8 +2821,14 @@ impl App {
 
     /// Text typed into the open palette (a key no binding takes): its query.
     fn palette_type(&mut self, chars: &str) {
-        let typed: String = chars.chars().filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c)).collect();
-        self.palette_draft(|d| { d.marked = None; if !typed.is_empty() { d.insert(&typed); } });
+        let typed: String =
+            chars.chars().filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c)).collect();
+        self.palette_draft(|d| {
+            d.marked = None;
+            if !typed.is_empty() {
+                d.insert(&typed);
+            }
+        });
     }
 
     /// The sidebar node (the device row's parent).
@@ -2791,7 +2840,10 @@ impl App {
     /// clicks; the main card takes the window and the traffic lights fade out) or bring it back.
     fn toggle_sidebar(&mut self) {
         self.side_open = !self.side_open;
-        if !self.side_open { self.chat_pick_close(); self.chat_ctx_close(); }
+        if !self.side_open {
+            self.chat_pick_close();
+            self.chat_ctx_close();
+        }
         self.poke();
     }
 
@@ -2799,15 +2851,11 @@ impl App {
     /// terminal's grid origin and columns, the selection pill's drawn y and the tree's scroll.
     pub fn probe(&self) -> String {
         let w = self.world.world_ref();
-        let grid = self
-            .focused_term()
-            .and_then(|t| w.entity_from_id(t).try_cloned::<&crate::pane::TermGrid>());
+        let grid = self.focused_term().and_then(|t| w.entity_from_id(t).try_cloned::<&crate::pane::TermGrid>());
         let pill = w
             .try_lookup("ui_matched::hn_selection")
             .and_then(|h| h.try_cloned::<&harness_native_ui_motion_api::Matched>());
-        let drawn = pill.and_then(|m| {
-            w.entity_from_id(m.owner).try_cloned::<&harness_native_ui_motion_api::Drawn>()
-        });
+        let drawn = pill.and_then(|m| w.entity_from_id(m.owner).try_cloned::<&harness_native_ui_motion_api::Drawn>());
         format!(
             "side={:.4} open={} grid_x={:.2} cols={} pill_y={:.2} pill_v={:.1} scroll={:.2}",
             self.side_x.x,
@@ -2923,12 +2971,7 @@ impl App {
             if self.status_of(e) == "running" {
                 self.link.kill_run(n);
             }
-            let up = self
-                .world
-                .entity_from_id(e)
-                .parent()
-                .filter(|p| p.has(model::Object::id()))
-                .map(|p| p.id().0);
+            let up = self.world.entity_from_id(e).parent().filter(|p| p.has(model::Object::id())).map(|p| p.id().0);
             self.archive_object(e);
             self.select(up);
             return;
@@ -3012,8 +3055,13 @@ fn step_share(t: &model::chat::Transcript<crate::proto::H>) -> Option<(u64, u64,
     use model::chat::Item;
     let block = t.items.iter().rev().find_map(|i| match i {
         Item::Tool { block, result: None, .. } => Some(block),
-        Item::Tool { result: Some(_), .. } | Item::User { .. } | Item::Text { .. } | Item::Thinking { .. }
-        | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => None,
+        Item::Tool { result: Some(_), .. }
+        | Item::User { .. }
+        | Item::Text { .. }
+        | Item::Thinking { .. }
+        | Item::Note { .. }
+        | Item::Error { .. }
+        | Item::TurnEnd { .. } => None,
     })?;
     let e = t.details.get(block)?.effects.iter().rev().find(|e| e.status == "running")?;
     let (done, total) = share_in(&e.doing)?;
@@ -3024,7 +3072,15 @@ fn step_share(t: &model::chat::Transcript<crate::proto::H>) -> Option<(u64, u64,
 /// over 0 and at least the done.
 fn share_in(words: &str) -> Option<(u64, u64)> {
     words.match_indices('/').rev().find_map(|(i, _)| {
-        let done: String = words.get(..i)?.chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
+        let done: String = words
+            .get(..i)?
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         let total: String = words.get(i + 1..)?.chars().take_while(char::is_ascii_digit).collect();
         let (done, total) = (done.parse::<u64>().ok()?, total.parse::<u64>().ok()?);
         (total > 0 && done <= total).then_some((done, total))
@@ -3082,7 +3138,8 @@ fn doing_of(t: &model::chat::Transcript<crate::proto::H>) -> Option<Doing> {
                 Doing { what: "Reading", detail: if what.is_empty() { s("pattern") } else { base(&what) } }
             } else if n.contains("web") || n.contains("fetch") {
                 let url = s("url");
-                let host = url.split("://").nth(1).and_then(|r| r.split('/').next()).map_or_else(|| s("query"), str::to_owned);
+                let host =
+                    url.split("://").nth(1).and_then(|r| r.split('/').next()).map_or_else(|| s("query"), str::to_owned);
                 Doing { what: "On the web", detail: host }
             } else if n.contains("task") || n.contains("agent") {
                 Doing { what: "Running a sub-agent", detail: s("description") }
@@ -3091,8 +3148,13 @@ fn doing_of(t: &model::chat::Transcript<crate::proto::H>) -> Option<Doing> {
             }
         }
         Item::Text { done: false, .. } => Doing { what: "Writing", detail: String::new() },
-        Item::Thinking { done: true, .. } | Item::Text { done: true, .. } | Item::Tool { result: Some(_), .. }
-        | Item::User { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => Doing { what: "Thinking", detail: String::new() },
+        Item::Thinking { done: true, .. }
+        | Item::Text { done: true, .. }
+        | Item::Tool { result: Some(_), .. }
+        | Item::User { .. }
+        | Item::Note { .. }
+        | Item::Error { .. }
+        | Item::TurnEnd { .. } => Doing { what: "Thinking", detail: String::new() },
     })
 }
 
@@ -3132,13 +3194,18 @@ fn short_cmd(cmd: &str) -> String {
     let mut words = rest.split_whitespace().peekable();
     // Leading environment assignments.
     while words.peek().is_some_and(|w| {
-        w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()))
+        w.split_once('=')
+            .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()))
     }) {
         words.next();
     }
     let mut out: Vec<&str> = Vec::new();
     if let Some(prog) = words.next() {
-        out.push(if prog.starts_with('/') || prog.starts_with("./") { prog.rsplit('/').next().unwrap_or(prog) } else { prog });
+        out.push(if prog.starts_with('/') || prog.starts_with("./") {
+            prog.rsplit('/').next().unwrap_or(prog)
+        } else {
+            prog
+        });
     }
     out.extend(words);
     if out.is_empty() { line.split_whitespace().collect::<Vec<_>>().join(" ") } else { out.join(" ") }
@@ -3239,12 +3306,21 @@ fn set_if(v: View<'_>, fill: Fill) {
 /// A part of it is missing or malformed, named.
 /// The scene's sound as [`scene_sound`] reads it: the master, the music's and the rain's levels, the places the rain
 /// falls, the cues, the moods and the songs (by name).
-type SceneSound = (f32, f32, f32, Vec<crate::music::RainSource>, Vec<crate::audio::Cue>, HashMap<String, crate::music::Mood>, Vec<crate::music::Song>);
+type SceneSound = (
+    f32,
+    f32,
+    f32,
+    Vec<crate::music::RainSource>,
+    Vec<crate::audio::Cue>,
+    HashMap<String, crate::music::Mood>,
+    Vec<crate::music::Song>,
+);
 
 fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
     use harness_native_blaze::sound::{Note, Voice as V};
     use harness_native_ui_timeline_api::{Gain, Lasts, Onset, Pan, Pitch, Sound, Voice};
-    let at = |path: &str| w.try_lookup(path).ok_or_else(|| format!("the scene has no {path} (scene/widgets/sound.flecs)"));
+    let at =
+        |path: &str| w.try_lookup(path).ok_or_else(|| format!("the scene has no {path} (scene/widgets/sound.flecs)"));
     let voice = |v: Voice| match v {
         Voice::Bell => V::Bell,
         Voice::Mallet => V::Mallet,
@@ -3256,7 +3332,11 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
     };
     let gain = |e: EntityView<'_>| e.try_cloned::<&Gain>().map_or(0.0, |g| g.amp);
     let lasts = |e: EntityView<'_>| e.try_cloned::<&Lasts>().map_or(0.0, |l| l.dur);
-    let key = at("hn::sound::key")?.try_cloned::<&Pitch>().map(|p| p.hz).filter(|hz| *hz > 0.0).ok_or("hn.sound.key has no Pitch")?;
+    let key = at("hn::sound::key")?
+        .try_cloned::<&Pitch>()
+        .map(|p| p.hz)
+        .filter(|hz| *hz > 0.0)
+        .ok_or("hn.sound.key has no Pitch")?;
     let mut cues = Vec::new(); // alloc: the scene's sounds, read once
     at("hn::sound::cue")?.each_child(|c| {
         let mut notes = Vec::new();
@@ -3264,7 +3344,15 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
             if let (Some(s), Some(o)) = (n.try_cloned::<&Sound>(), n.try_cloned::<&Onset>()) {
                 let Pan { pos, sweep } = n.try_cloned::<&Pan>().unwrap_or_default();
                 let freq = n.try_cloned::<&Pitch>().map_or(0.0, |p| p.hz);
-                notes.push(Note { voice: voice(s.voice), at: o.at.max(0.0), dur: lasts(n), freq, amp: gain(n), pan: pos.clamp(-1.0, 1.0), sweep });
+                notes.push(Note {
+                    voice: voice(s.voice),
+                    at: o.at.max(0.0),
+                    dur: lasts(n),
+                    freq,
+                    amp: gain(n),
+                    pan: pos.clamp(-1.0, 1.0),
+                    sweep,
+                });
             }
         });
         notes.sort_by(|a, b| a.at.total_cmp(&b.at));
@@ -3277,7 +3365,11 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
     let parts_of = |m: EntityView<'_>| {
         let mut parts = Vec::new(); // alloc: a mood's or song's parts, read once
         m.each_child(|c| {
-            let (Some(part), Some(inst)) = (c.try_cloned::<&crate::audio::Part>(), c.try_cloned::<&crate::audio::Instrument>()) else { return };
+            let (Some(part), Some(inst)) =
+                (c.try_cloned::<&crate::audio::Part>(), c.try_cloned::<&crate::audio::Instrument>())
+            else {
+                return
+            };
             // The part's path, named in what a refusal says (EntityPath writes it; this read-once table keeps std's String).
             let path = c.path().to_string();
             match inst.read(&path).and_then(|i| part.read(c.name(), i, gain(c), &path)) {
@@ -3315,12 +3407,34 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
     let mut rain = Vec::new(); // alloc: the places the rain falls, read once
     at("hn::sound::ambient")?.each_child(|c| {
         if let Some(r) = c.try_cloned::<&crate::audio::RainOn>() {
-            rain.push((c.name(), crate::music::RainSource { azimuth: r.azimuth, elevation: r.elevation, distance: r.distance, gain: gain(c), hiss: r.hiss, rate: r.rate, low: r.low, high: r.high, ring: r.ring, bend: r.bend }));
+            rain.push((
+                c.name(),
+                crate::music::RainSource {
+                    azimuth: r.azimuth,
+                    elevation: r.elevation,
+                    distance: r.distance,
+                    gain: gain(c),
+                    hiss: r.hiss,
+                    rate: r.rate,
+                    low: r.low,
+                    high: r.high,
+                    ring: r.ring,
+                    bend: r.bend,
+                },
+            ));
         }
     });
     rain.sort_by(|a, b| a.0.cmp(&b.0));
     let rain = rain.into_iter().map(|(_, r)| r).collect();
-    Ok((gain(at("hn::sound")?), gain(at("hn::sound::mood")?), gain(at("hn::sound::ambient")?), rain, cues, moods, songs))
+    Ok((
+        gain(at("hn::sound")?),
+        gain(at("hn::sound::mood")?),
+        gain(at("hn::sound::ambient")?),
+        rain,
+        cues,
+        moods,
+        songs,
+    ))
 }
 
 #[cfg(test)]
@@ -3384,10 +3498,21 @@ mod tests {
     fn device_header_fold_hides_agents_and_restores_the_group() -> Result<(), String> {
         let world = scene_world()?;
         let w = world.world_ref();
-        let local = w.entity_named(model::LOCAL).set(model::Device { host: "local".into(), sock: "/local.sock".into() });
+        let local =
+            w.entity_named(model::LOCAL).set(model::Device { host: "local".into(), sock: "/local.sock".into() });
         let other = w.entity().set(model::Device { host: "server".into(), sock: "/server.sock".into() });
-        let session = w.entity().child_of(local).set(model::Object { id: 1 }).add((model::Kind::id(), model::Claude::id())).add((model::Status::id(), model::Running::id()));
-        let agent = w.entity().child_of(session).set(model::Object { id: 2 }).add((model::Kind::id(), model::Codex::id())).add((model::Status::id(), model::Running::id()));
+        let session = w
+            .entity()
+            .child_of(local)
+            .set(model::Object { id: 1 })
+            .add((model::Kind::id(), model::Claude::id()))
+            .add((model::Status::id(), model::Running::id()));
+        let agent = w
+            .entity()
+            .child_of(session)
+            .set(model::Object { id: 2 })
+            .add((model::Kind::id(), model::Codex::id()))
+            .add((model::Status::id(), model::Running::id()));
         model::set_folded(w, session.id().0, false);
         model::select(w, Some(agent.id().0));
         let a = blaze_own::testing::heap().alloc();
@@ -3403,7 +3528,11 @@ mod tests {
         assert_eq!(model::selected(w).map(|e| e.id().0), Some(agent.id().0));
         assert!(!model::folded(session), "the session's own disclosure stays open");
         for e in [session, agent] {
-            assert!(e.is_alive() && e.target(model::Status::id(), 0).is_some_and(|s| s.id().0 == w.component_id::<model::Running>().0));
+            assert!(
+                e.is_alive()
+                    && e.target(model::Status::id(), 0)
+                        .is_some_and(|s| s.id().0 == w.component_id::<model::Running>().0)
+            );
         }
         assert!(!model::folded(other));
         model::set_folded(w, local.id().0, false);
@@ -3420,18 +3549,30 @@ mod tests {
         let a = blaze_own::testing::heap().shared();
         let world = scene_world()?;
         let mail = model::Mailbox::default();
-        let (_, _, chats) = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
-        let rows = |used: u64| blaze_data::value!(in a; [
-            {"id": 1, "kind": "claude", "mode": "chat", "status": "running", "context": {"used": used, "window": 200000, "updated_ms": 100}},
-            {"id": 2, "kind": "codex", "mode": "chat", "status": "running", "context": {"used": 30000, "window": 160000, "updated_ms": 200}},
-        ]);
-        let list_msg = |v: crate::proto::Value| blaze_assert::test_asserts::expect_ok(model::Msg::rows(model::Answer::List, v));
+        let (_, _, chats) = model::install(
+            world.world_ref(),
+            "test",
+            "/nonexistent",
+            mail.clone(),
+            a,
+            model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true },
+        );
+        let rows = |used: u64| {
+            blaze_data::value!(in a; [
+                {"id": 1, "kind": "claude", "mode": "chat", "status": "running", "context": {"used": used, "window": 200000, "updated_ms": 100}},
+                {"id": 2, "kind": "codex", "mode": "chat", "status": "running", "context": {"used": 30000, "window": 160000, "updated_ms": 200}},
+            ])
+        };
+        let list_msg =
+            |v: crate::proto::Value| blaze_assert::test_asserts::expect_ok(model::Msg::rows(model::Answer::List, v));
         mail.send(list_msg(rows(10000)));
         world.progress_time(1.0 / 60.0);
         let context = |sid: u64| {
             let mut found = None;
             world.new_query::<&model::Object>().each_entity(|e, o| {
-                if o.id == sid { found = e.try_cloned::<&model::AgentContext>(); }
+                if o.id == sid {
+                    found = e.try_cloned::<&model::AgentContext>();
+                }
             });
             found
         };
@@ -3445,26 +3586,42 @@ mod tests {
         // The list fingerprint must cover every field reconciliation reads, including nested context and unrelated
         // metadata-only edits. Keep the rest identical so no other field can accidentally invalidate the cache for it.
         let mut changed = rows(12000);
-        blaze_data::pointer::set(&mut changed, "/0/context/updated_ms", blaze_data::value!(in a; 101u64), a).map_err(|e| format!("{e:?}"))?;
+        blaze_data::pointer::set(&mut changed, "/0/context/updated_ms", blaze_data::value!(in a; 101u64), a)
+            .map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1).map(|c| c.updated_ms), Some(101));
-        blaze_data::pointer::set(&mut changed, "/0/context/window", blaze_data::value!(in a; 240000u64), a).map_err(|e| format!("{e:?}"))?;
+        blaze_data::pointer::set(&mut changed, "/0/context/window", blaze_data::value!(in a; 240000u64), a)
+            .map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1).map(|c| c.window), Some(240000));
         let mut first = None;
-        world.new_query::<&model::Object>().each_entity(|e, o| { if o.id == 1 { first = Some(e.id().0); } });
+        world.new_query::<&model::Object>().each_entity(|e, o| {
+            if o.id == 1 {
+                first = Some(e.id().0);
+            }
+        });
         let first = world.entity_from_id(first.ok_or("first agent missing from list")?);
-        blaze_data::pointer::set(&mut changed, "/0/effort", blaze_data::value!(in a; "high"), a).map_err(|e| format!("{e:?}"))?;
+        blaze_data::pointer::set(&mut changed, "/0/effort", blaze_data::value!(in a; "high"), a)
+            .map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
-        assert_eq!(first.try_cloned::<&model::AgentModel>().map(|m| m.effort.as_str().to_owned()).as_deref(), Some("high"));
-        blaze_data::pointer::set(&mut changed, "/0/label", blaze_data::value!(in a; "Renamed chat"), a).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            first.try_cloned::<&model::AgentModel>().map(|m| m.effort.as_str().to_owned()).as_deref(),
+            Some("high")
+        );
+        blaze_data::pointer::set(&mut changed, "/0/label", blaze_data::value!(in a; "Renamed chat"), a)
+            .map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed));
         world.progress_time(1.0 / 60.0);
-        assert_eq!(first.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).as_deref(), Some("Renamed chat"));
-        mail.send(list_msg(blaze_data::value!(in a; [{"id": 1, "kind": "claude", "mode": "chat", "status": "running"}])));
+        assert_eq!(
+            first.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).as_deref(),
+            Some("Renamed chat")
+        );
+        mail.send(list_msg(
+            blaze_data::value!(in a; [{"id": 1, "kind": "claude", "mode": "chat", "status": "running"}]),
+        ));
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1), None, "old daemons omit usage, rather than reporting zero percent");
         assert!(chats.borrow().is_empty());
@@ -3481,7 +3638,14 @@ mod tests {
         let a = blaze_own::testing::heap().shared();
         let world = scene_world()?;
         let mail = model::Mailbox::default();
-        let _ = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
+        let _ = model::install(
+            world.world_ref(),
+            "test",
+            "/nonexistent",
+            mail.clone(),
+            a,
+            model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true },
+        );
         mail.send(model::Msg::Link(model::LinkState::Up));
         let changes = 20 * 600;
         for n in 0..changes {
@@ -3504,7 +3668,14 @@ mod tests {
         // The same changes, a frame after each: the world ends with as many entities.
         let world2 = scene_world()?;
         let mail2 = model::Mailbox::default();
-        let _ = model::install(world2.world_ref(), "test", "/nonexistent", mail2.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
+        let _ = model::install(
+            world2.world_ref(),
+            "test",
+            "/nonexistent",
+            mail2.clone(),
+            a,
+            model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true },
+        );
         mail2.send(model::Msg::Link(model::LinkState::Up));
         for n in 0..changes {
             let (sessions, runs) = tree(n, a);
@@ -3567,7 +3738,11 @@ mod tests {
         let (d, r) = (drawn(pill)?, laid(rows[1])?);
         assert_eq!((d.x, d.y, d.w, d.h), (r.x, r.y, r.w, r.h), "the pill slid across the zoom");
         let at = laid(card)?;
-        assert_eq!((at.w, at.h), (at1.w, at1.h), "the card keeps its size in view points (z times it in window points)");
+        assert_eq!(
+            (at.w, at.h),
+            (at1.w, at1.h),
+            "the card keeps its size in view points (z times it in window points)"
+        );
         assert!(((at.x + at.w * 0.5) * z - win_w * 0.5).abs() < 1e-2, "centred in the window at the zoom");
         // The next frame, in the same room, moving the selection slides again.
         rows[1].entity().each_child(|c| c.destruct());
@@ -3592,20 +3767,42 @@ mod tests {
     fn the_scenes_sound_reads() -> Result<(), String> {
         let world = scene_world()?;
         let (level, music, ambient, rain, cues, moods, songs) = scene_sound(world.world_ref())?;
-        assert!(songs.len() >= 5 && songs.iter().all(|s| s.bars >= 16 && s.scale.len() >= 5 && s.chords.len() >= 4), "the songs: {:?}", songs.iter().map(|s| &s.name).collect::<Vec<_>>());
+        assert!(
+            songs.len() >= 5 && songs.iter().all(|s| s.bars >= 16 && s.scale.len() >= 5 && s.chords.len() >= 4),
+            "the songs: {:?}",
+            songs.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
         // A song's own part stands in for a mood's part of that name, so every one must be a part some mood has.
         for s in &songs {
             for p in &s.parts {
-                assert!(moods.values().any(|m| m.parts.iter().any(|mp| mp.name == p.name)), "song {}'s part {} is in no mood", s.name, p.name);
+                assert!(
+                    moods.values().any(|m| m.parts.iter().any(|mp| mp.name == p.name)),
+                    "song {}'s part {} is in no mood",
+                    s.name,
+                    p.name
+                );
             }
         }
-        assert!(level > 0.0 && music > 0.0 && ambient > 0.0 && rain.len() >= 3 && rain.iter().all(|r| r.gain > 0.0 && r.high > r.low));
+        assert!(
+            level > 0.0
+                && music > 0.0
+                && ambient > 0.0
+                && rain.len() >= 3
+                && rain.iter().all(|r| r.gain > 0.0 && r.high > r.low)
+        );
         for item in ["exec", "read", "edit", "search", "net", "build", "spawn", "wait", "sql", "think"] {
             assert!(cues.iter().any(|c| c.0 == item && c.1 > 0.0 && !c.2.is_empty()), "no cue for {item}");
         }
         assert!(["ready", "done"].iter().all(|n| cues.iter().any(|c| c.0 == *n && !c.2.is_empty())));
         for mood in ["rest", "calm", "flow", "drive", "battle"] {
-            assert!(moods.get(mood).is_some_and(|m| m.tempo > 0.0 && m.parts.len() >= 2 && m.parts.iter().all(|p| p.level > 0.0 && !p.instrument.partials.is_empty() || p.instrument.noise > 0.0)), "mood {mood} is missing or has no parts");
+            assert!(
+                moods.get(mood).is_some_and(|m| m.tempo > 0.0
+                    && m.parts.len() >= 2
+                    && m.parts
+                        .iter()
+                        .all(|p| p.level > 0.0 && !p.instrument.partials.is_empty() || p.instrument.noise > 0.0)),
+                "mood {mood} is missing or has no parts"
+            );
         }
         Ok(())
     }
@@ -3628,40 +3825,178 @@ mod tests {
             let v = View::root(world.world_ref(), prefab);
             for part in ["track_y", "knob_y", "track_x", "knob_x"] {
                 let p = v.part(part).ok_or_else(|| format!("{prefab} has no scroller part {part}"))?;
-                assert!(p.entity().has(harness_native_ui_layout_api::ScrollerPart::id()), "{prefab}.{part} is no ScrollerPart");
+                assert!(
+                    p.entity().has(harness_native_ui_layout_api::ScrollerPart::id()),
+                    "{prefab}.{part} is no ScrollerPart"
+                );
             }
             let c = v.entity().try_cloned::<&harness_native_ui_layout_api::Scroller>();
-            assert!(c.is_some_and(|c| c.thin > 0.0 && c.wide > c.thin && c.min > 0.0), "{prefab} has no Scroller: {c:?}");
+            assert!(
+                c.is_some_and(|c| c.thin > 0.0 && c.wide > c.thin && c.min > 0.0),
+                "{prefab} has no Scroller: {c:?}"
+            );
         }
         // Prefabs the code names (a missing one would draw as a bare node, silently).
         let missing: Vec<&str> = [
-            "ui.Table", "ui.TableHeadRow", "ui.TableRow", "ui.TableRecord", "ui.ResultList", "ui.Result",
-            "ui.TableCell", "ui.TableCellMd", "ui.TableCellCode", "ui.TableCellNum", "ui.TableCellDim",
-            "ui.TableCellLink", "ui.TableCellMark", "ui.TableHead", "ui.TableField", "ui.TableFieldMd",
-            "hn.ChatTableCell", "hn.ChatTableCellMd", "hn.ChatTableCellCode", "hn.ChatTableCellNum",
-            "hn.ChatTableCellDim", "hn.ChatTableCellLink", "hn.ChatTableCellMark", "hn.ChatTableHead",
-            "hn.ChatTableField", "hn.ChatTableFieldMd", "hn.ChatTable", "hn.ChatGrid", "hn.ChatOutput",
-            "hn.StepLine", "hn.StepLineFailed", "hn.StepHead", "hn.StepHeadFailed", "hn.StepPage", "hn.StepFile",
-            "hn.StepResults", "hn.StepResultsQuery", "hn.StepResult", "hn.StepText", "hn.StepCode", "hn.StepValue",
-            "hn.StepFail", "hn.StepNote", "hn.StepGrid",
-            "hn.StepKind.exec", "hn.StepKind.read", "hn.StepKind.edit", "hn.StepKind.write", "hn.StepKind.delete", "hn.StepKind.search", "hn.StepKind.list",
-            "hn.StepKind.build", "hn.StepKind.net", "hn.StepKind.sql", "hn.StepKind.spawn", "hn.StepKind.wait", "hn.StepKind.cell", "hn.StepKind.tool", "ex.TableDemo",
-            "hn.chat_status.thinking", "hn.chat_status.thought", "hn.PaletteField", "hn.tree.ProfileControl", "hn.ChatEffort", "hn.ChatEffortBar", "ui.caret",
-            "hn.ModelIconSlot", "hn.ModelIconClaudeLight", "hn.ModelIconClaudeBalanced", "hn.ModelIconClaudeAdvanced", "hn.ModelIconClaudeFrontier", "hn.ModelIconClaudeUnknown",
-            "hn.ModelIconCodexLight", "hn.ModelIconCodexBalanced", "hn.ModelIconCodexAdvanced", "hn.ModelIconCodexFrontier", "hn.ModelIconCodexUnknown", "hn.SidebarContext",
-            "hn.ChatContext", "hn.ChatPlan", "hn.ChatWorking", "hn.ChatAside", "hn.ChatAsideWorking", "hn.ChatNote", "hn.ChatError",
-            "hn.ChatItem", "hn.ChatItemNumber", "hn.ChatItemTask",
-            "hn.ChatPeek", "hn.ChatPeekAnchor", "hn.PeekSite", "hn.PeekSiteGlyph", "hn.PeekTitle", "hn.PeekState", "hn.PeekMeta", "hn.PeekBody", "hn.PeekCode",
-            "hn.PeekImage", "hn.PeekPage", "hn.PeekCheckFailed", "hn.PeekCheckRunning", "hn.PeekCheckQueued", "hn.PeekChecksFolded",
-            "hn.chat_status.running", "hn.chat_status.no_result", "hn.tree.Head", "hn.tree.Cmd", "hn.tree.Trail",
-            "hn.ChatUi", "hn.GenTone.ink",
-            "hn.GenTone.error", "hn.GenColumn", "hn.GenRow", "hn.GenText", "hn.GenMarkdown", "hn.GenCode", "hn.GenTable",
-            "hn.GenBadge", "hn.GenStat", "hn.GenCard", "hn.GenDivider", "hn.GenSpacer", "hn.GenUnknown",
-            "hn.GenCanvas", "hn.GenShape", "hn.GenShapeBack", "hn.GenChart", "hn.GenChartPlot", "hn.GenChartTick",
-            "hn.GenChartBar", "hn.GenChartGroup", "hn.GenChartStack", "hn.GenChartHit", "hn.GenChartLabel",
-            "hn.GenChartLegend", "hn.GenChartKey", "hn.GenChartPie", "hn.GenChartCenter", "hn.GenTone.faint",
-            "hn.GenTone.series1", "hn.GenTone.series8", "ui.Browser", "hn.GenBrowser", "hn.GenMap", "hn.WebClip", "hn.WebPane",
-            "hn.WebMenu", "hn.WebPopup", "ui.MenuItem", "ui.MenuNote", "ui.MenuSep", "hn.ChatMention", "hn.ChatMentionItem", "hn.ChatMentionHead", "hn.ChatMentionCode", "hn.ChatMentionImage", "hn.PeekList", "hn.PeekEntry", "hn.PeekMeta",
+            "ui.Table",
+            "ui.TableHeadRow",
+            "ui.TableRow",
+            "ui.TableRecord",
+            "ui.ResultList",
+            "ui.Result",
+            "ui.TableCell",
+            "ui.TableCellMd",
+            "ui.TableCellCode",
+            "ui.TableCellNum",
+            "ui.TableCellDim",
+            "ui.TableCellLink",
+            "ui.TableCellMark",
+            "ui.TableHead",
+            "ui.TableField",
+            "ui.TableFieldMd",
+            "hn.ChatTableCell",
+            "hn.ChatTableCellMd",
+            "hn.ChatTableCellCode",
+            "hn.ChatTableCellNum",
+            "hn.ChatTableCellDim",
+            "hn.ChatTableCellLink",
+            "hn.ChatTableCellMark",
+            "hn.ChatTableHead",
+            "hn.ChatTableField",
+            "hn.ChatTableFieldMd",
+            "hn.ChatTable",
+            "hn.ChatGrid",
+            "hn.ChatOutput",
+            "hn.StepLine",
+            "hn.StepLineFailed",
+            "hn.StepHead",
+            "hn.StepHeadFailed",
+            "hn.StepPage",
+            "hn.StepFile",
+            "hn.StepResults",
+            "hn.StepResultsQuery",
+            "hn.StepResult",
+            "hn.StepText",
+            "hn.StepCode",
+            "hn.StepValue",
+            "hn.StepFail",
+            "hn.StepNote",
+            "hn.StepGrid",
+            "hn.StepKind.exec",
+            "hn.StepKind.read",
+            "hn.StepKind.edit",
+            "hn.StepKind.write",
+            "hn.StepKind.delete",
+            "hn.StepKind.search",
+            "hn.StepKind.list",
+            "hn.StepKind.build",
+            "hn.StepKind.net",
+            "hn.StepKind.sql",
+            "hn.StepKind.spawn",
+            "hn.StepKind.wait",
+            "hn.StepKind.cell",
+            "hn.StepKind.tool",
+            "ex.TableDemo",
+            "hn.chat_status.thinking",
+            "hn.chat_status.thought",
+            "hn.PaletteField",
+            "hn.tree.ProfileControl",
+            "hn.ChatEffort",
+            "hn.ChatEffortBar",
+            "ui.caret",
+            "hn.ModelIconSlot",
+            "hn.ModelIconClaudeLight",
+            "hn.ModelIconClaudeBalanced",
+            "hn.ModelIconClaudeAdvanced",
+            "hn.ModelIconClaudeFrontier",
+            "hn.ModelIconClaudeUnknown",
+            "hn.ModelIconCodexLight",
+            "hn.ModelIconCodexBalanced",
+            "hn.ModelIconCodexAdvanced",
+            "hn.ModelIconCodexFrontier",
+            "hn.ModelIconCodexUnknown",
+            "hn.SidebarContext",
+            "hn.ChatContext",
+            "hn.ChatPlan",
+            "hn.ChatWorking",
+            "hn.ChatAside",
+            "hn.ChatAsideWorking",
+            "hn.ChatNote",
+            "hn.ChatError",
+            "hn.ChatItem",
+            "hn.ChatItemNumber",
+            "hn.ChatItemTask",
+            "hn.ChatPeek",
+            "hn.ChatPeekAnchor",
+            "hn.PeekSite",
+            "hn.PeekSiteGlyph",
+            "hn.PeekTitle",
+            "hn.PeekState",
+            "hn.PeekMeta",
+            "hn.PeekBody",
+            "hn.PeekCode",
+            "hn.PeekImage",
+            "hn.PeekPage",
+            "hn.PeekCheckFailed",
+            "hn.PeekCheckRunning",
+            "hn.PeekCheckQueued",
+            "hn.PeekChecksFolded",
+            "hn.chat_status.running",
+            "hn.chat_status.no_result",
+            "hn.tree.Head",
+            "hn.tree.Cmd",
+            "hn.tree.Trail",
+            "hn.ChatUi",
+            "hn.GenTone.ink",
+            "hn.GenTone.error",
+            "hn.GenColumn",
+            "hn.GenRow",
+            "hn.GenText",
+            "hn.GenMarkdown",
+            "hn.GenCode",
+            "hn.GenTable",
+            "hn.GenBadge",
+            "hn.GenStat",
+            "hn.GenCard",
+            "hn.GenDivider",
+            "hn.GenSpacer",
+            "hn.GenUnknown",
+            "hn.GenCanvas",
+            "hn.GenShape",
+            "hn.GenShapeBack",
+            "hn.GenChart",
+            "hn.GenChartPlot",
+            "hn.GenChartTick",
+            "hn.GenChartBar",
+            "hn.GenChartGroup",
+            "hn.GenChartStack",
+            "hn.GenChartHit",
+            "hn.GenChartLabel",
+            "hn.GenChartLegend",
+            "hn.GenChartKey",
+            "hn.GenChartPie",
+            "hn.GenChartCenter",
+            "hn.GenTone.faint",
+            "hn.GenTone.series1",
+            "hn.GenTone.series8",
+            "ui.Browser",
+            "hn.GenBrowser",
+            "hn.GenMap",
+            "hn.WebClip",
+            "hn.WebPane",
+            "hn.WebMenu",
+            "hn.WebPopup",
+            "ui.MenuItem",
+            "ui.MenuNote",
+            "ui.MenuSep",
+            "hn.ChatMention",
+            "hn.ChatMentionItem",
+            "hn.ChatMentionHead",
+            "hn.ChatMentionCode",
+            "hn.ChatMentionImage",
+            "hn.PeekList",
+            "hn.PeekEntry",
+            "hn.PeekMeta",
         ]
         .into_iter()
         .filter(|p| harness_native_ui_view::prefab(world.world_ref(), p).is_none())
@@ -3675,10 +4010,10 @@ mod tests {
             assert!(w.try_lookup(m).is_some_and(|e| e.has(module)), "{m} is not a module");
         }
         for e in [
-            "look", "rest", "meta", "unknown", "hover", "pressed", "underline", "live", "marks::success", "marks::failure",
-            "marks::pending", "marks::success::card", "marks::failure::card", "marks::pending::card", "Path", "FileRef",
-            "Symbol", "Link", "Link::unknown", "PR::open", "PR::draft", "PR::merged", "PR::closed", "PR::unknown",
-            "Issue::open", "Issue::closed", "Issue::not_planned", "Issue::unknown",
+            "look", "rest", "meta", "unknown", "hover", "pressed", "underline", "live", "marks::success",
+            "marks::failure", "marks::pending", "marks::success::card", "marks::failure::card", "marks::pending::card",
+            "Path", "FileRef", "Symbol", "Link", "Link::unknown", "PR::open", "PR::draft", "PR::merged", "PR::closed",
+            "PR::unknown", "Issue::open", "Issue::closed", "Issue::not_planned", "Issue::unknown",
         ] {
             let path = format!("{}::{e}", harness_native_render::inline::MODULE);
             assert!(w.try_lookup(&path).is_some(), "the scene has no {path}");
@@ -3688,9 +4023,9 @@ mod tests {
         for role in [
             "ground", "sidebar", "card", "raised", "well", "term_ground", "line", "line_strong", "ink_strong", "ink",
             "ink_muted", "ink_faint", "hover", "wash", "selection", "selection_focus", "press", "scrim", "clear",
-            "text_selection", "copy_sheen", "sheen", "accent", "accent_wash", "on_accent", "link", "code_ink", "success", "warning", "error",
-            "success_wash", "warning_wash", "error_wash", "kind_claude", "kind_codex", "kind_cursor", "kind_shell", "aside",
-            "aside_line",
+            "text_selection", "copy_sheen", "sheen", "accent", "accent_wash", "on_accent", "link", "code_ink",
+            "success", "warning", "error", "success_wash", "warning_wash", "error_wash", "kind_claude", "kind_codex",
+            "kind_cursor", "kind_shell", "aside", "aside_line",
         ] {
             let _ = crate::look::tone(w, role);
         }
@@ -3707,9 +4042,10 @@ mod tests {
         }
         let num = |p: &str| p.parse::<f32>().is_ok();
         parts.iter().all(|p| num(p))
-            || parts.iter().zip(["r", "g", "b", "a"]).all(|(p, k)| {
-                p.split_once(':').is_some_and(|(name, v)| name.trim() == k && num(v.trim()))
-            })
+            || parts
+                .iter()
+                .zip(["r", "g", "b", "a"])
+                .all(|(p, k)| p.split_once(':').is_some_and(|(name, v)| name.trim() == k && num(v.trim())))
     }
 
     /// One theme: no colour is chosen anywhere but the theme. Outside the tokens files (harness-native's
@@ -3720,11 +4056,7 @@ mod tests {
     #[test]
     fn no_raw_colours() -> Result<(), String> {
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let roots = [
-            here.join("src"),
-            here.join("../harness-native-ui-prims/src"),
-            here.join("../harness-video/src"),
-        ];
+        let roots = [here.join("src"), here.join("../harness-native-ui-prims/src"), here.join("../harness-video/src")];
         let allowed = [
             "harness-native/src/scene/tokens.rs",
             "harness-video/src/scene.rs",
@@ -3744,7 +4076,10 @@ mod tests {
             }
         }
         files.sort();
-        assert!(files.iter().any(|f| f.ends_with("src/scene/widgets/frame.rs")), "found no scene modules under {roots:?}");
+        assert!(
+            files.iter().any(|f| f.ends_with("src/scene/widgets/frame.rs")),
+            "found no scene modules under {roots:?}"
+        );
         let mut bad = Vec::new();
         for f in files.iter().filter(|f| !allowed.iter().any(|a| f.ends_with(a))) {
             let src = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;

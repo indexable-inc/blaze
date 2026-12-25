@@ -54,18 +54,27 @@ impl<'a, S: ByteStream> Session<'a, S> {
         loop {
             let event = self.program_event()?;
             match move event.what {
-                crate::What::Compiled(value) if program.is_none() && value.target == target => program = Some(move value),
+                crate::What::Compiled(value) if program.is_none() && value.target == target => {
+                    program = Some(move value)
+                }
                 crate::What::Problem(row) => problems.push(move row),
                 crate::What::Ended { how, .. } => {
-                    if how == crate::Ending::Refused { return Err(ClientError::Refused(move problems)); }
+                    if how == crate::Ending::Refused {
+                        return Err(ClientError::Refused(move problems));
+                    }
                     if how == crate::Ending::Done && problems.is_empty() {
                         return program.ok_or(ClientError::UnexpectedReply);
                     }
                     return Err(ClientError::UnexpectedReply);
                 }
-                crate::What::Started { .. } | crate::What::Edited { .. } | crate::What::Choice { .. }
-                | crate::What::Output { .. } | crate::What::Touched(_) | crate::What::Refused { .. }
-                | crate::What::Value { .. } | crate::What::Compiled(_) => {
+                crate::What::Started { .. }
+                | crate::What::Edited { .. }
+                | crate::What::Choice { .. }
+                | crate::What::Output { .. }
+                | crate::What::Touched(_)
+                | crate::What::Refused { .. }
+                | crate::What::Value { .. }
+                | crate::What::Compiled(_) => {
                     self.disconnected = true;
                     return Err(ClientError::UnexpectedReply);
                 }
@@ -147,8 +156,7 @@ impl<'a, S: ByteStream> Session<'a, S> {
             if self.start < self.end {
                 self.start = self.start.checked_add(1).ok_or(ClientError::InvalidCount)?;
                 self.disconnected = false;
-                return crate::decode::<crate::Event>(line.as_slice(), self.alloc)
-                    .map(Some).map_err(ClientError::Wire);
+                return crate::decode::<crate::Event>(line.as_slice(), self.alloc).map(Some).map_err(ClientError::Wire);
             }
         }
     }
@@ -161,8 +169,11 @@ impl crate::Program {
     }
 
     /// Stream to a caller-owned file. Publish it only after the complete reply.
-    pub fn write<S: ByteStream>(self, mut session: Session<'_, S>,
-        mut file: impl FnMut(&[u8]) -> Result<(), S::Error>) -> Result<(), ClientError<S::Error>> {
+    pub fn write<S: ByteStream>(
+        self,
+        mut session: Session<'_, S>,
+        mut file: impl FnMut(&[u8]) -> Result<(), S::Error>,
+    ) -> Result<(), ClientError<S::Error>> {
         session.send(crate::Request::Export { digest: self.digest.clone() })?;
         let mut offset = 0u64;
         let mut problems = Vec::new();
@@ -170,7 +181,8 @@ impl crate::Program {
             let event = session.program_event()?;
             match move event.what {
                 crate::What::Output { stream: crate::Stream::Out, at, bytes }
-                    if at == offset && bytes.len() as u64 <= self.size_bytes.saturating_sub(offset) => {
+                    if at == offset && bytes.len() as u64 <= self.size_bytes.saturating_sub(offset) =>
+                {
                     if let Err(error) = file(bytes.as_slice()) {
                         session.disconnected = true;
                         return Err(ClientError::Transport(move error));
@@ -179,13 +191,22 @@ impl crate::Program {
                 }
                 crate::What::Problem(row) => problems.push(move row),
                 crate::What::Ended { how, .. } => {
-                    if how == crate::Ending::Refused { return Err(ClientError::Refused(move problems)); }
-                    if how == crate::Ending::Done && problems.is_empty() && offset == self.size_bytes { return Ok(()); }
+                    if how == crate::Ending::Refused {
+                        return Err(ClientError::Refused(move problems));
+                    }
+                    if how == crate::Ending::Done && problems.is_empty() && offset == self.size_bytes {
+                        return Ok(());
+                    }
                     return Err(ClientError::UnexpectedReply);
                 }
-                crate::What::Started { .. } | crate::What::Edited { .. } | crate::What::Choice { .. }
-                | crate::What::Output { .. } | crate::What::Touched(_) | crate::What::Refused { .. }
-                | crate::What::Value { .. } | crate::What::Compiled(_) => {
+                crate::What::Started { .. }
+                | crate::What::Edited { .. }
+                | crate::What::Choice { .. }
+                | crate::What::Output { .. }
+                | crate::What::Touched(_)
+                | crate::What::Refused { .. }
+                | crate::What::Value { .. }
+                | crate::What::Compiled(_) => {
                     session.disconnected = true;
                     return Err(ClientError::UnexpectedReply);
                 }
@@ -208,13 +229,7 @@ fn write_all<S: ByteStream>(mut stream: S, bytes: [u8]) -> Result<(), ClientErro
 
 #[cfg(test)]
 mod tests {
-    type Pipe(
-        input: Vec<u8>,
-        at: usize,
-        output: Vec<u8>,
-        chunk: usize,
-        flushes: usize,
-    )
+    type Pipe(input: Vec<u8>, at: usize, output: Vec<u8>, chunk: usize, flushes: usize)
 
     impl super::ByteStream for Pipe {
         type Error = ();
@@ -257,8 +272,10 @@ mod tests {
         let function = crate::FunctionRef::of(example).unwrap();
         assert!(function.path.ends_with("::example"));
         assert_eq!(function.digest.len(), 64);
-        assert_eq!(crate::decode::<crate::Request>(sent, session.alloc).unwrap(),
-            crate::Request::Compile { function, target: "target".into() });
+        assert_eq!(
+            crate::decode::<crate::Request>(sent, session.alloc).unwrap(),
+            crate::Request::Compile { function, target: "target".into() }
+        );
     }
 
     fn example() {}
@@ -266,7 +283,8 @@ mod tests {
     #[test]
     fn events_cross_reads_and_share_reads() {
         let event = crate::Event {
-            seq: 1, cell: 7,
+            seq: 1,
+            cell: 7,
             what: crate::What::Started { by: "a".to_string(), source: "x\ny".to_string() },
         };
         let line = crate::encode(event, blaze_own::testing::heap().alloc()).unwrap();

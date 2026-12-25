@@ -2,6 +2,6 @@
 //! [`blaze_tiling`], keeping `blaze-shell` free of duplicated layout-tree logic.
 
 pub use blaze_tiling::{
-    CloseOutcome, FocusDir, PaneId, PaneLayout, SplitAxis, SplitHandle, SplitId, TabId,
-    TileLayout, TileManager, TileNode, TileRect, WorkspaceTab,
+    CloseOutcome, FocusDir, PaneId, PaneLayout, SplitAxis, SplitHandle, SplitId, TabId, TileLayout, TileManager,
+    TileNode, TileRect, WorkspaceTab,
 };

@@ -54,11 +54,14 @@ pub use self::graph::{set_thread_mark, thread_mark};
 fn fatal(args: fmt::Arguments<'_>) -> ! {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
-        use core::fmt::Write;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         use blaze_sys::posix::signal::abort;
         #[cfg(windows)]
-        use blaze_sys::windows::{console::{StdStream, std_handle}, threading::abort};
+        use blaze_sys::windows::{
+            console::{StdStream, std_handle},
+            threading::abort,
+        };
+        use core::fmt::Write;
 
         struct Stderr {
             #[cfg(windows)]
@@ -345,9 +348,9 @@ impl Meta {
         // Forgotten Queued values can accumulate without consuming memory.
         // Once saturated, keep reporting waiters until retirement so the graph
         // never reuses a holder slot with forgotten rows still pointing at it.
-        let result = self.waiting.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-            if n == u32::MAX { None } else { n.checked_sub(1) }
-        });
+        let result = self
+            .waiting
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| if n == u32::MAX { None } else { n.checked_sub(1) });
         match result {
             Ok(_) | Err(u32::MAX) => {}
             Err(count) => fatal(format_args!("blaze-lock: {} ended a wait with count {count}", self.name)),
@@ -383,20 +386,16 @@ impl Meta {
             return it;
         }
         let made = pool::alloc_contention(Contention::new(None, LockPlant::None));
-        let published = match self.contention.compare_exchange(
-            ptr::null_mut(),
-            made,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => made,
-            Err(theirs) => {
-                // SAFETY: the failed CAS never published made. We still own
-                // this initialized pool allocation and have lent no references.
-                unsafe { pool::free_contention(made) };
-                theirs
-            }
-        };
+        let published =
+            match self.contention.compare_exchange(ptr::null_mut(), made, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => made,
+                Err(theirs) => {
+                    // SAFETY: the failed CAS never published made. We still own
+                    // this initialized pool allocation and have lent no references.
+                    unsafe { pool::free_contention(made) };
+                    theirs
+                }
+            };
         // SAFETY: either we initialized the slot or the failed strong CAS
         // acquired the non-null winner. It stays published throughout &self.
         unsafe { &*published }
@@ -519,15 +518,18 @@ impl<'a> Waiting<'a> {
         // With no probe there is no clock to age a wait by, so the graph does not see it: the
         // daemon, whose watchdog reads the graph, always has the profiler's probe installed.
         let registered = probe.map(|_| {
-            graph::register_lock(meta, stall::WaitRow {
-                thread: thread_mark(),
-                span,
-                since_ns: start_ns,
-                deadline_ns: deadline(start_ns, limit),
-                on: graph::lock(meta.name, mode, ptr::from_ref(meta).addr()),
-                holder: None,
-                site: Some(site),
-            })
+            graph::register_lock(
+                meta,
+                stall::WaitRow {
+                    thread: thread_mark(),
+                    span,
+                    since_ns: start_ns,
+                    deadline_ns: deadline(start_ns, limit),
+                    on: graph::lock(meta.name, mode, ptr::from_ref(meta).addr()),
+                    holder: None,
+                    site: Some(site),
+                },
+            )
         });
         Waiting {
             meta: LinearGuard::dismiss(starting),
@@ -550,11 +552,8 @@ impl<'a> Waiting<'a> {
             LockPlant::None => self.meta.name,
             LockPlant::ChargesAnotherName => PLANTED_OTHER_NAME,
         };
-        let metered = holder.map(|it| blaze_meter::LockHolder {
-            doing: it.doing,
-            hold_ns: it.hold_ns,
-            whole: it.whole,
-        });
+        let metered =
+            holder.map(|it| blaze_meter::LockHolder { doing: it.doing, hold_ns: it.hold_ns, whole: it.whole });
         blaze_meter::lock_waited(
             name,
             behind(self.mode, holder.map(|it| it.mode)),
@@ -672,12 +671,7 @@ impl<T> Lock<T> {
     }
 
     /// [`Lock::probed`] with a planted bug in its record: the lock record's control.
-    pub fn probed_planted(
-        name: &'static str,
-        value: T,
-        probe: &'static dyn Probe,
-        plant: LockPlant,
-    ) -> Lock<T> {
+    pub fn probed_planted(name: &'static str, value: T, probe: &'static dyn Probe, plant: LockPlant) -> Lock<T> {
         let lock = Lock::new(name, value);
         let slot = pool::alloc_contention(Contention::new(Some(probe), plant));
         lock.meta.contention.store(slot, Ordering::Release);
@@ -1078,11 +1072,7 @@ fn deadline(start: u64, limit: Option<Duration>) -> Option<u64> {
 /// Runs `wait`, a wait for a notify of the signal `name` (a [`Signal`]'s or a channel's), inside
 /// its span and wait-graph row; `left` is the time from now to its deadline (`None`: it has
 /// none), which the row says on the probe's clock.
-pub fn signal_span<R>(
-    name: &'static str,
-    left: Option<Duration>,
-    wait: impl FnOnce() -> R,
-) -> R {
+pub fn signal_span<R>(name: &'static str, left: Option<Duration>, wait: impl FnOnce() -> R) -> R {
     let probe = installed();
     let span = probe.map(|it| Span(it, it.wait_begin(Awaits::Signal(name))));
     let registered = probe.map(|probe| {
@@ -1151,11 +1141,7 @@ impl Signal {
     }
 
     /// Waits while `condition` holds.
-    pub fn wait_while<T: ?Sized>(
-        &self,
-        guard: &mut LockGuard<'_, T>,
-        mut condition: impl FnMut(&mut T) -> bool,
-    ) {
+    pub fn wait_while<T: ?Sized>(&self, guard: &mut LockGuard<'_, T>, mut condition: impl FnMut(&mut T) -> bool) {
         while condition(&mut *guard.inner) {
             self.wait(guard);
         }
@@ -1257,9 +1243,9 @@ pub type SharedSetBy<K, S, A> = blaze_hash::shared::Set<K, S, A, MapLock>;
 mod tests {
     #![forbid(unsafe_code)]
 
-    use super::{Duration, deadline};
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     use super::{AtomicU64, Awaits, Lock, LockWait, Ordering, Probe, Signal, std, thread_mark};
+    use super::{Duration, deadline};
 
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1302,12 +1288,22 @@ mod tests {
     fn cancelled_wait_does_not_pass_its_holder_to_a_new_group() {
         struct Fresh;
         impl Probe for Fresh {
-            fn now_ns(&self) -> u64 { 1 }
-            fn span(&self) -> u64 { 0 }
-            fn thread(&self) -> u64 { thread_mark() }
-            fn wait_begin(&self, _: Awaits) -> u64 { 1 }
+            fn now_ns(&self) -> u64 {
+                1
+            }
+            fn span(&self) -> u64 {
+                0
+            }
+            fn thread(&self) -> u64 {
+                thread_mark()
+            }
+            fn wait_begin(&self, _: Awaits) -> u64 {
+                1
+            }
             fn wait_end(&self, _: u64) {}
-            fn record(&self, wait: &LockWait) { assert!(wait.holder.is_none()); }
+            fn record(&self, wait: &LockWait) {
+                assert!(wait.holder.is_none());
+            }
         }
         let lock = Lock::probed("cancel.holder", (), &Fresh);
         let guard = lock.lock();
@@ -1322,15 +1318,25 @@ mod tests {
     fn queued_cancellation_closes_only_the_wait_span() {
         struct Counting(AtomicU64);
         impl Probe for Counting {
-            fn now_ns(&self) -> u64 { 1 }
-            fn span(&self) -> u64 { 0 }
-            fn thread(&self) -> u64 { thread_mark() }
-            fn wait_begin(&self, _: Awaits) -> u64 { 42 }
+            fn now_ns(&self) -> u64 {
+                1
+            }
+            fn span(&self) -> u64 {
+                0
+            }
+            fn thread(&self) -> u64 {
+                thread_mark()
+            }
+            fn wait_begin(&self, _: Awaits) -> u64 {
+                42
+            }
             fn wait_end(&self, token: u64) {
                 assert_eq!(token, 42);
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
-            fn record(&self, _: &LockWait) { panic!("cancelled wait acquired the lock"); }
+            fn record(&self, _: &LockWait) {
+                panic!("cancelled wait acquired the lock");
+            }
         }
         static PROBE: Counting = Counting(AtomicU64::new(0));
         let lock = Lock::probed("cancel", (), &PROBE);
@@ -1345,15 +1351,27 @@ mod tests {
     fn unwinding_probe_skips_wait_end_without_std_panicking() {
         struct Unwinding;
         impl Probe for Unwinding {
-            fn unwinding(&self) -> bool { true }
-            fn now_ns(&self) -> u64 { 1 }
-            fn span(&self) -> u64 { 0 }
-            fn thread(&self) -> u64 { thread_mark() }
-            fn wait_begin(&self, _: Awaits) -> u64 { 1 }
+            fn unwinding(&self) -> bool {
+                true
+            }
+            fn now_ns(&self) -> u64 {
+                1
+            }
+            fn span(&self) -> u64 {
+                0
+            }
+            fn thread(&self) -> u64 {
+                thread_mark()
+            }
+            fn wait_begin(&self, _: Awaits) -> u64 {
+                1
+            }
             fn wait_end(&self, _: u64) {
                 panic!("must be skipped when Probe::unwinding is true");
             }
-            fn record(&self, _: &LockWait) { panic!("cancelled wait acquired the lock"); }
+            fn record(&self, _: &LockWait) {
+                panic!("cancelled wait acquired the lock");
+            }
         }
         let lock = Lock::probed("cancel.unwinding", (), &Unwinding);
         let queued = lock.enqueue();
@@ -1367,10 +1385,18 @@ mod tests {
     fn failed_park_release_is_not_retried_when_guard_drops() {
         struct FailingRelease;
         impl Probe for FailingRelease {
-            fn now_ns(&self) -> u64 { 1 }
-            fn span(&self) -> u64 { 0 }
-            fn thread(&self) -> u64 { panic!("release failed"); }
-            fn wait_begin(&self, _: Awaits) -> u64 { 1 }
+            fn now_ns(&self) -> u64 {
+                1
+            }
+            fn span(&self) -> u64 {
+                0
+            }
+            fn thread(&self) -> u64 {
+                panic!("release failed");
+            }
+            fn wait_begin(&self, _: Awaits) -> u64 {
+                1
+            }
             fn wait_end(&self, _: u64) {}
             fn record(&self, _: &LockWait) {}
         }
@@ -1399,10 +1425,18 @@ mod tests {
 
         struct Failing;
         impl Probe for Failing {
-            fn now_ns(&self) -> u64 { 1 }
-            fn span(&self) -> u64 { 1 }
-            fn thread(&self) -> u64 { thread_mark() }
-            fn wait_begin(&self, _: Awaits) -> u64 { 1 }
+            fn now_ns(&self) -> u64 {
+                1
+            }
+            fn span(&self) -> u64 {
+                1
+            }
+            fn thread(&self) -> u64 {
+                thread_mark()
+            }
+            fn wait_begin(&self, _: Awaits) -> u64 {
+                1
+            }
             fn wait_end(&self, _: u64) {
                 let owner = probed_lock().meta.owner.load(Ordering::Relaxed);
                 OBSERVED.store(owner, Ordering::Relaxed);

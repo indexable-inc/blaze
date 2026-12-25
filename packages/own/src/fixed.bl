@@ -501,7 +501,10 @@ mod inline_zst_tests {
 
         // Growing a ZST block allocates a fresh block without colliding with `a`.
         // SAFETY: `z2` is a live zero-sized allocation from `alloc`.
-        let grown = unsafe { alloc.grow(z2.cast(), Layout::from_size_align(0, 1).unwrap(), Layout::from_size_align(8, 1).unwrap()) }.unwrap();
+        let grown = unsafe {
+            alloc.grow(z2.cast(), Layout::from_size_align(0, 1).unwrap(), Layout::from_size_align(8, 1).unwrap())
+        }
+        .unwrap();
         assert_eq!(grown.len(), 8);
         assert_eq!(inline.used(), 24);
 

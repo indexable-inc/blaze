@@ -21,19 +21,18 @@
 
 use core::fmt;
 
+use blaze_cert::Guarded;
 use blaze_cert::bv_lrat::{
-    BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert, PredId,
-    prove_bv,
+    BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert, PredId, prove_bv,
 };
 use blaze_cert::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp};
 use blaze_cert::cic_solver::{ProofCertificate, ProveOpts, ProveVerdict, prove_refinement};
 use blaze_cert::pcc::{
-    EffectManifest, PccEnvelope, VerifiedArtifact, blake3_bytes, seal_bitvec_lrat,
-    seal_coinductive_lrat, verify_pcc_envelope,
+    EffectManifest, PccEnvelope, VerifiedArtifact, blake3_bytes, seal_bitvec_lrat, seal_coinductive_lrat,
+    verify_pcc_envelope,
 };
-use blaze_cert::Guarded;
-use blaze_own::{Alloc, LinearGuard};
 use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, LinearGuard};
 
 use super::cert_text;
 
@@ -53,14 +52,10 @@ const MAX_EXPR_NODES: usize = 4_096;
 /// Static parameter names (`p0`..`p63`) so `CicParam<'a>` borrows `'static` strings with zero
 /// extra allocations.
 const PARAM_NAMES: [&str; 64] = [
-    "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7",
-    "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15",
-    "p16", "p17", "p18", "p19", "p20", "p21", "p22", "p23",
-    "p24", "p25", "p26", "p27", "p28", "p29", "p30", "p31",
-    "p32", "p33", "p34", "p35", "p36", "p37", "p38", "p39",
-    "p40", "p41", "p42", "p43", "p44", "p45", "p46", "p47",
-    "p48", "p49", "p50", "p51", "p52", "p53", "p54", "p55",
-    "p56", "p57", "p58", "p59", "p60", "p61", "p62", "p63",
+    "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "p16", "p17",
+    "p18", "p19", "p20", "p21", "p22", "p23", "p24", "p25", "p26", "p27", "p28", "p29", "p30", "p31", "p32", "p33",
+    "p34", "p35", "p36", "p37", "p38", "p39", "p40", "p41", "p42", "p43", "p44", "p45", "p46", "p47", "p48", "p49",
+    "p50", "p51", "p52", "p53", "p54", "p55", "p56", "p57", "p58", "p59", "p60", "p61", "p62", "p63",
 ];
 
 /// Why a LIR [`View`] could not be lowered into a pure [`CicFn`] (Rule 3: explicit typed refusal).
@@ -132,12 +127,7 @@ pub struct CertValidateOpts {
 impl CertValidateOpts {
     /// Fast deterministic default suitable for unit tests and incremental pass validation.
     pub const fn default_fast() -> Self {
-        Self {
-            fuel: 8_000,
-            seed: 0x9e37_79b9_7f4a_7c15,
-            round_trip_export: true,
-            falsify_samples: 128,
-        }
+        Self { fuel: 8_000, seed: 0x9e37_79b9_7f4a_7c15, round_trip_export: true, falsify_samples: 128 }
     }
 
     /// Converts these options to `blaze_cert::cic_solver::ProveOpts`.
@@ -241,31 +231,53 @@ fn lower_ty(ty: Ty) -> Result<CicTy, CertLowerError> {
         Scalar::I16 => Ok(CicTy::Uint(16)),
         Scalar::I32 => Ok(CicTy::Uint(32)),
         Scalar::I64 => Ok(CicTy::Uint(64)),
-        Scalar::None | Scalar::I128 | Scalar::F16 | Scalar::F32 | Scalar::F64
-        | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => {
-            Err(CertLowerError::UnsupportedType { ty })
-        }
+        Scalar::None | Scalar::I128 | Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 | Scalar::Ptr
+        | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => Err(CertLowerError::UnsupportedType { ty }),
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CertUnary {
-    Not, Neg,
+    Not,
+    Neg,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CertBinary {
-    Add, Sub, Mul, And, Or, Xor, Shl, Lshr, Ashr, Udiv, Urem, Sdiv, Srem, Umin, Umax, Smin, Smax,
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Lshr,
+    Ashr,
+    Udiv,
+    Urem,
+    Sdiv,
+    Srem,
+    Umin,
+    Umax,
+    Smin,
+    Smax,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CertConvert {
-    Zext, Sext, Trunc,
+    Zext,
+    Sext,
+    Trunc,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CertTerm {
-    Return, Trap, Unreachable, Jump, Br, Switch,
+    Return,
+    Trap,
+    Unreachable,
+    Jump,
+    Br,
+    Switch,
 }
 
 /// A single, exhaustive boundary for the two proof languages. Their instruction
@@ -290,18 +302,17 @@ enum CertOp {
 fn check_lower_scratch(view: View<'_>) -> Result<(), CertLowerError> {
     let limit = MAX_EXPR_NODES.saturating_mul(usize::try_from(MAX_LOWER_VISITS).unwrap_or(usize::MAX));
     if view.len().max(view.blocks()) > limit {
-        return Err(CertLowerError::ComplexityLimitExceeded {
-            limit: u32::try_from(limit).unwrap_or(u32::MAX),
-        });
+        return Err(CertLowerError::ComplexityLimitExceeded { limit: u32::try_from(limit).unwrap_or(u32::MAX) });
     }
     Ok(())
 }
 
 fn cert_ty(view: View<'_>, inst: usize) -> Result<Ty, CertLowerError> {
-    view.tys.get(inst).copied().map(Ty).ok_or(CertLowerError::MalformedIr {
-        inst,
-        reason: "instruction type index out of bounds",
-    })
+    view.tys
+        .get(inst)
+        .copied()
+        .map(Ty)
+        .ok_or(CertLowerError::MalformedIr { inst, reason: "instruction type index out of bounds" })
 }
 
 fn cert_op(view: View<'_>, inst: usize) -> Result<CertOp, CertLowerError> {
@@ -347,31 +358,24 @@ fn cert_op(view: View<'_>, inst: usize) -> Result<CertOp, CertLowerError> {
         Op::Jump => CertOp::Term(CertTerm::Jump),
         Op::Br => CertOp::Term(CertTerm::Br),
         Op::Switch => CertOp::Term(CertTerm::Switch),
-        Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit | Op::Rotl | Op::Rotr
-        | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat
-        | Op::SsubSat | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
-        | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz
-        | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Fpext | Op::Fptrunc
-        | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Fadd | Op::Fsub
-        | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
-        | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor
-        | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd
-        | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
-        | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive
-        | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset
-        | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg
-        | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
-        | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
-        | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
-        | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
-        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
-        | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project
-        | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Resume
-        | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
-        | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
-        | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
-        | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave
-        | Op::StackRestore => {
+        Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit | Op::Rotl | Op::Rotr | Op::Umulhi
+        | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::UaddOverflow | Op::SaddOverflow
+        | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz
+        | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi
+        | Op::UitoFp | Op::SitoFp | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum
+        | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor
+        | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::PtrAdd | Op::PtrAddr
+        | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr
+        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+        | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
+        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr
+        | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
+        | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore
+        | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project
+        | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Resume | Op::Invoke | Op::InvokeIndirect
+        | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
+        | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample
+        | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {
             return Err(CertLowerError::UnsupportedOp { op, inst });
         }
     })
@@ -397,10 +401,10 @@ struct TailMemo<'s, T> {
 
 impl<T: Copy> TailMemo<'_, T> {
     fn enter(&mut self, block: Block, has_params: bool) -> Result<Option<T>, CertLowerError> {
-        let slot = self.blocks.get_mut(block.index()).ok_or(CertLowerError::MalformedIr {
-            inst: 0,
-            reason: "tail block index out of bounds",
-        })?;
+        let slot = self
+            .blocks
+            .get_mut(block.index())
+            .ok_or(CertLowerError::MalformedIr { inst: 0, reason: "tail block index out of bounds" })?;
         if matches!(*slot, Tail::Visiting) {
             return Err(CertLowerError::LoopNotSupported { block });
         }
@@ -420,16 +424,11 @@ impl<T: Copy> TailMemo<'_, T> {
         Ok(None)
     }
 
-    fn finish(
-        &mut self,
-        block: Block,
-        parent: u32,
-        result: Result<T, CertLowerError>,
-    ) -> Result<T, CertLowerError> {
-        *self.blocks.get_mut(block.index()).ok_or(CertLowerError::MalformedIr {
-            inst: 0,
-            reason: "tail block index out of bounds",
-        })? = match result {
+    fn finish(&mut self, block: Block, parent: u32, result: Result<T, CertLowerError>) -> Result<T, CertLowerError> {
+        *self
+            .blocks
+            .get_mut(block.index())
+            .ok_or(CertLowerError::MalformedIr { inst: 0, reason: "tail block index out of bounds" })? = match result {
             Ok(value) => Tail::Done { scope: self.scope, value },
             Err(_) => Tail::Fresh,
         };
@@ -461,21 +460,19 @@ impl<'a> LowerCtx<'a, '_> {
     fn bind(&mut self, inst: usize, expr: CicExprId) {
         if let Some(slot) = self.val_env.get_mut(inst) {
             let prev = *slot;
-            with alloc = self.alloc { self.undo.push((inst, prev)); }
+            with alloc = self.alloc {
+                self.undo.push((inst, prev));
+            }
             *slot = Some(expr);
         }
     }
 
     #[inline]
     fn lookup(&self, inst: usize, at_inst: usize) -> Result<CicExprId, CertLowerError> {
-        self.val_env
-            .get(inst)
-            .copied()
-            .flatten()
-            .ok_or(CertLowerError::MalformedIr {
-                inst: at_inst,
-                reason: "operand used before definition in DAG lowering",
-            })
+        self.val_env.get(inst).copied().flatten().ok_or(CertLowerError::MalformedIr {
+            inst: at_inst,
+            reason: "operand used before definition in DAG lowering",
+        })
     }
 
     fn unwind(&mut self, mark: usize) {
@@ -514,20 +511,13 @@ impl<'a> LowerCtx<'a, '_> {
 /// Rejects loops, memory operations, calls, floats, vectors, division, remainder,
 /// unmodeled semantic flags and multi-value returns with a typed
 /// [`CertLowerError`] (Rule 3: no silent fallback).
-pub fn lower_lir_to_cic<'a>(
-    name: &str,
-    view: View<'_>,
-    alloc: Alloc<'a>,
-) -> Result<CicFn<'a>, CertLowerError> {
+pub fn lower_lir_to_cic<'a>(name: &str, view: View<'_>, alloc: Alloc<'a>) -> Result<CicFn<'a>, CertLowerError> {
     if view.blocks() == 0 || view.is_empty() {
         return Err(CertLowerError::EmptyFunction);
     }
     let sig_idx = usize::try_from(view.head.sig).unwrap_or(usize::MAX);
     if sig_idx >= view.sigs.len() {
-        return Err(CertLowerError::MalformedIr {
-            inst: 0,
-            reason: "function signature index out of bounds",
-        });
+        return Err(CertLowerError::MalformedIr { inst: 0, reason: "function signature index out of bounds" });
     }
     let sig = view.sig(SigId(view.head.sig));
     let ret_ty = match sig.rets {
@@ -557,10 +547,10 @@ pub fn lower_lir_to_cic<'a>(
         let ty = lower_ty(cert_ty(view, inst)?)?;
         let pid = cic.add_param(name, ty);
         let expr = cic.push_expr(CicExpr::Param(pid));
-        *val_env.as_mut_slice().get_mut(inst).ok_or(CertLowerError::MalformedIr {
-            inst,
-            reason: "parameter index out of bounds",
-        })? = Some(expr);
+        *val_env
+            .as_mut_slice()
+            .get_mut(inst)
+            .ok_or(CertLowerError::MalformedIr { inst, reason: "parameter index out of bounds" })? = Some(expr);
     }
 
     let mut tails = {
@@ -575,10 +565,9 @@ pub fn lower_lir_to_cic<'a>(
     }
     let mut undo = {
         let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::new() },
-            move |v: Vec<(usize, Option<CicExprId>)>| with alloc = scratch_alloc { v.free() },
-        )
+        LinearGuard::new(with alloc = scratch_alloc { Vec::new() }, move |v: Vec<(usize, Option<CicExprId>)>| {
+            with alloc = scratch_alloc { v.free() }
+        })
     };
 
     let mut ctx = LowerCtx {
@@ -601,10 +590,7 @@ fn lower_target<'a>(
     ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     if target.block.index() >= view.blocks() {
-        return Err(CertLowerError::MalformedIr {
-            inst: at_inst,
-            reason: "branch target block index out of bounds",
-        });
+        return Err(CertLowerError::MalformedIr { inst: at_inst, reason: "branch target block index out of bounds" });
     }
     let params = view.params(target.block);
     if params.end > view.len() || params.len() != target.args.len() {
@@ -641,10 +627,7 @@ fn lower_block<'a>(
 ) -> Result<CicExprId, CertLowerError> {
     let bi = block.index();
     if bi >= view.blocks() {
-        return Err(CertLowerError::MalformedIr {
-            inst: 0,
-            reason: "block index out of bounds",
-        });
+        return Err(CertLowerError::MalformedIr { inst: 0, reason: "block index out of bounds" });
     }
     let parent = ctx.tails.scope;
     if let Some(value) = ctx.tails.enter(block, view.params(block).len() != 0)? {
@@ -693,10 +676,13 @@ fn lower_block_inner<'a>(
                 let ty = cert_ty(view, inst)?;
                 let cic_ty = lower_ty(ty)?;
                 let width = ty.bits(view.head.ptr_bits);
-                let raw = iconst_value(*view.data.get(inst).ok_or(CertLowerError::MalformedIr {
-                    inst,
-                    reason: "constant data index out of bounds",
-                })?, width);
+                let raw = iconst_value(
+                    *view
+                        .data
+                        .get(inst)
+                        .ok_or(CertLowerError::MalformedIr { inst, reason: "constant data index out of bounds" })?,
+                    width,
+                );
                 let expr = if cic_ty == CicTy::Bool {
                     ctx.push(CicExpr::BoolLit((raw & 1) != 0))?
                 } else {
@@ -798,12 +784,11 @@ fn lower_block_inner<'a>(
                 let default_target = ops.target();
                 let cases = ops.cases(scrut_val);
                 let mut case_list = {
-        let scratch_alloc = ctx.alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::new() },
-            move |v: Vec<(u64, Target<'_>)>| with alloc = scratch_alloc { v.free() },
-        )
-    };
+                    let scratch_alloc = ctx.alloc;
+                    LinearGuard::new(with alloc = scratch_alloc { Vec::new() }, move |v: Vec<(u64, Target<'_>)>| {
+                        with alloc = scratch_alloc { v.free() }
+                    })
+                };
                 for (words, tgt) in cases {
                     let k = u64::try_from(wide_value(words, scrut_width)).unwrap_or(0);
                     with alloc = ctx.alloc { case_list.push((k, tgt)) };
@@ -816,11 +801,7 @@ fn lower_block_inner<'a>(
                     } else {
                         ctx.push(CicExpr::UintLit(k))?
                     };
-                    let cond = ctx.push(CicExpr::BinOp {
-                        op: CicBinOp::Eq,
-                        lhs: scrut_expr,
-                        rhs: lit,
-                    })?;
+                    let cond = ctx.push(CicExpr::BinOp { op: CicBinOp::Eq, lhs: scrut_expr, rhs: lit })?;
                     acc = ctx.push(CicExpr::Select { cond, then_val: arm_val, else_val: acc })?;
                 }
                 return wrap_assumes(&assumes, acc, ctx);
@@ -828,10 +809,7 @@ fn lower_block_inner<'a>(
             CertOp::Bitcast => return Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst }),
         }
     }
-    Err(CertLowerError::MalformedIr {
-        inst: view.block(block).start,
-        reason: "block ended without a terminator",
-    })
+    Err(CertLowerError::MalformedIr { inst: view.block(block).start, reason: "block ended without a terminator" })
 }
 
 fn lower_unary<'a>(
@@ -882,11 +860,9 @@ fn lower_binary<'a>(
             CertBinary::Xor | CertBinary::Add | CertBinary::Sub => {
                 ctx.push(CicExpr::BinOp { op: CicBinOp::Ne, lhs, rhs })
             }
-            CertBinary::Shl | CertBinary::Lshr | CertBinary::Ashr
-            | CertBinary::Udiv | CertBinary::Urem | CertBinary::Sdiv | CertBinary::Srem
-            | CertBinary::Umin | CertBinary::Umax | CertBinary::Smin | CertBinary::Smax => {
-                Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst })
-            }
+            CertBinary::Shl | CertBinary::Lshr | CertBinary::Ashr | CertBinary::Udiv | CertBinary::Urem
+            | CertBinary::Sdiv | CertBinary::Srem | CertBinary::Umin | CertBinary::Umax | CertBinary::Smin
+            | CertBinary::Smax => Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst }),
         };
     }
 
@@ -920,22 +896,10 @@ fn lower_binary<'a>(
             let lshr = ctx.push(CicExpr::BinOp { op: CicBinOp::Shr, lhs, rhs: amt })?;
             let sign_bit = ctx.push(CicExpr::UintLit(1u64 << (bits - 1)))?;
             let zero = ctx.push(CicExpr::UintLit(0))?;
-            let sign_masked = ctx.push(CicExpr::BinOp {
-                op: CicBinOp::BitAnd,
-                lhs,
-                rhs: sign_bit,
-            })?;
-            let is_neg = ctx.push(CicExpr::BinOp {
-                op: CicBinOp::Ne,
-                lhs: sign_masked,
-                rhs: zero,
-            })?;
+            let sign_masked = ctx.push(CicExpr::BinOp { op: CicBinOp::BitAnd, lhs, rhs: sign_bit })?;
+            let is_neg = ctx.push(CicExpr::BinOp { op: CicBinOp::Ne, lhs: sign_masked, rhs: zero })?;
             let mask_val = ctx.push(CicExpr::UintLit(width_mask(bits)))?;
-            let shifted_mask = ctx.push(CicExpr::BinOp {
-                op: CicBinOp::Shr,
-                lhs: mask_val,
-                rhs: amt,
-            })?;
+            let shifted_mask = ctx.push(CicExpr::BinOp { op: CicBinOp::Shr, lhs: mask_val, rhs: amt })?;
             let inv_mask = ctx.push(CicExpr::UnOp { op: CicUnOp::BitNot, arg: shifted_mask })?;
             let fill = ctx.mask_if_narrow(inv_mask, bits)?;
             let filled = ctx.push(CicExpr::BinOp { op: CicBinOp::BitOr, lhs: lshr, rhs: fill })?;
@@ -943,18 +907,18 @@ fn lower_binary<'a>(
         }
         // CIC expression values can be discarded or selected lazily. A division or
         // remainder must trap eagerly even when its SSA result is never demanded.
-        CertBinary::Udiv | CertBinary::Urem | CertBinary::Sdiv | CertBinary::Srem
-        | CertBinary::Umin | CertBinary::Umax | CertBinary::Smin | CertBinary::Smax => {
-            Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst })
-        }
+        CertBinary::Udiv
+        | CertBinary::Urem
+        | CertBinary::Sdiv
+        | CertBinary::Srem
+        | CertBinary::Umin
+        | CertBinary::Umax
+        | CertBinary::Smin
+        | CertBinary::Smax => Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst }),
     }
 }
 
-fn lower_icmp<'a>(
-    view: View<'_>,
-    inst: usize,
-    ctx: &mut LowerCtx<'a, '_>,
-) -> Result<CicExprId, CertLowerError> {
+fn lower_icmp<'a>(view: View<'_>, inst: usize, ctx: &mut LowerCtx<'a, '_>) -> Result<CicExprId, CertLowerError> {
     let mut ops = view.operands(inst);
     let cond = ops.int_cond();
     let lhs_v = ops.value();
@@ -974,16 +938,12 @@ fn lower_icmp<'a>(
                 let not_l = ctx.push(CicExpr::UnOp { op: CicUnOp::Not, arg: lhs })?;
                 ctx.push(CicExpr::BinOp { op: CicBinOp::And, lhs: not_l, rhs })
             }
-            IntCond::Ule | IntCond::Sge => {
-                ctx.push(CicExpr::BinOp { op: CicBinOp::Implies, lhs, rhs })
-            }
+            IntCond::Ule | IntCond::Sge => ctx.push(CicExpr::BinOp { op: CicBinOp::Implies, lhs, rhs }),
             IntCond::Ugt | IntCond::Slt => {
                 let not_r = ctx.push(CicExpr::UnOp { op: CicUnOp::Not, arg: rhs })?;
                 ctx.push(CicExpr::BinOp { op: CicBinOp::And, lhs, rhs: not_r })
             }
-            IntCond::Uge | IntCond::Sle => {
-                ctx.push(CicExpr::BinOp { op: CicBinOp::Implies, lhs: rhs, rhs: lhs })
-            }
+            IntCond::Uge | IntCond::Sle => ctx.push(CicExpr::BinOp { op: CicBinOp::Implies, lhs: rhs, rhs: lhs }),
         };
     }
 
@@ -1056,19 +1016,10 @@ fn lower_convert<'a>(
                 let low = ctx.mask_if_narrow(src, src_bits)?;
                 let sign_bit = ctx.push(CicExpr::UintLit(1u64 << (src_bits - 1)))?;
                 let zero = ctx.push(CicExpr::UintLit(0))?;
-                let sign_masked = ctx.push(CicExpr::BinOp {
-                    op: CicBinOp::BitAnd,
-                    lhs: low,
-                    rhs: sign_bit,
-                })?;
-                let is_neg = ctx.push(CicExpr::BinOp {
-                    op: CicBinOp::Ne,
-                    lhs: sign_masked,
-                    rhs: zero,
-                })?;
+                let sign_masked = ctx.push(CicExpr::BinOp { op: CicBinOp::BitAnd, lhs: low, rhs: sign_bit })?;
+                let is_neg = ctx.push(CicExpr::BinOp { op: CicBinOp::Ne, lhs: sign_masked, rhs: zero })?;
                 let ext = ctx.push(CicExpr::UintLit(ext_bits_u64))?;
-                let extended =
-                    ctx.push(CicExpr::BinOp { op: CicBinOp::BitOr, lhs: low, rhs: ext })?;
+                let extended = ctx.push(CicExpr::BinOp { op: CicBinOp::BitOr, lhs: low, rhs: ext })?;
                 ctx.push(CicExpr::Select { cond: is_neg, then_val: extended, else_val: low })
             }
         }
@@ -1115,8 +1066,7 @@ fn attach_param_proofs<'a>(cic: &mut CicFn<'a>, proofs: &[super::semproof::Param
             let ge = cic.push_expr(CicExpr::BinOp { op: CicBinOp::Ge, lhs: p, rhs: lo_e });
             let hi_e = cic.push_expr(CicExpr::UintLit(hi));
             let le = cic.push_expr(CicExpr::BinOp { op: CicBinOp::Le, lhs: p, rhs: hi_e });
-            let in_range =
-                cic.push_expr(CicExpr::BinOp { op: CicBinOp::And, lhs: ge, rhs: le });
+            let in_range = cic.push_expr(CicExpr::BinOp { op: CicBinOp::And, lhs: ge, rhs: le });
             cic.add_requires(in_range);
         }
     }
@@ -1151,21 +1101,27 @@ pub(crate) fn certify_lir_equivalence_with_proofs<'a>(
         || before_cic.params.len() != after_cic.params.len()
         || before_cic.ret_ty != after_cic.ret_ty
     {
-        let reason = cert_text(alloc, format_args!(
-            "signature mismatch in pass `{pass_name}`: before ({} params -> {:?}) vs after ({} params -> {:?})",
-            before_cic.params.len(),
-            before_cic.ret_ty,
-            after_cic.params.len(),
-            after_cic.ret_ty,
-        ));
+        let reason = cert_text(
+            alloc,
+            format_args!(
+                "signature mismatch in pass `{pass_name}`: before ({} params -> {:?}) vs after ({} params -> {:?})",
+                before_cic.params.len(),
+                before_cic.ret_ty,
+                after_cic.params.len(),
+                after_cic.ret_ty,
+            ),
+        );
         return LirCertOutcome::Refuted { reason };
     }
     for (idx, (bp, ap)) in before_cic.params.iter().zip(after_cic.params.iter()).enumerate() {
         if bp.ty != ap.ty {
-            let reason = cert_text(alloc, format_args!(
-                "param {idx} type mismatch in pass `{pass_name}`: before {:?} vs after {:?}",
-                bp.ty, ap.ty
-            ));
+            let reason = cert_text(
+                alloc,
+                format_args!(
+                    "param {idx} type mismatch in pass `{pass_name}`: before {:?} vs after {:?}",
+                    bp.ty, ap.ty
+                ),
+            );
             return LirCertOutcome::Refuted { reason };
         }
     }
@@ -1176,10 +1132,7 @@ pub(crate) fn certify_lir_equivalence_with_proofs<'a>(
             before,
             after,
             proofs,
-            BvOpts {
-                verify_fresh: opts.round_trip_export,
-                ..BvOpts::default_fast()
-            },
+            BvOpts { verify_fresh: opts.round_trip_export, ..BvOpts::default_fast() },
             alloc,
         ) {
             BvTranslationVerdict::Certified(bv_cert) => {
@@ -1199,14 +1152,13 @@ pub(crate) fn certify_lir_equivalence_with_proofs<'a>(
                 });
             }
             BvTranslationVerdict::Miscompiled(ce) => {
-                let reason = cert_text(alloc, format_args!(
-                    "pass `{pass_name}` refuted by exact bitvector solver: {:?}",
-                    ce.bv_values.as_slice(),
-                ));
+                let reason = cert_text(
+                    alloc,
+                    format_args!("pass `{pass_name}` refuted by exact bitvector solver: {:?}", ce.bv_values.as_slice(),),
+                );
                 return LirCertOutcome::Refuted { reason };
             }
-            BvTranslationVerdict::BudgetExceeded { .. }
-            | BvTranslationVerdict::Refused { .. } => {}
+            BvTranslationVerdict::BudgetExceeded { .. } | BvTranslationVerdict::Refused { .. } => {}
         }
         attach_param_proofs(&mut before_cic, proofs);
         attach_param_proofs(&mut after_cic, proofs);
@@ -1222,18 +1174,19 @@ pub(crate) fn certify_lir_equivalence_with_proofs<'a>(
             })
         }
         ProveVerdict::Refuted(cex) => {
-            let reason = cert_text(alloc, format_args!(
-                "pass `{pass_name}` refuted: {} (inputs={:?}, output={:?})",
-                cex.reason.as_str(),
-                cex.inputs.as_slice(),
-                cex.output,
-            ));
+            let reason = cert_text(
+                alloc,
+                format_args!(
+                    "pass `{pass_name}` refuted: {} (inputs={:?}, output={:?})",
+                    cex.reason.as_str(),
+                    cex.inputs.as_slice(),
+                    cex.output,
+                ),
+            );
             LirCertOutcome::Refuted { reason }
         }
         ProveVerdict::Vacuous { reason } => LirCertOutcome::Refuted { reason },
-        ProveVerdict::Open { remaining_goals, fuel_used } => {
-            LirCertOutcome::Open { remaining_goals, fuel_used }
-        }
+        ProveVerdict::Open { remaining_goals, fuel_used } => LirCertOutcome::Open { remaining_goals, fuel_used },
         ProveVerdict::Refused { reason } => LirCertOutcome::Unsupported { reason },
     }
 }
@@ -1330,10 +1283,9 @@ impl BvTrap {
     fn first(bv: &mut BvBuilder<'_>, a: Option<Self>, b: Option<Self>) -> Option<Self> {
         match (a, b) {
             (None, other) | (other, None) => other,
-            (Some(a), Some(b)) => Some(Self {
-                when: bv.pred_or(a.when, b.when),
-                reason: bv.bv_ite(a.when, a.reason, b.reason),
-            }),
+            (Some(a), Some(b)) => {
+                Some(Self { when: bv.pred_or(a.when, b.when), reason: bv.bv_ite(a.when, a.reason, b.reason) })
+            }
         }
     }
 }
@@ -1358,10 +1310,8 @@ fn lower_bv_ty(ty: Ty) -> Result<BvScalarTy, CertLowerError> {
         Scalar::I16 => Ok(BvScalarTy::Bits(16)),
         Scalar::I32 => Ok(BvScalarTy::Bits(32)),
         Scalar::I64 => Ok(BvScalarTy::Bits(64)),
-        Scalar::None | Scalar::I128 | Scalar::F16 | Scalar::F32 | Scalar::F64
-        | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => {
-            Err(CertLowerError::UnsupportedType { ty })
-        }
+        Scalar::None | Scalar::I128 | Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 | Scalar::Ptr
+        | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => Err(CertLowerError::UnsupportedType { ty }),
     }
 }
 
@@ -1371,10 +1321,7 @@ fn lower_bv_ret_ty(view: View<'_>) -> Result<BvScalarTy, CertLowerError> {
     }
     let sig_idx = usize::try_from(view.head.sig).unwrap_or(usize::MAX);
     if sig_idx >= view.sigs.len() {
-        return Err(CertLowerError::MalformedIr {
-            inst: 0,
-            reason: "function signature index out of bounds",
-        });
+        return Err(CertLowerError::MalformedIr { inst: 0, reason: "function signature index out of bounds" });
     }
     let sig = view.sig(SigId(view.head.sig));
     match sig.rets {
@@ -1409,21 +1356,19 @@ impl<'a, 'b> BvLowerCtx<'a, 'b, '_> {
     fn bind(&mut self, inst: usize, val: BvVal) {
         if let Some(slot) = self.val_env.get_mut(inst) {
             let prev = *slot;
-            with alloc = self.alloc { self.undo.push((inst, prev)); }
+            with alloc = self.alloc {
+                self.undo.push((inst, prev));
+            }
             *slot = Some(val);
         }
     }
 
     #[inline]
     fn lookup(&self, inst: usize, at_inst: usize) -> Result<BvVal, CertLowerError> {
-        self.val_env
-            .get(inst)
-            .copied()
-            .flatten()
-            .ok_or(CertLowerError::MalformedIr {
-                inst: at_inst,
-                reason: "operand used before definition in bitvector DAG lowering",
-            })
+        self.val_env.get(inst).copied().flatten().ok_or(CertLowerError::MalformedIr {
+            inst: at_inst,
+            reason: "operand used before definition in bitvector DAG lowering",
+        })
     }
 
     fn unwind(&mut self, mark: usize) {
@@ -1457,13 +1402,7 @@ fn opt_pred_or(bv: &mut BvBuilder<'_>, a: Option<PredId>, b: Option<PredId>) -> 
     match (a, b) {
         (None, None) => None,
         (Some(p), None) | (None, Some(p)) => Some(p),
-        (Some(x), Some(y)) => {
-            if x == y {
-                Some(x)
-            } else {
-                Some(bv.pred_or(x, y))
-            }
-        }
+        (Some(x), Some(y)) => if x == y { Some(x) } else { Some(bv.pred_or(x, y)) },
     }
 }
 
@@ -1479,12 +1418,7 @@ fn pred_ite(bv: &mut BvBuilder<'_>, cond: PredId, t: PredId, e: PredId) -> PredI
 }
 
 #[inline]
-fn opt_pred_ite(
-    bv: &mut BvBuilder<'_>,
-    cond: PredId,
-    t: Option<PredId>,
-    e: Option<PredId>,
-) -> Option<PredId> {
+fn opt_pred_ite(bv: &mut BvBuilder<'_>, cond: PredId, t: Option<PredId>, e: Option<PredId>) -> Option<PredId> {
     match (t, e) {
         (None, None) => None,
         (Some(tp), None) => Some(bv.pred_and(cond, tp)),
@@ -1506,10 +1440,9 @@ fn bv_val_ite(
     match (then_val, else_val) {
         (BvVal::Unit, BvVal::Unit) => Ok(BvVal::Unit),
         (BvVal::Bool(t), BvVal::Bool(e)) => Ok(BvVal::Bool(pred_ite(bv, cond, t, e))),
-        (
-            BvVal::Bv { id: t, width: tw, known_const: tk },
-            BvVal::Bv { id: e, width: ew, known_const: ek },
-        ) if tw == ew => {
+        (BvVal::Bv { id: t, width: tw, known_const: tk }, BvVal::Bv { id: e, width: ew, known_const: ek })
+            if tw == ew =>
+        {
             if t == e {
                 Ok(BvVal::Bv { id: t, width: tw, known_const: tk })
             } else {
@@ -1542,10 +1475,9 @@ fn merge_bv_outcomes(
             let not_cond = bv.pred_not(cond);
             Some(BvTrap { when: bv.pred_and(not_cond, e.when), ..e })
         }
-        (Some(t), Some(e)) => Some(BvTrap {
-            when: pred_ite(bv, cond, t.when, e.when),
-            reason: bv.bv_ite(cond, t.reason, e.reason),
-        }),
+        (Some(t), Some(e)) => {
+            Some(BvTrap { when: pred_ite(bv, cond, t.when, e.when), reason: bv.bv_ite(cond, t.reason, e.reason) })
+        }
     };
     let ub = opt_pred_ite(bv, cond, then_out.ub, else_out.ub);
     Ok(BvOutcome { val, trap, ub })
@@ -1588,19 +1520,19 @@ fn lower_view_into_bv<'a>(
     check_lower_scratch(view)?;
     let mut val_env = {
         let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(view.len()) },
-            move |v: Vec<Option<BvVal>>| with alloc = scratch_alloc { v.free() },
-        )
+        LinearGuard::new(with alloc = scratch_alloc { Vec::with_capacity(view.len()) }, move |v: Vec<Option<BvVal>>| {
+            with alloc = scratch_alloc { v.free() }
+        })
     };
     for _ in 0..view.len() {
         with alloc = alloc { val_env.push(None) };
     }
     for (p_inst, &param_val) in view.params(Block(0)).zip(shared_params.iter()) {
-        *val_env.as_mut_slice().get_mut(p_inst).ok_or(CertLowerError::MalformedIr {
-            inst: p_inst,
-            reason: "parameter index out of bounds",
-        })? = Some(param_val);
+        *val_env
+            .as_mut_slice()
+            .get_mut(p_inst)
+            .ok_or(CertLowerError::MalformedIr { inst: p_inst, reason: "parameter index out of bounds" })? =
+            Some(param_val);
     }
     let mut tails = {
         let scratch_alloc = alloc;
@@ -1614,10 +1546,9 @@ fn lower_view_into_bv<'a>(
     }
     let mut undo = {
         let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::new() },
-            move |v: Vec<(usize, Option<BvVal>)>| with alloc = scratch_alloc { v.free() },
-        )
+        LinearGuard::new(with alloc = scratch_alloc { Vec::new() }, move |v: Vec<(usize, Option<BvVal>)>| {
+            with alloc = scratch_alloc { v.free() }
+        })
     };
     let mut ctx = BvLowerCtx {
         bv,
@@ -1638,10 +1569,7 @@ fn lower_bv_target<'a, 'b>(
     ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<BvOutcome, CertLowerError> {
     if target.block.index() >= view.blocks() {
-        return Err(CertLowerError::MalformedIr {
-            inst: at_inst,
-            reason: "branch target block index out of bounds",
-        });
+        return Err(CertLowerError::MalformedIr { inst: at_inst, reason: "branch target block index out of bounds" });
     }
     let params = view.params(target.block);
     if params.end > view.len() || params.len() != target.args.len() {
@@ -1652,10 +1580,9 @@ fn lower_bv_target<'a, 'b>(
     }
     let mut arg_vals = {
         let scratch_alloc = ctx.alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(target.args.len()) },
-            move |v: Vec<BvVal>| with alloc = scratch_alloc { v.free() },
-        )
+        LinearGuard::new(with alloc = scratch_alloc { Vec::with_capacity(target.args.len()) }, move |v: Vec<BvVal>| {
+            with alloc = scratch_alloc { v.free() }
+        })
     };
     for arg in target.args.iter() {
         with alloc = ctx.alloc { arg_vals.push(ctx.lookup(arg.index(), at_inst)?) };
@@ -1677,10 +1604,7 @@ fn lower_bv_block<'a, 'b>(
 ) -> Result<BvOutcome, CertLowerError> {
     let bi = block.index();
     if bi >= view.blocks() {
-        return Err(CertLowerError::MalformedIr {
-            inst: 0,
-            reason: "block index out of bounds",
-        });
+        return Err(CertLowerError::MalformedIr { inst: 0, reason: "block index out of bounds" });
     }
     let parent = ctx.tails.scope;
     if let Some(value) = ctx.tails.enter(block, view.params(block).len() != 0)? {
@@ -1714,10 +1638,7 @@ fn lower_bv_block_prefix<'a, 'b>(
                 ctx.bump_node()?;
                 let mut ops = view.operands(inst);
                 let BvVal::Bool(cond) = ctx.lookup(ops.value().index(), inst)? else {
-                    return Err(CertLowerError::MalformedIr {
-                        inst,
-                        reason: "assume condition must have i1 type",
-                    });
+                    return Err(CertLowerError::MalformedIr { inst, reason: "assume condition must have i1 type" });
                 };
                 let not_cond = ctx.bv.pred_not(cond);
                 let gated_ub = match block_trap {
@@ -1734,10 +1655,13 @@ fn lower_bv_block_prefix<'a, 'b>(
                 let ty = cert_ty(view, inst)?;
                 let bv_ty = lower_bv_ty(ty)?;
                 let width = ty.bits(view.head.ptr_bits);
-                let raw = iconst_value(*view.data.get(inst).ok_or(CertLowerError::MalformedIr {
-                    inst,
-                    reason: "constant data index out of bounds",
-                })?, width);
+                let raw = iconst_value(
+                    *view
+                        .data
+                        .get(inst)
+                        .ok_or(CertLowerError::MalformedIr { inst, reason: "constant data index out of bounds" })?,
+                    width,
+                );
                 let val = match bv_ty {
                     BvScalarTy::Bool => {
                         let p = ctx.bv.pred_const((raw & 1) != 0);
@@ -1803,10 +1727,7 @@ fn lower_bv_block_prefix<'a, 'b>(
                 lower_bv_ty(ty)?;
                 let mut ops = view.operands(inst);
                 let BvVal::Bool(cond) = ctx.lookup(ops.value().index(), inst)? else {
-                    return Err(CertLowerError::MalformedIr {
-                        inst,
-                        reason: "select condition must have i1 type",
-                    });
+                    return Err(CertLowerError::MalformedIr { inst, reason: "select condition must have i1 type" });
                 };
                 let then_val = ctx.lookup(ops.value().index(), inst)?;
                 let else_val = ctx.lookup(ops.value().index(), inst)?;
@@ -1836,16 +1757,11 @@ fn lower_bv_block_prefix<'a, 'b>(
                 ctx.bind(inst, val);
             }
             CertOp::Term(term) => {
-                return Ok(BlockBodyState {
-                    term, term_inst: inst, trap: block_trap, ub: block_ub,
-                });
+                return Ok(BlockBodyState { term, term_inst: inst, trap: block_trap, ub: block_ub });
             }
         }
     }
-    Err(CertLowerError::MalformedIr {
-        inst: view.block(block).start,
-        reason: "block ended without a terminator",
-    })
+    Err(CertLowerError::MalformedIr { inst: view.block(block).start, reason: "block ended without a terminator" })
 }
 
 fn lower_bv_block_inner<'a, 'b>(
@@ -1895,10 +1811,7 @@ fn lower_bv_block_inner<'a, 'b>(
             ctx.bump_node()?;
             let mut ops = view.operands(inst);
             let BvVal::Bool(cond) = ctx.lookup(ops.value().index(), inst)? else {
-                return Err(CertLowerError::MalformedIr {
-                    inst,
-                    reason: "branch condition must have i1 type",
-                });
+                return Err(CertLowerError::MalformedIr { inst, reason: "branch condition must have i1 type" });
             };
             let then_target = ops.target();
             let else_target = ops.target();
@@ -1918,12 +1831,11 @@ fn lower_bv_block_inner<'a, 'b>(
             let default_target = ops.target();
             let cases = ops.cases(scrut_val);
             let mut case_list = {
-        let scratch_alloc = ctx.alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::new() },
-            move |v: Vec<(u64, Target<'_>)>| with alloc = scratch_alloc { v.free() },
-        )
-    };
+                let scratch_alloc = ctx.alloc;
+                LinearGuard::new(with alloc = scratch_alloc { Vec::new() }, move |v: Vec<(u64, Target<'_>)>| {
+                    with alloc = scratch_alloc { v.free() }
+                })
+            };
             for (words, tgt) in cases {
                 let k = u64::try_from(wide_value(words, scrut_width)).unwrap_or(0);
                 with alloc = ctx.alloc { case_list.push((k, tgt)) };
@@ -1933,22 +1845,13 @@ fn lower_bv_block_inner<'a, 'b>(
                 ctx.bump_node()?;
                 let arm = lower_bv_target(view, tgt, ret_ty, inst, ctx)?;
                 let cond = match scrut {
-                    BvVal::Bool(p) => {
-                        if (k & 1) != 0 {
-                            p
-                        } else {
-                            ctx.bv.pred_not(p)
-                        }
-                    }
+                    BvVal::Bool(p) => if (k & 1) != 0 { p } else { ctx.bv.pred_not(p) },
                     BvVal::Bv { id, width, .. } => {
                         let lit = ctx.bv.bv_const(k, width);
                         ctx.bv.cmp(BvCmp::Eq, id, lit)
                     }
                     BvVal::Unit => {
-                        return Err(CertLowerError::MalformedIr {
-                            inst,
-                            reason: "switch scrutinee cannot be unit",
-                        });
+                        return Err(CertLowerError::MalformedIr { inst, reason: "switch scrutinee cannot be unit" });
                     }
                 };
                 acc = merge_bv_outcomes(ctx.bv, cond, arm, acc, inst)?;
@@ -1990,12 +1893,7 @@ fn lower_bv_unary<'a, 'b>(
     }
 }
 
-fn mask_bv_shift_amt(
-    bv: &mut BvBuilder<'_>,
-    rhs_id: BvId,
-    rhs_const: Option<u64>,
-    width: u8,
-) -> BvId {
+fn mask_bv_shift_amt(bv: &mut BvBuilder<'_>, rhs_id: BvId, rhs_const: Option<u64>, width: u8) -> BvId {
     let shift_mask = u64::from(width - 1);
     if let Some(k) = rhs_const {
         bv.bv_const(k & shift_mask, width)
@@ -2020,18 +1918,21 @@ fn lower_bv_binary<'a, 'b>(
 
     if bv_ty == BvScalarTy::Bool {
         let (BvVal::Bool(a), BvVal::Bool(b)) = (lhs, rhs) else {
-            return Err(CertLowerError::MalformedIr {
-                inst,
-                reason: "boolean binary op expects i1 operands",
-            });
+            return Err(CertLowerError::MalformedIr { inst, reason: "boolean binary op expects i1 operands" });
         };
         let p = match op {
             CertBinary::And | CertBinary::Mul => ctx.bv.pred_and(a, b),
             CertBinary::Or => ctx.bv.pred_or(a, b),
             CertBinary::Xor | CertBinary::Add | CertBinary::Sub => ctx.bv.pred_xor(a, b),
             CertBinary::Shl | CertBinary::Lshr | CertBinary::Ashr => a,
-            CertBinary::Udiv | CertBinary::Urem | CertBinary::Sdiv | CertBinary::Srem
-            | CertBinary::Umin | CertBinary::Umax | CertBinary::Smin | CertBinary::Smax => {
+            CertBinary::Udiv
+            | CertBinary::Urem
+            | CertBinary::Sdiv
+            | CertBinary::Srem
+            | CertBinary::Umin
+            | CertBinary::Umax
+            | CertBinary::Smin
+            | CertBinary::Smax => {
                 return Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst });
             }
         };
@@ -2041,21 +1942,11 @@ fn lower_bv_binary<'a, 'b>(
     let BvScalarTy::Bits(w) = bv_ty else {
         return Err(CertLowerError::UnsupportedType { ty });
     };
-    let (
-        BvVal::Bv { id: a, width: aw, .. },
-        BvVal::Bv { id: b, width: bw, known_const: b_const },
-    ) = (lhs, rhs)
-    else {
-        return Err(CertLowerError::MalformedIr {
-            inst,
-            reason: "integer binary op expects bitvector operands",
-        });
+    let (BvVal::Bv { id: a, width: aw, .. }, BvVal::Bv { id: b, width: bw, known_const: b_const }) = (lhs, rhs) else {
+        return Err(CertLowerError::MalformedIr { inst, reason: "integer binary op expects bitvector operands" });
     };
     if aw != w || bw != w {
-        return Err(CertLowerError::MalformedIr {
-            inst,
-            reason: "binary op operand widths do not match result width",
-        });
+        return Err(CertLowerError::MalformedIr { inst, reason: "binary op operand widths do not match result width" });
     }
 
     match op {
@@ -2124,10 +2015,7 @@ fn lower_bv_binary<'a, 'b>(
                 Some(k) if k != 0 => None,
                 Some(_) | None => {
                     let zero = ctx.bv.bv_const(0, w);
-                    Some(BvTrap {
-                        when: ctx.bv.cmp(BvCmp::Eq, b, zero),
-                        reason: ctx.bv.bv_const(DIV_ZERO, 64),
-                    })
+                    Some(BvTrap { when: ctx.bv.cmp(BvCmp::Eq, b, zero), reason: ctx.bv.bv_const(DIV_ZERO, 64) })
                 }
             };
             let id = ctx.bv.bv_bin(bv_op, a, b);
@@ -2157,10 +2045,7 @@ fn lower_bv_signed_div_rem<'a, 'b>(
     let all_ones = width_mask(u32::from(width));
     let rhs_zero = match b_const {
         Some(k) if k != 0 => None,
-        Some(_) | None => Some(BvTrap {
-            when: ctx.bv.cmp(BvCmp::Eq, b, zero),
-            reason: ctx.bv.bv_const(DIV_ZERO, 64),
-        }),
+        Some(_) | None => Some(BvTrap { when: ctx.bv.cmp(BvCmp::Eq, b, zero), reason: ctx.bv.bv_const(DIV_ZERO, 64) }),
     };
 
     if op == CertBinary::Sdiv {
@@ -2176,10 +2061,7 @@ fn lower_bv_signed_div_rem<'a, 'b>(
                 let neg_one = ctx.bv.bv_const(all_ones, width);
                 let is_min = ctx.bv.cmp(BvCmp::Eq, a, min_v);
                 let is_neg_one = ctx.bv.cmp(BvCmp::Eq, b, neg_one);
-                Some(BvTrap {
-                    when: ctx.bv.pred_and(is_min, is_neg_one),
-                    reason: ctx.bv.bv_const(DIV_OVERFLOW, 64),
-                })
+                Some(BvTrap { when: ctx.bv.pred_and(is_min, is_neg_one), reason: ctx.bv.bv_const(DIV_OVERFLOW, 64) })
             }
         };
         let trap = BvTrap::first(ctx.bv, rhs_zero, overflow);
@@ -2209,10 +2091,7 @@ fn lower_bv_icmp<'a, 'b>(
 
     if bv_ty == BvScalarTy::Bool {
         let (BvVal::Bool(a), BvVal::Bool(b)) = (lhs, rhs) else {
-            return Err(CertLowerError::MalformedIr {
-                inst,
-                reason: "boolean icmp expects i1 operands",
-            });
+            return Err(CertLowerError::MalformedIr { inst, reason: "boolean icmp expects i1 operands" });
         };
         let p = match cond {
             IntCond::Eq => ctx.bv.pred_iff(a, b),
@@ -2231,18 +2110,11 @@ fn lower_bv_icmp<'a, 'b>(
         return Ok(BvVal::Bool(p));
     }
 
-    let (BvVal::Bv { id: a, width: aw, .. }, BvVal::Bv { id: b, width: bw, .. }) = (lhs, rhs)
-    else {
-        return Err(CertLowerError::MalformedIr {
-            inst,
-            reason: "integer icmp expects bitvector operands",
-        });
+    let (BvVal::Bv { id: a, width: aw, .. }, BvVal::Bv { id: b, width: bw, .. }) = (lhs, rhs) else {
+        return Err(CertLowerError::MalformedIr { inst, reason: "integer icmp expects bitvector operands" });
     };
     if aw != bw {
-        return Err(CertLowerError::MalformedIr {
-            inst,
-            reason: "icmp operands have mismatched bitvector widths",
-        });
+        return Err(CertLowerError::MalformedIr { inst, reason: "icmp operands have mismatched bitvector widths" });
     }
     let bv_cmp = match cond {
         IntCond::Eq => BvCmp::Eq,
@@ -2329,28 +2201,27 @@ fn lower_bv_convert<'a, 'b>(
             }
         }
         (CertConvert::Trunc, BvVal::Bool(p), BvScalarTy::Bool) => Ok(BvVal::Bool(p)),
-        (CertConvert::Zext | CertConvert::Sext | CertConvert::Trunc,
-            BvVal::Unit, BvScalarTy::Unit | BvScalarTy::Bool | BvScalarTy::Bits(_))
-        | (CertConvert::Zext | CertConvert::Sext | CertConvert::Trunc,
-            BvVal::Bool(_) | BvVal::Bv { .. }, BvScalarTy::Unit)
-        | (CertConvert::Zext | CertConvert::Sext,
-            BvVal::Bool(_) | BvVal::Bv { .. }, BvScalarTy::Bool)
+        (
+            CertConvert::Zext | CertConvert::Sext | CertConvert::Trunc,
+            BvVal::Unit,
+            BvScalarTy::Unit | BvScalarTy::Bool | BvScalarTy::Bits(_),
+        )
+        | (
+            CertConvert::Zext | CertConvert::Sext | CertConvert::Trunc,
+            BvVal::Bool(_) | BvVal::Bv { .. },
+            BvScalarTy::Unit,
+        )
+        | (CertConvert::Zext | CertConvert::Sext, BvVal::Bool(_) | BvVal::Bv { .. }, BvScalarTy::Bool)
         | (CertConvert::Trunc, BvVal::Bool(_), BvScalarTy::Bits(_)) => {
             Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst })
         }
     }
 }
 
-fn build_bv_refinement_goal(
-    bv: &mut BvBuilder<'_>,
-    before_out: BvOutcome,
-    after_out: BvOutcome,
-) -> Option<PredId> {
+fn build_bv_refinement_goal(bv: &mut BvBuilder<'_>, before_out: BvOutcome, after_out: BvOutcome) -> Option<PredId> {
     let vals_eq = bv_val_eq(bv, before_out.val, after_out.val)?;
 
-    Some(build_trap_ub_guarded_goal(
-        bv, before_out.trap, before_out.ub, after_out.trap, after_out.ub, vals_eq,
-    ))
+    Some(build_trap_ub_guarded_goal(bv, before_out.trap, before_out.ub, after_out.trap, after_out.ub, vals_eq))
 }
 
 /// Maximum number of canonical loop header phis supported by `validate_canonical_loop_bv_lrat`.
@@ -2446,11 +2317,7 @@ fn build_trap_ub_guarded_goal(
     after_ub: Option<PredId>,
     body_when_no_trap: PredId,
 ) -> PredId {
-    if before_ub.is_none()
-        && after_ub.is_none()
-        && before_trap.is_none()
-        && after_trap.is_none()
-    {
+    if before_ub.is_none() && after_ub.is_none() && before_trap.is_none() && after_trap.is_none() {
         return body_when_no_trap;
     }
     let trap_eq = match (before_trap, after_trap) {
@@ -2538,14 +2405,13 @@ fn match_canonical_single_backedge_loop(view: View<'_>) -> Option<CanonicalLoopI
     let _cond = hdr_ops.value();
     let then_tgt = hdr_ops.target();
     let else_tgt = hdr_ops.target();
-    let (back_is_then, back_tgt, exit_tgt) =
-        if then_tgt.block == header && else_tgt.block != header {
-            (true, then_tgt, else_tgt)
-        } else if else_tgt.block == header && then_tgt.block != header {
-            (false, else_tgt, then_tgt)
-        } else {
-            return None;
-        };
+    let (back_is_then, back_tgt, exit_tgt) = if then_tgt.block == header && else_tgt.block != header {
+        (true, then_tgt, else_tgt)
+    } else if else_tgt.block == header && then_tgt.block != header {
+        (false, else_tgt, then_tgt)
+    } else {
+        return None;
+    };
     let exit = exit_tgt.block;
     if exit == preheader || exit == header || exit.index() >= view.blocks() {
         return None;
@@ -2639,9 +2505,7 @@ fn detect_osr_aux(
 }
 
 fn bv_sub_opt(bv: &mut BvBuilder<'_>, lhs: BvVal, rhs: BvVal) -> Option<(BvId, u8)> {
-    let (BvVal::Bv { id: a, width: wa, .. }, BvVal::Bv { id: b, width: wb, known_const: kb }) =
-        (lhs, rhs)
-    else {
+    let (BvVal::Bv { id: a, width: wa, .. }, BvVal::Bv { id: b, width: wb, known_const: kb }) = (lhs, rhs) else {
         return None;
     };
     if wa != wb {
@@ -2669,11 +2533,7 @@ fn build_osr_invariant(
     delta_val: BvVal,
     iv_is_inc: bool,
 ) -> Option<PredId> {
-    let (steps_id, w) = if iv_is_inc {
-        bv_sub_opt(bv, iv_val, init_iv)?
-    } else {
-        bv_sub_opt(bv, init_iv, iv_val)?
-    };
+    let (steps_id, w) = if iv_is_inc { bv_sub_opt(bv, iv_val, init_iv)? } else { bv_sub_opt(bv, init_iv, iv_val)? };
     let BvVal::Bv { id: delta_id, width: dw, .. } = delta_val else {
         return None;
     };
@@ -2701,10 +2561,11 @@ fn lower_canonical_preheader<'a>(
         val_env.push(None);
     }
     for (p_inst, &param_val) in view.params(info.preheader).zip(shared_params.iter()) {
-        *val_env.as_mut_slice().get_mut(p_inst).ok_or(CertLowerError::MalformedIr {
-            inst: p_inst,
-            reason: "parameter index out of bounds",
-        })? = Some(param_val);
+        *val_env
+            .as_mut_slice()
+            .get_mut(p_inst)
+            .ok_or(CertLowerError::MalformedIr { inst: p_inst, reason: "parameter index out of bounds" })? =
+            Some(param_val);
     }
     let mut tails = crate::guard_vec(Vec::with_capacity(view.blocks()), alloc);
     for _ in 0..view.blocks() {
@@ -2752,10 +2613,11 @@ fn lower_canonical_step<'a>(
         val_env.push(None);
     }
     for (p_inst, &param_val) in view.params(info.preheader).zip(shared_params.iter()) {
-        *val_env.as_mut_slice().get_mut(p_inst).ok_or(CertLowerError::MalformedIr {
-            inst: p_inst,
-            reason: "parameter index out of bounds",
-        })? = Some(param_val);
+        *val_env
+            .as_mut_slice()
+            .get_mut(p_inst)
+            .ok_or(CertLowerError::MalformedIr { inst: p_inst, reason: "parameter index out of bounds" })? =
+            Some(param_val);
     }
     let mut tails = crate::guard_vec(Vec::with_capacity(view.blocks()), alloc);
     for _ in 0..view.blocks() {
@@ -2789,10 +2651,7 @@ fn lower_canonical_step<'a>(
     // 2. Bind loop-header phis to symbolic state vector and lower one iteration of `header`.
     let hdr_params = view.params(info.header);
     if hdr_params.len() != sym_phis.len() {
-        return Err(CertLowerError::MalformedIr {
-            inst: info.hdr_br_inst,
-            reason: "symbolic loop phi count mismatch",
-        });
+        return Err(CertLowerError::MalformedIr { inst: info.hdr_br_inst, reason: "symbolic loop phi count mismatch" });
     }
     for (p_inst, &phi_val) in hdr_params.zip(sym_phis.iter()) {
         ctx.bind(p_inst, phi_val);
@@ -2829,14 +2688,16 @@ fn lower_canonical_step<'a>(
 
     // 3. Lower the exit DAG while marking `preheader` and `header` as `visiting` so any nested
     //    or unstructured back-edge from the exit path is loudly refused with `LoopNotSupported`.
-    *ctx.tails.blocks.get_mut(info.preheader.index()).ok_or(CertLowerError::MalformedIr {
-        inst: info.hdr_br_inst,
-        reason: "loop preheader index out of bounds",
-    })? = Tail::Visiting;
-    *ctx.tails.blocks.get_mut(info.header.index()).ok_or(CertLowerError::MalformedIr {
-        inst: info.hdr_br_inst,
-        reason: "loop header index out of bounds",
-    })? = Tail::Visiting;
+    *ctx.tails
+        .blocks
+        .get_mut(info.preheader.index())
+        .ok_or(CertLowerError::MalformedIr { inst: info.hdr_br_inst, reason: "loop preheader index out of bounds" })? =
+        Tail::Visiting;
+    *ctx.tails
+        .blocks
+        .get_mut(info.header.index())
+        .ok_or(CertLowerError::MalformedIr { inst: info.hdr_br_inst, reason: "loop header index out of bounds" })? =
+        Tail::Visiting;
     // The memo is local to this step and is discarded after exit lowering.
     let exit_out = lower_bv_target(view, exit_tgt, ret_ty, hdr_state.term_inst, &mut ctx)?;
 
@@ -2881,10 +2742,10 @@ fn init_shared_entry_params<'a>(
             }
         };
         if b_ty != a_ty {
-            let reason = cert_text(alloc, format_args!(
-                "param {idx} type mismatch in pass `{pass_name}`: before {:?} vs after {:?}",
-                b_ty, a_ty
-            ));
+            let reason = cert_text(
+                alloc,
+                format_args!("param {idx} type mismatch in pass `{pass_name}`: before {:?} vs after {:?}", b_ty, a_ty),
+            );
             return Err(reason);
         }
         let pval = match b_ty {
@@ -2894,9 +2755,7 @@ fn init_shared_entry_params<'a>(
                 BvVal::Bv { id, width: w, known_const: None }
             }
             BvScalarTy::Unit => {
-                let reason = cert_text(alloc, format_args!(
-                    "param {idx} in pass `{pass_name}` cannot be unit"
-                ));
+                let reason = cert_text(alloc, format_args!("param {idx} in pass `{pass_name}` cannot be unit"));
                 return Err(reason);
             }
         };
@@ -2904,8 +2763,7 @@ fn init_shared_entry_params<'a>(
     }
 
     for proof in proofs {
-        let Some(&BvVal::Bv { id, width, .. }) = shared_params.as_slice().get(proof.param_idx)
-        else {
+        let Some(&BvVal::Bv { id, width, .. }) = shared_params.as_slice().get(proof.param_idx) else {
             continue;
         };
         if proof.non_zero {
@@ -2953,9 +2811,8 @@ fn validate_canonical_loop_bv_lrat<'a>(
     let a_hdr_params = after.params(al.header);
     let k = b_hdr_params.len();
     if k > MAX_LOOP_PHIS {
-        let reason = cert_text(alloc, format_args!(
-            "canonical loop `{pass_name}` has {k} header phis (max {MAX_LOOP_PHIS})",
-        ));
+        let reason =
+            cert_text(alloc, format_args!("canonical loop `{pass_name}` has {k} header phis (max {MAX_LOOP_PHIS})",));
         return BvTranslationVerdict::Refused { reason };
     }
 
@@ -2965,26 +2822,26 @@ fn validate_canonical_loop_bv_lrat<'a>(
         match detect_osr_aux(before, bl, after, al) {
             Some(spec) => Some(spec),
             None => {
-                let reason = cert_text(alloc, format_args!(
-                    "canonical loop `{pass_name}` extra header phi does not match linear OSR pattern"
-                ));
+                let reason = cert_text(
+                    alloc,
+                    format_args!("canonical loop `{pass_name}` extra header phi does not match linear OSR pattern"),
+                );
                 return BvTranslationVerdict::Refused { reason };
             }
         }
     } else {
-        let reason = cert_text(alloc, format_args!(
-            "canonical loop `{pass_name}` phi count mismatch: before {k} vs after {}",
-            a_hdr_params.len()
-        ));
+        let reason = cert_text(
+            alloc,
+            format_args!("canonical loop `{pass_name}` phi count mismatch: before {k} vs after {}", a_hdr_params.len()),
+        );
         return BvTranslationVerdict::Refused { reason };
     };
 
     let mut phi_tys = {
         let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(k) },
-            move |v: Vec<BvScalarTy>| with alloc = scratch_alloc { v.free() },
-        )
+        LinearGuard::new(with alloc = scratch_alloc { Vec::with_capacity(k) }, move |v: Vec<BvScalarTy>| {
+            with alloc = scratch_alloc { v.free() }
+        })
     };
     for (idx, (b_pi, a_pi)) in b_hdr_params.zip(a_hdr_params.take(k)).enumerate() {
         let b_ty = match cert_ty(before, b_pi).and_then(lower_bv_ty) {
@@ -3002,10 +2859,13 @@ fn validate_canonical_loop_bv_lrat<'a>(
             }
         };
         if b_ty != a_ty || b_ty == BvScalarTy::Unit {
-            let reason = cert_text(alloc, format_args!(
-                "canonical loop `{pass_name}` phi {idx} type mismatch: before {:?} vs after {:?}",
-                b_ty, a_ty
-            ));
+            let reason = cert_text(
+                alloc,
+                format_args!(
+                    "canonical loop `{pass_name}` phi {idx} type mismatch: before {:?} vs after {:?}",
+                    b_ty, a_ty
+                ),
+            );
             return BvTranslationVerdict::Refused { reason };
         }
         with alloc = alloc { phi_tys.push(b_ty) };
@@ -3047,30 +2907,25 @@ fn validate_canonical_loop_bv_lrat<'a>(
 
     let mut init_eqs = {
         let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(k) },
-            move |v: Vec<PredId>| with alloc = scratch_alloc { v.free() },
-        )
+        LinearGuard::new(with alloc = scratch_alloc { Vec::with_capacity(k) }, move |v: Vec<PredId>| {
+            with alloc = scratch_alloc { v.free() }
+        })
     };
     for j in 0..k {
-        let Some(eq) = b_base_init.as_slice().get(j).zip(a_base_init.as_slice().get(j))
-            .and_then(|(&lhs, &rhs)| bv_val_eq(&mut base_bv, lhs, rhs)) else {
-            let reason = cert_text(alloc, format_args!(
-                "canonical loop `{pass_name}` initial phi {j} representation mismatch"
-            ));
+        let Some(eq) = b_base_init
+            .as_slice()
+            .get(j)
+            .zip(a_base_init.as_slice().get(j))
+            .and_then(|(&lhs, &rhs)| bv_val_eq(&mut base_bv, lhs, rhs))
+        else {
+            let reason =
+                cert_text(alloc, format_args!("canonical loop `{pass_name}` initial phi {j} representation mismatch"));
             return BvTranslationVerdict::Refused { reason };
         };
         with alloc = alloc { init_eqs.push(eq) };
     }
     let base_body = pred_and_all(&mut base_bv, init_eqs.as_slice());
-    let base_goal = build_trap_ub_guarded_goal(
-        &mut base_bv,
-        b_pre.trap,
-        b_pre.ub,
-        a_pre.trap,
-        a_pre.ub,
-        base_body,
-    );
+    let base_goal = build_trap_ub_guarded_goal(&mut base_bv, b_pre.trap, b_pre.ub, a_pre.trap, a_pre.ub, base_body);
     base_bv.set_goal(base_goal);
 
     let base_cert = match prove_bv(&base_bv, opts, alloc) {
@@ -3096,10 +2951,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
 
     let mut sym_phis = {
         let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(k) },
-            move |v: Vec<BvVal>| with alloc = scratch_alloc { v.free() },
-        )
+        LinearGuard::new(with alloc = scratch_alloc { Vec::with_capacity(k) }, move |v: Vec<BvVal>| {
+            with alloc = scratch_alloc { v.free() }
+        })
     };
     for (j, &ty) in phi_tys.as_slice().iter().enumerate() {
         let Some(phi_name) = phi_label(j) else {
@@ -3114,9 +2968,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
                 BvVal::Bv { id, width: w, known_const: None }
             }
             BvScalarTy::Unit => {
-                let reason = cert_text(alloc, format_args!(
-                    "canonical loop `{pass_name}` phi {j} cannot be unit"
-                ));
+                let reason = cert_text(alloc, format_args!("canonical loop `{pass_name}` phi {j} cannot be unit"));
                 return BvTranslationVerdict::Refused { reason };
             }
         };
@@ -3125,10 +2977,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
 
     let mut after_sym_phis = {
         let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(k + 1) },
-            move |v: Vec<BvVal>| with alloc = scratch_alloc { v.free() },
-        )
+        LinearGuard::new(with alloc = scratch_alloc { Vec::with_capacity(k + 1) }, move |v: Vec<BvVal>| {
+            with alloc = scratch_alloc { v.free() }
+        })
     };
     for &p in sym_phis.as_slice() {
         with alloc = alloc { after_sym_phis.push(p) };
@@ -3198,17 +3049,19 @@ fn validate_canonical_loop_bv_lrat<'a>(
 
     let mut next_eqs = {
         let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(k + 1) },
-            move |v: Vec<PredId>| with alloc = scratch_alloc { v.free() },
-        )
+        LinearGuard::new(with alloc = scratch_alloc { Vec::with_capacity(k + 1) }, move |v: Vec<PredId>| {
+            with alloc = scratch_alloc { v.free() }
+        })
     };
     for j in 0..k {
-        let Some(eq) = b_next.as_slice().get(j).zip(a_next.as_slice().get(j))
-            .and_then(|(&lhs, &rhs)| bv_val_eq(&mut step_bv, lhs, rhs)) else {
-            let reason = cert_text(alloc, format_args!(
-                "canonical loop `{pass_name}` next phi {j} representation mismatch"
-            ));
+        let Some(eq) = b_next
+            .as_slice()
+            .get(j)
+            .zip(a_next.as_slice().get(j))
+            .and_then(|(&lhs, &rhs)| bv_val_eq(&mut step_bv, lhs, rhs))
+        else {
+            let reason =
+                cert_text(alloc, format_args!("canonical loop `{pass_name}` next phi {j} representation mismatch"));
             return BvTranslationVerdict::Refused { reason };
         };
         with alloc = alloc { next_eqs.push(eq) };
@@ -3225,34 +3078,19 @@ fn validate_canonical_loop_bv_lrat<'a>(
             let reason = cert_text(alloc, format_args!("canonical loop `{pass_name}` missing OSR phi"));
             return BvTranslationVerdict::Refused { reason };
         };
-        let Some(inv_cur) = build_osr_invariant(
-            &mut step_bv,
-            iv,
-            iv_init,
-            aux_init,
-            aux_cur,
-            delta_val,
-            spec.iv_is_inc,
-        ) else {
-            let reason = cert_text(alloc, format_args!(
-                "canonical loop `{pass_name}` OSR invariant width mismatch"
-            ));
+        let Some(inv_cur) =
+            build_osr_invariant(&mut step_bv, iv, iv_init, aux_init, aux_cur, delta_val, spec.iv_is_inc)
+        else {
+            let reason = cert_text(alloc, format_args!("canonical loop `{pass_name}` OSR invariant width mismatch"));
             return BvTranslationVerdict::Refused { reason };
         };
         step_bv.add_assume(inv_cur);
 
-        let Some(inv_next) = build_osr_invariant(
-            &mut step_bv,
-            iv_next,
-            iv_init,
-            aux_init,
-            aux_next,
-            delta_val,
-            spec.iv_is_inc,
-        ) else {
-            let reason = cert_text(alloc, format_args!(
-                "canonical loop `{pass_name}` OSR next-state invariant width mismatch"
-            ));
+        let Some(inv_next) =
+            build_osr_invariant(&mut step_bv, iv_next, iv_init, aux_init, aux_next, delta_val, spec.iv_is_inc)
+        else {
+            let reason =
+                cert_text(alloc, format_args!("canonical loop `{pass_name}` OSR next-state invariant width mismatch"));
             return BvTranslationVerdict::Refused { reason };
         };
         with alloc = alloc { next_eqs.push(inv_next) };
@@ -3261,11 +3099,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
     let cond_eq = step_bv.pred_iff(b_step.back_cond, a_step.back_cond);
     let next_all = pred_and_all(&mut step_bv, next_eqs.as_slice());
     let cont_ok = step_bv.pred_implies(b_step.back_cond, next_all);
-    let Some(exit_refines) = build_bv_refinement_goal(&mut step_bv, b_step.exit_out, a_step.exit_out)
-    else {
-        let reason = cert_text(alloc, format_args!(
-            "canonical loop `{pass_name}` exit return value representation mismatch"
-        ));
+    let Some(exit_refines) = build_bv_refinement_goal(&mut step_bv, b_step.exit_out, a_step.exit_out) else {
+        let reason =
+            cert_text(alloc, format_args!("canonical loop `{pass_name}` exit return value representation mismatch"));
         return BvTranslationVerdict::Refused { reason };
     };
     let not_back = step_bv.pred_not(b_step.back_cond);
@@ -3285,16 +3121,18 @@ fn validate_canonical_loop_bv_lrat<'a>(
         BvVerdict::Proved(step_cert) => {
             let mut before_text = super::cap_str_writer(alloc, 0);
             if crate::print::write(before, &mut before_text).is_err() {
-                let reason = cert_text(alloc, format_args!(
-                    "pass `{pass_name}`: failed to serialize pre-pass LIR for certification"
-                ));
+                let reason = cert_text(
+                    alloc,
+                    format_args!("pass `{pass_name}`: failed to serialize pre-pass LIR for certification"),
+                );
                 return BvTranslationVerdict::Refused { reason };
             }
             let mut after_text = super::cap_str_writer(alloc, 0);
             if crate::print::write(after, &mut after_text).is_err() {
-                let reason = cert_text(alloc, format_args!(
-                    "pass `{pass_name}`: failed to serialize post-pass LIR for certification"
-                ));
+                let reason = cert_text(
+                    alloc,
+                    format_args!("pass `{pass_name}`: failed to serialize post-pass LIR for certification"),
+                );
                 return BvTranslationVerdict::Refused { reason };
             }
             let before_blake3 = blake3_bytes(before_text.as_str().as_bytes());
@@ -3322,17 +3160,14 @@ fn validate_canonical_loop_bv_lrat<'a>(
                     verified,
                 }),
                 Err(err) => {
-                    let reason = cert_text(alloc, format_args!(
-                        "pcc verification failed for `{pass_name}`: {}", err.as_str()
-                    ));
+                    let reason =
+                        cert_text(alloc, format_args!("pcc verification failed for `{pass_name}`: {}", err.as_str()));
                     BvTranslationVerdict::Refused { reason }
                 }
             }
         }
         BvVerdict::Refuted(ce) => BvTranslationVerdict::Miscompiled(ce),
-        BvVerdict::BudgetExceeded { conflicts } => {
-            BvTranslationVerdict::BudgetExceeded { conflicts }
-        }
+        BvVerdict::BudgetExceeded { conflicts } => BvTranslationVerdict::BudgetExceeded { conflicts },
         BvVerdict::Refused { reason } => BvTranslationVerdict::Refused { reason },
     }
 }
@@ -3384,38 +3219,30 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
         || before_params.len() != after_params.len()
         || before_ret_ty != after_ret_ty
     {
-        let reason = cert_text(alloc, format_args!(
-            "signature mismatch in pass `{pass_name}`: before ({} params -> {:?}) vs after ({} params -> {:?})",
-            before_params.len(),
-            before_ret_ty,
-            after_params.len(),
-            after_ret_ty,
-        ));
+        let reason = cert_text(
+            alloc,
+            format_args!(
+                "signature mismatch in pass `{pass_name}`: before ({} params -> {:?}) vs after ({} params -> {:?})",
+                before_params.len(),
+                before_ret_ty,
+                after_params.len(),
+                after_ret_ty,
+            ),
+        );
         return BvTranslationVerdict::Refused { reason };
     }
     if before_params.len() > PARAM_NAMES.len() {
-        let reason = cert_text(alloc, format_args!(
-            "pass `{pass_name}`: {}",
-            CertLowerError::TooManyParams { count: before_params.len() }
-        ));
+        let reason = cert_text(
+            alloc,
+            format_args!("pass `{pass_name}`: {}", CertLowerError::TooManyParams { count: before_params.len() }),
+        );
         return BvTranslationVerdict::Refused { reason };
     }
 
-    if let (Some(bl), Some(al)) = (
-        match_canonical_single_backedge_loop(before),
-        match_canonical_single_backedge_loop(after),
-    ) {
-        return validate_canonical_loop_bv_lrat(
-            pass_name,
-            before,
-            after,
-            bl,
-            al,
-            before_ret_ty,
-            proofs,
-            opts,
-            alloc,
-        );
+    if let (Some(bl), Some(al)) =
+        (match_canonical_single_backedge_loop(before), match_canonical_single_backedge_loop(after))
+    {
+        return validate_canonical_loop_bv_lrat(pass_name, before, after, bl, al, before_ret_ty, proofs, opts, alloc);
     }
 
     let mut bv = BvBuilder::new_in(alloc);
@@ -3427,27 +3254,26 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
         return BvTranslationVerdict::Refused { reason };
     }
 
-    let before_out =
-        match lower_view_into_bv(before, before_ret_ty, shared_params.as_slice(), &mut bv, alloc) {
-            Ok(o) => o,
-            Err(err) => {
-                let reason = cert_text(alloc, format_args!("before: {err}"));
-                return BvTranslationVerdict::Refused { reason };
-            }
-        };
-    let after_out =
-        match lower_view_into_bv(after, after_ret_ty, shared_params.as_slice(), &mut bv, alloc) {
-            Ok(o) => o,
-            Err(err) => {
-                let reason = cert_text(alloc, format_args!("after: {err}"));
-                return BvTranslationVerdict::Refused { reason };
-            }
-        };
+    let before_out = match lower_view_into_bv(before, before_ret_ty, shared_params.as_slice(), &mut bv, alloc) {
+        Ok(o) => o,
+        Err(err) => {
+            let reason = cert_text(alloc, format_args!("before: {err}"));
+            return BvTranslationVerdict::Refused { reason };
+        }
+    };
+    let after_out = match lower_view_into_bv(after, after_ret_ty, shared_params.as_slice(), &mut bv, alloc) {
+        Ok(o) => o,
+        Err(err) => {
+            let reason = cert_text(alloc, format_args!("after: {err}"));
+            return BvTranslationVerdict::Refused { reason };
+        }
+    };
 
     let Some(goal) = build_bv_refinement_goal(&mut bv, before_out, after_out) else {
-        let reason = cert_text(alloc, format_args!(
-            "pass `{pass_name}`: return value representation mismatch between before and after"
-        ));
+        let reason = cert_text(
+            alloc,
+            format_args!("pass `{pass_name}`: return value representation mismatch between before and after"),
+        );
         return BvTranslationVerdict::Refused { reason };
     };
     bv.set_goal(goal);
@@ -3456,16 +3282,18 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
         BvVerdict::Proved(lrat_cert) => {
             let mut before_text = super::cap_str_writer(alloc, 0);
             if crate::print::write(before, &mut before_text).is_err() {
-                let reason = cert_text(alloc, format_args!(
-                    "pass `{pass_name}`: failed to serialize pre-pass LIR for certification"
-                ));
+                let reason = cert_text(
+                    alloc,
+                    format_args!("pass `{pass_name}`: failed to serialize pre-pass LIR for certification"),
+                );
                 return BvTranslationVerdict::Refused { reason };
             }
             let mut after_text = super::cap_str_writer(alloc, 0);
             if crate::print::write(after, &mut after_text).is_err() {
-                let reason = cert_text(alloc, format_args!(
-                    "pass `{pass_name}`: failed to serialize post-pass LIR for certification"
-                ));
+                let reason = cert_text(
+                    alloc,
+                    format_args!("pass `{pass_name}`: failed to serialize post-pass LIR for certification"),
+                );
                 return BvTranslationVerdict::Refused { reason };
             }
             let before_blake3 = blake3_bytes(before_text.as_str().as_bytes());
@@ -3491,17 +3319,14 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
                     verified,
                 }),
                 Err(err) => {
-                    let reason = cert_text(alloc, format_args!(
-                        "pcc verification failed for `{pass_name}`: {}", err.as_str()
-                    ));
+                    let reason =
+                        cert_text(alloc, format_args!("pcc verification failed for `{pass_name}`: {}", err.as_str()));
                     BvTranslationVerdict::Refused { reason }
                 }
             }
         }
         BvVerdict::Refuted(ce) => BvTranslationVerdict::Miscompiled(ce),
-        BvVerdict::BudgetExceeded { conflicts } => {
-            BvTranslationVerdict::BudgetExceeded { conflicts }
-        }
+        BvVerdict::BudgetExceeded { conflicts } => BvTranslationVerdict::BudgetExceeded { conflicts },
         BvVerdict::Refused { reason } => BvTranslationVerdict::Refused { reason },
     }
 }
@@ -3512,9 +3337,8 @@ mod tests {
     use blaze_own::{Erased, testing::TestHeap};
 
     use super::{
-        Alloc, BvOpts, BvTranslationVerdict, CertLowerError, CertValidateOpts, EffectManifest,
-        IntCond, LirCertOutcome, Op, Ty, certify_lir_equivalence, lower_lir_to_cic,
-        validate_pass_bv_lrat,
+        Alloc, BvOpts, BvTranslationVerdict, CertLowerError, CertValidateOpts, EffectManifest, IntCond, LirCertOutcome,
+        Op, Ty, certify_lir_equivalence, lower_lir_to_cic, validate_pass_bv_lrat,
     };
     use crate::{
         BlockKind, Flags, Func, Value,
@@ -3523,11 +3347,7 @@ mod tests {
         tests::must_ok_msg,
     };
 
-    fn build_fn(
-        params: &[Ty],
-        ret: Ty,
-        body: impl FnOnce(&mut Builder<TestHeap, Full>, &[Value]),
-    ) -> Func<TestHeap> {
+    fn build_fn(params: &[Ty], ret: Ty, body: impl FnOnce(&mut Builder<TestHeap, Full>, &[Value])) -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let allocator = Erased::new(TestHeap);
         let alloc = allocator.handle();
@@ -3550,19 +3370,14 @@ mod tests {
     fn assert_certified_clean(outcome: &LirCertOutcome<'_>, label: &str) {
         match outcome {
             LirCertOutcome::Certified(cert) => {
-                assert!(
-                    cert.round_trip_verified,
-                    "{label}: fresh-kernel .export round-trip must succeed"
-                );
-                assert!(
-                    !cert.export_text.is_empty(),
-                    "{label}: .export certificate text must be non-empty"
-                );
+                assert!(cert.round_trip_verified, "{label}: fresh-kernel .export round-trip must succeed");
+                assert!(!cert.export_text.is_empty(), "{label}: .export certificate text must be non-empty");
                 assert_ne!(cert.fingerprint, 0, "{label}: BLAKE3 fingerprint must be non-zero");
                 for ax in cert.axioms().iter() {
                     assert!(
                         DEFAULT_ALLOWED_AXIOMS.contains(&ax.as_str()),
-                        "{label}: rogue axiom `{}` must not appear", ax.as_str()
+                        "{label}: rogue axiom `{}` must not appear",
+                        ax.as_str()
                     );
                 }
             }
@@ -3872,17 +3687,10 @@ mod tests {
         );
     }
 
-    fn assert_bv_pcc_certified<'a>(
-        verdict: &BvTranslationVerdict<'a>,
-        label: &str,
-        alloc: Alloc<'a>,
-    ) {
+    fn assert_bv_pcc_certified<'a>(verdict: &BvTranslationVerdict<'a>, label: &str, alloc: Alloc<'a>) {
         match verdict {
             BvTranslationVerdict::Certified(cert) => {
-                assert!(
-                    cert.lrat_cert.fresh_verified,
-                    "{label}: fresh independent LRAT check must pass"
-                );
+                assert!(cert.lrat_cert.fresh_verified, "{label}: fresh independent LRAT check must pass");
                 assert!(
                     cert.verified.checked_steps() > 0,
                     "{label}: VerifiedArtifact must report > 0 checked LRAT steps"
@@ -3945,13 +3753,7 @@ mod tests {
         let add_sub_after = build_fn(&[Ty::I64, Ty::I64], Ty::I64, |b, p| {
             b.ret(&[p[0]]);
         });
-        let v1 = validate_pass_bv_lrat(
-            "add_sub_cancel_i64",
-            add_sub_before.view(),
-            add_sub_after.view(),
-            opts,
-            alloc,
-        );
+        let v1 = validate_pass_bv_lrat("add_sub_cancel_i64", add_sub_before.view(), add_sub_after.view(), opts, alloc);
         assert_bv_pcc_certified(&v1, "(x + y) - y -> x (i64)", alloc);
 
         // 2. 64-bit XOR involution: `(x ^ y) ^ y -> x`.
@@ -3963,13 +3765,8 @@ mod tests {
         let xor_cancel_after = build_fn(&[Ty::I64, Ty::I64], Ty::I64, |b, p| {
             b.ret(&[p[0]]);
         });
-        let v2 = validate_pass_bv_lrat(
-            "xor_cancel_i64",
-            xor_cancel_before.view(),
-            xor_cancel_after.view(),
-            opts,
-            alloc,
-        );
+        let v2 =
+            validate_pass_bv_lrat("xor_cancel_i64", xor_cancel_before.view(), xor_cancel_after.view(), opts, alloc);
         assert_bv_pcc_certified(&v2, "(x ^ y) ^ y -> x (i64)", alloc);
 
         // 3. Real `aegraph_optimize` pass: `x + 0 -> x` over 64-bit integers.
@@ -3979,11 +3776,7 @@ mod tests {
             b.ret(&[sum]);
         });
         let add_zero_opt = must_ok_msg(
-            crate::simplify::aegraph_optimize(
-                add_zero_before.view(),
-                crate::simplify::AegraphOpts::new(true),
-                alloc,
-            ),
+            crate::simplify::aegraph_optimize(add_zero_before.view(), crate::simplify::AegraphOpts::new(true), alloc),
             "aegraph_optimize must succeed on x + 0",
         );
         let v3 = validate_pass_bv_lrat(
@@ -4001,11 +3794,7 @@ mod tests {
             b.ret(&[r]);
         });
         let xor_self_opt = must_ok_msg(
-            crate::simplify::aegraph_optimize(
-                xor_self_before.view(),
-                crate::simplify::AegraphOpts::new(true),
-                alloc,
-            ),
+            crate::simplify::aegraph_optimize(xor_self_before.view(), crate::simplify::AegraphOpts::new(true), alloc),
             "aegraph_optimize must succeed on x ^ x",
         );
         let v4 = validate_pass_bv_lrat(
@@ -4032,22 +3821,10 @@ mod tests {
             let doubled = b.binary(Op::Add, Flags::NONE, p[0], p[0]);
             b.ret(&[doubled]);
         });
-        let v5 = validate_pass_bv_lrat(
-            "mul2_to_shl1_i64",
-            mul2_before.view(),
-            shl1_after.view(),
-            opts,
-            alloc,
-        );
+        let v5 = validate_pass_bv_lrat("mul2_to_shl1_i64", mul2_before.view(), shl1_after.view(), opts, alloc);
         assert_bv_pcc_certified(&v5, "x * 2 -> x << 1 (i64)", alloc);
 
-        let v6 = validate_pass_bv_lrat(
-            "mul2_to_add_self_i64",
-            mul2_before.view(),
-            add_self_after.view(),
-            opts,
-            alloc,
-        );
+        let v6 = validate_pass_bv_lrat("mul2_to_add_self_i64", mul2_before.view(), add_self_after.view(), opts, alloc);
         assert_bv_pcc_certified(&v6, "x * 2 -> x + x (i64)", alloc);
     }
 
@@ -4079,15 +3856,9 @@ mod tests {
                 assert_eq!(ce.bv_values.len(), 1, "expected 1 bitvector parameter in counterexample");
                 let (_, width, val) = &ce.bv_values[0];
                 assert_eq!(*width, 32, "counterexample parameter must be 32-bit");
-                assert_eq!(
-                    *val,
-                    u64::from(u32::MAX),
-                    "exact wrapping counterexample must be 0xFFFF_FFFF (u32::MAX)"
-                );
+                assert_eq!(*val, u64::from(u32::MAX), "exact wrapping counterexample must be 0xFFFF_FFFF (u32::MAX)");
             }
-            other => panic!(
-                "expected BvTranslationVerdict::Miscompiled with x == 0xFFFF_FFFF, got {other:?}"
-            ),
+            other => panic!("expected BvTranslationVerdict::Miscompiled with x == 0xFFFF_FFFF, got {other:?}"),
         }
     }
 
@@ -4124,12 +3895,7 @@ mod tests {
         // Irreducible multi-entry loop (`entry -> br(c, h1, h2); h1 <-> h2`) MUST still be
         // explicitly Refused (Rule 3: no silent fallback on unstructured/irreducible loops).
         let mut lb = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let lsig = lb.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I1), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let lsig = lb.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         lb.set_signature(lsig);
         let [l_entry, h1, h2, l_exit] = [(); 4].map(|_| lb.create_block(BlockKind::Normal));
         lb.begin(l_entry);
@@ -4178,12 +3944,7 @@ mod tests {
         //    + in-body strength reduction (`i * 4 -> i << 2`).
         let before = {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let [entry, hdr, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
             b.begin(entry);
@@ -4213,12 +3974,7 @@ mod tests {
 
         let after_sr_licm = {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let [entry, hdr, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
             b.begin(entry);
@@ -4247,13 +4003,7 @@ mod tests {
             must_ok_msg(b.finish_checked(), "valid canonical loop after SR+LICM")
         };
 
-        let v1 = validate_pass_bv_lrat(
-            "loop_sr_licm_i64",
-            before.view(),
-            after_sr_licm.view(),
-            opts,
-            alloc,
-        );
+        let v1 = validate_pass_bv_lrat("loop_sr_licm_i64", before.view(), after_sr_licm.view(), opts, alloc);
         match &v1 {
             BvTranslationVerdict::Certified(cert) => {
                 assert_eq!(cert.verified.kind(), blaze_cert::pcc::CertKind::CoinductiveLrat);
@@ -4265,11 +4015,7 @@ mod tests {
                 assert!(cert.verified.checked_steps() >= 2);
                 let wire = with alloc = alloc { blaze_cert::pcc::serialize_envelope(&cert.envelope) };
                 let rt = must_ok_msg(
-                    blaze_cert::pcc::verify_pcc_wire(
-                        wire.as_str(),
-                        &EffectManifest::pure_total(),
-                        alloc,
-                    ),
+                    blaze_cert::pcc::verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc),
                     "CoinductiveLrat loop PCC wire must verify cleanly",
                 );
                 assert_eq!(rt.kind(), blaze_cert::pcc::CertKind::CoinductiveLrat);
@@ -4281,12 +4027,7 @@ mod tests {
         //    induction variable `aux = 0; aux += 4`.
         let after_osr = {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let [entry, hdr, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
             b.begin(entry);
@@ -4315,13 +4056,7 @@ mod tests {
             must_ok_msg(b.finish_checked(), "valid canonical loop after OSR")
         };
 
-        let v2 = validate_pass_bv_lrat(
-            "loop_osr_aux_iv_i64",
-            before.view(),
-            after_osr.view(),
-            opts,
-            alloc,
-        );
+        let v2 = validate_pass_bv_lrat("loop_osr_aux_iv_i64", before.view(), after_osr.view(), opts, alloc);
         match &v2 {
             BvTranslationVerdict::Certified(cert) => {
                 assert_eq!(cert.verified.kind(), blaze_cert::pcc::CertKind::CoinductiveLrat);

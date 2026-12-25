@@ -41,9 +41,7 @@ use core::{
 };
 
 /// The integers a set of flags can be over.
-pub trait Bits:
-    Copy + Eq + BitAnd<Output = Self> + BitOr<Output = Self> + Not<Output = Self> + fmt::LowerHex
-{
+pub trait Bits: Copy + Eq + BitAnd<Output = Self> + BitOr<Output = Self> + Not<Output = Self> + fmt::LowerHex {
     const EMPTY: Self;
 }
 

@@ -67,8 +67,16 @@ pub enum ArithOp {
 impl ArithOp {
     /// Every operator in persisted code order, shared by arithmetic and compound assignments.
     pub const ALL: [ArithOp; 10] = [
-        Self::Add, Self::Mul, Self::Sub, Self::Div, Self::Rem,
-        Self::Shl, Self::Shr, Self::BitXor, Self::BitOr, Self::BitAnd,
+        Self::Add,
+        Self::Mul,
+        Self::Sub,
+        Self::Div,
+        Self::Rem,
+        Self::Shl,
+        Self::Shr,
+        Self::BitXor,
+        Self::BitOr,
+        Self::BitAnd,
     ];
 
     /// Its place in [`ArithOp::ALL`], independent of the enum layout.

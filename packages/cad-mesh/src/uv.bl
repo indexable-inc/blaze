@@ -19,12 +19,14 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 use blaze_units::Angle;
 
-use crate::{MeshLimits, item, slot};
-use crate::geom::{D3, add, cross, dot, length, narrow, narrow_f32, plus_zero, scale, sqrt, sub, tri_normal, unit, wide};
+use crate::geom::{
+    D3, add, cross, dot, length, narrow, narrow_f32, plus_zero, scale, sqrt, sub, tri_normal, unit, wide,
+};
 use crate::ids::{TriId, VertexId, VertexPair};
 use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::plant::UvPlant;
 use crate::vecs::{V, at, counting, edge_runs, filled, halves, len32, push, rows3, spots};
+use crate::{MeshLimits, item, slot};
 
 const NONE: u32 = u32::MAX;
 
@@ -342,7 +344,9 @@ pub fn unwrap_uvs_planted<'a>(
             let mut best_sz = sz;
             let mut best_dot = -2.0f64;
             let members = queue.as_slice().get(s_idx..e_idx).ok_or(UvError::Shape(ShapeError::Length {
-                column: crate::Column::Triangles, len: queue.len(), want: e_idx,
+                column: crate::Column::Triangles,
+                len: queue.len(),
+                want: e_idx,
             }))?;
             for &t in members {
                 let nt = item(tri_unit_n.as_slice(), at(t))?;
@@ -460,7 +464,12 @@ pub fn unwrap_uvs_planted<'a>(
     let mut order = counting(chart_count, s)?;
     order.as_mut_slice().sort_unstable_by(|&ia, &ib| {
         let (Some(a), Some(b)) = (charts.as_slice().get(at(ia)), charts.as_slice().get(at(ib))) else {
-            return charts.as_slice().get(at(ia)).is_none().cmp(&charts.as_slice().get(at(ib)).is_none()).then(ia.cmp(&ib));
+            return charts
+                .as_slice()
+                .get(at(ia))
+                .is_none()
+                .cmp(&charts.as_slice().get(at(ib)).is_none())
+                .then(ia.cmp(&ib));
         };
         b.h.total_cmp(&a.h).then_with(|| b.w.total_cmp(&a.w)).then_with(|| a.id.cmp(&b.id))
     });
@@ -581,20 +590,11 @@ pub fn unwrap_uvs_planted<'a>(
     blaze_own::replace_linear(&mut vecs.data.tangents, tangents).drop_with(opts.alloc);
     let mesh = built(vecs).map_err(UvError::Shape)?;
 
-    Ok(UvMapped {
-        mesh,
-        texels_per_metre: best_scale,
-        chart_count,
-        atlas_utilization: uv_area,
-    })
+    Ok(UvMapped { mesh, texels_per_metre: best_scale, chart_count, atlas_utilization: uv_area })
 }
 
 /// Rebuild the projected faces in input order and mark each split copy of a crease.
-pub(crate) fn remap_uv_faces(
-    view: &MeshView<'_>,
-    indices: &[u32],
-    out: &mut MeshVecs<'_>,
-) -> Result<(), AllocFailure> {
+pub(crate) fn remap_uv_faces(view: &MeshView<'_>, indices: &[u32], out: &mut MeshVecs<'_>) -> Result<(), AllocFailure> {
     let creases = view.creases();
     for (t, &[a, b, c]) in view.triangles().iter().enumerate() {
         // MeshView limits triangle counts to u32::MAX / 3.
@@ -680,7 +680,8 @@ pub fn compute_tangents_planted<'a>(
     let skip_ortho = plant.has(UvPlant::SkipTangentOrtho);
     let normals = view.normals();
     let mut out = V::try_with_capacity_in(n_verts, alloc)?;
-    for (v, ((&normal, &t1), &t2)) in normals.iter().zip(tan1.as_slice().iter()).zip(tan2.as_slice().iter()).enumerate() {
+    for (v, ((&normal, &t1), &t2)) in normals.iter().zip(tan1.as_slice().iter()).zip(tan2.as_slice().iter()).enumerate()
+    {
         let n = unit(wide(normal)).ok_or(UvError::NoNormal { vertex: VertexId(len32(v)) })?;
         if skip_ortho {
             // Planted bug: skip Gram-Schmidt orthogonalization/normalization and invert handedness.

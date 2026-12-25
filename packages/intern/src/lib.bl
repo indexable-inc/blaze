@@ -30,7 +30,6 @@ pub use blaze_mem::swiss;
 
 pub use self::intern::{InternStorage, Internable, Interned, InternedRef};
 pub use self::intern_slice::{
-    HeaderSlice, HeaderWithLength, InternSliceStorage, InternedSlice, InternedSliceRef,
-    SliceInternable,
+    HeaderSlice, HeaderWithLength, InternSliceStorage, InternedSlice, InternedSliceRef, SliceInternable,
 };
 pub use self::symbol::{KnownNames, Symbol, order_key, symbols as sym};

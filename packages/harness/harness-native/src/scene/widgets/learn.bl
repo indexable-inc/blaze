@@ -105,27 +105,30 @@ pub fn build(w: WorldRef<'_>) {
     let weight_row = tok_i32(w, "weight_row");
     let weight_tree = tok_i32(w, "weight_tree");
 
-    let learn_pane = w
-        .prefab("hn::LearnPane")
-        .is_a(w.lookup("hn::Pane"))
-        .set(tone_ground)
-        .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false });
-    learn_pane
-        .child("page")
-        .is_a(w.lookup("ui::List"))
-        .set(Size { w: Sizing::GROW, h: Sizing::GROW })
-        .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false });
+    let learn_pane = w.prefab("hn::LearnPane").is_a(w.lookup("hn::Pane")).set(tone_ground).set(Flex {
+        axis: FlexAxis::Column,
+        gap: 0.0,
+        align: Align::Stretch,
+        justify: Justify::Start,
+        wrap: false,
+    });
+    learn_pane.child("page").is_a(w.lookup("ui::List")).set(Size { w: Sizing::GROW, h: Sizing::GROW }).set(Flex {
+        axis: FlexAxis::Column,
+        gap: 0.0,
+        align: Align::Stretch,
+        justify: Justify::Start,
+        wrap: false,
+    });
 
-    w.prefab("hn::LearnWeb")
-        .is_a(w.lookup("ui::Browser"))
-        .set(tone_ground)
-        .set(Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 });
+    w.prefab("hn::LearnWeb").is_a(w.lookup("ui::Browser")).set(tone_ground).set(Shape {
+        radius: 0.0,
+        n: 4.0,
+        border: 0.0,
+        feather: 0.0,
+    });
 
-    let learn_display = w
-        .prefab("hn::LearnDisplay")
-        .is_a(w.lookup("ui::Words"))
-        .is_a(w.lookup("Strong"))
-        .set(TextStyle {
+    let learn_display =
+        w.prefab("hn::LearnDisplay").is_a(w.lookup("ui::Words")).is_a(w.lookup("Strong")).set(TextStyle {
             size: size_learn_display,
             line: line_learn_display,
             role: 0,
@@ -134,36 +137,39 @@ pub fn build(w: WorldRef<'_>) {
             ..TextStyle::default()
         });
 
-    let learn_title = w
-        .prefab("hn::LearnTitle")
-        .is_a(w.lookup("ui::Words"))
-        .is_a(w.lookup("Strong"))
-        .set(TextStyle {
-            size: size_learn_title,
-            line: line_learn_title,
-            role: 0,
-            bold: 1,
-            weight: weight_label,
-            ..TextStyle::default()
-        });
+    let learn_title = w.prefab("hn::LearnTitle").is_a(w.lookup("ui::Words")).is_a(w.lookup("Strong")).set(TextStyle {
+        size: size_learn_title,
+        line: line_learn_title,
+        role: 0,
+        bold: 1,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
 
-    let learn_body = w
-        .prefab("hn::LearnBody")
-        .is_a(w.lookup("ui::Words"))
-        .is_a(w.lookup("Ink"))
-        .set(TextStyle { size: size_learn, line: line_learn, role: 0, bold: 0, ..TextStyle::default() });
+    let learn_body = w.prefab("hn::LearnBody").is_a(w.lookup("ui::Words")).is_a(w.lookup("Ink")).set(TextStyle {
+        size: size_learn,
+        line: line_learn,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
-    let learn_small = w
-        .prefab("hn::LearnSmall")
-        .is_a(w.lookup("ui::Words"))
-        .is_a(w.lookup("Muted"))
-        .set(TextStyle { size: size_learn_small, line: line_learn_small, role: 0, bold: 0, ..TextStyle::default() });
+    let learn_small = w.prefab("hn::LearnSmall").is_a(w.lookup("ui::Words")).is_a(w.lookup("Muted")).set(TextStyle {
+        size: size_learn_small,
+        line: line_learn_small,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
-    let learn_label = w
-        .prefab("hn::LearnLabel")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_label, line: 14.0, role: 0, bold: 1, weight: weight_label, ..TextStyle::default() });
+    let learn_label = w.prefab("hn::LearnLabel").is_a(w.lookup("ui::Line")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_label,
+        line: 14.0,
+        role: 0,
+        bold: 1,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
 
     let learn_air = w
         .prefab("hn::LearnAir")
@@ -175,13 +181,10 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Node"))
         .set(Size { w: Sizing::fixed(1.0), h: Sizing::fixed(learn_gap) });
 
-    let learn_top_node = w
-        .prefab("hn::LearnTop")
-        .is_a(w.lookup("ui::Node"))
-        .set(Size {
-            w: Sizing::fixed(1.0),
-            h: Sizing { kind: SizeKind::Percent, value: learn_top, min: 0.0, max: 0.0 },
-        });
+    let learn_top_node = w.prefab("hn::LearnTop").is_a(w.lookup("ui::Node")).set(Size {
+        w: Sizing::fixed(1.0),
+        h: Sizing { kind: SizeKind::Percent, value: learn_top, min: 0.0, max: 0.0 },
+    });
 
     let learn_button = w
         .prefab("hn::LearnButton")
@@ -249,10 +252,7 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Node"))
         .set(tone_ink_strong)
         .set(Shape { radius: learn_meter_h / 2.0, n: 2.0, border: 0.0, feather: 0.0 })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Percent, value: 0.0, min: 0.0, max: 0.0 },
-            h: Sizing::GROW,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Percent, value: 0.0, min: 0.0, max: 0.0 }, h: Sizing::GROW });
 
     let learn_field = w
         .prefab("hn::LearnField")
@@ -280,11 +280,13 @@ pub fn build(w: WorldRef<'_>) {
             caret_light: tone_ink_strong.light,
             ..TextEdit::default()
         });
-    learn_field
-        .child("hint")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_learn, line: 22.0, role: 0, bold: 0, ..TextStyle::default() });
+    learn_field.child("hint").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_learn,
+        line: 22.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     learn_field.child("spacer").is_a(w.lookup("ui::Spacer"));
     learn_field.child("go").is_a(w.lookup("ui::Row"));
 
@@ -296,11 +298,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(Shape { radius: radius_card, n: 4.0, border: 1.0, feather: 0.0 })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: learn_code_pad, r: learn_code_pad, t: learn_code_pad, b: learn_code_pad });
-    learn_code
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_code_ink)
-        .set(TextStyle { size: size_body, line: 20.0, role: 9, bold: 0, ..TextStyle::default() });
+    learn_code.child("text").is_a(w.lookup("ui::Words")).set(tone_code_ink).set(TextStyle {
+        size: size_body,
+        line: 20.0,
+        role: 9,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let learn_home = w
         .prefab("hn::LearnHome")
@@ -308,10 +312,7 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::GROW });
     learn_home.child("top").is_a(learn_top_node);
-    learn_home
-        .child("ask")
-        .is_a(learn_display)
-        .set(Text { s: ScriptString::from("What\u{2019}s on your mind?") });
+    learn_home.child("ask").is_a(learn_display).set(Text { s: ScriptString::from("What\u{2019}s on your mind?") });
     learn_home.child("a1").is_a(learn_air_small);
     learn_home
         .child("sub")
@@ -325,25 +326,35 @@ pub fn build(w: WorldRef<'_>) {
     learn_home.child("a2").is_a(learn_air);
     learn_home.child("field").is_a(learn_field);
     learn_home.child("a3").is_a(learn_air_small);
-    learn_home
-        .child("note")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_error)
-        .set(TextStyle { size: size_learn_small, line: line_learn_small, role: 0, bold: 0, ..TextStyle::default() });
+    learn_home.child("note").is_a(w.lookup("ui::Words")).set(tone_error).set(TextStyle {
+        size: size_learn_small,
+        line: line_learn_small,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     learn_home.child("a4").is_a(learn_air);
     learn_home.child("label").is_a(learn_label);
     learn_home.child("a5").is_a(learn_air_small);
     learn_home
         .child("courses")
         .is_a(w.lookup("ui::List"))
-        .set(Flex { axis: FlexAxis::Column, gap: learn_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: learn_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     learn_home.child("rest").is_a(w.lookup("ui::Spacer"));
-    learn_home
-        .child("streak")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_learn_small, line: line_learn_small, role: 0, bold: 0, ..TextStyle::default() });
+    learn_home.child("streak").is_a(w.lookup("ui::Line")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_learn_small,
+        line: line_learn_small,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let learn_course = w
         .prefab("hn::LearnCourse")
@@ -364,11 +375,14 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Row"))
         .set(Flex { axis: FlexAxis::Row, gap: 10.0, align: Align::Center, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
-    lc_head
-        .child("title")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Strong"))
-        .set(TextStyle { size: size_chat_h3, line: 22.0, role: 0, bold: 1, weight: weight_label, ..TextStyle::default() });
+    lc_head.child("title").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Strong")).set(TextStyle {
+        size: size_chat_h3,
+        line: 22.0,
+        role: 0,
+        bold: 1,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
     lc_head.child("spacer").is_a(w.lookup("ui::Spacer"));
     lc_head
         .child("due")
@@ -376,11 +390,13 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("Muted"))
         .set(FixedSize { h: true, v: false })
         .set(TextStyle { size: size_learn_small, line: line_learn_small, role: 0, bold: 0, ..TextStyle::default() });
-    learn_course
-        .child("next")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Muted"))
-        .set(TextStyle { size: size_learn_small, line: line_learn_small, role: 0, bold: 0, ..TextStyle::default() });
+    learn_course.child("next").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Muted")).set(TextStyle {
+        size: size_learn_small,
+        line: line_learn_small,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     learn_course.child("meter").is_a(learn_meter);
 
     let learn_ghost = w
@@ -405,41 +421,31 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Node"))
         .set(tone_wash)
         .set(Shape { radius: 4.0, n: 4.0, border: 0.0, feather: 0.0 })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Percent, value: 0.34, min: 0.0, max: 0.0 },
-            h: Sizing::fixed(10.0),
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Percent, value: 0.34, min: 0.0, max: 0.0 }, h: Sizing::fixed(10.0) });
     lg_bars
         .child("about")
         .is_a(w.lookup("ui::Node"))
         .set(tone_hover)
         .set(Shape { radius: 4.0, n: 4.0, border: 0.0, feather: 0.0 })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Percent, value: 0.62, min: 0.0, max: 0.0 },
-            h: Sizing::fixed(8.0),
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Percent, value: 0.62, min: 0.0, max: 0.0 }, h: Sizing::fixed(8.0) });
 
     let learn_ghost_short = w.prefab("hn::LearnGhostShort").is_a(learn_ghost);
     let lgs_bars = learn_ghost_short.child("bars");
-    lgs_bars.child("title").set(Size {
-        w: Sizing { kind: SizeKind::Percent, value: 0.24, min: 0.0, max: 0.0 },
-        h: Sizing::fixed(10.0),
-    });
-    lgs_bars.child("about").set(Size {
-        w: Sizing { kind: SizeKind::Percent, value: 0.48, min: 0.0, max: 0.0 },
-        h: Sizing::fixed(8.0),
-    });
+    lgs_bars
+        .child("title")
+        .set(Size { w: Sizing { kind: SizeKind::Percent, value: 0.24, min: 0.0, max: 0.0 }, h: Sizing::fixed(10.0) });
+    lgs_bars
+        .child("about")
+        .set(Size { w: Sizing { kind: SizeKind::Percent, value: 0.48, min: 0.0, max: 0.0 }, h: Sizing::fixed(8.0) });
 
     let learn_ghost_long = w.prefab("hn::LearnGhostLong").is_a(learn_ghost);
     let lgl_bars = learn_ghost_long.child("bars");
-    lgl_bars.child("title").set(Size {
-        w: Sizing { kind: SizeKind::Percent, value: 0.42, min: 0.0, max: 0.0 },
-        h: Sizing::fixed(10.0),
-    });
-    lgl_bars.child("about").set(Size {
-        w: Sizing { kind: SizeKind::Percent, value: 0.7, min: 0.0, max: 0.0 },
-        h: Sizing::fixed(8.0),
-    });
+    lgl_bars
+        .child("title")
+        .set(Size { w: Sizing { kind: SizeKind::Percent, value: 0.42, min: 0.0, max: 0.0 }, h: Sizing::fixed(10.0) });
+    lgl_bars
+        .child("about")
+        .set(Size { w: Sizing { kind: SizeKind::Percent, value: 0.7, min: 0.0, max: 0.0 }, h: Sizing::fixed(8.0) });
 
     let learn_making = w
         .prefab("hn::LearnMaking")
@@ -456,15 +462,14 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Row"))
         .set(Flex { axis: FlexAxis::Row, gap: 10.0, align: Align::Center, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
-    lm_status
-        .child("ring")
-        .is_a(w.lookup("hn::ChatWorking"))
-        .set(Tooltip { text: ScriptString::from("Working") });
-    lm_status
-        .child("sub")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Muted"))
-        .set(TextStyle { size: size_chat, line: line_chat, role: 0, bold: 0, ..TextStyle::default() });
+    lm_status.child("ring").is_a(w.lookup("hn::ChatWorking")).set(Tooltip { text: ScriptString::from("Working") });
+    lm_status.child("sub").is_a(w.lookup("ui::Line")).is_a(w.lookup("Muted")).set(TextStyle {
+        size: size_chat,
+        line: line_chat,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     learn_making.child("a2").is_a(learn_air);
     let lm_ghosts = learn_making
         .child("ghosts")
@@ -489,11 +494,8 @@ pub fn build(w: WorldRef<'_>) {
         .set(Text { s: ScriptString::from("esc") })
         .set(TextStyle { size: size_learn_small, line: line_learn_small, role: 0, bold: 0, ..TextStyle::default() })
         .set(Padding { l: 0.0, r: 8.0, t: 0.0, b: 0.0 });
-    let lm_cancel = lm_row
-        .child("cancel")
-        .is_a(learn_quiet)
-        .set(Action { name: ScriptString::from("learn:back") })
-        .set(tone_wash);
+    let lm_cancel =
+        lm_row.child("cancel").is_a(learn_quiet).set(Action { name: ScriptString::from("learn:back") }).set(tone_wash);
     lm_cancel.child("label").set(Text { s: ScriptString::from("Cancel") });
 
     let back_chevron = || Vector {
@@ -569,7 +571,13 @@ pub fn build(w: WorldRef<'_>) {
     let ls_foot = learn_step
         .child("foot")
         .is_a(w.lookup("ui::Column"))
-        .set(Flex { axis: FlexAxis::Column, gap: learn_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: learn_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: 0.0, r: 0.0, t: learn_gap, b: 0.0 });
     ls_foot
@@ -598,16 +606,21 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Column, gap: 4.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: learn_course_pad, r: learn_course_pad, t: 14.0, b: 16.0 });
-    learn_said
-        .child("verdict")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_strong)
-        .set(TextStyle { size: size_chat, line: 20.0, role: 0, bold: 1, weight: weight_label, ..TextStyle::default() });
-    learn_said
-        .child("why")
-        .is_a(w.lookup("ui::Words"))
-        .is_a(w.lookup("Ink"))
-        .set(TextStyle { size: size_chat, line: line_chat, role: 0, bold: 0, ..TextStyle::default() });
+    learn_said.child("verdict").is_a(w.lookup("ui::Line")).set(tone_ink_strong).set(TextStyle {
+        size: size_chat,
+        line: 20.0,
+        role: 0,
+        bold: 1,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
+    learn_said.child("why").is_a(w.lookup("ui::Words")).is_a(w.lookup("Ink")).set(TextStyle {
+        size: size_chat,
+        line: line_chat,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let learn_said_right = w.prefab("hn::LearnSaidRight").is_a(learn_said).set(tone_success_wash);
     learn_said_right.child("verdict").set(tone_success);
@@ -622,10 +635,7 @@ pub fn build(w: WorldRef<'_>) {
         .set(edge_of(tone_line))
         .set(Shape { radius: learn_radius, n: 4.0, border: 1.0, feather: 0.0 })
         .set(Flex { axis: FlexAxis::Row, gap: 14.0, align: Align::Center, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing::GROW,
-            h: Sizing { kind: SizeKind::Fit, value: 0.0, min: learn_option_h, max: 0.0 },
-        })
+        .set(Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Fit, value: 0.0, min: learn_option_h, max: 0.0 } })
         .set(Padding { l: learn_option_pad, r: learn_option_pad, t: 10.0, b: 10.0 });
     let lo_key = learn_option_look
         .child("key")
@@ -634,12 +644,9 @@ pub fn build(w: WorldRef<'_>) {
         .set(Shape { radius: 6.0, n: 4.0, border: 0.0, feather: 0.0 })
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::fixed(learn_key), h: Sizing::fixed(learn_key) });
-    lo_key
-        .child("label")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Muted"))
-        .set(FixedSize { h: true, v: false })
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 1, weight: weight_label, ..TextStyle::default() });
+    lo_key.child("label").is_a(w.lookup("ui::Line")).is_a(w.lookup("Muted")).set(FixedSize { h: true, v: false }).set(
+        TextStyle { size: size_caption, line: 14.0, role: 0, bold: 1, weight: weight_label, ..TextStyle::default() },
+    );
     learn_option_look
         .child("words")
         .is_a(w.lookup("ui::Words"))
@@ -656,35 +663,23 @@ pub fn build(w: WorldRef<'_>) {
         .set(hover_of(tone_hover, 0.0, -1.0))
         .set(press_of(tone_press));
 
-    let learn_option_picked = w
-        .prefab("hn::LearnOptionPicked")
-        .is_a(learn_option)
-        .set(tone_selection_focus)
-        .set(edge_of(tone_ink_strong));
+    let learn_option_picked =
+        w.prefab("hn::LearnOptionPicked").is_a(learn_option).set(tone_selection_focus).set(edge_of(tone_ink_strong));
     learn_option_picked.child("words").set(tone_ink_strong);
 
-    let learn_option_right = w
-        .prefab("hn::LearnOptionRight")
-        .is_a(learn_option_look)
-        .set(tone_success_wash)
-        .set(edge_of(tone_success));
+    let learn_option_right =
+        w.prefab("hn::LearnOptionRight").is_a(learn_option_look).set(tone_success_wash).set(edge_of(tone_success));
     learn_option_right.child("words").set(tone_ink_strong);
 
-    let learn_option_wrong = w
-        .prefab("hn::LearnOptionWrong")
-        .is_a(learn_option_look)
-        .set(tone_error_wash)
-        .set(edge_of(tone_error));
+    let learn_option_wrong =
+        w.prefab("hn::LearnOptionWrong").is_a(learn_option_look).set(tone_error_wash).set(edge_of(tone_error));
     learn_option_wrong.child("words").set(tone_ink_strong);
 
     let learn_option_dim = w.prefab("hn::LearnOptionDim").is_a(learn_option_look).set(tone_clear);
     learn_option_dim.child("words").set(tone_ink_faint);
 
     let learn_item = w.prefab("hn::LearnItem").is_a(learn_option_look);
-    learn_item
-        .child("spacer")
-        .is_a(w.lookup("ui::Spacer"))
-        .set(Size { w: Sizing::fixed(0.0), h: Sizing::fixed(1.0) });
+    learn_item.child("spacer").is_a(w.lookup("ui::Spacer")).set(Size { w: Sizing::fixed(0.0), h: Sizing::fixed(1.0) });
     let li_up = learn_item
         .child("up")
         .is_a(w.lookup("ui::IconButton"))
@@ -706,11 +701,8 @@ pub fn build(w: WorldRef<'_>) {
         .set(Size { w: Sizing::fixed(tree_icon), h: Sizing::fixed(tree_icon) })
         .set(Icon { glyph: ScriptString::from("\u{EAB4}") });
 
-    let learn_item_picked = w
-        .prefab("hn::LearnItemPicked")
-        .is_a(learn_item)
-        .set(tone_selection_focus)
-        .set(edge_of(tone_ink_strong));
+    let learn_item_picked =
+        w.prefab("hn::LearnItemPicked").is_a(learn_item).set(tone_selection_focus).set(edge_of(tone_ink_strong));
     learn_item_picked.child("words").set(tone_ink_strong);
 
     w.prefab("hn::LearnItemRight").is_a(learn_option_right);
@@ -728,10 +720,13 @@ pub fn build(w: WorldRef<'_>) {
     learn_done.child("a2").is_a(learn_air_small);
     learn_done.child("score").is_a(learn_body);
     learn_done.child("a3").is_a(learn_air_small);
-    learn_done
-        .child("next")
-        .is_a(learn_small)
-        .set(TextStyle { size: size_chat, line: line_chat, role: 0, bold: 0, ..TextStyle::default() });
+    learn_done.child("next").is_a(learn_small).set(TextStyle {
+        size: size_chat,
+        line: line_chat,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     learn_done.child("a4").is_a(learn_air);
     let ld_row = learn_done
         .child("row")
@@ -739,10 +734,7 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     ld_row.child("go").is_a(w.lookup("ui::Row"));
-    let ld_home = ld_row
-        .child("home")
-        .is_a(learn_quiet)
-        .set(Action { name: ScriptString::from("learn:home") });
+    let ld_home = ld_row.child("home").is_a(learn_quiet).set(Action { name: ScriptString::from("learn:home") });
     ld_home.child("label").set(Text { s: ScriptString::from("Back") });
 
     let home_btn = w
@@ -814,7 +806,14 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Lead"))
         .is_a(w.lookup("Strong"))
         .set(Text { s: ScriptString::from("New") })
-        .set(TextStyle { size: size_row, line: line_row, role: 0, bold: 0, weight: weight_tree, ..TextStyle::default() });
+        .set(TextStyle {
+            size: size_row,
+            line: line_row,
+            role: 0,
+            bold: 0,
+            weight: weight_tree,
+            ..TextStyle::default()
+        });
     sn_row.child("spacer").is_a(w.lookup("ui::Spacer"));
     sn_row
         .child("keys")
@@ -824,10 +823,7 @@ pub fn build(w: WorldRef<'_>) {
         .set(FixedSize { h: true, v: false })
         .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() })
         .set(HoverShow { row: 0, keep: false, away: false });
-    side_new
-        .child("gap")
-        .is_a(w.lookup("ui::Node"))
-        .set(Size { w: Sizing::GROW, h: Sizing::fixed(10.0) });
+    side_new.child("gap").is_a(w.lookup("ui::Node")).set(Size { w: Sizing::GROW, h: Sizing::fixed(10.0) });
     side_new
         .child("courses")
         .is_a(w.lookup("ui::Column"))
@@ -847,11 +843,14 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(tree_row_h) })
         .set(Padding { l: label_inset - side_inset + tree_kind + 6.0, r: tree_pad_r, t: 0.0, b: 0.0 });
-    side_course
-        .child("title")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Ink"))
-        .set(TextStyle { size: size_row, line: line_row, role: 0, bold: 0, weight: weight_tree, ..TextStyle::default() });
+    side_course.child("title").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Ink")).set(TextStyle {
+        size: size_row,
+        line: line_row,
+        role: 0,
+        bold: 0,
+        weight: weight_tree,
+        ..TextStyle::default()
+    });
     side_course
         .child("due")
         .is_a(w.lookup("ui::Line"))
@@ -884,18 +883,21 @@ pub fn build(w: WorldRef<'_>) {
         .set(stroke_of(tone_ink_muted))
         .set(Size { w: Sizing::fixed(tree_icon), h: Sizing::fixed(tree_icon) })
         .set(back_chevron());
-    learn_path.child("top").is_a(w.lookup("ui::Node")).set(Size {
-        w: Sizing::fixed(1.0),
-        h: Sizing { kind: SizeKind::Percent, value: 0.04, min: 0.0, max: 0.0 },
-    });
+    learn_path
+        .child("top")
+        .is_a(w.lookup("ui::Node"))
+        .set(Size { w: Sizing::fixed(1.0), h: Sizing { kind: SizeKind::Percent, value: 0.04, min: 0.0, max: 0.0 } });
     learn_path.child("kicker").is_a(learn_label);
     learn_path.child("a1").is_a(learn_air_small);
     learn_path.child("title").is_a(learn_display);
     learn_path.child("a2").is_a(learn_air_small);
-    learn_path
-        .child("goal")
-        .is_a(learn_small)
-        .set(TextStyle { size: size_chat, line: line_chat, role: 0, bold: 0, ..TextStyle::default() });
+    learn_path.child("goal").is_a(learn_small).set(TextStyle {
+        size: size_chat,
+        line: line_chat,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     learn_path.child("a3").is_a(learn_air);
     learn_path
         .child("lessons")
@@ -915,7 +917,14 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Line"))
         .is_a(w.lookup("Muted"))
         .set(FixedSize { h: true, v: false })
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 1, weight: weight_label, ..TextStyle::default() });
+        .set(TextStyle {
+            size: size_caption,
+            line: 14.0,
+            role: 0,
+            bold: 1,
+            weight: weight_label,
+            ..TextStyle::default()
+        });
 
     let learn_lesson_look = w
         .prefab("hn::LearnLessonLook")
@@ -926,11 +935,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(learn_lesson_h) })
         .set(Padding { l: learn_course_pad, r: learn_course_pad, t: 0.0, b: 0.0 });
     learn_lesson_look.child("disc").is_a(learn_disc_prefab);
-    learn_lesson_look
-        .child("title")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Ink"))
-        .set(TextStyle { size: size_chat, line: 20.0, role: 0, bold: 0, ..TextStyle::default() });
+    learn_lesson_look.child("title").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Ink")).set(TextStyle {
+        size: size_chat,
+        line: 20.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     learn_lesson_look.child("spacer").is_a(w.lookup("ui::Spacer"));
     learn_lesson_look
         .child("state")
@@ -973,7 +984,14 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Words"))
         .is_a(w.lookup("Strong"))
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
-        .set(TextStyle { size: size_chat_h2, line: line_chat_h2, role: 0, bold: 1, weight: weight_label, ..TextStyle::default() });
+        .set(TextStyle {
+            size: size_chat_h2,
+            line: line_chat_h2,
+            role: 0,
+            bold: 1,
+            weight: weight_label,
+            ..TextStyle::default()
+        });
     let lln_body = learn_lesson_next
         .child("body")
         .is_a(w.lookup("ui::Row"))

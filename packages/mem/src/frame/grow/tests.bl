@@ -108,8 +108,7 @@ fn fill(it: &mut Live, seed: u64) {
 }
 
 fn disjoint(live: &[Live]) -> Result<(), Broke> {
-    let mut ranges: Vec<(usize, usize)> =
-        live.iter().map(|it| (it.ptr.as_ptr().addr(), it.layout.size())).collect();
+    let mut ranges: Vec<(usize, usize)> = live.iter().map(|it| (it.ptr.as_ptr().addr(), it.layout.size())).collect();
     ranges.sort_unstable();
     for pair in ranges.windows(2) {
         if pair[0].0 + pair[0].1 > pair[1].0 {
@@ -122,8 +121,7 @@ fn disjoint(live: &[Live]) -> Result<(), Broke> {
 /// One case: a random sequence of allocate, grow, grow zeroed, shrink, deallocate and reset on
 /// a frame, each block's bytes kept beside it in a model that copies.
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let _planted =
-        Planted(plant_ignores_end(matches!(plant, Plant::GrowthIgnoresTheBlocksEnd)));
+    let _planted = Planted(plant_ignores_end(matches!(plant, Plant::GrowthIgnoresTheBlocksEnd)));
     let mut frame = Frame::with_reserve(1 << 30, Tag::Mir)
         .map_err(|error| Broke::Harness(format!("the frame's reserve: {error}")))?;
     let mut live: Vec<Live> = Vec::new();
@@ -186,9 +184,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 if moved != ptr {
                     left = left.plus(Abandoned { growths: 1, bytes: crate::tag::as_u64(old.size()) });
                     if top && aligned && room {
-                        return Err(oracle(format!(
-                            "the last block moved though it had room: {old:?} to {new:?}"
-                        )));
+                        return Err(oracle(format!("the last block moved though it had room: {old:?} to {new:?}")));
                     }
                 } else if top && frame.used() != used - old.size() + new.size() {
                     return Err(oracle(format!(
@@ -206,10 +202,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     // SAFETY: `grow_zeroed` initialized this tail in the single live
                     // block checked by `placed`. The read ends before `fill` writes.
                     let tail = unsafe {
-                        slice::from_raw_parts(
-                            moved.as_ptr().wrapping_add(old.size()),
-                            new.size() - old.size(),
-                        )
+                        slice::from_raw_parts(moved.as_ptr().wrapping_add(old.size()), new.size() - old.size())
                     };
                     if tail.iter().any(|&it| it != 0) {
                         return Err(oracle(format!("{old:?} to {new:?}: the new tail not zeroed")));
@@ -239,10 +232,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         }
         disjoint(&live)?;
         if frame.abandoned() != left {
-            return Err(oracle(format!(
-                "the frame says `{}`, the model `{left}`",
-                frame.abandoned()
-            )));
+            return Err(oracle(format!("the frame says `{}`, the model `{left}`", frame.abandoned())));
         }
     }
     for it in &live {
@@ -270,13 +260,7 @@ fn a_frame_matches_a_copying_model_on_allocate_grow_shrink_and_reset() {
 /// Prints: `test frame::grow::tests::growth_in_place_that_ignores_the_blocks_end_is_caught ... ok`
 #[test]
 fn growth_in_place_that_ignores_the_blocks_end_is_caught() {
-    blaze_sim::control(
-        Config::cases(200),
-        Plant::Clean,
-        Plant::GrowthIgnoresTheBlocksEnd,
-        "is outside its block",
-        run,
-    );
+    blaze_sim::control(Config::cases(200), Plant::Clean, Plant::GrowthIgnoresTheBlocksEnd, "is outside its block", run);
 }
 
 /// (ii) One vector growing from 1 to 1,000,000 elements on an otherwise idle frame grows in
@@ -398,8 +382,5 @@ fn a_full_frame_table_refuses_by_type() {
     assert!(matches!(table.try_extend_from_slice(&[7, 8]), Err(TableRefused::Full { asked: 20, .. })));
     assert!(matches!(table.try_reserve(1), Err(TableRefused::Full { .. })));
     assert_eq!(table.as_slice(), &[0, 1, 2]);
-    assert!(matches!(
-        frame.table::<u32>(usize::MAX),
-        Err(crate::MemError::TooLarge { .. })
-    ));
+    assert!(matches!(frame.table::<u32>(usize::MAX), Err(crate::MemError::TooLarge { .. })));
 }

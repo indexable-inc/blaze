@@ -33,20 +33,9 @@ pub enum BlockBody {
     /// A typed diagnostic error carrying source span and optional help note.
     Error { err: ShellError<'static> },
     /// An external program running on a PTY rendered through `blaze-vt`.
-    Terminal {
-        term: Terminal<'static>,
-        pid: Option<u32>,
-        running: bool,
-        exit_code: Option<i32>,
-    },
+    Terminal { term: Terminal<'static>, pid: Option<u32>, running: bool, exit_code: Option<i32> },
     /// A live `rust { ... }` / `:rs` cell compiled & executed by `blaze run`.
-    RustCell {
-        code: String,
-        compile_ms: u64,
-        run_ms: u64,
-        stdout: String,
-        value: Value<'static>,
-    },
+    RustCell { code: String, compile_ms: u64, run_ms: u64, stdout: String, value: Value<'static> },
     /// A command running asynchronously while the prompt is already live on the next line.
     Running {
         label: String,
@@ -206,7 +195,9 @@ impl BlockStore {
     }
 
     pub fn active_branch(&self) -> &Branch {
-        self.branches.iter().find(|b| b.id == self.active_branch)
+        self.branches
+            .iter()
+            .find(|b| b.id == self.active_branch)
             .or_else(|| self.branches.first())
             .unwrap_or(&self.initial_branch)
     }
@@ -290,11 +281,13 @@ impl BlockStore {
             }
             BlockBody::Value(Value::List(l))
             | BlockBody::StreamAndValue { value: Value::List(l), .. }
-            | BlockBody::RustCell { value: Value::List(l), .. } => {
-                (l.len() > TABLE_FOLD_ROWS, None)
-            }
-            BlockBody::Value(_) | BlockBody::StreamAndValue { .. } | BlockBody::RustCell { .. }
-            | BlockBody::Error { .. } | BlockBody::Terminal { .. } | BlockBody::Running { .. }
+            | BlockBody::RustCell { value: Value::List(l), .. } => (l.len() > TABLE_FOLD_ROWS, None),
+            BlockBody::Value(_)
+            | BlockBody::StreamAndValue { .. }
+            | BlockBody::RustCell { .. }
+            | BlockBody::Error { .. }
+            | BlockBody::Terminal { .. }
+            | BlockBody::Running { .. }
             | BlockBody::SysMon(_) => (false, None),
         };
         let block = Block {
@@ -329,8 +322,12 @@ impl BlockStore {
                 BlockBody::Value(Value::Table(t))
                 | BlockBody::StreamAndValue { value: Value::Table(t), .. }
                 | BlockBody::RustCell { value: Value::Table(t), .. } => t.default_grid,
-                BlockBody::Value(_) | BlockBody::StreamAndValue { .. } | BlockBody::RustCell { .. }
-                | BlockBody::Error { .. } | BlockBody::Terminal { .. } | BlockBody::Running { .. }
+                BlockBody::Value(_)
+                | BlockBody::StreamAndValue { .. }
+                | BlockBody::RustCell { .. }
+                | BlockBody::Error { .. }
+                | BlockBody::Terminal { .. }
+                | BlockBody::Running { .. }
                 | BlockBody::SysMon(_) => false,
             };
             let cur = blk.grid_override.unwrap_or(default_grid);
@@ -400,20 +397,13 @@ impl BlockStore {
     /// and switches the active branch to the new fork.
     pub fn fork_from_block(&mut self, block_id: BlockId, label: Option<&str>) -> Option<BranchId> {
         let blk = self.block(block_id)?;
-        let forked_state = if blk.exit_code == 0 {
-            blk.state_after.fork()
-        } else {
-            blk.state_before.fork()
-        };
+        let forked_state = if blk.exit_code == 0 { blk.state_after.fork() } else { blk.state_before.fork() };
 
         // Find the prefix of blocks containing `block_id` (prefer active branch, then owning branch).
         let source_branch = if self.active_branch().blocks.contains(&block_id) {
             self.active_branch()
         } else {
-            self.branches
-                .iter()
-                .find(|b| b.blocks.contains(&block_id))
-                .unwrap_or_else(|| self.active_branch())
+            self.branches.iter().find(|b| b.blocks.contains(&block_id)).unwrap_or_else(|| self.active_branch())
         };
         let parent_branch = source_branch.id;
         let prefix: Vec<BlockId> = match source_branch.blocks.iter().position(|&id| id == block_id) {
@@ -476,21 +466,21 @@ impl BlockStore {
             return false;
         };
         let desc_first = match &blk.body {
-            BlockBody::Value(Value::Table(t)) => matches!(
-                t.col_display.get(col).copied(),
-                Some(blaze_sh::ColDisplay::FileSize | blaze_sh::ColDisplay::HumanTime)
-            ) || matches!(
-                t.cell(0, col),
-                Some(
-                    Value::Int(_)
-                        | Value::Float(_)
-                        | Value::Size(_)
-                        | Value::Duration(_)
-                        | Value::Date(_)
+            BlockBody::Value(Value::Table(t)) => {
+                matches!(
+                    t.col_display.get(col).copied(),
+                    Some(blaze_sh::ColDisplay::FileSize | blaze_sh::ColDisplay::HumanTime)
+                ) || matches!(
+                    t.cell(0, col),
+                    Some(Value::Int(_) | Value::Float(_) | Value::Size(_) | Value::Duration(_) | Value::Date(_))
                 )
-            ),
-            BlockBody::Value(_) | BlockBody::StreamAndValue { .. } | BlockBody::RustCell { .. }
-            | BlockBody::Error { .. } | BlockBody::Terminal { .. } | BlockBody::Running { .. }
+            }
+            BlockBody::Value(_)
+            | BlockBody::StreamAndValue { .. }
+            | BlockBody::RustCell { .. }
+            | BlockBody::Error { .. }
+            | BlockBody::Terminal { .. }
+            | BlockBody::Running { .. }
             | BlockBody::SysMon(_) => false,
         };
         blk.table_sort = match blk.table_sort {
@@ -503,14 +493,7 @@ impl BlockStore {
 
     /// Scroll a table block vertically/horizontally within its clamped bounds; returns `true` if
     /// the scroll offset actually moved (so trackpad scroll chains cleanly to the main feed at edges).
-    pub fn scroll_table(
-        &mut self,
-        block_id: BlockId,
-        dy: f32,
-        dx: f32,
-        max_y: f32,
-        max_x: f32,
-    ) -> bool {
+    pub fn scroll_table(&mut self, block_id: BlockId, dy: f32, dx: f32, max_y: f32, max_x: f32) -> bool {
         let Some(blk) = self.block_mut(block_id) else {
             return false;
         };
@@ -542,12 +525,8 @@ impl BlockStore {
     /// and keeping live pinned blocks (running inline terminals / alternate-screen TUIs, live
     /// `top` monitors, and in-flight async commands) intact.
     pub fn clear_active_branch(&mut self) {
-        let mut retained: std::collections::HashSet<BlockId> = self
-            .blocks
-            .iter()
-            .filter(|block| block.is_pinned_live())
-            .map(|block| block.id)
-            .collect();
+        let mut retained: std::collections::HashSet<BlockId> =
+            self.blocks.iter().filter(|block| block.is_pinned_live()).map(|block| block.id).collect();
         self.active_branch_mut().blocks.retain(|id| retained.contains(id));
         // Other branches share history, and fork previews still read the parent
         // block even after both branches have cleared their scrollback.
@@ -597,16 +576,7 @@ impl BlockStore {
 
     /// Append a terminal taken from another store as a new block on the active branch.
     pub fn adopt_terminal(&mut self, t: HandedOffTerminal) -> BlockId {
-        self.record_block(
-            t.source,
-            t.prompt_snapshot,
-            t.state_before,
-            t.state_after,
-            t.started_ms,
-            0,
-            0,
-            t.body,
-        )
+        self.record_block(t.source, t.prompt_snapshot, t.state_before, t.state_after, t.started_ms, 0, 0, t.body)
     }
 
     /// True if block `id` is a running terminal currently showing its alternate screen.
@@ -623,9 +593,7 @@ impl BlockStore {
         let Some(id) = self.active_running_terminal() else {
             return false;
         };
-        if let Some(Block { body: BlockBody::Terminal { term, running: true, .. }, .. }) =
-            self.block(id)
-        {
+        if let Some(Block { body: BlockBody::Terminal { term, running: true, .. }, .. }) = self.block(id) {
             term.active() == Which::Alternate
         } else {
             false
@@ -646,8 +614,13 @@ mod tests {
         let owner = store.active_branch_id();
         let run = Arc::new(RunWatch::new(std::time::Instant::now()));
         let id = store.record_block(
-            "job".to_owned(), PromptInfo::from_cwd("/start", "/", 0, 0),
-            state.fork(), state, 0, 0, 0,
+            "job".to_owned(),
+            PromptInfo::from_cwd("/start", "/", 0, 0),
+            state.fork(),
+            state,
+            0,
+            0,
+            0,
             BlockBody::Running { label: "job".to_owned(), run: Arc::clone(&run) },
         );
         store.active_branch_mut().state.set_env("NEW", "kept");

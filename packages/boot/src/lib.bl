@@ -32,7 +32,6 @@
 //! deterministic implementation for simulation and unit tests.
 
 #![blaze::limit(io)]
-
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
@@ -299,54 +298,31 @@ pub enum BootError {
 impl fmt::Display for BootError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            BootError::AlreadyMultiThreaded => f.write_str(
-                "boot: operation requires single-threaded Boot phase, but runtime has already started",
-            ),
-            BootError::DaemonAlreadySpawned => f.write_str(
-                "boot: detached daemon child was already spawned; launcher parent must exit",
-            ),
-            BootError::EmptyEnvKey => {
-                f.write_str("boot: environment variable name must not be empty")
+            BootError::AlreadyMultiThreaded => {
+                f.write_str("boot: operation requires single-threaded Boot phase, but runtime has already started")
             }
-            BootError::EqualsInEnvKey => {
-                f.write_str("boot: environment variable name must not contain `=`")
+            BootError::DaemonAlreadySpawned => {
+                f.write_str("boot: detached daemon child was already spawned; launcher parent must exit")
             }
-            BootError::NulInEnvKey => {
-                f.write_str("boot: environment variable name must not contain NUL (`\\0`)")
-            }
-            BootError::NulInEnvValue => {
-                f.write_str("boot: environment variable value must not contain NUL (`\\0`)")
-            }
+            BootError::EmptyEnvKey => f.write_str("boot: environment variable name must not be empty"),
+            BootError::EqualsInEnvKey => f.write_str("boot: environment variable name must not contain `=`"),
+            BootError::NulInEnvKey => f.write_str("boot: environment variable name must not contain NUL (`\\0`)"),
+            BootError::NulInEnvValue => f.write_str("boot: environment variable value must not contain NUL (`\\0`)"),
             BootError::EmptyArgv0 => f.write_str("boot: daemon argv0 must not be empty"),
-            BootError::NulInArgv0 => {
-                f.write_str("boot: daemon argv0 must not contain NUL (`\\0`)")
-            }
+            BootError::NulInArgv0 => f.write_str("boot: daemon argv0 must not contain NUL (`\\0`)"),
             BootError::EmptyChdir => f.write_str("boot: daemon chdir path must not be empty"),
-            BootError::NulInChdir => {
-                f.write_str("boot: daemon chdir path must not contain NUL (`\\0`)")
+            BootError::NulInChdir => f.write_str("boot: daemon chdir path must not contain NUL (`\\0`)"),
+            BootError::EmptyRedirectPath => f.write_str("boot: StdioMode::RedirectFile path must not be empty"),
+            BootError::NulInRedirectPath => {
+                f.write_str("boot: StdioMode::RedirectFile path must not contain NUL (`\\0`)")
             }
-            BootError::EmptyRedirectPath => {
-                f.write_str("boot: StdioMode::RedirectFile path must not be empty")
+            BootError::NulInExtraArg { index } => {
+                write!(f, "boot: daemon extra_args[{index}] must not contain NUL (`\\0`)")
             }
-            BootError::NulInRedirectPath => f.write_str(
-                "boot: StdioMode::RedirectFile path must not contain NUL (`\\0`)",
-            ),
-            BootError::NulInExtraArg { index } => write!(
-                f,
-                "boot: daemon extra_args[{index}] must not contain NUL (`\\0`)"
-            ),
-            BootError::EmptyZygoteName => {
-                f.write_str("boot: zygote role name must not be empty")
-            }
-            BootError::NulInZygoteName => {
-                f.write_str("boot: zygote role name must not contain NUL (`\\0`)")
-            }
-            BootError::EmptyZygoteControlPath => {
-                f.write_str("boot: zygote control path must not be empty")
-            }
-            BootError::NulInZygoteControlPath => {
-                f.write_str("boot: zygote control path must not contain NUL (`\\0`)")
-            }
+            BootError::EmptyZygoteName => f.write_str("boot: zygote role name must not be empty"),
+            BootError::NulInZygoteName => f.write_str("boot: zygote role name must not contain NUL (`\\0`)"),
+            BootError::EmptyZygoteControlPath => f.write_str("boot: zygote control path must not be empty"),
+            BootError::NulInZygoteControlPath => f.write_str("boot: zygote control path must not contain NUL (`\\0`)"),
             BootError::CapacityExceeded { limit } => {
                 write!(f, "boot: bounded driver capacity exceeded (limit {limit})")
             }
@@ -506,9 +482,7 @@ impl BootMachine {
             BootPhase::DaemonSpawned => Err(BootError::DaemonAlreadySpawned),
             BootPhase::RuntimeStarted => match self.plant {
                 BootPlant::AllowEnvAfterRuntime => Ok(()),
-                BootPlant::None | BootPlant::SkipSetsidFlag => {
-                    Err(BootError::AlreadyMultiThreaded)
-                }
+                BootPlant::None | BootPlant::SkipSetsidFlag => Err(BootError::AlreadyMultiThreaded),
             },
         }
     }
@@ -545,12 +519,7 @@ impl BootMachine {
     }
 
     /// Validates and executes `set_env(key, value)` through `driver`.
-    pub fn set_env(
-        &mut self,
-        driver: &mut impl BootDriver,
-        key: &str,
-        value: &str,
-    ) -> Result<(), BootError> {
+    pub fn set_env(&mut self, driver: &mut impl BootDriver, key: &str, value: &str) -> Result<(), BootError> {
         self.validate_set_env(key, value)?;
         driver.set_env(key, value)
     }
@@ -648,10 +617,7 @@ impl BootMachine {
 
     /// Plans a single-threaded zygote pre-fork without performing IO.
     #[blaze::limit(alloc, block, suspend, positions, state)]
-    pub const fn plan_fork_zygote<'a>(
-        &self,
-        opts: &ZygoteOpts<'a>,
-    ) -> Result<ZygotePlan<'a>, BootError> {
+    pub const fn plan_fork_zygote<'a>(&self, opts: &ZygoteOpts<'a>) -> Result<ZygotePlan<'a>, BootError> {
         if let Err(err) = self.check_single_threaded() {
             return Err(err);
         }
@@ -754,10 +720,7 @@ impl Boot {
     pub unsafe fn acquire_before_threads() -> Boot {
         Boot {
             phase: BootPhase::SingleThreaded,
-            unfinished: Unfinished::new(
-                "boot::Boot",
-                "finish_boot(), into_runtime_token(), or daemonize()",
-            ),
+            unfinished: Unfinished::new("boot::Boot", "finish_boot(), into_runtime_token(), or daemonize()"),
             _not_send_sync: PhantomData,
         }
     }
@@ -772,12 +735,7 @@ impl Boot {
 
     /// Validates `key` (non-empty, no `=`, no `\0`) and `value` (no `\0`), then sets the
     /// environment variable via `driver` while single-threadedness is proven by `&mut self`.
-    pub fn set_env(
-        &mut self,
-        driver: &mut impl BootDriver,
-        key: &str,
-        value: &str,
-    ) -> Result<(), BootError> {
+    pub fn set_env(&mut self, driver: &mut impl BootDriver, key: &str, value: &str) -> Result<(), BootError> {
         let mut machine = BootMachine { phase: self.phase, plant: BootPlant::None };
         machine.set_env(driver, key, value)
     }
@@ -846,10 +804,7 @@ impl Boot {
 
     /// Plans a single-threaded zygote pre-fork without performing IO.
     #[blaze::limit(alloc, block, suspend, positions, state)]
-    pub const fn plan_fork_zygote<'a>(
-        &self,
-        opts: &ZygoteOpts<'a>,
-    ) -> Result<ZygotePlan<'a>, BootError> {
+    pub const fn plan_fork_zygote<'a>(&self, opts: &ZygoteOpts<'a>) -> Result<ZygotePlan<'a>, BootError> {
         let machine = BootMachine { phase: self.phase, plant: BootPlant::None };
         machine.plan_fork_zygote(opts)
     }
@@ -1046,9 +1001,7 @@ impl BootDriver for SimBootDriver {
 
     fn unset_env(&mut self, key: &str) -> Result<(), BootError> {
         self.take_injected_failure(BootOp::UnsetEnv)?;
-        if let Some(pos) =
-            self.env_entries.as_slice().iter().position(|entry| entry.key.as_str() == key)
-        {
+        if let Some(pos) = self.env_entries.as_slice().iter().position(|entry| entry.key.as_str() == key) {
             let _removed = self.env_entries.remove_shift(pos);
         }
         self.env_mutations = self.env_mutations.saturating_add(1);
@@ -1061,9 +1014,7 @@ impl BootDriver for SimBootDriver {
             DaemonSpawnAction::AlreadyDaemonChild => {
                 return Err(BootError::DriverFailed { op: BootOp::DaemonizeSpawn, errno: 22 });
             }
-            DaemonSpawnAction::SpawnDetached { plan, use_posix_spawn_setsid } => {
-                (plan, use_posix_spawn_setsid)
-            }
+            DaemonSpawnAction::SpawnDetached { plan, use_posix_spawn_setsid } => (plan, use_posix_spawn_setsid),
         };
         let argv0 = fixed_str::<SIM_MAX_VAL_LEN>(plan.argv0)?;
         let chdir = match plan.chdir {
@@ -1122,9 +1073,8 @@ mod tests {
 
     use super::{
         Boot, BootError, BootMachine, BootOp, BootPhase, BootPlant, DAEMONIZED_MARKER_VALUE,
-        DEFAULT_DAEMONIZED_MARKER_ENV, DaemonOpts, DaemonOutcome, DaemonPlan, DaemonSpawnAction,
-        DaemonTransition, RuntimeStarted, SIM_MAX_ENV, SimBootDriver, StdioMode, ZygoteOpts,
-        ZygoteRole,
+        DEFAULT_DAEMONIZED_MARKER_ENV, DaemonOpts, DaemonOutcome, DaemonPlan, DaemonSpawnAction, DaemonTransition,
+        RuntimeStarted, SIM_MAX_ENV, SimBootDriver, StdioMode, ZygoteOpts, ZygoteRole,
     };
 
     #[expect(
@@ -1179,11 +1129,8 @@ mod tests {
             })
         );
 
-        let zygote_opts = ZygoteOpts {
-            name: "compile-worker",
-            control_path: Some("/tmp/blaze-zygote.sock"),
-            setsid: true,
-        };
+        let zygote_opts =
+            ZygoteOpts { name: "compile-worker", control_path: Some("/tmp/blaze-zygote.sock"), setsid: true };
         let forked = boot.fork_zygote(&mut driver, &zygote_opts);
         assert_eq!(forked, Ok(ZygoteRole::Parent { child_pid: 1000 }));
         assert_eq!(driver.zygotes().len(), 1);
@@ -1270,46 +1217,26 @@ mod tests {
         assert_eq!(driver.env_mutation_count(), 0);
 
         // DaemonOpts rejections: empty argv0, NUL in argv0, NUL/empty chdir, bad marker, bad stdio, bad extra args.
-        assert_eq!(
-            machine.plan_daemonize_spawn(&DaemonOpts::STANDARD, "", false),
-            Err(BootError::EmptyArgv0)
-        );
+        assert_eq!(machine.plan_daemonize_spawn(&DaemonOpts::STANDARD, "", false), Err(BootError::EmptyArgv0));
         assert_eq!(
             machine.plan_daemonize_spawn(&DaemonOpts::STANDARD, "/bin/bl\0aze", false),
             Err(BootError::NulInArgv0)
         );
         let empty_chdir = DaemonOpts { chdir: Some(""), ..DaemonOpts::STANDARD };
-        assert_eq!(
-            machine.plan_daemonize_spawn(&empty_chdir, "/bin/blaze", false),
-            Err(BootError::EmptyChdir)
-        );
+        assert_eq!(machine.plan_daemonize_spawn(&empty_chdir, "/bin/blaze", false), Err(BootError::EmptyChdir));
         let nul_chdir = DaemonOpts { chdir: Some("/tmp/bad\0dir"), ..DaemonOpts::STANDARD };
-        assert_eq!(
-            machine.plan_daemonize_spawn(&nul_chdir, "/bin/blaze", false),
-            Err(BootError::NulInChdir)
-        );
+        assert_eq!(machine.plan_daemonize_spawn(&nul_chdir, "/bin/blaze", false), Err(BootError::NulInChdir));
         let eq_marker = DaemonOpts { daemonized_marker_env: "BAD=KEY", ..DaemonOpts::STANDARD };
-        assert_eq!(
-            machine.plan_daemonize_spawn(&eq_marker, "/bin/blaze", false),
-            Err(BootError::EqualsInEnvKey)
-        );
+        assert_eq!(machine.plan_daemonize_spawn(&eq_marker, "/bin/blaze", false), Err(BootError::EqualsInEnvKey));
         let nul_marker = DaemonOpts { daemonized_marker_env: "BAD\0KEY", ..DaemonOpts::STANDARD };
-        assert_eq!(
-            machine.plan_daemonize_spawn(&nul_marker, "/bin/blaze", false),
-            Err(BootError::NulInEnvKey)
-        );
-        let empty_redirect =
-            DaemonOpts { stdio: StdioMode::RedirectFile(""), ..DaemonOpts::STANDARD };
+        assert_eq!(machine.plan_daemonize_spawn(&nul_marker, "/bin/blaze", false), Err(BootError::NulInEnvKey));
+        let empty_redirect = DaemonOpts { stdio: StdioMode::RedirectFile(""), ..DaemonOpts::STANDARD };
         assert_eq!(
             machine.plan_daemonize_spawn(&empty_redirect, "/bin/blaze", false),
             Err(BootError::EmptyRedirectPath)
         );
-        let nul_redirect =
-            DaemonOpts { stdio: StdioMode::RedirectFile("/tmp/a\0.log"), ..DaemonOpts::STANDARD };
-        assert_eq!(
-            machine.plan_daemonize_spawn(&nul_redirect, "/bin/blaze", false),
-            Err(BootError::NulInRedirectPath)
-        );
+        let nul_redirect = DaemonOpts { stdio: StdioMode::RedirectFile("/tmp/a\0.log"), ..DaemonOpts::STANDARD };
+        assert_eq!(machine.plan_daemonize_spawn(&nul_redirect, "/bin/blaze", false), Err(BootError::NulInRedirectPath));
         let bad_args = ["--ok", "bad\0arg"];
         let with_bad_args = DaemonOpts { extra_args: &bad_args, ..DaemonOpts::STANDARD };
         assert_eq!(
@@ -1329,36 +1256,21 @@ mod tests {
             Err(BootError::EmptyZygoteName)
         );
         assert_eq!(
-            machine.plan_fork_zygote(&ZygoteOpts {
-                name: "z\0",
-                control_path: None,
-                setsid: true,
-            }),
+            machine.plan_fork_zygote(&ZygoteOpts { name: "z\0", control_path: None, setsid: true }),
             Err(BootError::NulInZygoteName)
         );
         assert_eq!(
-            machine.plan_fork_zygote(&ZygoteOpts {
-                name: "z",
-                control_path: Some(""),
-                setsid: true,
-            }),
+            machine.plan_fork_zygote(&ZygoteOpts { name: "z", control_path: Some(""), setsid: true }),
             Err(BootError::EmptyZygoteControlPath)
         );
         assert_eq!(
-            machine.plan_fork_zygote(&ZygoteOpts {
-                name: "z",
-                control_path: Some("/tmp/\0z"),
-                setsid: true,
-            }),
+            machine.plan_fork_zygote(&ZygoteOpts { name: "z", control_path: Some("/tmp/\0z"), setsid: true }),
             Err(BootError::NulInZygoteControlPath)
         );
 
         // RuntimeStarted permanently rejects all single-threaded boot ops (zero fallback).
         assert_eq!(machine.start_runtime().map(RuntimeStarted::phase), Ok(BootPhase::RuntimeStarted));
-        assert_eq!(
-            machine.set_env(&mut driver, "AFTER", "1"),
-            Err(BootError::AlreadyMultiThreaded)
-        );
+        assert_eq!(machine.set_env(&mut driver, "AFTER", "1"), Err(BootError::AlreadyMultiThreaded));
         assert_eq!(machine.unset_env(&mut driver, "AFTER"), Err(BootError::AlreadyMultiThreaded));
         assert_eq!(
             machine.plan_daemonize_spawn(&DaemonOpts::STANDARD, "/bin/blaze", false),
@@ -1377,10 +1289,7 @@ mod tests {
             Ok(DaemonOutcome::SpawnedParentShouldExit { child_pid: 1000 })
         );
         assert_eq!(daemon_machine.phase(), BootPhase::DaemonSpawned);
-        assert_eq!(
-            daemon_machine.set_env(&mut driver, "LATE", "1"),
-            Err(BootError::DaemonAlreadySpawned)
-        );
+        assert_eq!(daemon_machine.set_env(&mut driver, "LATE", "1"), Err(BootError::DaemonAlreadySpawned));
         assert_eq!(daemon_machine.start_runtime(), Err(BootError::DaemonAlreadySpawned));
     }
 
@@ -1389,8 +1298,8 @@ mod tests {
         let mut machine = BootMachine::new();
         let mut driver = SimBootDriver::new();
         let keys = [
-            "K00", "K01", "K02", "K03", "K04", "K05", "K06", "K07", "K08", "K09", "K10", "K11",
-            "K12", "K13", "K14", "K15",
+            "K00", "K01", "K02", "K03", "K04", "K05", "K06", "K07", "K08", "K09", "K10", "K11", "K12", "K13", "K14",
+            "K15",
         ];
         for key in keys {
             assert_eq!(machine.set_env(&mut driver, key, "v"), Ok(()));
@@ -1402,8 +1311,7 @@ mod tests {
         );
     }
 
-    const SIM_VALID_KEYS: &[&str] =
-        &["BLAZE_LOG", "BLAZE_HOME", "TMPDIR", "LANG", "LC_ALL", "BLAZE_THREADS"];
+    const SIM_VALID_KEYS: &[&str] = &["BLAZE_LOG", "BLAZE_HOME", "TMPDIR", "LANG", "LC_ALL", "BLAZE_THREADS"];
     const SIM_VALID_VALS: &[&str] = &["", "1", "trace", "/var/tmp/blaze", "C.UTF-8"];
     const SIM_INVALID_KEYS: &[&str] = &["", "A=B", "BAD\0KEY"];
     const SIM_ARGV0: &[&str] = &["/usr/local/bin/blaze", "/opt/blaze/bin/blazed"];
@@ -1453,39 +1361,27 @@ mod tests {
                         BootPhase::SingleThreaded => {
                             if invalid {
                                 if res.is_ok() {
-                                    return Err(Broke::Oracle(
-                                        "invalid env key was accepted in SingleThreaded".into(),
-                                    ));
+                                    return Err(Broke::Oracle("invalid env key was accepted in SingleThreaded".into()));
                                 }
                             } else if res != Ok(()) {
-                                return Err(Broke::Oracle(
-                                    "valid set_env failed in SingleThreaded".into(),
-                                ));
+                                return Err(Broke::Oracle("valid set_env failed in SingleThreaded".into()));
                             } else if driver.get_env(key) != Some(val) {
-                                return Err(Broke::Oracle(
-                                    "driver did not persist set_env value".into(),
-                                ));
+                                return Err(Broke::Oracle("driver did not persist set_env value".into()));
                             }
                         }
                         BootPhase::RuntimeStarted => {
                             if res != Err(BootError::AlreadyMultiThreaded) {
-                                return Err(Broke::Oracle(
-                                    "env mutation allowed after runtime started".into(),
-                                ));
+                                return Err(Broke::Oracle("env mutation allowed after runtime started".into()));
                             }
                             if let Some(frozen) = env_mutations_at_runtime {
                                 if driver.env_mutation_count() != frozen {
-                                    return Err(Broke::Oracle(
-                                        "env mutation allowed after runtime started".into(),
-                                    ));
+                                    return Err(Broke::Oracle("env mutation allowed after runtime started".into()));
                                 }
                             }
                         }
                         BootPhase::DaemonSpawned => {
                             if res != Err(BootError::DaemonAlreadySpawned) {
-                                return Err(Broke::Oracle(
-                                    "set_env did not fail with DaemonAlreadySpawned".into(),
-                                ));
+                                return Err(Broke::Oracle("set_env did not fail with DaemonAlreadySpawned".into()));
                             }
                         }
                     }
@@ -1496,35 +1392,25 @@ mod tests {
                     match expected_phase {
                         BootPhase::SingleThreaded => {
                             if res != Ok(()) {
-                                return Err(Broke::Oracle(
-                                    "valid unset_env failed in SingleThreaded".into(),
-                                ));
+                                return Err(Broke::Oracle("valid unset_env failed in SingleThreaded".into()));
                             }
                             if driver.get_env(key).is_some() {
-                                return Err(Broke::Oracle(
-                                    "driver retained key after unset_env".into(),
-                                ));
+                                return Err(Broke::Oracle("driver retained key after unset_env".into()));
                             }
                         }
                         BootPhase::RuntimeStarted => {
                             if res != Err(BootError::AlreadyMultiThreaded) {
-                                return Err(Broke::Oracle(
-                                    "env mutation allowed after runtime started".into(),
-                                ));
+                                return Err(Broke::Oracle("env mutation allowed after runtime started".into()));
                             }
                             if let Some(frozen) = env_mutations_at_runtime {
                                 if driver.env_mutation_count() != frozen {
-                                    return Err(Broke::Oracle(
-                                        "env mutation allowed after runtime started".into(),
-                                    ));
+                                    return Err(Broke::Oracle("env mutation allowed after runtime started".into()));
                                 }
                             }
                         }
                         BootPhase::DaemonSpawned => {
                             if res != Err(BootError::DaemonAlreadySpawned) {
-                                return Err(Broke::Oracle(
-                                    "unset_env did not fail with DaemonAlreadySpawned".into(),
-                                ));
+                                return Err(Broke::Oracle("unset_env did not fail with DaemonAlreadySpawned".into()));
                             }
                         }
                     }
@@ -1545,53 +1431,35 @@ mod tests {
                             Ok(DaemonSpawnAction::AlreadyDaemonChild) => {
                                 if !already {
                                     return Err(Broke::Oracle(
-                                        "returned AlreadyDaemonChild when already_daemonized=false"
-                                            .into(),
+                                        "returned AlreadyDaemonChild when already_daemonized=false".into(),
                                     ));
                                 }
                             }
-                            Ok(DaemonSpawnAction::SpawnDetached {
-                                plan,
-                                use_posix_spawn_setsid,
-                            }) => {
+                            Ok(DaemonSpawnAction::SpawnDetached { plan, use_posix_spawn_setsid }) => {
                                 if already {
                                     return Err(Broke::Oracle(
-                                        "spawned detached child when already_daemonized=true"
-                                            .into(),
+                                        "spawned detached child when already_daemonized=true".into(),
                                     ));
                                 }
-                                if setsid && (!use_posix_spawn_setsid || !plan.use_posix_spawn_setsid)
-                                {
-                                    return Err(Broke::Oracle(
-                                        "POSIX_SPAWN_SETSID flag dropped".into(),
-                                    ));
+                                if setsid && (!use_posix_spawn_setsid || !plan.use_posix_spawn_setsid) {
+                                    return Err(Broke::Oracle("POSIX_SPAWN_SETSID flag dropped".into()));
                                 }
-                                if !setsid
-                                    && (use_posix_spawn_setsid || plan.use_posix_spawn_setsid)
-                                {
-                                    return Err(Broke::Oracle(
-                                        "POSIX_SPAWN_SETSID unexpectedly enabled".into(),
-                                    ));
+                                if !setsid && (use_posix_spawn_setsid || plan.use_posix_spawn_setsid) {
+                                    return Err(Broke::Oracle("POSIX_SPAWN_SETSID unexpectedly enabled".into()));
                                 }
                             }
                             Err(_) => {
-                                return Err(Broke::Oracle(
-                                    "valid plan_daemonize_spawn failed in SingleThreaded".into(),
-                                ));
+                                return Err(Broke::Oracle("valid plan_daemonize_spawn failed in SingleThreaded".into()));
                             }
                         },
                         BootPhase::RuntimeStarted => {
                             if res != Err(BootError::AlreadyMultiThreaded) {
-                                return Err(Broke::Oracle(
-                                    "plan_daemonize_spawn allowed after RuntimeStarted".into(),
-                                ));
+                                return Err(Broke::Oracle("plan_daemonize_spawn allowed after RuntimeStarted".into()));
                             }
                         }
                         BootPhase::DaemonSpawned => {
                             if res != Err(BootError::DaemonAlreadySpawned) {
-                                return Err(Broke::Oracle(
-                                    "plan_daemonize_spawn allowed after DaemonSpawned".into(),
-                                ));
+                                return Err(Broke::Oracle("plan_daemonize_spawn allowed after DaemonSpawned".into()));
                             }
                         }
                     }
@@ -1617,49 +1485,35 @@ mod tests {
                             }
                             Ok(DaemonOutcome::SpawnedParentShouldExit { child_pid }) => {
                                 if already {
-                                    return Err(Broke::Oracle(
-                                        "spawned child when already_daemonized=true".into(),
-                                    ));
+                                    return Err(Broke::Oracle("spawned child when already_daemonized=true".into()));
                                 }
                                 expected_phase = BootPhase::DaemonSpawned;
                                 match driver.spawns().last() {
                                     Some(rec) => {
                                         if rec.child_pid != child_pid {
-                                            return Err(Broke::Oracle(
-                                                "spawn record pid mismatch".into(),
-                                            ));
+                                            return Err(Broke::Oracle("spawn record pid mismatch".into()));
                                         }
                                         if !rec.use_posix_spawn_setsid {
-                                            return Err(Broke::Oracle(
-                                                "POSIX_SPAWN_SETSID flag dropped".into(),
-                                            ));
+                                            return Err(Broke::Oracle("POSIX_SPAWN_SETSID flag dropped".into()));
                                         }
                                     }
                                     None => {
-                                        return Err(Broke::Oracle(
-                                            "driver missed daemon spawn record".into(),
-                                        ));
+                                        return Err(Broke::Oracle("driver missed daemon spawn record".into()));
                                     }
                                 }
                             }
                             Err(_) => {
-                                return Err(Broke::Oracle(
-                                    "valid daemonize_spawn failed in SingleThreaded".into(),
-                                ));
+                                return Err(Broke::Oracle("valid daemonize_spawn failed in SingleThreaded".into()));
                             }
                         },
                         BootPhase::RuntimeStarted => {
                             if res != Err(BootError::AlreadyMultiThreaded) {
-                                return Err(Broke::Oracle(
-                                    "daemonize_spawn allowed after RuntimeStarted".into(),
-                                ));
+                                return Err(Broke::Oracle("daemonize_spawn allowed after RuntimeStarted".into()));
                             }
                         }
                         BootPhase::DaemonSpawned => {
                             if res != Err(BootError::DaemonAlreadySpawned) {
-                                return Err(Broke::Oracle(
-                                    "daemonize_spawn allowed twice".into(),
-                                ));
+                                return Err(Broke::Oracle("daemonize_spawn allowed twice".into()));
                             }
                         }
                     }
@@ -1671,29 +1525,21 @@ mod tests {
                         BootPhase::SingleThreaded => match res {
                             Ok(plan) => {
                                 if !plan.setsid {
-                                    return Err(Broke::Oracle(
-                                        "POSIX_SPAWN_SETSID flag dropped".into(),
-                                    ));
+                                    return Err(Broke::Oracle("POSIX_SPAWN_SETSID flag dropped".into()));
                                 }
                             }
                             Err(_) => {
-                                return Err(Broke::Oracle(
-                                    "valid plan_fork_zygote failed in SingleThreaded".into(),
-                                ));
+                                return Err(Broke::Oracle("valid plan_fork_zygote failed in SingleThreaded".into()));
                             }
                         },
                         BootPhase::RuntimeStarted => {
                             if res != Err(BootError::AlreadyMultiThreaded) {
-                                return Err(Broke::Oracle(
-                                    "plan_fork_zygote allowed after RuntimeStarted".into(),
-                                ));
+                                return Err(Broke::Oracle("plan_fork_zygote allowed after RuntimeStarted".into()));
                             }
                         }
                         BootPhase::DaemonSpawned => {
                             if res != Err(BootError::DaemonAlreadySpawned) {
-                                return Err(Broke::Oracle(
-                                    "plan_fork_zygote allowed after DaemonSpawned".into(),
-                                ));
+                                return Err(Broke::Oracle("plan_fork_zygote allowed after DaemonSpawned".into()));
                             }
                         }
                     }
@@ -1703,9 +1549,7 @@ mod tests {
                     match expected_phase {
                         BootPhase::SingleThreaded => {
                             if res.is_err() {
-                                return Err(Broke::Oracle(
-                                    "start_runtime failed from SingleThreaded".into(),
-                                ));
+                                return Err(Broke::Oracle("start_runtime failed from SingleThreaded".into()));
                             }
                             expected_phase = BootPhase::RuntimeStarted;
                             env_mutations_at_runtime = Some(driver.env_mutation_count());
@@ -1713,16 +1557,13 @@ mod tests {
                         BootPhase::RuntimeStarted => {
                             if res != Err(BootError::AlreadyMultiThreaded) {
                                 return Err(Broke::Oracle(
-                                    "second start_runtime did not fail with AlreadyMultiThreaded"
-                                        .into(),
+                                    "second start_runtime did not fail with AlreadyMultiThreaded".into(),
                                 ));
                             }
                         }
                         BootPhase::DaemonSpawned => {
                             if res != Err(BootError::DaemonAlreadySpawned) {
-                                return Err(Broke::Oracle(
-                                    "start_runtime allowed after DaemonSpawned".into(),
-                                ));
+                                return Err(Broke::Oracle("start_runtime allowed after DaemonSpawned".into()));
                             }
                         }
                     }

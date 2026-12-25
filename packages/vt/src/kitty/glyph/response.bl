@@ -103,8 +103,7 @@ impl Response {
         match *self {
             Response::Support { fmt } => {
                 w.put(b"s;fmt=");
-                let names =
-                    [(fmt.glyf, &b"glyf"[..]), (fmt.colrv0, b"colrv0"), (fmt.colrv1, b"colrv1")];
+                let names = [(fmt.glyf, &b"glyf"[..]), (fmt.colrv0, b"colrv0"), (fmt.colrv1, b"colrv1")];
                 put_set(&mut w, &names);
             }
             Response::Query { cp, status } => {
@@ -195,8 +194,7 @@ mod tests {
     fn response_query_format_wire() {
         let r = Response::Query { cp: 0xE0A0, status: Coverage { system: true, glossary: true } };
         assert_eq!(wire(r), b"\x1b_25a1;q;cp=e0a0;status=system,glossary\x1b\\");
-        let r =
-            Response::Query { cp: 0x10FFFD, status: Coverage { system: false, glossary: true } };
+        let r = Response::Query { cp: 0x10FFFD, status: Coverage { system: false, glossary: true } };
         assert_eq!(wire(r), b"\x1b_25a1;q;cp=10fffd;status=glossary\x1b\\");
     }
 
@@ -230,22 +228,14 @@ mod tests {
     // ghostty response.zig:292 "response register error formatWire"
     #[test]
     fn response_register_error_format_wire() {
-        let r = Response::Register {
-            cp: 0xE0A0,
-            status: Status::ERR,
-            reason: Some(Reason::OutOfNamespace),
-        };
+        let r = Response::Register { cp: 0xE0A0, status: Status::ERR, reason: Some(Reason::OutOfNamespace) };
         assert_eq!(wire(r), b"\x1b_25a1;r;cp=e0a0;status=1;reason=out_of_namespace\x1b\\");
     }
 
     // ghostty response.zig:303 "response register arbitrary status formatWire"
     #[test]
     fn response_register_arbitrary_status_format_wire() {
-        let r = Response::Register {
-            cp: 0xE0A0,
-            status: Status(37),
-            reason: Some(Reason::PayloadTooLarge),
-        };
+        let r = Response::Register { cp: 0xE0A0, status: Status(37), reason: Some(Reason::PayloadTooLarge) };
         assert_eq!(wire(r), b"\x1b_25a1;r;cp=e0a0;status=37;reason=payload_too_large\x1b\\");
     }
 
@@ -257,10 +247,7 @@ mod tests {
         assert_eq!(Reason::HintingUnsupported.name(), "hinting_unsupported");
         assert_eq!(Reason::MalformedPayload.name(), "malformed_payload");
         assert_eq!(Reason::PayloadTooLarge.name(), "payload_too_large");
-        assert_eq!(
-            Reason::Other(ReasonName::new("future_reason").unwrap()).name(),
-            "future_reason"
-        );
+        assert_eq!(Reason::Other(ReasonName::new("future_reason").unwrap()).name(), "future_reason");
         assert_eq!(ReasonName::new(""), None);
         assert_eq!(ReasonName::new("has;semicolon"), None);
         assert_eq!(ReasonName::new("abcdefghijklmnopqrstuvwxyz0123456"), None);
@@ -269,10 +256,7 @@ mod tests {
     // ghostty response.zig:326 "response clear formatWire"
     #[test]
     fn response_clear_format_wire() {
-        assert_eq!(
-            wire(Response::Clear { status: Status::OK, reason: None }),
-            b"\x1b_25a1;c;status=0\x1b\\"
-        );
+        assert_eq!(wire(Response::Clear { status: Status::OK, reason: None }), b"\x1b_25a1;c;status=0\x1b\\");
     }
 
     // ghostty response.zig:337 "response clear error formatWire"
@@ -286,11 +270,7 @@ mod tests {
     #[test]
     fn longest_reply_fits() {
         let name = ReasonName::new("abcdefghijklmnopqrstuvwxyz012345").unwrap();
-        let r = Response::Register {
-            cp: 0x1F_FFFF,
-            status: Status(255),
-            reason: Some(Reason::Other(name)),
-        };
+        let r = Response::Register { cp: 0x1F_FFFF, status: Status(255), reason: Some(Reason::Other(name)) };
         assert!(r.encode().as_bytes().len() <= Wire::CAP);
     }
 }

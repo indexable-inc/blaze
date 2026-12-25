@@ -10,14 +10,13 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{BrandedAlloc, LinearGuard};
 
 use super::{
-    scratch_filled, scratch_vec,
     SimplifyError,
     dce::{self, Edge, EdgeEdit, EmitVal, Item, NONE, ValFixup, constant_of},
-    to_idx, to_u32,
+    scratch_filled, scratch_vec, to_idx, to_u32,
     value_info::ValueInfo,
 };
 use crate::{
-    GuardedVec, Block, Flags, Func, IntCond, Op, Ty, View,
+    Block, Flags, Func, GuardedVec, IntCond, Op, Ty, View,
     cfg::{CfgAnalysis, build_csr},
     verify_in,
 };
@@ -58,15 +57,24 @@ fn arm_fact(view: &View<'_>, term: usize, ordinal: u32) -> Option<Fact> {
         IntCond::Ugt => Some(Fact::Below(b, a)),
         IntCond::Ne if constant_of(view, b) == Some(0) => Some(Fact::Nonzero(a)),
         IntCond::Ne if constant_of(view, a) == Some(0) => Some(Fact::Nonzero(b)),
-        IntCond::Eq | IntCond::Ne | IntCond::Ule | IntCond::Uge
-        | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => None,
+        IntCond::Eq
+        | IntCond::Ne
+        | IntCond::Ule
+        | IntCond::Uge
+        | IntCond::Slt
+        | IntCond::Sle
+        | IntCond::Sgt
+        | IntCond::Sge => None,
     }
 }
 
 /// Only a unique incoming arm gives a fact. CFG predecessors are deduplicated,
 /// so also rule out a branch with two arms to the same destination.
 fn facts<A: Allocator>(
-    view: &View<'_>, cfg: &CfgAnalysis<A>, mut block: u32, stop: u32,
+    view: &View<'_>,
+    cfg: &CfgAnalysis<A>,
+    mut block: u32,
+    stop: u32,
     proves: impl Fn(Fact) -> bool,
 ) -> bool {
     // Bound the optional proof search per use. Exhaustion keeps the original
@@ -89,12 +97,9 @@ fn facts<A: Allocator>(
     false
 }
 
-fn nonzero_in<A: Allocator>(
-    view: &View<'_>, cfg: &CfgAnalysis<A>, info: &ValueInfo<'_>, block: u32, len: u32,
-) -> bool {
-    info.is_nonzero(Block(block), to_idx(len)) || facts(view, cfg, block, 0, |fact| {
-        matches!(fact, Fact::Nonzero(v) | Fact::Below(_, v) if v == len)
-    })
+fn nonzero_in<A: Allocator>(view: &View<'_>, cfg: &CfgAnalysis<A>, info: &ValueInfo<'_>, block: u32, len: u32) -> bool {
+    info.is_nonzero(Block(block), to_idx(len))
+        || facts(view, cfg, block, 0, |fact| matches!(fact, Fact::Nonzero(v) | Fact::Below(_, v) if v == len))
 }
 
 #[derive(Clone, Copy)]
@@ -114,7 +119,11 @@ struct Insertion {
 
 impl Insertion {
     fn emit<A: Allocator>(
-        self, ty: Ty, map: &[u32], out: &mut Func<A>, fixups: &mut crate::GuardedVec<'_, ValFixup>,
+        self,
+        ty: Ty,
+        map: &[u32],
+        out: &mut Func<A>,
+        fixups: &mut crate::GuardedVec<'_, ValFixup>,
     ) -> u32 {
         let len = EmitVal::resolve(map, self.len);
         let select = |out: &mut Func<A>, fixups: &mut crate::GuardedVec<'_, ValFixup>, cond, yes, no| {
@@ -144,7 +153,13 @@ impl Insertion {
                 let one = dce::push_iconst(out, ty, 1);
                 let zero = dce::push_iconst(out, ty, 0);
                 let sum = EmitVal::New(dce::push_bin_emit(
-                    out, Op::Add, Flags::NONE, ty, EmitVal::resolve(map, rem), EmitVal::New(one), fixups,
+                    out,
+                    Op::Add,
+                    Flags::NONE,
+                    ty,
+                    EmitVal::resolve(map, rem),
+                    EmitVal::New(one),
+                    fixups,
                 ));
                 let eq = dce::push_icmp_emit(out, IntCond::Eq, sum, len, fixups);
                 select(out, fixups, eq, zero, sum)
@@ -184,14 +199,14 @@ impl Plan<'_> {
     ) -> Result<Func<A>, SimplifyError> {
         // A header containing only params and a terminator may also be a
         // preheader. Its new params must precede all entry computations.
-        self.insertions.sort_unstable_by_key(|ins| {
-            (ins.before, !matches!(ins.kind, Insert::Param), ins.result)
-        });
+        self.insertions.sort_unstable_by_key(|ins| (ins.before, !matches!(ins.kind, Insert::Param), ins.result));
         self.args.sort_unstable_by_key(|arg| (arg.term, arg.ordinal, arg.param));
         let mut out = view.to_func_in(alloc);
         dce::clear_code_columns(&mut out);
         out.block_kinds.extend_from_slice(view.block_kinds);
-        let slots = view.len().checked_add(self.insertions.len())
+        let slots = view
+            .len()
+            .checked_add(self.insertions.len())
             .filter(|&n| n <= to_idx(NONE))
             .ok_or(SimplifyError::Refused { inst: view.len(), what: "too many carried remainder values" })?;
         let mut map = scratch_filled(slots, NONE, scratch);
@@ -216,7 +231,13 @@ impl Plan<'_> {
                     arms.push((arg.ordinal, arg.value));
                 }
                 let copied = dce::copy_remapped_with_edges(
-                    &view, i, &map, None, &mut out, &mut fixups, EdgeEdit::AppendByOrdinal(&arms),
+                    &view,
+                    i,
+                    &map,
+                    None,
+                    &mut out,
+                    &mut fixups,
+                    EdgeEdit::AppendByOrdinal(&arms),
                 );
                 *map.get_mut(i).ok_or(missing)? = copied;
             }
@@ -269,8 +290,7 @@ impl<A: Allocator + Copy> Analysis<'_, '_, A> {
         let h = to_idx(header);
         let pos = to_idx(iv).checked_sub(view.block(Block(header)).start)?;
         let rem = plan.insert(*self.param_ends.get(h)?, len, Insert::Param);
-        let mut steps: Map<u32, u32, FixedState, A> =
-            Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+        let mut steps: Map<u32, u32, FixedState, A> = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         let mut entry = false;
         let mut back = false;
         for &(source, edge) in self.incoming_for(h)? {
@@ -292,7 +312,8 @@ impl<A: Allocator + Copy> Analysis<'_, '_, A> {
                     return None;
                 }
                 let bounded = |f| matches!(f, Fact::Below(a, b) if a == arg && b == len);
-                if constant_of(view, arg) == Some(0) || arm.is_some_and(bounded)
+                if constant_of(view, arg) == Some(0)
+                    || arm.is_some_and(bounded)
                     || facts(view, cfg, source, 0, bounded)
                     || self.info.eval_icmp(Block(source), IntCond::Ult, to_idx(arg), to_idx(len)) == Some(true)
                 {
@@ -304,15 +325,11 @@ impl<A: Allocator + Copy> Analysis<'_, '_, A> {
                 rem
             } else {
                 let below = |f| matches!(f, Fact::Below(a, _) if a == iv);
-                if !unit_step(view, arg, iv)
-                    || !(arm.is_some_and(below) || facts(view, cfg, source, header, below))
-                {
+                if !unit_step(view, arg, iv) || !(arm.is_some_and(below) || facts(view, cfg, source, header, below)) {
                     return None;
                 }
                 // The defining Add dominates every edge sharing this step.
-                *steps.entry(arg).or_insert_with(|| {
-                    plan.insert(to_idx(arg) + 1, len, Insert::Step { rem })
-                })
+                *steps.entry(arg).or_insert_with(|| plan.insert(to_idx(arg) + 1, len, Insert::Step { rem }))
             };
             plan.args.push(Argument { term, ordinal: edge.ordinal, param: rem, value });
         }
@@ -322,9 +339,7 @@ impl<A: Allocator + Copy> Analysis<'_, '_, A> {
 
 /// Reduce `iv % len` where the divisor is invariant, each replaced use
 /// excludes zero, and every advancing edge excludes unsigned IV overflow.
-pub fn reduce_mod_ivs<A: Allocator + Copy>(
-    view: View<'_>, alloc: A,
-) -> Result<ModIvOutput<A>, SimplifyError> {
+pub fn reduce_mod_ivs<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<ModIvOutput<A>, SimplifyError> {
     let unchanged = || ModIvOutput { func: view.to_func_in(alloc), stats: ModIvStats::default() };
     // Poll arguments are rebound on resume. A pre-suspend guard or remainder
     // cannot establish a recurrence for the next poll's divisor.
@@ -343,8 +358,12 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
         let iv = ops.value();
         let len = ops.value();
         let ty = view.ty(iv);
-        if view.op(iv.index()) == Op::Param && !entry.contains(&iv.index())
-            && ty.is_scalar() && ty.is_int() && ty.bits(view.head.ptr_bits) <= 64 && view.ty(len) == ty
+        if view.op(iv.index()) == Op::Param
+            && !entry.contains(&iv.index())
+            && ty.is_scalar()
+            && ty.is_int()
+            && ty.bits(view.head.ptr_bits) <= 64
+            && view.ty(len) == ty
             && !matches!(view.op(len.index()), Op::Uninit | Op::Iconst | Op::IconstWide)
         {
             candidates.push((iv.0, len.0, i));
@@ -377,7 +396,9 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
     let mut incoming = scratch_vec(0, scratch);
     let empty = Edge { block: NONE, args: None, ordinal: NONE };
     if !build_csr::<(u32, Edge), _>(
-        &mut offsets, &mut *incoming, |v, n| with alloc = scratch { v.resize(n, (NONE, empty)) },
+        &mut offsets,
+        &mut *incoming,
+        |v, n| with alloc = scratch { v.resize(n, (NONE, empty)) },
         |emit| {
             for b in 0..view.blocks() {
                 let source = to_u32(b);
@@ -401,8 +422,13 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
     BrandedAlloc::scope(alloc, |balloc| {
         let info = LinearGuard::new(ValueInfo::analyze(view, balloc), |v| v.free(balloc));
         let analysis = Analysis {
-            view, owner: &owner, cfg: &cfg, param_ends: &param_ends,
-            offsets: &offsets, incoming: &incoming, info: &info,
+            view,
+            owner: &owner,
+            cfg: &cfg,
+            param_ends: &param_ends,
+            offsets: &offsets,
+            incoming: &incoming,
+            info: &info,
         };
         // Many divisors of one IV would multiply the incoming argument list.
         // Charge failed plans too, before scanning any of their edges.
@@ -424,11 +450,14 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
             if !cfg.strictly_dominates(divisor_block, header) {
                 continue;
             }
-            let mut eligible = group.iter().filter(|&&(_, _, i)| {
-                let Some(&block) = owner.get(i) else { return false };
-                cfg.dominates(header, block) && (view.flags(i).contains(Flags::NONZERO)
-                    || nonzero_in(&view, &cfg, &info, block, len))
-            }).peekable();
+            let mut eligible = group
+                .iter()
+                .filter(|&&(_, _, i)| {
+                    let Some(&block) = owner.get(i) else { return false };
+                    cfg.dominates(header, block)
+                        && (view.flags(i).contains(Flags::NONZERO) || nonzero_in(&view, &cfg, &info, block, len))
+                })
+                .peekable();
             if eligible.peek().is_none() {
                 continue;
             }

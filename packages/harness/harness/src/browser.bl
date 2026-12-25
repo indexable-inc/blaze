@@ -65,10 +65,18 @@ pub fn request(a: H) -> Result<Reply> {
             match h.child.0.try_wait() {
                 Ok(None) => return reply(h.pid, a),
                 Ok(Some(status)) => {
-                    eprintln!("harness browser: the host (pid {}) {status} since it last answered; starting it again", h.pid);
+                    eprintln!(
+                        "harness browser: the host (pid {}) {status} since it last answered; starting it again",
+                        h.pid
+                    );
                     st.host = None;
                 }
-                Err(e) => return Err(Error::msg(format!("harness browser: checking whether the host (pid {}) still runs: {e}", h.pid))),
+                Err(e) => {
+                    return Err(Error::msg(format!(
+                        "harness browser: checking whether the host (pid {}) still runs: {e}",
+                        h.pid
+                    )))
+                }
             }
         }
         if let Some((n, error)) = &st.failed {
@@ -147,7 +155,9 @@ fn find_app() -> Result<PathBuf> {
     let exe = std::env::current_exe()
         .and_then(|e| e.canonicalize())
         .context("harness browser (embedded Chromium): the daemon's own path, to find Harness Browser.app beside it")?;
-    let dir = exe.parent().ok_or_else(|| Error::msg(format!("harness browser: the daemon's path {} has no directory", exe.display())))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| Error::msg(format!("harness browser: the daemon's path {} has no directory", exe.display())))?;
     let mut looked = vec![dir.join(APP)];
     if matches!(dir.file_name().and_then(|n| n.to_str()), Some("deps" | "examples")) {
         if let Some(up) = dir.parent() {
@@ -200,7 +210,11 @@ fn start_host(a: H) -> Result<Host> {
         .with_context(|| format!("harness browser: starting {}", exe.display()))?;
     drop(exec);
     let mut child = WatchedChild(Box::new(child));
-    let stdout = child.0.stdout.take().ok_or_else(|| Error::msg(format!("harness browser: {} has no stdout pipe", exe.display())))?;
+    let stdout = child
+        .0
+        .stdout
+        .take()
+        .ok_or_else(|| Error::msg(format!("harness browser: {} has no stdout pipe", exe.display())))?;
     let (tx, rx) = sync_channel(1);
     let child_pid = child.0.id();
     std::thread::Builder::new().name("browser-stdout".into()).spawn(move || {
@@ -230,7 +244,10 @@ fn start_host(a: H) -> Result<Host> {
         match next {
             Ok(line) => {
                 if let Some(pid) = line.strip_prefix(READY) {
-                    let pid = pid.trim().parse::<u32>().map_err(|e| why(format!("printed a ready line whose pid is not a number ({line:?}: {e})")))?;
+                    let pid = pid
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|e| why(format!("printed a ready line whose pid is not a number ({line:?}: {e})")))?;
                     eprintln!("harness browser: host pid {pid} ready ({})", app.display());
                     return Ok(Host { child, pid });
                 }
@@ -252,7 +269,10 @@ fn start_host(a: H) -> Result<Host> {
             }
             Err(RecvTimeoutError::Timeout) => {
                 drop(child);
-                return Err(why(format!("printed no `{READY}<n>` line within {} s, so it was killed", READY_WAIT.as_secs())));
+                return Err(why(format!(
+                    "printed no `{READY}<n>` line within {} s, so it was killed",
+                    READY_WAIT.as_secs()
+                )));
             }
         }
     }

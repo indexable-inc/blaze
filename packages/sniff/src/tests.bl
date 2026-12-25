@@ -66,10 +66,7 @@ fn sniffs_dotfiles_shebangs_and_directories() {
 
     assert_eq!(sniff_dir(".github", DirMarkers::default()).label, "GitHub");
     assert_eq!(sniff_dir(".claude", DirMarkers::default()).label, "Agent config");
-    assert_eq!(
-        sniff_dir("blaze-shell", DirMarkers { has_cargo_toml: true, ..Default::default() }).label,
-        "Rust crate"
-    );
+    assert_eq!(sniff_dir("blaze-shell", DirMarkers { has_cargo_toml: true, ..Default::default() }).label, "Rust crate");
     assert!(is_dir_label("Rust crate"));
     assert!(is_dir_label("GitHub"));
     assert!(!is_dir_label("Markdown"));

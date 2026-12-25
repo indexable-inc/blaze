@@ -6,19 +6,21 @@
 
 #![blaze::limit(io)]
 
+use crate::VecGuard;
 use blaze_cad_field::{
-    CadPlant, CompileOpts, Detail, Ex, Graph, InspectError, Lanes, Placement, Points, Scratch, Solid, compile, eval_box_with, eval_points,
-    section, simplify,
+    CadPlant, CompileOpts, Detail, Ex, Graph, InspectError, Lanes, Placement, Points, Scratch, Solid, compile,
+    eval_box_with, eval_points, section, simplify,
 };
 use blaze_cad_mesh::geom::{add, narrow, tri_normal, wide};
 use blaze_cad_mesh::{
-    COS_32_DEGREES, CacheOpts, DecimateOpts, Decimated, DecomposeOpts, FetchOpts, Hull, HullOpts, LodOpts, MaterialRole, Mesh,
-    MeshError, MeshLimits, MeshVecs, MeshView, Meshed, PieceCache, Projection as MeshProjection, Source, Target, Verified, convex_hull, decimate,
-    decompose, lod_chain, optimize_vertex_cache, optimize_vertex_fetch,
+    COS_32_DEGREES, CacheOpts, DecimateOpts, Decimated, DecomposeOpts, FetchOpts, Hull, HullOpts, LodOpts,
+    MaterialRole, Mesh, MeshError, MeshLimits, MeshVecs, MeshView, Meshed, PieceCache, Projection as MeshProjection,
+    Source, Target, Verified, convex_hull, decimate, decompose, lod_chain, optimize_vertex_cache,
+    optimize_vertex_fetch,
 };
 use blaze_cad_out::{
-    Collider, DEFAULT_FILL, DEFAULT_STROKE, Encoding, GlbOpts, Limits, Lod, MassFacts, Material, Matrix, PngOpts, SectionGrid,
-    StlOpts, StlUnit, SvgError, SvgOpts, Transform, Up, glb, stl, svg,
+    Collider, DEFAULT_FILL, DEFAULT_STROKE, Encoding, GlbOpts, Limits, Lod, MassFacts, Material, Matrix, PngOpts,
+    SectionGrid, StlOpts, StlUnit, SvgError, SvgOpts, Transform, Up, glb, stl, svg,
 };
 use blaze_cad_picture::{
     MeshPictureOpts, MeshScenePart, Picture, PictureOpts, QuadOpts, Shading, StudioOpts, View, quad_preview, render,
@@ -26,7 +28,6 @@ use blaze_cad_picture::{
 };
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted};
-use crate::VecGuard;
 use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_units::{Density, Length};
 
@@ -170,7 +171,9 @@ pub(super) fn node_transform<T>(
     let index = usize::try_from(id.0).map_err(crate::out_of_range(ModelError::NoPart { id: id.0 }))?;
     let frame = placement(earlier.get(index).ok_or(ModelError::NoPart { id: id.0 })?);
     let inverse = frame.linear().inverse().ok_or(ModelError::Argument {
-        function: "node_transform", arg: "parent", accepted: "an invertible parent placement",
+        function: "node_transform",
+        arg: "parent",
+        accepted: "an invertible parent placement",
     })?;
     Ok(Transform::Matrix(Matrix {
         linear: inverse.mul(&world.linear()).rows,
@@ -211,8 +214,8 @@ pub(crate) fn prepare_gpu_mesh<'s>(
 /// suitable for glTF collider meshes.
 fn hull_to_mesh<'s>(hull: &Hull, alloc: Alloc<'s>) -> Result<Mesh<'s>, ModelError> {
     let n_pts = hull.points.len();
-    let mut accum = with alloc = alloc { Vec::try_from_elem([0.0; 3], n_pts) }
-        .map_err(crate::allocation("collider hull normals"))?;
+    let mut accum =
+        with alloc = alloc { Vec::try_from_elem([0.0; 3], n_pts) }.map_err(crate::allocation("collider hull normals"))?;
     let normals = hull_normals(hull, accum.as_mut_slice(), alloc);
     accum.drop_with(alloc);
     let normals = normals?;
@@ -222,7 +225,8 @@ fn hull_to_mesh<'s>(hull: &Hull, alloc: Alloc<'s>) -> Result<Mesh<'s>, ModelErro
 }
 
 fn hull_normals(hull: &Hull, accum: &mut [[f64; 3]], alloc: Alloc<'_>) -> Result<Vec<[f32; 3]>, ModelError> {
-    let bad_index = ModelError::Argument { function: "hull_to_mesh", arg: "triangle", accepted: "indices within hull points" };
+    let bad_index =
+        ModelError::Argument { function: "hull_to_mesh", arg: "triangle", accepted: "indices within hull points" };
     for &[i, j, k] in hull.triangles.iter() {
         let index = |id: u32| usize::try_from(id).map_err(crate::out_of_range(bad_index));
         let [a, b, c] = [index(i)?, index(j)?, index(k)?];
@@ -233,15 +237,19 @@ fn hull_normals(hull: &Hull, accum: &mut [[f64; 3]], alloc: Alloc<'_>) -> Result
             *acc = add(*acc, normal);
         }
     }
-    let mut normals = with alloc = alloc { Vec::try_with_capacity(accum.len()) }
-        .map_err(crate::allocation("collider hull normals"))?;
+    let mut normals =
+        with alloc = alloc { Vec::try_with_capacity(accum.len()) }.map_err(crate::allocation("collider hull normals"))?;
     for &[x, y, z] in accum.iter() {
         let len = blaze_math::sqrt(x * x + y * y + z * z);
         let n = if len > 0.0 && len.is_finite() {
             narrow([x / len, y / len, z / len])
         } else {
             normals.drop_with(alloc);
-            return Err(ModelError::Argument { function: "hull_to_mesh", arg: "normal", accepted: "a finite, nonzero hull normal" });
+            return Err(ModelError::Argument {
+                function: "hull_to_mesh",
+                arg: "normal",
+                accepted: "a finite, nonzero hull normal",
+            });
         };
         let pushed = with alloc = alloc { normals.try_push(n) };
         if let Err(err) = pushed {
@@ -324,13 +332,17 @@ pub(super) fn append_lods<'s>(
 // All export decimations start from verified inputs, so losing the proof is a defect.
 pub(super) fn verified_output<'m>(mesh: &'m Decimated<'_>) -> Result<Verified<'m>, ModelError> {
     mesh.verified().ok_or(ModelError::Argument {
-        function: "decimate", arg: "output", accepted: "a verified mesh for a verified input",
+        function: "decimate",
+        arg: "output",
+        accepted: "a verified mesh for a verified input",
     })
 }
 
 pub(super) fn verified_meshed<'m>(mesh: &'m Meshed<'_>) -> Result<Verified<'m>, ModelError> {
     mesh.try_verified().ok_or(ModelError::Argument {
-        function: "mesh_part", arg: "output", accepted: "a verified mesh",
+        function: "mesh_part",
+        arg: "output",
+        accepted: "a verified mesh",
     })
 }
 
@@ -354,7 +366,8 @@ pub(super) fn append_colliders<'s>(
             result
         }
         ColliderMode::Decompose { concavity, rays } => {
-            let decomp = decompose(base, DecomposeOpts { concavity, rays, limits: MeshLimits::SHIPPED, alloc: s, scratch: s })?;
+            let decomp =
+                decompose(base, DecomposeOpts { concavity, rays, limits: MeshLimits::SHIPPED, alloc: s, scratch: s })?;
             let result = decomp.pieces.iter().try_for_each(|piece| append(&piece.hull));
             decomp.drop_with(s);
             result
@@ -398,7 +411,10 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
 ) -> Result<Exported<'a>, ModelError> {
     let s = o.scratch;
     if u32::try_from(parts.len()).map_or(true, |n| n > o.limits.most_parts) {
-        return Err(ModelError::Glb(blaze_cad_out::GlbError::TooManyParts { parts: parts.len(), most: o.limits.most_parts }));
+        return Err(ModelError::Glb(blaze_cad_out::GlbError::TooManyParts {
+            parts: parts.len(),
+            most: o.limits.most_parts,
+        }));
     }
     if (o.decimate || o.lods.is_some()) && !(-1.0..=1.0).contains(&o.cos_crease) {
         return Err(ModelError::Argument { function: "export_glb", arg: "cos_crease", accepted: "a cosine in [-1, 1]" });
@@ -423,7 +439,9 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
         for (part, m) in parts.iter().zip(meshes.as_slice().iter()) {
             let target = match part.budget {
                 PartBudget::Auto => Target::Error(o.tolerance),
-                PartBudget::MaxTriangles(cap) => Target::Budget { error: o.tolerance, max_triangles: cap.0, max_error: None },
+                PartBudget::MaxTriangles(cap) => {
+                    Target::Budget { error: o.tolerance, max_triangles: cap.0, max_error: None }
+                }
                 PartBudget::Detailed { max_triangles, tolerance, max_error, .. } => {
                     let tol = tolerance.unwrap_or(o.tolerance);
                     match max_triangles {
@@ -434,7 +452,14 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
             };
             let d = decimate(
                 Source::Verified(verified_meshed(m)?),
-                DecimateOpts { target, cos_crease: o.cos_crease, limits: MeshLimits::SHIPPED, alloc: s, scratch: s, .. },
+                DecimateOpts {
+                    target,
+                    cos_crease: o.cos_crease,
+                    limits: MeshLimits::SHIPPED,
+                    alloc: s,
+                    scratch: s,
+                    ..
+                },
             )?;
             simple.try_push(d).map_err(crate::push_failure("the export's simplified meshes"))?;
         }
@@ -455,15 +480,11 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
 
     for (n, (part, m)) in parts.iter().zip(meshes.as_slice().iter()).enumerate() {
         let (base_view, verified_base, written, within) = match simple.as_slice().get(n) {
-            Some(d) => (
-                d.mesh.view(),
-                verified_output(d)?,
-                d.mesh.view().triangle_count(),
-                d.error_bound,
-            ),
+            Some(d) => (d.mesh.view(), verified_output(d)?, d.mesh.view().triangle_count(), d.error_bound),
             None => (m.mesh.view(), verified_meshed(m)?, m.stats.triangles, Length::nm(0)),
         };
-        let count = PartCount { meshed: m.stats.triangles, written, simplified_within: within, vertex_bound: m.vertex_bound };
+        let count =
+            PartCount { meshed: m.stats.triangles, written, simplified_within: within, vertex_bound: m.vertex_bound };
         counts.try_push(count).map_err(crate::push_failure("the export's counts"))?;
 
         let opt_mesh = prepare_gpu_mesh(&base_view, Some(part.material), o.optimize_gpu, o.vertex_cache_size, s, s)?;
@@ -472,21 +493,36 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
         let lod_start = ready_lods.as_slice().len();
         if let Some(lo) = o.lods {
             append_lods(
-                &mut ready_lods, &verified_base, lo, o.cos_crease, Some(part.material),
-                o.optimize_gpu, o.vertex_cache_size, s, "the export's lod meshes",
+                &mut ready_lods,
+                &verified_base,
+                lo,
+                o.cos_crease,
+                Some(part.material),
+                o.optimize_gpu,
+                o.vertex_cache_size,
+                s,
+                "the export's lod meshes",
             )?;
         }
-        lod_ranges.try_push((lod_start, ready_lods.as_slice().len())).map_err(crate::push_failure("the export's lod ranges"))?;
+        lod_ranges
+            .try_push((lod_start, ready_lods.as_slice().len()))
+            .map_err(crate::push_failure("the export's lod ranges"))?;
 
         let hull_start = ready_hulls.as_slice().len();
         if let Some(mode) = o.colliders {
             append_colliders(&mut ready_hulls, &base_view, &verified_base, mode, s, "the export's collider hulls")?;
         }
-        hull_ranges.try_push((hull_start, ready_hulls.as_slice().len())).map_err(crate::push_failure("the export's collider ranges"))?;
+        hull_ranges
+            .try_push((hull_start, ready_hulls.as_slice().len()))
+            .map_err(crate::push_failure("the export's collider ranges"))?;
     }
 
     let (lod_views, hull_views) = export_views(
-        ready_lods.as_slice(), ready_hulls.as_slice(), s, "the export's lod views", "the export's collider views",
+        ready_lods.as_slice(),
+        ready_hulls.as_slice(),
+        s,
+        "the export's lod views",
+        "the export's collider views",
     )?;
 
     let mut nodes: VecGuard<'_, blaze_cad_out::Part<'_>> = VecGuard::new(s);
@@ -497,11 +533,7 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
         let (hs, he) = *hull_ranges.as_slice().get(n).ok_or(MeshError::OutOfRange)?;
         let mass = if let Some(d) = o.density {
             let mp = crate::part::checked_mass_properties(&verified_meshed(m)?, d)?;
-            Some(MassFacts {
-                mass: mp.mass.as_kg(),
-                centre: mp.centre.map(Length::as_m),
-                inertia: mp.inertia,
-            })
+            Some(MassFacts { mass: mp.mass.as_kg(), centre: mp.centre.map(Length::as_m), inertia: mp.inertia })
         } else {
             None
         };
@@ -511,7 +543,10 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
             name: part.name.as_str(),
             parent: part.parent.map(|p| p.0),
             transform: node_transform(
-                part.placement, part.parent, parts.get(..n).ok_or(MeshError::OutOfRange)?, |p| p.placement,
+                part.placement,
+                part.parent,
+                parts.get(..n).ok_or(MeshError::OutOfRange)?,
+                |p| p.placement,
             )?,
             mesh: Some(view),
             lods: lod_views.as_slice().get(ls..le).ok_or(MeshError::OutOfRange)?,
@@ -523,7 +558,8 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
         nodes.try_push(node).map_err(crate::push_failure("the export's nodes"))?;
     }
     let scene = blaze_cad_out::Scene { parts: nodes.as_slice(), materials: o.materials, .. };
-    let glb = glb(&scene, GlbOpts { encoding: o.encoding, up: o.up, limits: o.limits, alloc: o.alloc, scratch: s }).map_err(ModelError::Glb)?;
+    let glb = glb(&scene, GlbOpts { encoding: o.encoding, up: o.up, limits: o.limits, alloc: o.alloc, scratch: s })
+        .map_err(ModelError::Glb)?;
     Ok(crate::Owned::new(ExportedData { glb, counts: counts.into_vec() }, o.alloc))
 }
 
@@ -579,11 +615,22 @@ pub fn export_stl<'a, K: Ex, P: Planted<CadPlant>>(
     let title = if o.title.is_empty() { part.name.as_str() } else { o.title };
     let (bytes, count) = if o.decimate {
         if !(-1.0..=1.0).contains(&o.cos_crease) {
-            return Err(ModelError::Argument { function: "export_stl", arg: "cos_crease", accepted: "a cosine in [-1, 1]" });
+            return Err(ModelError::Argument {
+                function: "export_stl",
+                arg: "cos_crease",
+                accepted: "a cosine in [-1, 1]",
+            });
         }
         let d = decimate(
             Source::Verified(verified_meshed(&m)?),
-            DecimateOpts { target: Target::Error(o.tolerance), cos_crease: o.cos_crease, limits: MeshLimits::SHIPPED, alloc: s, scratch: s, .. },
+            DecimateOpts {
+                target: Target::Error(o.tolerance),
+                cos_crease: o.cos_crease,
+                limits: MeshLimits::SHIPPED,
+                alloc: s,
+                scratch: s,
+                ..
+            },
         )?;
         let verified = verified_output(&d)?;
         let bytes = stl(&verified, StlOpts { title, unit: o.unit, limits: o.limits, alloc: o.alloc })?;
@@ -649,10 +696,18 @@ pub fn export_section_svg<'a, K: Ex, P: Planted<CadPlant>>(
     o: SectionSvgOpts<'a, '_, '_>,
 ) -> Result<Vec<u8>, ModelError> {
     if o.step <= Length::ZERO {
-        return Err(ModelError::Argument { function: "export_section_svg", arg: "step", accepted: "a length above zero" });
+        return Err(ModelError::Argument {
+            function: "export_section_svg",
+            arg: "step",
+            accepted: "a length above zero",
+        });
     }
     if matches!(o.margin, Some(m) if m < Length::ZERO) {
-        return Err(ModelError::Argument { function: "export_section_svg", arg: "margin", accepted: "a length at least zero" });
+        return Err(ModelError::Argument {
+            function: "export_section_svg",
+            arg: "margin",
+            accepted: "a length at least zero",
+        });
     }
     let s = o.scratch;
     let t3 = compile(g, solid.id(), CompileOpts { alloc: s, detail: o.detail, .. }).map_err(ModelError::Compile)?;
@@ -675,7 +730,11 @@ pub fn export_section_svg<'a, K: Ex, P: Planted<CadPlant>>(
     let most = o.limits.most_svg_cells.min(Limits::SHIPPED.most_svg_cells);
     let cells_u_f = blaze_math::ceil((max_u - min_u) / step);
     let cells_v_f = blaze_math::ceil((max_v - min_v) / step);
-    if !(cells_u_f.is_finite() && cells_v_f.is_finite() && cells_u_f < f64::from(u32::MAX) && cells_v_f < f64::from(u32::MAX)) {
+    if !(cells_u_f.is_finite()
+        && cells_v_f.is_finite()
+        && cells_u_f < f64::from(u32::MAX)
+        && cells_v_f < f64::from(u32::MAX))
+    {
         return Err(ModelError::Svg(SvgError::TooManyCells { cells: u64::MAX, most }));
     }
     let cells_u = crate::trunc_u64(cells_u_f.max(1.0));
@@ -753,7 +812,8 @@ pub fn picture<'a, K: Ex, P: Planted<CadPlant>>(
     view: View,
     o: PictureOpts<'a, '_>,
 ) -> Result<Picture<'a>, ModelError> {
-    let t = compile(g, solid.id(), CompileOpts { alloc: o.scratch, detail: Detail::Full, .. }).map_err(ModelError::Compile)?;
+    let t = compile(g, solid.id(), CompileOpts { alloc: o.scratch, detail: Detail::Full, .. })
+        .map_err(ModelError::Compile)?;
     render(&t, view, o).map_err(ModelError::Picture)
 }
 
@@ -818,7 +878,9 @@ pub fn picture_exported_scene<'a>(
         let det = matrix.det();
         if !det.is_finite() || det == 0.0 || !matrix.column_major().iter().all(|x| x.is_finite()) {
             return Err(ModelError::Argument {
-                function: "picture_exported_scene", arg: "transform", accepted: "finite nonsingular world transform",
+                function: "picture_exported_scene",
+                arg: "transform",
+                accepted: "finite nonsingular world transform",
             });
         }
         (with alloc = scratch { world.try_push(matrix) }).map_err(crate::push_failure("scene preview transforms"))?;
@@ -829,7 +891,8 @@ pub fn picture_exported_scene<'a>(
         Ok(())
     });
     world.drop_with(scratch);
-    let result = built.and_then(|()| render_mesh_scene(parts.as_slice(), scene.materials, view, o).map_err(ModelError::Picture));
+    let result =
+        built.and_then(|()| render_mesh_scene(parts.as_slice(), scene.materials, view, o).map_err(ModelError::Picture));
     parts.drop_with(scratch);
     result
 }
@@ -843,7 +906,8 @@ pub fn quad_preview_solid<'a, K: Ex, P: Planted<CadPlant>>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<Picture<'a>, ModelError> {
-    let t = compile(g, solid.id(), CompileOpts { alloc: scratch, detail: Detail::Full, .. }).map_err(ModelError::Compile)?;
+    let t =
+        compile(g, solid.id(), CompileOpts { alloc: scratch, detail: Detail::Full, .. }).map_err(ModelError::Compile)?;
     quad_preview(&t, o, alloc, scratch).map_err(ModelError::Picture)
 }
 
@@ -857,11 +921,10 @@ pub fn quad_preview_png<'a, K: Ex, P: Planted<CadPlant>>(
     scratch: Alloc<'_>,
 ) -> Result<Vec<u8>, ModelError> {
     let pic = quad_preview_solid(g, solid, o, scratch, scratch)?;
-    blaze_cad_out::png_planted(pic.image(), PngOpts {
-        level: blaze_deflate::Level::Fast,
-        limits: Limits::SHIPPED,
-        alloc,
-        scratch,
-    }, blaze_own::planted::NoPlant)
+    blaze_cad_out::png_planted(
+        pic.image(),
+        PngOpts { level: blaze_deflate::Level::Fast, limits: Limits::SHIPPED, alloc, scratch },
+        blaze_own::planted::NoPlant,
+    )
     .map_err(ModelError::Png)
 }

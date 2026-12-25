@@ -91,9 +91,8 @@ impl Coroutine {
     pub(crate) fn new(stack_size: usize, index: usize) -> Result<Coroutine, String> {
         let task = Self::allocate(stack_size, index)?;
         ALL.with(|all| {
-            let slot = all.get(index).ok_or_else(|| {
-                format!("blaze-check: a coroutine past the {MAX_THREADS} a model has")
-            })?;
+            let slot =
+                all.get(index).ok_or_else(|| format!("blaze-check: a coroutine past the {MAX_THREADS} a model has"))?;
             slot.set(task.shared);
             Ok(task)
         })
@@ -105,13 +104,7 @@ impl Coroutine {
         let mut ctx = arch::Context::default();
         ctx.prepare(&stack);
         // alloc: one stable address across all switches on this stack.
-        let shared = Box::into_raw(Box::new(Shared {
-            job: None,
-            ended: None,
-            ctx,
-            index,
-            busy: false,
-        }));
+        let shared = Box::into_raw(Box::new(Shared { job: None, ended: None, ctx, index, busy: false }));
         Ok(Coroutine { shared, stack })
     }
 
@@ -253,19 +246,13 @@ unsafe fn run_jobs() -> ! {
 }
 
 /// The coroutine's first Rust frame, called by `trampoline`.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 extern "C" fn entry() -> ! {
     // SAFETY: both resume and switch_to install this stack's live Shared before entry.
     unsafe { run_jobs() }
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod arch {
     use core::ptr;
     use std::io::Write;
@@ -350,7 +337,8 @@ mod arch {
             if page < 16 || !page.is_power_of_two() {
                 return Err(format!("blaze-check: invalid page size {page}"));
             }
-            let len = size.max(64 << 10)
+            let len = size
+                .max(64 << 10)
                 .checked_add(page - 1)
                 .map(|rounded| rounded & !(page - 1))
                 .and_then(|usable| usable.checked_add(page))
@@ -372,9 +360,7 @@ mod arch {
             // Own the mapping before any further failure, including guard setup.
             let mut stack = Stack { base, len, first: ptr::null_mut() };
             // SAFETY: the first page belongs exclusively to this fresh, unused mapping.
-            let guarded = unsafe {
-                blaze_sys::posix::io::mprotect(base, page, blaze_sys::posix::io::Prot::NONE)
-            };
+            let guarded = unsafe { blaze_sys::posix::io::mprotect(base, page, blaze_sys::posix::io::Prot::NONE) };
             guarded.map_err(|error| format!("blaze-check: protecting a coroutine stack's guard page: {error}"))?;
             let top = base.as_ptr().wrapping_add(len);
             // SAFETY: both base and length are page-aligned, hence 16-aligned. The
@@ -534,8 +520,7 @@ mod arch {
 
     use blaze_sys::windows::WinError;
     use blaze_sys::windows::threading::{
-        ConvertFiberToThread, ConvertThreadToFiberEx, CreateFiberEx, DeleteFiber, IsThreadAFiber,
-        SwitchToFiber,
+        ConvertFiberToThread, ConvertThreadToFiberEx, CreateFiberEx, DeleteFiber, IsThreadAFiber, SwitchToFiber,
     };
 
     use super::Shared;
@@ -605,9 +590,7 @@ mod arch {
     impl Stack {
         pub(super) fn new(size: usize) -> Result<Stack, String> {
             // SAFETY: the system-ABI callback ignores the null argument and cannot return.
-            let fiber = unsafe {
-                CreateFiberEx(0, size, FIBER_FLAG_FLOAT_SWITCH, Some(fiber_entry), ptr::null())
-            };
+            let fiber = unsafe { CreateFiberEx(0, size, FIBER_FLAG_FLOAT_SWITCH, Some(fiber_entry), ptr::null()) };
             if fiber.is_null() {
                 return Err(format!("blaze-check: making a coroutine fiber: {}", WinError::last()));
             }
@@ -656,10 +639,7 @@ mod arch {
             if !unsafe { ConvertFiberToThread() }.is_true() {
                 let error = WinError::last();
                 // A failed diagnostic must not panic during unwinding.
-                drop(writeln!(
-                    std::io::stderr(),
-                    "blaze-check: restoring the model's thread: {error}"
-                ));
+                drop(writeln!(std::io::stderr(), "blaze-check: restoring the model's thread: {error}"));
             }
         }
     }
@@ -667,14 +647,9 @@ mod arch {
 
 #[cfg(not(any(
     windows,
-    all(
-        any(target_os = "linux", target_os = "macos"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
+    all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64"))
 )))]
-compile_error!(
-    "blaze-check supports x86-64 and aarch64 Linux and macOS, and Windows"
-);
+compile_error!("blaze-check supports x86-64 and aarch64 Linux and macOS, and Windows");
 
 /// What the OS thread needs while a model's coroutines run on it: nothing on Unix, its own fiber
 /// on Windows.

@@ -1,9 +1,9 @@
 use core::fmt;
 
 use super::{
-    ErasedError, ErrorFix, ErrorMeta, ErrorTrail, Fault, FieldValue, FieldVisitor, Retry,
-    Traced, TracedResultExt, TrailCheckpoint, TrailError, TrailField, TrailId, TrailResultExt, collect_all,
-    render_agent, render_human, with_scope,
+    ErasedError, ErrorFix, ErrorMeta, ErrorTrail, Fault, FieldValue, FieldVisitor, Retry, Traced, TracedResultExt,
+    TrailCheckpoint, TrailError, TrailField, TrailId, TrailResultExt, collect_all, render_agent, render_human,
+    with_scope,
 };
 use blaze_secret::SecretBytes as Secret;
 
@@ -115,10 +115,12 @@ fn successful_scope_and_note_skip_fields_and_storage() {
             scope_called = true;
             []
         },
-        |trail| Ok::<_, Fault>(42).with_trail_lazy(trail, "parse", || {
-            note_called = true;
-            []
-        }),
+        |trail| {
+            Ok::<_, Fault>(42).with_trail_lazy(trail, "parse", || {
+                note_called = true;
+                []
+            })
+        },
     );
     let result = result.note(&mut trail, "start", || {
         note_called = true;
@@ -162,10 +164,10 @@ fn scope_adds_one_frame_above_the_failing_leaf() -> Result<(), TrailError> {
         assert_eq!(frame.location.file(), file!());
         assert_eq!(frame.location.line(), line);
         assert!(frame.location.column() > 0);
-        assert_eq!(frame.fields, &[
-            TrailField::new(key, FieldValue::Text(text)),
-            TrailField::new(secret, FieldValue::Redacted),
-        ]);
+        assert_eq!(
+            frame.fields,
+            &[TrailField::new(key, FieldValue::Text(text)), TrailField::new(secret, FieldValue::Redacted),]
+        );
     }
     Ok(())
 }
@@ -197,11 +199,14 @@ fn note_extends_a_translated_failure() -> Result<(), TrailError> {
 #[test]
 fn full_scope_preserves_the_leaf_and_translated_cause() {
     let mut trail = ErrorTrail::<1>::default();
-    let result = with_scope(&mut trail, "configure", || [], |trail| {
-        Err::<(), _>("denied")
-            .with_trail_lazy(trail, "read", || [])
-            .map_err(|e| e.into_domain(|_| Fault::Auth))
-    });
+    let result = with_scope(
+        &mut trail,
+        "configure",
+        || [],
+        |trail| {
+            Err::<(), _>("denied").with_trail_lazy(trail, "read", || []).map_err(|e| e.into_domain(|_| Fault::Auth))
+        },
+    );
     let Err(failure) = result else { panic!("expected failure") };
     assert_eq!(failure.error, Fault::Auth);
     assert_eq!(failure.cause, "denied");
@@ -239,20 +244,24 @@ fn join_keeps_every_failure_even_when_storage_runs_out() -> Result<(), TrailErro
     let mut trail = ErrorTrail::<3>::default();
     let Err(bag) = collect_all(&mut trail, "validate", [Err(3), Ok(()), Err(5)], |step, trail| {
         step.with_trail(trail, "check", &[])
-    }) else { panic!("expected failures") };
+    }) else {
+        panic!("expected failures")
+    };
     let [Some(first), None, Some(last)] = bag.errors else { panic!("wrong input slots") };
     assert_eq!((first.error, last.error), (3, 5));
     let root = bag.trail_id?;
     let frame = trail.frame(root).ok_or(TrailError::InvalidId(root))?;
     assert_eq!(frame.children, &[first.trail_id, last.trail_id]);
     let cp = trail.checkpoint();
-    assert_eq!(collect_all(&mut trail, "pass", [1, 2], |_, trail| {
-        Ok::<(), u8>(()).with_trail(trail, "check", &[])
-    }), Ok(()));
+    assert_eq!(
+        collect_all(&mut trail, "pass", [1, 2], |_, trail| { Ok::<(), u8>(()).with_trail(trail, "check", &[]) }),
+        Ok(())
+    );
     assert_eq!(trail.checkpoint(), cp);
-    let Err(full) = collect_all(&mut trail, "full", [6, 7], |code, trail| {
-        Err(code).with_trail(trail, "check", &[])
-    }) else { panic!("expected failures") };
+    let Err(full) = collect_all(&mut trail, "full", [6, 7], |code, trail| Err(code).with_trail(trail, "check", &[]))
+    else {
+        panic!("expected failures")
+    };
     assert_eq!(full.trail_id, Err(TrailError::FramesFull));
     let [Some(a), Some(b)] = full.errors else { panic!("lost failures") };
     assert_eq!((a.error, b.error), (6, 7));
@@ -265,9 +274,11 @@ fn join_keeps_every_failure_even_when_storage_runs_out() -> Result<(), TrailErro
 fn join_keeps_unrecorded_failures_without_child_links() -> Result<(), TrailError> {
     let mut trail = ErrorTrail::<1>::default();
     let fields = [TrailField::new("attempt", FieldValue::U64(1)); 2];
-    let Err(bag) = collect_all(&mut trail, "validate", [3, 5], |code, trail| {
-        Err(code).with_trail(trail, "check", &fields)
-    }) else { panic!("expected failures") };
+    let Err(bag) =
+        collect_all(&mut trail, "validate", [3, 5], |code, trail| Err(code).with_trail(trail, "check", &fields))
+    else {
+        panic!("expected failures")
+    };
     let [Some(first), Some(last)] = bag.errors else { panic!("lost failures") };
     assert_eq!((first.error, last.error), (3, 5));
     for failure in [first, last] {

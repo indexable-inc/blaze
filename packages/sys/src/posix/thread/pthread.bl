@@ -112,8 +112,7 @@ pub struct pthread_cond_t {
 ///
 /// replaces libc::PTHREAD_MUTEX_INITIALIZER
 #[cfg(target_os = "linux")]
-pub const PTHREAD_MUTEX_INITIALIZER: pthread_mutex_t =
-    pthread_mutex_t { size: [0; LINUX_SIZEOF_PTHREAD_MUTEX_T] };
+pub const PTHREAD_MUTEX_INITIALIZER: pthread_mutex_t = pthread_mutex_t { size: [0; LINUX_SIZEOF_PTHREAD_MUTEX_T] };
 
 /// `PTHREAD_COND_INITIALIZER` (pthread.h, Linux glibc): all zeros.
 ///
@@ -457,7 +456,12 @@ unsafe extern "C" {
 ///
 /// replaces libc::pthread_create
 #[cfg(target_os = "macos")]
-pub unsafe fn pthread_create(thread: *mut pthread_t, attr: *const pthread_attr_t, start: pthread_start, arg: *mut c_void) -> c_int {
+pub unsafe fn pthread_create(
+    thread: *mut pthread_t,
+    attr: *const pthread_attr_t,
+    start: pthread_start,
+    arg: *mut c_void,
+) -> c_int {
     // SAFETY: the caller's contract. The cold entry is libSystem's `pthread_create`; its
     // `pthread_t *` is `*mut *mut c_void` (a `pthread_t` is a pointer) and its attribute a
     // `*const c_void`, the same pointers.
@@ -582,7 +586,9 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
     let (top, size) = unsafe { (pthread_get_stackaddr_np(me), pthread_get_stacksize_np(me)) };
     let high = top.addr();
     let low = high.checked_sub(size).ok_or(Errno::Range)?;
-    if low == high { return Err(Errno::Range); }
+    if low == high {
+        return Err(Errno::Range);
+    }
     Ok(StackRange { low, high })
 }
 
@@ -741,8 +747,11 @@ pub fn stack_high_water() -> Result<usize, Errno> {
         // source. The bounded copy must fill every inspected word before use.
         let status = unsafe {
             crate::macos::cold::read_vm(
-                super::mach_task_self(), crate::usize_to_u64(at), bytes,
-                crate::usize_to_u64(words.as_mut_ptr().expose_provenance()), core::ptr::addr_of_mut!(copied),
+                super::mach_task_self(),
+                crate::usize_to_u64(at),
+                bytes,
+                crate::usize_to_u64(words.as_mut_ptr().expose_provenance()),
+                core::ptr::addr_of_mut!(copied),
             )
         };
         if status != 0 || copied != bytes {

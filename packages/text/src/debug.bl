@@ -656,8 +656,7 @@ impl Put for Indent<'_> {
             return true;
         }
         // A final newline leaves its indentation for the next nonempty run.
-        let lines = newlines.saturating_sub(usize::from(ends_line))
-            .saturating_add(usize::from(self.on_newline));
+        let lines = newlines.saturating_sub(usize::from(ends_line)).saturating_add(usize::from(self.on_newline));
         let spaces = lines.saturating_mul(4);
         count.bytes = count.bytes.saturating_add(spaces);
         count.chars = count.chars.saturating_add(spaces);
@@ -774,7 +773,10 @@ impl Put for Column {
 /// Counting sinks already have the whole column's size, so replaying nested
 /// columns would double the work at every level.
 pub(crate) fn column_padding<P: Put + ?Sized, T: crate::Show + ?Sized>(
-    out: &mut P, value: &T, width: usize, trailing_pad: bool,
+    out: &mut P,
+    value: &T,
+    width: usize,
+    trailing_pad: bool,
 ) -> Option<usize> {
     let mut column = Column::default();
     let mut sink = Nested { inner: &mut column, depth: out.debug_depth() };
@@ -1027,7 +1029,10 @@ impl<'o> DebugMap<'o> {
     }
 
     /// Every pair, each an entry.
-    pub fn entries<'a, K: ?Sized + 'a, V: ?Sized + 'a>(&mut self, pairs: impl IntoIterator<Item = (&'a K, &'a V)>) -> &mut Self {
+    pub fn entries<'a, K: ?Sized + 'a, V: ?Sized + 'a>(
+        &mut self,
+        pairs: impl IntoIterator<Item = (&'a K, &'a V)>,
+    ) -> &mut Self {
         for (k, v) in pairs {
             self.entry(k, v);
         }
@@ -1229,7 +1234,10 @@ impl<T, E> DebugForm for Result<T, E> {
 /// Stops the build: `name` has no debug form blaze-text can read.
 #[rustc_comptime]
 fn refuse(name: &'static str, why: &'static str) -> ! {
-    panic!("{}", join(&["blaze-text: no debug form for `", name, "`: it ", why, "; implement `blaze_text::DebugForm` for it"]))
+    panic!(
+        "{}",
+        join(&["blaze-text: no debug form for `", name, "`: it ", why, "; implement `blaze_text::DebugForm` for it"])
+    )
 }
 
 /// The pieces as one string, at compile time.

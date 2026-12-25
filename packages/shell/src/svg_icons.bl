@@ -291,9 +291,7 @@ pub fn icon_name_for_file(path: &str, kind: Option<&str>) -> &'static str {
     if is_dir {
         return match base_raw {
             ".github" => "folderGithub_dark",
-            "target" | ".blaze" | "node_modules" | "dist" | "build" | "out" | "__pycache__" => {
-                "folder_target"
-            }
+            "target" | ".blaze" | "node_modules" | "dist" | "build" | "out" | "__pycache__" => "folder_target",
             _ => "folder_macos",
         };
     }
@@ -303,12 +301,12 @@ pub fn icon_name_for_file(path: &str, kind: Option<&str>) -> &'static str {
         return icon;
     }
     let has_prefix = |p: &str| base.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
-    let has_suffix = |s: &str| {
-        base.len() >= s.len() && base.get(base.len() - s.len()..).is_some_and(|t| t.eq_ignore_ascii_case(s))
-    };
-    if ["license", "licence", "copying", "notice"].iter().any(|l| {
-        has_prefix(l) && base.get(l.len()..).is_some_and(|r| r.is_empty() || r.starts_with(['-', '.']))
-    }) {
+    let has_suffix =
+        |s: &str| base.len() >= s.len() && base.get(base.len() - s.len()..).is_some_and(|t| t.eq_ignore_ascii_case(s));
+    if ["license", "licence", "copying", "notice"]
+        .iter()
+        .any(|l| has_prefix(l) && base.get(l.len()..).is_some_and(|r| r.is_empty() || r.starts_with(['-', '.'])))
+    {
         return "text_dark";
     }
     if has_prefix("dockerfile.") || has_suffix(".dockerfile") {
@@ -530,12 +528,12 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
         let num = |k: &str| -> Result<f64, SvgError<'s>> {
             match attr(k)? {
                 None => Ok(0.0),
-                Some(value) => value.trim().parse::<f64>().ok().filter(|v| v.is_finite())
-                    .ok_or_else(|| SvgError::NotANumber {
-                        tag: name,
-                        attr: attr_name(attrs, k),
-                        value,
-                    }),
+                Some(value) => value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| SvgError::NotANumber { tag: name, attr: attr_name(attrs, k), value }),
             }
         };
         // Every attribute is checked once, so a malformed one is refused even when no rule
@@ -555,8 +553,7 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
                 .split(|c: char| c.is_ascii_whitespace() || c == ',')
                 .filter(|t| !t.is_empty())
             {
-                let n = token.parse::<f64>().ok().filter(|v| v.is_finite())
-                    .ok_or(SvgError::ViewBoxNumber { token })?;
+                let n = token.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(SvgError::ViewBoxNumber { token })?;
                 *v.get_mut(found).ok_or(SvgError::ViewBoxCount { found: found + 1 })? = n;
                 found += 1;
             }
@@ -594,8 +591,7 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
                     .split(|c: char| c.is_ascii_whitespace() || c == ',')
                     .filter(|t| !t.is_empty())
                 {
-                    let n = token.parse::<f64>().ok().filter(|v| v.is_finite())
-                        .ok_or(SvgError::PointNumber { token })?;
+                    let n = token.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(SvgError::PointNumber { token })?;
                     match held.take() {
                         None => held = Some(n),
                         Some(x) => {
@@ -614,7 +610,8 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
         let opacity = attr("opacity")?.map(|_| num("opacity")).transpose()?.unwrap_or(1.0);
         let faded = |ink: Option<[f32; 4]>, k: &str| -> Result<Option<[f32; 4]>, SvgError<'s>> {
             let a = attr(k)?.map(|_| num(k)).transpose()?.unwrap_or(1.0) * opacity;
-            Ok(ink.map(|[r, g, b, alpha]| [r, g, b, alpha * crate::finite_f32(a)])
+            Ok(ink
+                .map(|[r, g, b, alpha]| [r, g, b, alpha * crate::finite_f32(a)])
                 .filter(|[_, _, _, alpha]| *alpha > 0.0))
         };
         let fill = match attr("fill")? {
@@ -721,8 +718,8 @@ fn parse_color<'s>(v: &'s str) -> Result<Option<[f32; 4]>, SvgError<'s>> {
     }))
 }
 
-fn rect_segs([x, y, w, h]: [f64; 4], [rx, ry]: [f64; 2], out: &mut cap::Vec<Seg>)
-    -> Result<(), SvgError<'static>> using alloc: Alloc<'_> {
+fn rect_segs([x, y, w, h]: [f64; 4], [rx, ry]: [f64; 2], out: &mut cap::Vec<Seg>) -> Result<(), SvgError<'static>>
+using alloc: Alloc<'_> {
     // A negative extent is not drawable and would invert the radius clamp.
     if w < 0.0 || h < 0.0 {
         return Ok(());
@@ -749,8 +746,8 @@ fn rect_segs([x, y, w, h]: [f64; 4], [rx, ry]: [f64; 2], out: &mut cap::Vec<Seg>
     out.try_extend_from_slice(&rounded).map_err(SvgError::Alloc)
 }
 
-fn ellipse_segs([cx, cy]: [f64; 2], [rx, ry]: [f64; 2], out: &mut cap::Vec<Seg>)
-    -> Result<(), SvgError<'static>> using alloc: Alloc<'_> {
+fn ellipse_segs([cx, cy]: [f64; 2], [rx, ry]: [f64; 2], out: &mut cap::Vec<Seg>) -> Result<(), SvgError<'static>>
+using alloc: Alloc<'_> {
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     let ellipse = [
         Seg::Move([cx + rx, cy]),
@@ -803,8 +800,7 @@ impl PathLex<'_> {
             i += 1;
         }
         if matches!(at(i), b'e' | b'E')
-            && (at(i + 1).is_ascii_digit()
-                || (matches!(at(i + 1), b'-' | b'+') && at(i + 2).is_ascii_digit()))
+            && (at(i + 1).is_ascii_digit() || (matches!(at(i + 1), b'-' | b'+') && at(i + 2).is_ascii_digit()))
         {
             i += 2;
             while at(i).is_ascii_digit() {
@@ -956,8 +952,7 @@ fn arc_cubics(
         co = -co;
     }
     let (cxp, cyp) = (co * rx * y1 / ry, -co * ry * x1 / rx);
-    let (cx, cy) =
-        (cs * cxp - sn * cyp + (ax + bx) * 0.5, sn * cxp + cs * cyp + (ay + by) * 0.5);
+    let (cx, cy) = (cs * cxp - sn * cyp + (ax + bx) * 0.5, sn * cxp + cs * cyp + (ay + by) * 0.5);
     let angle = |ux: f64, uy: f64, vx: f64, vy: f64| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
     let t1 = angle(1.0, 0.0, (x1 - cxp) / rx, (y1 - cyp) / ry);
     let mut dt = angle((x1 - cxp) / rx, (y1 - cyp) / ry, (-x1 - cxp) / rx, (-y1 - cyp) / ry);
@@ -986,10 +981,7 @@ fn arc_cubics(
         let [x0, y0] = p0;
         let [x3, y3] = p3;
         let ([dax, day], [dbx, dby]) = (dir(ta), dir(tb));
-        push(
-            out,
-            Seg::Cubic([x0 + k * dax, y0 + k * day], [x3 - k * dbx, y3 - k * dby], p3),
-        )?;
+        push(out, Seg::Cubic([x0 + k * dax, y0 + k * day], [x3 - k * dbx, y3 - k * dby], p3))?;
         p0 = p3;
     }
     Ok(())
@@ -1066,10 +1058,7 @@ impl IconAtlas {
         *self = IconAtlas::new(scale, self.alloc);
     }
 
-    pub fn rasterize_quads(
-        &mut self,
-        quads: &[crate::view::IconQuad],
-    ) -> Vec<blaze_ui::shaders::GlyphInst> {
+    pub fn rasterize_quads(&mut self, quads: &[crate::view::IconQuad]) -> Vec<blaze_ui::shaders::GlyphInst> {
         let mut out = Vec::with_capacity(quads.len().min(4096));
         for q in quads {
             let Some(slot) = self.slot(q.name) else {
@@ -1120,11 +1109,7 @@ impl IconAtlas {
             let Some(slot) = self.custom_symbol_slot(&sym, w_px, h_px) else {
                 continue;
             };
-            let color = if let Some([r, g, b, a]) = q.tint {
-                [r, g, b, a * q.alpha]
-            } else {
-                [1.0, 1.0, 1.0, q.alpha]
-            };
+            let color = if let Some([r, g, b, a]) = q.tint { [r, g, b, a * q.alpha] } else { [1.0, 1.0, 1.0, q.alpha] };
             out.push(slot.glyph([q.x, q.y, q.w, q.h], color, q.clip_id));
         }
     }
@@ -1151,19 +1136,16 @@ impl IconAtlas {
                     }
                 }
             }
-            crate::term_server::SymbolSourceSnapshot::FontGlyph {
-                font_name,
-                font_data,
-                codepoint,
-                tint,
-            } => crate::image_atlas::rasterize_custom_font_glyph_rgba(
-                font_name.as_deref(),
-                font_data.as_deref(),
-                *codepoint,
-                w_px,
-                h_px,
-                *tint,
-            ),
+            crate::term_server::SymbolSourceSnapshot::FontGlyph { font_name, font_data, codepoint, tint } => {
+                crate::image_atlas::rasterize_custom_font_glyph_rgba(
+                    font_name.as_deref(),
+                    font_data.as_deref(),
+                    *codepoint,
+                    w_px,
+                    h_px,
+                    *tint,
+                )
+            }
             crate::term_server::SymbolSourceSnapshot::Png { data } => {
                 crate::image_atlas::rasterize_png_bytes_rgba(data, w_px, h_px)
             }
@@ -1239,12 +1221,7 @@ impl IconAtlas {
 /// using CoreGraphics. When `monochrome` is true, every fill/stroke renders white RGB while
 /// preserving layer alpha so Metal's `GlyphInst.color` tints it on the GPU.
 #[cfg(target_os = "macos")]
-fn rasterize_svg_art_rgba(
-    art: &SvgArt,
-    w_px: usize,
-    h_px: usize,
-    monochrome: bool,
-) -> Option<Vec<u8>> {
+fn rasterize_svg_art_rgba(art: &SvgArt, w_px: usize, h_px: usize, monochrome: bool) -> Option<Vec<u8>> {
     let [vx, vy, vw, vh] = art.view;
     if w_px == 0 || h_px == 0 || vw <= 0.0 || vh <= 0.0 {
         return None;

@@ -11,7 +11,9 @@ use std::{
 
 use blaze_ids::ContentId;
 
-use super::{FileTokens, PlaceError, TokenPlace, adjacency_digest, file_tokens, key_tokens, line_map_digest, token_digest};
+use super::{
+    FileTokens, PlaceError, TokenPlace, adjacency_digest, file_tokens, key_tokens, line_map_digest, token_digest,
+};
 use crate::{Edition, LexedStr, SyntaxKind};
 
 const EDITION: Edition = Edition::CURRENT;
@@ -75,7 +77,9 @@ fn is_comment(kind: SyntaxKind) -> bool {
 fn first_difference(before: &str, after: &str) -> String {
     fn tokens(text: &str) -> Vec<(usize, SyntaxKind, String, bool)> {
         let mut out = Vec::new();
-        key_tokens(text, EDITION, |token| out.push((token.start, token.kind, String::from(token.lexeme), token.joined)));
+        key_tokens(text, EDITION, |token| {
+            out.push((token.start, token.kind, String::from(token.lexeme), token.joined))
+        });
         out
     }
     fn around(text: &str, at: usize) -> &str {
@@ -90,7 +94,9 @@ fn first_difference(before: &str, after: &str) -> String {
         &text[lo..hi]
     }
     let (a, b) = (tokens(before), tokens(after));
-    let Some(i) = (0..a.len().max(b.len())).find(|&i| a.get(i).map(|t| (t.1, &t.2, t.3)) != b.get(i).map(|t| (t.1, &t.2, t.3))) else {
+    let Some(i) =
+        (0..a.len().max(b.len())).find(|&i| a.get(i).map(|t| (t.1, &t.2, t.3)) != b.get(i).map(|t| (t.1, &t.2, t.3)))
+    else {
         return String::from("no token differs (the digests differ by the edition or the encoding)");
     };
     let side = |tokens: &[(usize, SyntaxKind, String, bool)], text: &str| match tokens.get(i) {
@@ -147,7 +153,9 @@ fn crate_sources() -> Vec<String> {
             if path.is_dir() {
                 dirs.push(path);
             } else if path.extension().is_some_and(|it| it == "rs" || it == "bl") {
-                out.push(fs::read_to_string(&path).unwrap_or_else(|error| panic!("reading {}: {error}", path.display())));
+                out.push(
+                    fs::read_to_string(&path).unwrap_or_else(|error| panic!("reading {}: {error}", path.display())),
+                );
             }
         }
     }
@@ -239,7 +247,10 @@ fn reformatting_three_ways_moves_no_digest() {
         for with in FORMATS {
             let after = reformat(text, with);
             if digest(&after) != before {
-                panic!("text {at} re-formatted with {with:?} moved its token digest: {}", first_difference(text, &after));
+                panic!(
+                    "text {at} re-formatted with {with:?} moved its token digest: {}",
+                    first_difference(text, &after)
+                );
             }
             // Every whitespace run is still trivia between the same two tokens.
             assert_eq!(adjacency(&after), spacing, "text {at} re-formatted with {with:?}: adjacency");
@@ -268,7 +279,11 @@ fn a_doc_line_comment_keeps_its_line_break() {
 fn adjacency_is_spacing_and_the_line_map_is_lines() {
     assert_ne!(adjacency("fn f() { g(x) }"), adjacency("fn f() { g (x) }"), "`f(x)` to `f (x)`: adjacency");
     assert_eq!(digest("fn f() { g(x) }"), digest("fn f() { g (x) }"), "`f(x)` to `f (x)`: tokens");
-    assert_eq!(adjacency("fn f() { a + b }"), adjacency("fn f() {\n    a + b\n}"), "breaks where spaces were: adjacency");
+    assert_eq!(
+        adjacency("fn f() { a + b }"),
+        adjacency("fn f() {\n    a + b\n}"),
+        "breaks where spaces were: adjacency"
+    );
     assert_ne!(lines("fn f() { a + b }"), lines("fn f() {\n    a + b\n}"), "breaks where spaces were: lines");
     assert_eq!(adjacency("fn f() { a + b }"), adjacency("fn f() { a /* c */ + b }"), "a comment where a space was");
     assert_eq!(adjacency("fn f() {}"), adjacency("fn f() {}\n\n"), "trivia after the last token");
@@ -320,8 +335,16 @@ fn token_places_round_trip_and_survive_reformatting() {
                 let Ok(place) = TokenPlace::from_bytes(text, EDITION, range.clone()) else {
                     panic!("sample {sample} token {i} has no place");
                 };
-                assert_eq!(place.to_bytes(&after, EDITION), Ok(moved_range.clone()), "sample {sample} token {i} with {with:?}");
-                assert_eq!(&after[moved_range.clone()], &text[range.clone()], "sample {sample} token {i} with {with:?}");
+                assert_eq!(
+                    place.to_bytes(&after, EDITION),
+                    Ok(moved_range.clone()),
+                    "sample {sample} token {i} with {with:?}"
+                );
+                assert_eq!(
+                    &after[moved_range.clone()],
+                    &text[range.clone()],
+                    "sample {sample} token {i} with {with:?}"
+                );
             }
         }
     }
@@ -330,10 +353,7 @@ fn token_places_round_trip_and_survive_reformatting() {
 #[test]
 fn file_places_stop_at_the_last_complete_item_token() {
     let mut keys = Vec::new();
-    assert_eq!(
-        file_tokens("fn a(){} fn b(){}", EDITION, |start, len| keys.push((start, len)), |_, _| {}),
-        Ok(())
-    );
+    assert_eq!(file_tokens("fn a(){} fn b(){}", EDITION, |start, len| keys.push((start, len)), |_, _| {}), Ok(()));
     let file = FileTokens { keys: &keys, comments: &[] };
     let Some(item) = file.item(0) else {
         panic!("missing first item");
@@ -359,10 +379,7 @@ fn item_ranges_require_two_file_token_boundaries() {
     let text = "a /*x*/ fn b";
     let mut keys = Vec::new();
     let mut comments = Vec::new();
-    assert_eq!(
-        file_tokens(text, EDITION, |at, len| keys.push((at, len)), |at, len| comments.push((at, len))),
-        Ok(())
-    );
+    assert_eq!(file_tokens(text, EDITION, |at, len| keys.push((at, len)), |at, len| comments.push((at, len))), Ok(()));
     let file = FileTokens { keys: &keys, comments: &comments };
     for (start, end) in [(10, 8), (9, 10), (8, 9), (4, 10), (0, 4)] {
         assert!(file.item_range(start..end).is_none(), "{start}..{end}");
@@ -440,10 +457,7 @@ fn places_out_of_reach_are_refused() {
         Err(PlaceError::RangeOutside { start: 3, end: 11, text: text.len() })
     );
     // An empty range at a token's end is a place inside it; one in whitespace is refused.
-    assert_eq!(
-        TokenPlace::from_bytes(text, EDITION, 2..2),
-        Ok(TokenPlace { first: 0, last: 0, inside: Some((2, 2)) })
-    );
+    assert_eq!(TokenPlace::from_bytes(text, EDITION, 2..2), Ok(TokenPlace { first: 0, last: 0, inside: Some((2, 2)) }));
     assert_eq!(TokenPlace::from_bytes(text, EDITION, 3..3), Err(PlaceError::InTrivia { at: 3 }));
 }
 

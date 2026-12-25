@@ -7,10 +7,9 @@ use core::alloc::Allocator;
 use blaze_own::{Alloc, Erased, cap::Vec};
 
 use super::{
-    scratch_filled, scratch_vec,
     AlgebraicLawTable, SimplifyError,
     dce::{self, Item, NONE},
-    op_latency_cycles, to_idx, to_u32,
+    op_latency_cycles, scratch_filled, scratch_vec, to_idx, to_u32,
 };
 use crate::{AlgebraicLaws, Block, Flags, Func, Op, Ty, View, cfg::CfgAnalysis, verify};
 
@@ -46,9 +45,7 @@ fn header(view: &View<'_>, i: usize) -> Option<[u32; 2]> {
     Some([*view.extra.get(pos)?, *view.extra.get(pos.checked_add(1)?)?])
 }
 
-fn pair(
-    view: &View<'_>, i: usize, laws: AlgebraicLawTable<'_>,
-) -> Option<([u32; 2], AlgebraicLaws, Option<u64>)> {
+fn pair(view: &View<'_>, i: usize, laws: AlgebraicLawTable<'_>) -> Option<([u32; 2], AlgebraicLaws, Option<u64>)> {
     if view.op(i) == Op::Call {
         let (spec, _, args) = laws.binary(view, i)?;
         let proof = spec.rewrite_laws();
@@ -58,20 +55,22 @@ fn pair(
             || proof.contains(AlgebraicLaws::IDEMPOTENT)
             || proof.contains(AlgebraicLaws::LEFT_IDENTITY)
             || proof.contains(AlgebraicLaws::RIGHT_IDENTITY))
-            .then_some((args, proof, spec.identity_const()));
+        .then_some((args, proof, spec.identity_const()));
     }
     // NSW/NUW on Add and DISJOINT on Or would make a different intermediate
     // subject to the original promise. Min/max signedness is part of the opcode.
     let ty = Ty(*view.tys.get(i)?);
     if !matches!(view.op(i), Op::Add | Op::And | Op::Or | Op::Xor | Op::Smin | Op::Smax | Op::Umin | Op::Umax)
-        || view.flags(i) != Flags::NONE || !ty.is_scalar() || !ty.is_int()
+        || view.flags(i) != Flags::NONE
+        || !ty.is_scalar()
+        || !ty.is_int()
     {
         return None;
     }
     let args = header(view, i)?;
-    args.iter().all(|&v| {
-        view.tys.get(to_idx(v)) == Some(&ty.0) && !matches!(view.op(to_idx(v)), Op::Iconst | Op::IconstWide)
-    }).then_some((args, AlgebraicLaws::NONE, None))
+    args.iter()
+        .all(|&v| view.tys.get(to_idx(v)) == Some(&ty.0) && !matches!(view.op(to_idx(v)), Op::Iconst | Op::IconstWide))
+        .then_some((args, AlgebraicLaws::NONE, None))
 }
 
 // Match the e-graph's raw constant bits, including the sign bit of float zero.
@@ -97,9 +96,7 @@ fn needs_call_plan([a, b]: [u32; 2], proof: AlgebraicLaws) -> bool {
 // A left identity needs a successor, a right identity a retained predecessor.
 // This also keeps one value when every operand is an identity. Compare with
 // the last retained leaf so removing an identity can expose a duplicate.
-fn normalize_call(
-    view: &View<'_>, tree: &mut [u32], proof: AlgebraicLaws, identity: Option<u64>,
-) -> Option<usize> {
+fn normalize_call(view: &View<'_>, tree: &mut [u32], proof: AlgebraicLaws, identity: Option<u64>) -> Option<usize> {
     let has_left = proof.contains(AlgebraicLaws::LEFT_IDENTITY);
     let has_right = proof.contains(AlgebraicLaws::RIGHT_IDENTITY);
     let idem = proof.contains(AlgebraicLaws::IDEMPOTENT);
@@ -191,8 +188,12 @@ fn can_alias(nodes: &mut [Node], root: usize, mut target: u32) -> Option<Option<
 }
 
 fn plan(
-    view: &View<'_>, laws: AlgebraicLawTable<'_>, rpo: &[u32],
-    nodes: &mut [Node], leaves: &mut Vec<u32>, leaf_starts: &mut [usize],
+    view: &View<'_>,
+    laws: AlgebraicLawTable<'_>,
+    rpo: &[u32],
+    nodes: &mut [Node],
+    leaves: &mut Vec<u32>,
+    leaf_starts: &mut [usize],
 ) -> Option<()> using alloc: Alloc<'_> {
     let mut stack = scratch_vec(0, alloc);
     let mut inner = scratch_vec(0, alloc);
@@ -217,10 +218,12 @@ fn plan(
                     if view.op(i) == Op::Call && matches!(role, Role::Alias(_)) {
                         has_tree = true;
                     }
-                    if j >= range.start && j < i && role == Role::Root(1)
+                    if j >= range.start
+                        && j < i
+                        && role == Role::Root(1)
                         && view.op(j) == view.op(i)
-                        && (view.op(i) != Op::Call || (header(view, i)? == header(view, j)?
-                            && proof.contains(AlgebraicLaws::ASSOCIATIVE)))
+                        && (view.op(i) != Op::Call
+                            || (header(view, i)? == header(view, j)? && proof.contains(AlgebraicLaws::ASSOCIATIVE)))
                     {
                         nodes.get_mut(j)?.role = Role::Inner;
                         has_tree = true;
@@ -282,10 +285,13 @@ fn plan(
             };
             let (args, proof, identity) = pair(view, i, laws)?;
             // A preceding fold can expose equal operands or change their order.
-            if !needs_call_plan(args, proof) && !args.iter().any(|&v| {
-                nodes.get(to_idx(v)).is_some_and(|n| n.role == Role::Inner
-                    || (view.op(i) == Op::Call && matches!(n.role, Role::Alias(_))))
-            }) {
+            if !needs_call_plan(args, proof)
+                && !args.iter().any(|&v| {
+                    nodes.get(to_idx(v)).is_some_and(|n| {
+                        n.role == Role::Inner || (view.op(i) == Op::Call && matches!(n.role, Role::Alias(_)))
+                    })
+                })
+            {
                 nodes.get_mut(i)?.depth = original;
                 continue;
             }
@@ -367,12 +373,18 @@ fn plan(
                         if tree.iter().filter(|&&l| l == p).count() != 1 {
                             return None;
                         }
-                        if tree.iter().any(|&l| l != p && (dep_mask.get(to_idx(l)).copied().unwrap_or(u64::MAX) & bit) != 0) {
+                        if tree
+                            .iter()
+                            .any(|&l| l != p && (dep_mask.get(to_idx(l)).copied().unwrap_or(u64::MAX) & bit) != 0)
+                        {
                             return None;
                         }
                         return Some(p);
                     }
-                    let mut derived = tree.iter().copied().filter(|&l| (dep_mask.get(to_idx(l)).copied().unwrap_or(u64::MAX) & bit) != 0);
+                    let mut derived = tree
+                        .iter()
+                        .copied()
+                        .filter(|&l| (dep_mask.get(to_idx(l)).copied().unwrap_or(u64::MAX) & bit) != 0);
                     match (derived.next(), derived.next()) {
                         (Some(only), None) => Some(only),
                         (None, None) | (None, Some(_)) | (Some(_), Some(_)) => None,
@@ -391,11 +403,7 @@ fn plan(
                 let [a, b] = args;
                 if a == p || b == p {
                     let other = if a == p { b } else { a };
-                    if rest_cost < depth(other) {
-                        (true, rest_cost.max(depth(p)) + latency)
-                    } else {
-                        (false, original)
-                    }
+                    if rest_cost < depth(other) { (true, rest_cost.max(depth(p)) + latency) } else { (false, original) }
                 } else {
                     (true, rest_cost.max(depth(p)) + latency)
                 }
@@ -456,7 +464,11 @@ fn matches_call_tree(view: &View<'_>, nodes: &[Node], value: u32, tree: &[u32]) 
 // Each split halves the contiguous range (at most 32 splits for u32
 // instruction indices). Postorder puts every definition before its use.
 fn emit_call_tree<A: Allocator>(
-    view: &View<'_>, root: usize, tree: &[u32], map: &[u32], out: &mut Func<A>,
+    view: &View<'_>,
+    root: usize,
+    tree: &[u32],
+    map: &[u32],
+    out: &mut Func<A>,
 ) -> Option<u32> {
     if let [leaf] = tree {
         return map.get(to_idx(*leaf)).copied();
@@ -471,13 +483,19 @@ fn emit_call_tree<A: Allocator>(
     let start = to_u32(out.extra.len());
     out.extra.extend_from_slice(&[callee, sig, 2, a, b]);
     Some(dce::push_inst_at(
-        out, Op::Call, view.flags(root), Ty(*view.tys.get(root)?), start,
-        *view.attrs.get(root)?, *view.locs.get(root)?,
+        out,
+        Op::Call,
+        view.flags(root),
+        Ty(*view.tys.get(root)?),
+        start,
+        *view.attrs.get(root)?,
+        *view.locs.get(root)?,
     ))
 }
 
 pub(super) fn try_reassociate<A: Allocator + Copy>(
-    view: View<'_>, alloc: A,
+    view: View<'_>,
+    alloc: A,
 ) -> Result<Option<(Func<A>, u32)>, SimplifyError> {
     try_reassociate_with_laws(view, AlgebraicLawTable::EMPTY, alloc)
 }
@@ -485,7 +503,9 @@ pub(super) fn try_reassociate<A: Allocator + Copy>(
 /// Returns the rewritten function and number of chain instructions, or no
 /// allocation for output columns when there is no candidate.
 pub(super) fn try_reassociate_with_laws<A: Allocator + Copy>(
-    view: View<'_>, laws: AlgebraicLawTable<'_>, alloc: A,
+    view: View<'_>,
+    laws: AlgebraicLawTable<'_>,
+    alloc: A,
 ) -> Result<Option<(Func<A>, u32)>, SimplifyError> {
     verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     if !laws.is_empty() && super::aegraph::unstable_values(&view) {
@@ -494,8 +514,7 @@ pub(super) fn try_reassociate_with_laws<A: Allocator + Copy>(
     // Reject the common no-tree case before allocating the tree planner's columns.
     if !(0..view.len()).any(|i| {
         pair(&view, i, laws).is_some_and(|(args, proof, _)| {
-            needs_call_plan(args, proof)
-                || args.into_iter().any(|v| view.op(to_idx(v)) == view.op(i))
+            needs_call_plan(args, proof) || args.into_iter().any(|v| view.op(to_idx(v)) == view.op(i))
         })
     }) {
         return Ok(None);
@@ -519,7 +538,8 @@ pub(super) fn try_reassociate_with_laws<A: Allocator + Copy>(
         let cfg = CfgAnalysis::build(&view, alloc);
         with alloc = scratch {
             plan(&view, laws, &cfg.rpo, &mut nodes, &mut leaves, &mut leaf_starts)
-        }.ok_or_else(invalid)?;
+        }
+        .ok_or_else(invalid)?;
     }
     if leaves.is_empty() && !nodes.iter().any(|n| matches!(n.role, Role::Alias(_))) {
         return Ok(None);
@@ -597,8 +617,13 @@ pub(super) fn try_reassociate_with_laws<A: Allocator + Copy>(
                 let mut acc = *map.get(to_idx(first)).ok_or_else(invalid)?;
                 for &v in tail {
                     acc = dce::push_bin_at(
-                        &mut out, view.op(i), Flags::NONE, Ty(*view.tys.get(i).ok_or_else(invalid)?),
-                        acc, *map.get(to_idx(v)).ok_or_else(invalid)?, *view.locs.get(i).ok_or_else(invalid)?,
+                        &mut out,
+                        view.op(i),
+                        Flags::NONE,
+                        Ty(*view.tys.get(i).ok_or_else(invalid)?),
+                        acc,
+                        *map.get(to_idx(v)).ok_or_else(invalid)?,
+                        *view.locs.get(i).ok_or_else(invalid)?,
                     );
                 }
             }
@@ -618,7 +643,9 @@ pub fn reassociate<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func
 
 /// Also balance pure associative calls, sorting leaves only when commutative.
 pub fn reassociate_with_laws<A: Allocator + Copy>(
-    view: View<'_>, laws: AlgebraicLawTable<'_>, alloc: A,
+    view: View<'_>,
+    laws: AlgebraicLawTable<'_>,
+    alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
     Ok(try_reassociate_with_laws(view, laws, alloc)?.map_or_else(|| view.to_func_in(alloc), |(func, _)| func))
 }

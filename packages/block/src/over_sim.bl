@@ -6,9 +6,9 @@
 use core::alloc::Allocator;
 use core::num::NonZeroU32;
 
-use blaze_core::{DirName, FileName};
 use blaze_core::planted::{NoPlant, Planted};
 use blaze_core::sim::block::{BlockModelPlant, Shape, ShapeError, SimBlock, SimBlockError};
+use blaze_core::{DirName, FileName};
 
 use super::io::{BlockIo, BlockIoExt, PAGE_BYTES, PageBuf, check_page_buffer};
 use super::{
@@ -109,12 +109,7 @@ impl<A: Allocator + Clone> SimBlockIo<A, NoPlant> {
 
 impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlockIo<A, P> {
     /// Creates a simulated 4 KiB-page device with a [`BlockModelPlant`] control.
-    pub fn new_4k_planted(
-        total_pages: Blocks,
-        seed: u64,
-        alloc: A,
-        plant: P,
-    ) -> Result<Self, BlockError> {
+    pub fn new_4k_planted(total_pages: Blocks, seed: u64, alloc: A, plant: P) -> Result<Self, BlockError> {
         let sectors = total_pages.0.checked_mul(8).ok_or_else(|| BlockError {
             device: DirName::Root,
             range: None,

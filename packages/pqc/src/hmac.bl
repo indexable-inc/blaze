@@ -178,10 +178,7 @@ pub fn hmac_sha384_parts(key: &[u8], parts: &[&[u8]]) -> [u8; SHA384_TAG_LEN] {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        HmacSha256Key, HmacSha384Key, SHA256_TAG_LEN, SHA384_TAG_LEN, hmac_sha256_parts,
-        hmac_sha384_parts,
-    };
+    use super::{HmacSha256Key, HmacSha384Key, SHA256_TAG_LEN, SHA384_TAG_LEN, hmac_sha256_parts, hmac_sha384_parts};
     use crate::decode_hex;
 
     #[test]

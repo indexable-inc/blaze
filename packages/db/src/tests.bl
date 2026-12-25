@@ -9,15 +9,17 @@ use blaze_own::{Alloc, LinearGuard, cap, swap_linear};
 use blaze_sim::{Broken, Config, Tape, check, controls, plants};
 use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sql::schema::{Column, Schema, Table};
-use blaze_storage::{BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, IoOp, Lba, SimBlockVol, StorageError};
+use blaze_storage::{
+    BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, IoOp, Lba, SimBlockVol, StorageError,
+};
 
 use crate::btree::{self, KeyBound};
 use crate::error::DbError;
 use crate::pager::{DriverRef, PageRef, Pager, PagerCommitPhase, PagerPlant, TimeTravelVolume};
 use crate::plan::{AccessKind, JoinStrategy};
 use crate::record::{
-    Value, cmp_value_ref_total, decode_sort_key, encode_composite_index_key, encode_sort_key,
-    f64_to_i64, i64_to_f64, split_composite_index_key,
+    Value, cmp_value_ref_total, decode_sort_key, encode_composite_index_key, encode_sort_key, f64_to_i64, i64_to_f64,
+    split_composite_index_key,
 };
 use crate::{Database, ParamBind, TxState, must_err, must_ok, must_some};
 
@@ -116,8 +118,8 @@ fn with_shop_schema<R>(f: impl FnOnce(&Schema<'_>) -> R) -> R {
     f(&schema)
 }
 
-fn boxed_sim<const BLOCKS: usize, const UNSYNCED: usize>()
-    -> cap::Box<SimBlockVol<BLOCKS, UNSYNCED>> using alloc: Alloc<'_> {
+fn boxed_sim<const BLOCKS: usize, const UNSYNCED: usize>() -> cap::Box<SimBlockVol<BLOCKS, UNSYNCED>>
+using alloc: Alloc<'_> {
     cap::Box::new(SimBlockVol::<BLOCKS, UNSYNCED>::new())
 }
 
@@ -184,11 +186,7 @@ fn sort_key_roundtrip_and_total_order() {
             for j in 0..samples.len() {
                 let expected = cmp_value_ref_total(samples[i], samples[j]);
                 let actual = encoded[i].as_slice().cmp(encoded[j].as_slice());
-                assert_eq!(
-                    actual, expected,
-                    "order mismatch between {:?} and {:?}",
-                    samples[i], samples[j]
-                );
+                assert_eq!(actual, expected, "order mismatch between {:?} and {:?}", samples[i], samples[j]);
             }
         }
 
@@ -196,28 +194,15 @@ fn sort_key_roundtrip_and_total_order() {
         assert!(matches!(encode_sort_key(ValueRef::Real(f64::NAN)), Err(DbError::NonFiniteReal)));
 
         // Verify composite key prefix-free splitting & ordering.
-        let k1 = must_ok(
-            encode_composite_index_key(ValueRef::Text("a\0"), ValueRef::Integer(1)),
-            "k1",
-        );
-        let k2 = must_ok(
-            encode_composite_index_key(ValueRef::Text("a\0"), ValueRef::Integer(2)),
-            "k2",
-        );
-        let k3 = must_ok(
-            encode_composite_index_key(ValueRef::Text("a\0b"), ValueRef::Integer(0)),
-            "k3",
-        );
+        let k1 = must_ok(encode_composite_index_key(ValueRef::Text("a\0"), ValueRef::Integer(1)), "k1");
+        let k2 = must_ok(encode_composite_index_key(ValueRef::Text("a\0"), ValueRef::Integer(2)), "k2");
+        let k3 = must_ok(encode_composite_index_key(ValueRef::Text("a\0b"), ValueRef::Integer(0)), "k3");
         assert!(k1.as_slice() < k2.as_slice());
         assert!(k2.as_slice() < k3.as_slice());
         let (_, pk_suffix) = must_ok(split_composite_index_key(k2.as_slice()), "split");
         assert_eq!(must_ok(decode_sort_key(pk_suffix, TestHeap), "pk"), Value::<TestHeap>::Int(2));
-        let mut malformed = must_ok(
-            encode_composite_index_key(
-                ValueRef::Text("a\0b"), ValueRef::Boolean(true),
-            ),
-            "boolean suffix",
-        );
+        let mut malformed =
+            must_ok(encode_composite_index_key(ValueRef::Text("a\0b"), ValueRef::Boolean(true)), "boolean suffix");
         *must_some(malformed.as_mut_slice().last_mut(), "bool") = 2;
         assert!(split_composite_index_key(malformed.as_slice()).is_err());
 
@@ -263,12 +248,7 @@ fn btree_cow_insert_split_delete_coalesce_and_scan() {
         let lo = must_ok(encode_sort_key(ValueRef::Integer(25)), "lo");
         let hi = must_ok(encode_sort_key(ValueRef::Integer(40)), "hi");
         let ranged = must_ok(
-            btree::scan_range(
-                &mut pager,
-                root,
-                KeyBound::Included(lo.as_slice()),
-                KeyBound::Excluded(hi.as_slice()),
-            ),
+            btree::scan_range(&mut pager, root, KeyBound::Included(lo.as_slice()), KeyBound::Excluded(hi.as_slice())),
             "scan_range",
         );
         assert_eq!(ranged.len(), 15);
@@ -356,9 +336,7 @@ fn interior_leaf_split_and_failed_path_copy_require_atomic_publication() {
         let root = must_ok(btree::insert(&mut pager, pair.root_pba, b"b", &[2; 3000]), "split").root_pba;
         must_ok(pager.commit_tx(), "commit");
         let middle = must_ok(
-            btree::scan_range(
-                &mut pager, root, KeyBound::Excluded(b"a"), KeyBound::Excluded(b"c"),
-            ),
+            btree::scan_range(&mut pager, root, KeyBound::Excluded(b"a"), KeyBound::Excluded(b"c")),
             "exclusive bounds",
         );
         assert_eq!(middle.len(), 1);
@@ -383,10 +361,7 @@ fn packed_rows_reject_truncation_excess_counts_and_length_overflow() {
     assert_eq!(row.get(0).map(Value::as_value_ref), Some(ValueRef::Text("x")));
     for end in 0..valid.len() {
         let prefix = must_some(valid.get(..end), "prefix");
-        assert!(matches!(
-            crate::record::decode_row(prefix, TestHeap),
-            Err(DbError::CorruptRecord { .. })
-        ));
+        assert!(matches!(crate::record::decode_row(prefix, TestHeap), Err(DbError::CorruptRecord { .. })));
     }
     for bytes in [
         &b"BZRW01\xff\xff\x00"[..],
@@ -394,10 +369,7 @@ fn packed_rows_reject_truncation_excess_counts_and_length_overflow() {
         &b"BZRW01\x01\x00\x05\xff\xff\xff\xff"[..],
         &b"BZRW01\x01\x00\x00\x00"[..],
     ] {
-        assert!(matches!(
-            crate::record::decode_row(bytes, TestHeap),
-            Err(DbError::CorruptRecord { .. })
-        ));
+        assert!(matches!(crate::record::decode_row(bytes, TestHeap), Err(DbError::CorruptRecord { .. })));
     }
 }
 
@@ -491,10 +463,7 @@ fn full_sql_crud_joins_aggregates_returning_and_reopen() {
             );
             assert_eq!(ins.changed_rows, 4);
             assert_eq!(ins.rows().len(), 4);
-            assert_eq!(
-                must_some(ins.rows()[1].get(1), "col1").as_value_ref(),
-                ValueRef::Text("BOB'S")
-            );
+            assert_eq!(must_some(ins.rows()[1].get(1), "col1").as_value_ref(), ValueRef::Text("BOB'S"));
 
             // Duplicate PK refused loudly!
             let dup = db.query_sql(
@@ -532,18 +501,9 @@ fn full_sql_crud_joins_aggregates_returning_and_reopen() {
             );
             assert_eq!(joined.plan.join_strategy, JoinStrategy::HashJoin);
             assert_eq!(joined.rows().len(), 2);
-            assert_eq!(
-                must_some(joined.rows()[0].get(0), "column 0").as_value_ref(),
-                ValueRef::Text("Alice"),
-            );
-            assert_eq!(
-                must_some(joined.rows()[0].get(1), "column 1").as_value_ref(),
-                ValueRef::Real(100.5),
-            );
-            assert_eq!(
-                must_some(joined.rows()[1].get(1), "column 1").as_value_ref(),
-                ValueRef::Real(49.5),
-            );
+            assert_eq!(must_some(joined.rows()[0].get(0), "column 0").as_value_ref(), ValueRef::Text("Alice"),);
+            assert_eq!(must_some(joined.rows()[0].get(1), "column 1").as_value_ref(), ValueRef::Real(100.5),);
+            assert_eq!(must_some(joined.rows()[1].get(1), "column 1").as_value_ref(), ValueRef::Real(49.5),);
 
             // LEFT JOIN preserves unmatched users with NULL amount!
             let left = must_ok(
@@ -558,22 +518,10 @@ fn full_sql_crud_joins_aggregates_returning_and_reopen() {
                 "left join",
             );
             assert_eq!(left.rows().len(), 2);
-            assert_eq!(
-                must_some(left.rows()[0].get(0), "column 0").as_value_ref(),
-                ValueRef::Integer(3),
-            );
-            assert_eq!(
-                must_some(left.rows()[0].get(1), "column 1").as_value_ref(),
-                ValueRef::Real(0.0),
-            );
-            assert_eq!(
-                must_some(left.rows()[1].get(0), "column 0").as_value_ref(),
-                ValueRef::Integer(4),
-            );
-            assert_eq!(
-                must_some(left.rows()[1].get(1), "column 1").as_value_ref(),
-                ValueRef::Real(0.0),
-            );
+            assert_eq!(must_some(left.rows()[0].get(0), "column 0").as_value_ref(), ValueRef::Integer(3),);
+            assert_eq!(must_some(left.rows()[0].get(1), "column 1").as_value_ref(), ValueRef::Real(0.0),);
+            assert_eq!(must_some(left.rows()[1].get(0), "column 0").as_value_ref(), ValueRef::Integer(4),);
+            assert_eq!(must_some(left.rows()[1].get(1), "column 1").as_value_ref(), ValueRef::Real(0.0),);
 
             // GROUP BY + COUNT / SUM / AVG / MIN / MAX + HAVING + ORDER BY!
             let grouped = must_ok(
@@ -591,30 +539,12 @@ fn full_sql_crud_joins_aggregates_returning_and_reopen() {
                 "group by",
             );
             assert_eq!(grouped.rows().len(), 1);
-            assert_eq!(
-                must_some(grouped.rows()[0].get(0), "column 0").as_value_ref(),
-                ValueRef::Text("eng"),
-            );
-            assert_eq!(
-                must_some(grouped.rows()[0].get(1), "column 1").as_value_ref(),
-                ValueRef::Integer(2),
-            );
-            assert_eq!(
-                must_some(grouped.rows()[0].get(2), "column 2").as_value_ref(),
-                ValueRef::Integer(175),
-            );
-            assert_eq!(
-                must_some(grouped.rows()[0].get(3), "column 3").as_value_ref(),
-                ValueRef::Real(87.5),
-            );
-            assert_eq!(
-                must_some(grouped.rows()[0].get(4), "column 4").as_value_ref(),
-                ValueRef::Integer(80),
-            );
-            assert_eq!(
-                must_some(grouped.rows()[0].get(5), "column 5").as_value_ref(),
-                ValueRef::Integer(95),
-            );
+            assert_eq!(must_some(grouped.rows()[0].get(0), "column 0").as_value_ref(), ValueRef::Text("eng"),);
+            assert_eq!(must_some(grouped.rows()[0].get(1), "column 1").as_value_ref(), ValueRef::Integer(2),);
+            assert_eq!(must_some(grouped.rows()[0].get(2), "column 2").as_value_ref(), ValueRef::Integer(175),);
+            assert_eq!(must_some(grouped.rows()[0].get(3), "column 3").as_value_ref(), ValueRef::Real(87.5),);
+            assert_eq!(must_some(grouped.rows()[0].get(4), "column 4").as_value_ref(), ValueRef::Integer(80),);
+            assert_eq!(must_some(grouped.rows()[0].get(5), "column 5").as_value_ref(), ValueRef::Integer(95),);
 
             // Parameterized IN $ids + LIKE + DISTINCT + LIMIT/OFFSET.
             let ids = [ValueRef::Integer(1), ValueRef::Integer(3), ValueRef::Integer(4)];
@@ -629,38 +559,22 @@ fn full_sql_crud_joins_aggregates_returning_and_reopen() {
                 "in param + like",
             );
             assert_eq!(q.rows().len(), 2);
-            assert_eq!(
-                must_some(q.rows()[0].get(0), "column 0").as_value_ref(),
-                ValueRef::Text("Cara"),
-            );
+            assert_eq!(must_some(q.rows()[0].get(0), "column 0").as_value_ref(), ValueRef::Text("Cara"),);
             assert_eq!(must_some(q.rows()[1].get(0), "column 0").as_value_ref(), ValueRef::Text("Dan"));
 
             // UPDATE ... RETURNING + DELETE ... RETURNING.
             let upd = must_ok(
-                db.query_sql(
-                    schema,
-                    "update users set score = score + 5 where id = 2 returning id, score",
-                    &[],
-                ),
+                db.query_sql(schema, "update users set score = score + 5 where id = 2 returning id, score", &[]),
                 "update",
             );
             assert_eq!(upd.changed_rows, 1);
             assert_eq!(upd.plan.uses_index, true);
             assert_eq!(upd.plan.access, AccessKind::PkPointGet);
-            assert_eq!(
-                must_some(upd.rows()[0].get(1), "column 1").as_value_ref(),
-                ValueRef::Integer(85),
-            );
+            assert_eq!(must_some(upd.rows()[0].get(1), "column 1").as_value_ref(), ValueRef::Integer(85),);
 
-            let del = must_ok(
-                db.query_sql(schema, "delete from users where id = 4 returning id", &[]),
-                "delete",
-            );
+            let del = must_ok(db.query_sql(schema, "delete from users where id = 4 returning id", &[]), "delete");
             assert_eq!(del.changed_rows, 1);
-            assert_eq!(
-                must_some(del.rows()[0].get(0), "column 0").as_value_ref(),
-                ValueRef::Integer(4),
-            );
+            assert_eq!(must_some(del.rows()[0].get(0), "column 0").as_value_ref(), ValueRef::Integer(4),);
         }
 
         // Reopen on the exact same SimBlockVol and verify durable state!
@@ -711,27 +625,18 @@ fn secondary_index_seek_causal_assertion() {
         }
 
         // Before creating secondary index: query on `score` MUST use SeqScan and scan all 60 rows.
-        let before = must_ok(
-            db.query_sql(schema, "select id from users where score = 350", &[]),
-            "seq scan",
-        );
+        let before = must_ok(db.query_sql(schema, "select id from users where score = 350", &[]), "seq scan");
         assert!(!before.plan.uses_index);
         assert_eq!(before.plan.access, AccessKind::SeqScan);
         assert_eq!(before.stats.rows_scanned, 60);
         assert_eq!(before.rows().len(), 1);
-        assert_eq!(
-            must_some(before.rows()[0].get(0), "column 0").as_value_ref(),
-            ValueRef::Integer(35),
-        );
+        assert_eq!(must_some(before.rows()[0].get(0), "column 0").as_value_ref(), ValueRef::Integer(35),);
 
         // Create & backfill secondary index on `users(score)`.
         must_ok(db.create_index("idx_users_score", "users", "score", false), "create_index");
 
         // Point get through secondary index: plan.uses_index == true AND rows_scanned == 1!
-        let pt = must_ok(
-            db.query_sql(schema, "select id from users where score = 350", &[]),
-            "index point get",
-        );
+        let pt = must_ok(db.query_sql(schema, "select id from users where score = 350", &[]), "index point get");
         assert!(pt.plan.uses_index, "expected secondary index to be used");
         assert!(!pt.plan.uses_pk);
         assert_eq!(pt.plan.access, AccessKind::IndexPointGet);
@@ -741,11 +646,7 @@ fn secondary_index_seek_causal_assertion() {
 
         // Range scan through secondary index: score BETWEEN 200 AND 240 -> 5 rows scanned (not 60!).
         let rng = must_ok(
-            db.query_sql(
-                schema,
-                "select id, score from users where score between 200 and 240 order by score asc",
-                &[],
-            ),
+            db.query_sql(schema, "select id, score from users where score between 200 and 240 order by score asc", &[]),
             "index range scan",
         );
         assert!(rng.plan.uses_index);
@@ -756,26 +657,14 @@ fn secondary_index_seek_causal_assertion() {
         assert_eq!(must_some(rng.rows()[4].get(0), "column 0").as_value_ref(), ValueRef::Integer(24));
 
         // Verify secondary index stays in sync on UPDATE & DELETE!
-        must_ok(
-            db.query_sql(schema, "update users set score = 9999 where id = 35", &[]),
-            "update indexed col",
-        );
-        let old_lookup = must_ok(
-            db.query_sql(schema, "select id from users where score = 350", &[]),
-            "old lookup",
-        );
+        must_ok(db.query_sql(schema, "update users set score = 9999 where id = 35", &[]), "update indexed col");
+        let old_lookup = must_ok(db.query_sql(schema, "select id from users where score = 350", &[]), "old lookup");
         assert!(old_lookup.plan.uses_index);
         assert!(old_lookup.rows().is_empty());
-        let new_lookup = must_ok(
-            db.query_sql(schema, "select id from users where score = 9999", &[]),
-            "new lookup",
-        );
+        let new_lookup = must_ok(db.query_sql(schema, "select id from users where score = 9999", &[]), "new lookup");
         assert!(new_lookup.plan.uses_index);
         assert_eq!(new_lookup.rows().len(), 1);
-        assert_eq!(
-            must_some(new_lookup.rows()[0].get(0), "column 0").as_value_ref(),
-            ValueRef::Integer(35),
-        );
+        assert_eq!(must_some(new_lookup.rows()[0].get(0), "column 0").as_value_ref(), ValueRef::Integer(35),);
     });
 }
 
@@ -789,10 +678,8 @@ fn rollback_and_time_travel_sql_snapshots() {
         let mut backing = boxed_sim::<256, 64>();
         // TimeTravelError implements Debug only in the runtime's own tests.
         let error_kind = |err: blaze_storage::TimeTravelError| core::mem::discriminant(&err);
-        let mut vol = must_ok(
-            TimeTravelVolume::format(DriverRef(&mut *backing), 64).map_err(error_kind),
-            "time travel vol",
-        );
+        let mut vol =
+            must_ok(TimeTravelVolume::format(DriverRef(&mut *backing), 64).map_err(error_kind), "time travel vol");
 
         let snap1;
         let snap2;
@@ -821,33 +708,17 @@ fn rollback_and_time_travel_sql_snapshots() {
                 db.query_sql(schema, "select name, score from users where id = 1", &[]),
                 "select after rollback",
             );
-            assert_eq!(
-                must_some(check1.rows()[0].get(0), "column 0").as_value_ref(),
-                ValueRef::Text("v1"),
-            );
-            assert_eq!(
-                must_some(check1.rows()[0].get(1), "column 1").as_value_ref(),
-                ValueRef::Integer(10),
-            );
+            assert_eq!(must_some(check1.rows()[0].get(0), "column 0").as_value_ref(), ValueRef::Text("v1"),);
+            assert_eq!(must_some(check1.rows()[0].get(1), "column 1").as_value_ref(), ValueRef::Integer(10),);
         }
 
         // Capture O(1) historical snapshot 1 on the canonical `blaze_storage::TimeTravelVolume`.
-        snap1 = must_ok(
-            vol.checkpoint(b"v1", 1_000, 0).map_err(error_kind),
-            "snapshot 1",
-        );
+        snap1 = must_ok(vol.checkpoint(b"v1", 1_000, 0).map_err(error_kind), "snapshot 1");
 
         // Mutate in generation 2 and capture snapshot 2.
         {
             let mut db = must_ok(Database::open(DriverRef(&mut vol), TestHeap), "open v2");
-            must_ok(
-                db.query_sql(
-                    schema,
-                    "update users set name = 'v2', score = 200 where id = 1",
-                    &[],
-                ),
-                "update v2",
-            );
+            must_ok(db.query_sql(schema, "update users set name = 'v2', score = 200 where id = 1", &[]), "update v2");
             must_ok(
                 db.query_sql(
                     schema,
@@ -857,21 +728,13 @@ fn rollback_and_time_travel_sql_snapshots() {
                 "insert 2",
             );
         }
-        snap2 = must_ok(
-            vol.checkpoint(b"v2", 2_000, 0).map_err(error_kind),
-            "snapshot 2",
-        );
+        snap2 = must_ok(vol.checkpoint(b"v2", 2_000, 0).map_err(error_kind), "snapshot 2");
 
         // Time-travel read-only SQL queries against BOTH historical snapshots!
-        let view1 = must_ok(
-            vol.open_at(snap1).map_err(error_kind),
-            "open snap1",
-        );
+        let view1 = must_ok(vol.open_at(snap1).map_err(error_kind), "open snap1");
         let mut db_t1 = must_ok(Database::open_readonly(view1, TestHeap), "open_readonly snap1");
-        let r1 = must_ok(
-            db_t1.query_sql(schema, "select id, name, score from users order by id asc", &[]),
-            "query snap1",
-        );
+        let r1 =
+            must_ok(db_t1.query_sql(schema, "select id, name, score from users order by id asc", &[]), "query snap1");
         assert_eq!(r1.rows().len(), 1);
         assert_eq!(must_some(r1.rows()[0].get(1), "column 1").as_value_ref(), ValueRef::Text("v1"));
         assert_eq!(must_some(r1.rows()[0].get(2), "column 2").as_value_ref(), ValueRef::Integer(10));
@@ -880,15 +743,10 @@ fn rollback_and_time_travel_sql_snapshots() {
         let write_err = db_t1.query_sql(schema, "delete from users where id = 1", &[]);
         assert_eq!(must_err(write_err, "read-only write"), DbError::ReadOnlyVolume);
 
-        let view2 = must_ok(
-            vol.open_at(snap2).map_err(error_kind),
-            "open snap2",
-        );
+        let view2 = must_ok(vol.open_at(snap2).map_err(error_kind), "open snap2");
         let mut db_t2 = must_ok(Database::open_readonly(view2, TestHeap), "open_readonly snap2");
-        let r2 = must_ok(
-            db_t2.query_sql(schema, "select id, name, score from users order by id asc", &[]),
-            "query snap2",
-        );
+        let r2 =
+            must_ok(db_t2.query_sql(schema, "select id, name, score from users order by id asc", &[]), "query snap2");
         assert_eq!(r2.rows().len(), 2);
         assert_eq!(must_some(r2.rows()[0].get(1), "column 1").as_value_ref(), ValueRef::Text("v2"));
         assert_eq!(must_some(r2.rows()[1].get(1), "column 1").as_value_ref(), ValueRef::Text("new"));
@@ -943,11 +801,8 @@ impl RefUsers {
         u64::try_from(before - self.rows.len()).unwrap_or(0)
     }
 
-    fn select_score_range(
-        &self,
-        lo: i64,
-        hi: i64,
-    ) -> cap::Vec<(i64, &'static str, Option<&'static str>, i64)> using alloc: Alloc<'_> {
+    fn select_score_range(&self, lo: i64, hi: i64) -> cap::Vec<(i64, &'static str, Option<&'static str>, i64)>
+    using alloc: Alloc<'_> {
         let mut out = cap::Vec::new();
         for r in self.rows.as_slice() {
             if r.score >= lo && r.score <= hi {
@@ -1001,12 +856,9 @@ fn differential_oracle_randomized_sql_workload() {
             let mut ref_db = RefUsers::new();
 
             {
-                let mut db = Database::create(DriverRef(&mut *sim), TestHeap)
-                    .map_err(query_error("create failed"))?;
-                db.create_schema(schema)
-                    .map_err(query_error("create_schema failed"))?;
-                db.create_index("idx_score", "users", "score", false)
-                    .map_err(query_error("create_index failed"))?;
+                let mut db = Database::create(DriverRef(&mut *sim), TestHeap).map_err(query_error("create failed"))?;
+                db.create_schema(schema).map_err(query_error("create_schema failed"))?;
+                db.create_index("idx_score", "users", "score", false).map_err(query_error("create_index failed"))?;
 
                 let steps = 6 + usize::try_from(tape.below(18, "steps")).unwrap_or(0);
                 for _ in 0..steps {
@@ -1062,9 +914,7 @@ fn differential_oracle_randomized_sql_workload() {
                                 .map_err(query_error("UPDATE error"))?;
                             let ref_changed = ref_db.update_score(id, new_score);
                             if db_res.changed_rows != ref_changed {
-                                return Err(Broken::Oracle(OracleBroken::Mismatch(
-                                    "UPDATE changed_rows diverged",
-                                )));
+                                return Err(Broken::Oracle(OracleBroken::Mismatch("UPDATE changed_rows diverged")));
                             }
                         }
                         3 => {
@@ -1078,9 +928,7 @@ fn differential_oracle_randomized_sql_workload() {
                                 .map_err(query_error("DELETE error"))?;
                             let ref_changed = ref_db.delete_id(id);
                             if db_res.changed_rows != ref_changed {
-                                return Err(Broken::Oracle(OracleBroken::Mismatch(
-                                    "DELETE changed_rows diverged",
-                                )));
+                                return Err(Broken::Oracle(OracleBroken::Mismatch("DELETE changed_rows diverged")));
                             }
                         }
                         _ => {
@@ -1107,9 +955,7 @@ fn differential_oracle_randomized_sql_workload() {
                             }
                             let expected = ref_db.select_score_range(lo, hi);
                             if db_res.rows().len() != expected.len() {
-                                return Err(Broken::Oracle(OracleBroken::Mismatch(
-                                    "SELECT range row count diverged",
-                                )));
+                                return Err(Broken::Oracle(OracleBroken::Mismatch("SELECT range row count diverged")));
                             }
                             for (row, &(eid, ename, edept, escore)) in
                                 db_res.rows().iter().zip(expected.as_slice().iter())
@@ -1118,13 +964,10 @@ fn differential_oracle_randomized_sql_workload() {
                                     Some(d) => ValueRef::Text(d),
                                     None => ValueRef::Null,
                                 };
-                                if row.get(0).map(Value::as_value_ref)
-                                    != Some(ValueRef::Integer(eid))
-                                    || row.get(1).map(Value::as_value_ref)
-                                        != Some(ValueRef::Text(ename))
+                                if row.get(0).map(Value::as_value_ref) != Some(ValueRef::Integer(eid))
+                                    || row.get(1).map(Value::as_value_ref) != Some(ValueRef::Text(ename))
                                     || row.get(2).map(Value::as_value_ref) != Some(edept_ref)
-                                    || row.get(3).map(Value::as_value_ref)
-                                        != Some(ValueRef::Integer(escore))
+                                    || row.get(3).map(Value::as_value_ref) != Some(ValueRef::Integer(escore))
                                 {
                                     return Err(Broken::Oracle(OracleBroken::Mismatch(
                                         "SELECT range row value diverged",
@@ -1137,14 +980,9 @@ fn differential_oracle_randomized_sql_workload() {
             }
 
             // Reopen from SimBlockVol and verify aggregate parity with RefUsers!
-            let mut reopened = Database::open(DriverRef(&mut *sim), TestHeap)
-                .map_err(query_error("reopen failed"))?;
+            let mut reopened = Database::open(DriverRef(&mut *sim), TestHeap).map_err(query_error("reopen failed"))?;
             let agg = reopened
-                .query_sql(
-                    schema,
-                    "select count(*), sum(score) from users where active = true",
-                    &[],
-                )
+                .query_sql(schema, "select count(*), sum(score) from users where active = true", &[])
                 .map_err(query_error("agg select failed"))?;
             let (exp_cnt, exp_sum) = ref_db.sum_active_score();
             let got_cnt = agg.rows().first().and_then(|r| r.get(0)).map(Value::as_value_ref);
@@ -1154,9 +992,7 @@ fn differential_oracle_randomized_sql_workload() {
                 None => ValueRef::Null,
             };
             if got_cnt != Some(ValueRef::Integer(exp_cnt)) || got_sum != Some(exp_sum_ref) {
-                return Err(Broken::Oracle(OracleBroken::Mismatch(
-                    "aggregate parity diverged after reopen",
-                )));
+                return Err(Broken::Oracle(OracleBroken::Mismatch("aggregate parity diverged after reopen")));
             }
             Ok(())
         })
@@ -1285,22 +1121,14 @@ impl<D: BlockDriver> BlockDriver for FaultInjectDriver<D> {
     }
 }
 
-const INSERT_SECOND: &str =
-    "insert into users (id, name, dept, score, active) values (2, 'b', 'eng', 20, true)";
+const INSERT_SECOND: &str = "insert into users (id, name, dept, score, active) values (2, 'b', 'eng', 20, true)";
 
-fn seeded_db<D: BlockDriver>(
-    driver: D,
-    schema: &Schema<'_>,
-) -> Database<FaultInjectDriver<D>, TestHeap> {
+fn seeded_db<D: BlockDriver>(driver: D, schema: &Schema<'_>) -> Database<FaultInjectDriver<D>, TestHeap> {
     let driver = FaultInjectDriver { inner: driver, fault: Fault::None };
     let mut db = must_ok(Database::create(driver, TestHeap), "format");
     must_ok(db.create_schema(schema), "schema");
     must_ok(
-        db.query_sql(
-            schema,
-            "insert into users (id, name, dept, score, active) values (1, 'a', 'eng', 10, true)",
-            &[],
-        ),
+        db.query_sql(schema, "insert into users (id, name, dept, score, active) values (1, 'a', 'eng', 10, true)", &[]),
         "seed",
     );
     db
@@ -1308,12 +1136,7 @@ fn seeded_db<D: BlockDriver>(
 
 // Replace just one durable page, keeping its original checksum and the entire
 // current parent path intact. Always reopen afterwards to bypass warm caches.
-fn replay_page(
-    sim: &mut SimBlockVol<12, 16>,
-    old: PageRef,
-    saved: &Block4K,
-    live: PageRef,
-) -> DbError {
+fn replay_page(sim: &mut SimBlockVol<12, 16>, old: PageRef, saved: &Block4K, live: PageRef) -> DbError {
     assert_eq!(old.pba, live.pba);
     assert!(old.txg < live.txg);
     must_ok(sim.write_unsynced(Lba(live.pba), saved).map_err(DbError::from), "replay");
@@ -1404,9 +1227,7 @@ fn same_lba_replay_of_catalog_chain_bitmap_table_and_secondary_index_roots() {
             let expected = replay_page(&mut *sim, old, &saved, live);
             let reopened = Database::open(DriverRef(&mut *sim), TestHeap);
             let actual = match target {
-                ReplayTarget::Catalog | ReplayTarget::Continuation | ReplayTarget::Bitmap => {
-                    reopened.err()
-                }
+                ReplayTarget::Catalog | ReplayTarget::Continuation | ReplayTarget::Bitmap => reopened.err(),
                 ReplayTarget::Table | ReplayTarget::Index => {
                     let mut db = must_ok(reopened, "intact metadata");
                     db.query_sql(schema, lookup, &[]).err()
@@ -1424,8 +1245,7 @@ fn same_lba_child_replay_rejected_on_lookup_scan_and_path_copy() {
         let mut pager = must_ok(Pager::format(DriverRef(&mut *sim), TestHeap), "format");
         must_ok(pager.begin_tx(), "begin");
         let leaf = must_ok(btree::insert(&mut pager, PageRef::EMPTY, b"a", &[0; 2500]), "left");
-        let mut root = must_ok(btree::insert(&mut pager, leaf.root_pba, b"b", &[1; 2500]), "split")
-            .root_pba;
+        let mut root = must_ok(btree::insert(&mut pager, leaf.root_pba, b"b", &[1; 2500]), "split").root_pba;
         must_ok(pager.commit_tx(), "publish split");
 
         // Only the left path changes. The right child must remain readable
@@ -1499,10 +1319,7 @@ fn dirty_leaf_swap_removal_reuse_and_rollback_preserve_page_identity() {
         for stale in [first, tail, reused] {
             assert!(matches!(pager.read_ref(stale), Err(DbError::CorruptPage { .. })));
         }
-        assert_eq!(
-            pager.prepare_commit().err(),
-            Some(DbError::CorruptPage { page, reason: "unwritten allocation" }),
-        );
+        assert_eq!(pager.prepare_commit().err(), Some(DbError::CorruptPage { page, reason: "unwritten allocation" }),);
         must_ok(pager.rollback_tx(), "discard reservation");
         must_ok(pager.begin_tx(), "retry");
         let live = must_ok(btree::insert(&mut pager, PageRef::EMPTY, b"k", b"live"), "insert").root_pba;
@@ -1572,14 +1389,10 @@ fn primary_conflict_probes_refuse_malformed_rows() {
             must_ok(db.begin_raw(), "begin");
             let (_, table) = must_some(db.catalog.find_table_mut("users"), "users");
             let key = must_ok(encode_sort_key(ValueRef::Integer(2)), "key");
-            table.root_pba = must_ok(
-                btree::insert(&mut db.pager, table.root_pba, key.as_slice(), b"x"),
-                "plant truncated row",
-            ).root_pba;
-            assert!(matches!(
-                db.query_sql_in_raw_tx(schema, sql, &[]),
-                Err(DbError::CorruptRecord { .. }),
-            ));
+            table.root_pba =
+                must_ok(btree::insert(&mut db.pager, table.root_pba, key.as_slice(), b"x"), "plant truncated row")
+                    .root_pba;
+            assert!(matches!(db.query_sql_in_raw_tx(schema, sql, &[]), Err(DbError::CorruptRecord { .. }),));
         }
     });
 }
@@ -1592,10 +1405,7 @@ fn unique_scan_refuses_repeated_non_null_prefixes() {
         must_ok(db.query_sql(schema, INSERT_SECOND, &[]), "insert");
         must_ok(db.query_sql(schema, "update users set score = 10 where id = 2", &[]), "update");
         must_ok(db.create_index("scores", "users", "score", false), "index");
-        for sql in [
-            "select id from users where score = 10",
-            "delete from users where id = 1",
-        ] {
+        for sql in ["select id from users where score = 10", "delete from users where id = 1"] {
             db.catalog.indexes[0].unique = true;
             assert_eq!(
                 db.query_sql(schema, sql, &[]).err(),
@@ -1614,16 +1424,10 @@ fn authenticated_index_cells_must_be_empty_and_reference_real_rows() {
         must_ok(db.begin_raw(), "begin");
         let ix = &mut db.catalog.indexes[0];
         for (score, id, payload) in [(10, 1, &b"x"[..]), (20, 9, &b""[..])] {
-            let key = must_ok(
-                encode_composite_index_key(
-                    ValueRef::Integer(score), ValueRef::Integer(id),
-                ),
-                "key",
-            );
-            ix.root_pba = must_ok(
-                btree::insert(&mut db.pager, ix.root_pba, key.as_slice(), payload),
-                "plant malformed entry",
-            ).root_pba;
+            let key = must_ok(encode_composite_index_key(ValueRef::Integer(score), ValueRef::Integer(id)), "key");
+            ix.root_pba =
+                must_ok(btree::insert(&mut db.pager, ix.root_pba, key.as_slice(), payload), "plant malformed entry")
+                    .root_pba;
         }
         let old = db.pager.catalog_root_pba();
         must_ok(db.catalog.save(&mut db.pager, old), "save");
@@ -1656,10 +1460,7 @@ fn failed_raw_backfill_cannot_commit_unreachable_pages() {
         must_ok(db.query_sql(schema, "update users set score = 10 where id = 2", &[]), "duplicate");
         let txg = db.txg();
         must_ok(db.begin_raw(), "begin");
-        let idx = must_ok(
-            db.catalog.create_index("scores", "users", "score", true, TestHeap),
-            "register",
-        );
+        let idx = must_ok(db.catalog.create_index("scores", "users", "score", true, TestHeap), "register");
         assert_eq!(
             crate::exec::backfill_index(&mut db.pager, &mut db.catalog, idx),
             Err(DbError::DuplicateUniqueIndex),
@@ -1679,10 +1480,7 @@ fn backfill_refuses_to_replace_a_live_index_root() {
         must_ok(db.create_index("scores", "users", "score", false), "index");
         let root = db.catalog().indexes[0].root_pba;
         must_ok(db.begin_raw(), "begin");
-        assert_eq!(
-            crate::exec::backfill_index(&mut db.pager, &mut db.catalog, 0),
-            Err(DbError::IndexAlreadyExists),
-        );
+        assert_eq!(crate::exec::backfill_index(&mut db.pager, &mut db.catalog, 0), Err(DbError::IndexAlreadyExists),);
         assert_eq!(db.catalog.indexes[0].root_pba, root);
         must_ok(db.rollback_raw(), "rollback");
     });
@@ -1714,15 +1512,10 @@ fn failed_mutations_cannot_publish_partial_rows_or_indexes() {
         let mut tx = must_ok(db.begin(), "retry");
         must_ok(tx.query_sql(schema, INSERT_SECOND, &[]), "insert");
         must_ok(tx.query_sql(schema, "update users set score = 10 where id = 2", &[]), "update");
-        assert_eq!(
-            tx.create_index("unique_score", "users", "score", true),
-            Err(DbError::DuplicateUniqueIndex),
-        );
+        assert_eq!(tx.create_index("unique_score", "users", "score", true), Err(DbError::DuplicateUniqueIndex),);
         assert_eq!(tx.commit(), Err(DbError::NoActiveTransaction));
         must_ok(
-            db.query_sql(
-                schema, "insert into users (name, score, active) values ('b', 20, true)", &[],
-            ),
+            db.query_sql(schema, "insert into users (name, score, active) values ('b', 20, true)", &[]),
             "generated key after rollback",
         );
         drop(db);
@@ -1781,10 +1574,7 @@ fn trim_failure_keeps_published_pages_and_catalog_through_next_commit_and_crash(
             } else {
                 must_err(db.query_sql(schema, INSERT_SECOND, &[]), "trim")
             };
-            assert_eq!(err, DbError::CommittedWithTrimError {
-                txg,
-                source: StorageError::OutOfSpace,
-            });
+            assert_eq!(err, DbError::CommittedWithTrimError { txg, source: StorageError::OutOfSpace });
             assert_eq!(db.txg(), txg);
             assert_eq!(db.pager_stats().commits, stats.commits + 1);
             assert_eq!(db.pager_stats().rollbacks, stats.rollbacks);
@@ -1830,10 +1620,7 @@ fn trim_failure_keeps_published_pages_and_catalog_through_next_commit_and_crash(
             let next_root = must_some(db.catalog().find_table("users"), "users").1.root_pba;
             assert_ne!(next_root.pba, root.pba);
             assert!(db.rollback_catalog.is_none());
-            assert_eq!(
-                must_some(db.catalog.find_table("users"), "users").1.root_pba,
-                next_root
-            );
+            assert_eq!(must_some(db.catalog.find_table("users"), "users").1.root_pba, next_root);
             assert_eq!(db.step_commit_phase(NoPlant), Ok(PagerCommitPhase::Done));
             let mut tx = must_ok(db.begin(), "begin rollback");
             must_ok(tx.query_sql(schema, "delete from users where id = 2", &[]), "delete");
@@ -2042,8 +1829,7 @@ fn crash_and_torn_write_recovery_dst_with_planted_control() {
 
             // Format & create schema cleanly first.
             {
-                let mut db = Database::create(DriverRef(&mut *sim), TestHeap)
-                    .map_err(crash_error(0, "format failed"))?;
+                let mut db = Database::create(DriverRef(&mut *sim), TestHeap).map_err(crash_error(0, "format failed"))?;
                 db.create_schema(schema).map_err(crash_error(0, "create_schema failed"))?;
             }
 
@@ -2076,42 +1862,40 @@ fn crash_and_torn_write_recovery_dst_with_planted_control() {
                         .map_err(crash_error(step, "open before tx failed"))?;
                     db.begin_raw().map_err(crash_error(step, "begin_raw failed"))?;
                     if exists {
-                        db
-                            .query_sql_in_raw_tx(
-                                schema,
-                                "update users set score = $s where id = $id",
-                                &[
-                                    ParamBind::scalar("s", ValueRef::Integer(score)),
-                                    ParamBind::scalar("id", ValueRef::Integer(id)),
-                                ],
-                            )
-                            .map_err(crash_error(step, "update in raw tx failed"))?;
+                        db.query_sql_in_raw_tx(
+                            schema,
+                            "update users set score = $s where id = $id",
+                            &[
+                                ParamBind::scalar("s", ValueRef::Integer(score)),
+                                ParamBind::scalar("id", ValueRef::Integer(id)),
+                            ],
+                        )
+                        .map_err(crash_error(step, "update in raw tx failed"))?;
                     } else {
-                        db
-                            .query_sql_in_raw_tx(
-                                schema,
-                                "insert into users (id, name, dept, score, active) \
+                        db.query_sql_in_raw_tx(
+                            schema,
+                            "insert into users (id, name, dept, score, active) \
                                  values ($id, 'u', 'eng', $s, true)",
-                                &[
-                                    ParamBind::scalar("id", ValueRef::Integer(id)),
-                                    ParamBind::scalar("s", ValueRef::Integer(score)),
-                                ],
-                            )
-                            .map_err(crash_error(step, "insert in raw tx failed"))?;
+                            &[
+                                ParamBind::scalar("id", ValueRef::Integer(id)),
+                                ParamBind::scalar("s", ValueRef::Integer(score)),
+                            ],
+                        )
+                        .map_err(crash_error(step, "insert in raw tx failed"))?;
                     }
 
                     match mode {
                         0 => {
-                            db.commit_planted(plant)
-                                .map_err(crash_error(step, "clean commit failed"))?;
+                            db.commit_planted(plant).map_err(crash_error(step, "clean commit failed"))?;
                         }
                         1 => {
                             // Mid-data-batch partial write + power loss.
-                            let prepared = db.prepare_commit()
-                                .map_err(crash_error(step, "prepare failed"))?;
+                            let prepared = db.prepare_commit().map_err(crash_error(step, "prepare failed"))?;
                             let first = prepared.pages_to_write().first().copied();
                             if let Some((pba, blk)) = first {
-                                db.driver_mut().0.write_unsynced(Lba(pba), &blk)
+                                db.driver_mut()
+                                    .0
+                                    .write_unsynced(Lba(pba), &blk)
                                     .map_err(DbError::from)
                                     .map_err(crash_error(step, "partial write_unsynced failed"))?;
                             }
@@ -2119,35 +1903,27 @@ fn crash_and_torn_write_recovery_dst_with_planted_control() {
                         }
                         2 => {
                             // Full data pages written to volatile cache, NO sync, power loss.
-                            db.prepare_commit()
-                                .map_err(crash_error(step, "prepare failed"))?;
-                            db.step_commit_phase(plant)
-                                .map_err(crash_error(step, "phase 1 failed"))?;
+                            db.prepare_commit().map_err(crash_error(step, "prepare failed"))?;
+                            db.step_commit_phase(plant).map_err(crash_error(step, "phase 1 failed"))?;
                             let _ = db.driver_mut().0.crash(crash_seed);
                         }
                         3 => {
                             // Data written -> sync barrier (SKIPPED when plant active!) ->
                             // superblock written to volatile cache -> POWER LOSS!
-                            db.prepare_commit()
-                                .map_err(crash_error(step, "prepare failed"))?;
-                            let p1 = db.step_commit_phase(plant)
-                                .map_err(crash_error(step, "phase 1 failed"))?;
+                            db.prepare_commit().map_err(crash_error(step, "prepare failed"))?;
+                            let p1 = db.step_commit_phase(plant).map_err(crash_error(step, "phase 1 failed"))?;
                             assert_eq!(p1, PagerCommitPhase::SyncDataBarrier);
-                            let p2 = db.step_commit_phase(plant)
-                                .map_err(crash_error(step, "phase 2 failed"))?;
+                            let p2 = db.step_commit_phase(plant).map_err(crash_error(step, "phase 2 failed"))?;
                             assert_eq!(p2, PagerCommitPhase::WriteSuperblock);
-                            let p3 = db.step_commit_phase(plant)
-                                .map_err(crash_error(step, "phase 3 failed"))?;
+                            let p3 = db.step_commit_phase(plant).map_err(crash_error(step, "phase 3 failed"))?;
                             assert_eq!(p3, PagerCommitPhase::SyncSuperblock);
                             let _ = db.driver_mut().0.crash(crash_seed);
                         }
                         _ => {
                             // Superblock durable -> crash BEFORE trim! MUST recover next_oracle.
-                            db.prepare_commit()
-                                .map_err(crash_error(step, "prepare failed"))?;
+                            db.prepare_commit().map_err(crash_error(step, "prepare failed"))?;
                             for _ in 0..4 {
-                                db.step_commit_phase(plant)
-                                    .map_err(crash_error(step, "phase 1..4 failed"))?;
+                                db.step_commit_phase(plant).map_err(crash_error(step, "phase 1..4 failed"))?;
                             }
                             let _ = db.driver_mut().0.crash(crash_seed);
                         }

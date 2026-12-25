@@ -20,11 +20,11 @@ mod native_windows {
     use core::time::Duration;
 
     use blaze_core::wait::{Clock as _, Deadline, Monotonic, sleep_until};
-    use blaze_runtime::mem::TASK_FRAME;
     use blaze_process::{
-            ChannelError, DetachedSpec, Exit, Input, OutPipe, Output, ParentDeath, Read, RunFault,
-            RunSpec, Started, Streams, Waited,
-        };
+        ChannelError, DetachedSpec, Exit, Input, OutPipe, Output, ParentDeath, Read, RunFault, RunSpec, Started,
+        Streams, Waited,
+    };
+    use blaze_runtime::mem::TASK_FRAME;
 
     fn drain(pipe: &OutPipe, bound: Deadline) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
         let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
@@ -42,8 +42,7 @@ mod native_windows {
     #[test]
     fn windows_spawner_runs_cmd_pipes_exit_codes_detached_and_refuses_served() {
         let io = blaze_runtime::test::native(".".as_ref()).expect("native Windows world");
-        let spawner = blaze_process::Spawner::need(&io)
-            .expect("Spawner::need on Windows");
+        let spawner = blaze_process::Spawner::need(&io).expect("Spawner::need on Windows");
         let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("task cx");
         let bound = cx.deadline();
 
@@ -58,8 +57,7 @@ mod native_windows {
             own_group: true,
             parent_death: ParentDeath::STRONGEST,
         };
-        let Started { child, pipes } =
-            spawner.start(&cx, &hello_spec).expect("Spawner::start hello");
+        let Started { child, pipes } = spawner.start(&cx, &hello_spec).expect("Spawner::start hello");
         let stdout = pipes.stdout.expect("stdout OutPipe");
         let got = drain(&stdout, bound);
         let Waited::Ended(exit) = child.wait(bound).expect("Run::wait") else {
@@ -79,8 +77,7 @@ mod native_windows {
             own_group: true,
             parent_death: ParentDeath::STRONGEST,
         };
-        let Started { child, pipes } =
-            spawner.start(&cx, &err_spec).expect("Spawner::start stderr");
+        let Started { child, pipes } = spawner.start(&cx, &err_spec).expect("Spawner::start stderr");
         let stderr = pipes.stderr.expect("stderr OutPipe");
         let err_got = drain(&stderr, bound);
         let Waited::Ended(exit) = child.wait(bound).expect("Run::wait stderr") else {
@@ -100,28 +97,20 @@ mod native_windows {
             own_group: true,
             parent_death: ParentDeath::STRONGEST,
         };
-        let Started { child, .. } =
-            spawner.start(&cx, &exit7_spec).expect("Spawner::start exit 7");
+        let Started { child, .. } = spawner.start(&cx, &exit7_spec).expect("Spawner::start exit 7");
         let Waited::Ended(exit) = child.wait(bound).expect("Run::wait exit 7") else {
             panic!("cmd.exe exit 7 still running");
         };
         assert_eq!(exit, Exit::Exited(7));
 
         // 4. start_detached returns a valid PID
-        let detached = DetachedSpec {
-            program: "cmd.exe",
-            args: &["/C", "exit", "/B", "0"],
-            env: &[],
-            dir: ".",
-        };
+        let detached = DetachedSpec { program: "cmd.exe", args: &["/C", "exit", "/B", "0"], env: &[], dir: "." };
         let pid = spawner.start_detached(&cx, &detached).expect("Spawner::start_detached");
         assert!(pid.0 > 0, "expected positive detached PID, got {pid}");
 
         // 5. start_served returns typed ChannelError::Unsupported on Windows
-        let served_err = spawner
-            .start_served(&cx, &hello_spec)
-            .err()
-            .expect("start_served must fail loudly on Windows");
+        let served_err =
+            spawner.start_served(&cx, &hello_spec).err().expect("start_served must fail loudly on Windows");
         assert!(
             matches!(served_err.fault, RunFault::Channel(ChannelError::Unsupported { .. })),
             "expected typed ChannelError::Unsupported, got {served_err:?}"
@@ -131,8 +120,7 @@ mod native_windows {
     #[test]
     fn windows_spawner_kill_on_job_close_cleans_up_dropped_run() {
         let io = blaze_runtime::test::native(".".as_ref()).expect("native Windows world");
-        let spawner = blaze_process::Spawner::need(&io)
-            .expect("Spawner::need on Windows");
+        let spawner = blaze_process::Spawner::need(&io).expect("Spawner::need on Windows");
         let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("task cx");
         // Pure `cmd.exe` built-in loop (zero external exe / `PATH` / Winsock dependencies); stays
         // alive until `drop(child)` tears down the `KILL_ON_JOB_CLOSE` Job Object.
@@ -167,11 +155,9 @@ mod native_windows {
                 dead = true;
                 break;
             }
-            if let Err(err) = sleep_until(
-                "poll dropped Run exit",
-                Deadline::after(clock.now(), Duration::from_millis(20)),
-                &clock,
-            ) {
+            if let Err(err) =
+                sleep_until("poll dropped Run exit", Deadline::after(clock.now(), Duration::from_millis(20)), &clock)
+            {
                 let _ = err;
             }
         }

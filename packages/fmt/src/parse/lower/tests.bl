@@ -22,18 +22,15 @@ fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
 /// `src` lexed, parsed and lowered as a whole file of edition 2024, its spans from 0.
 fn lowered(src: &str) -> Result<ast::Crate, String> {
     let edition = Edition::Edition2024;
-    let stream =
-        lexer::lex_token_trees(src, BytePos(0), edition, StripTokens::ShebangAndFrontmatter)
-            .map_err(|e| format!("lex: {} at {:?}", e.message, e.span))?;
+    let stream = lexer::lex_token_trees(src, BytePos(0), edition, StripTokens::ShebangAndFrontmatter)
+        .map_err(|e| format!("lex: {} at {:?}", e.message, e.span))?;
     let delims = DelimIndex::new(&stream);
     let parse = parse_ra(src, edition.to_ra(), parser::TopEntryPoint::SourceFile)
         .map_err(|(at, message)| format!("parse: {message} at {at}"))?;
     let file = ra::SourceFile::cast(parse.root()).ok_or("expected a source file")?;
     let lower = Lower::new(BytePos(0), edition, &delims);
     let krate = lower.krate(file);
-    lower
-        .finish()
-        .map_err(|u| format!("lower: {} at {:?}", u.message, u.span))?;
+    lower.finish().map_err(|u| format!("lower: {} at {:?}", u.message, u.span))?;
     Ok(krate)
 }
 
@@ -78,10 +75,7 @@ fn the_forms_of_blaze_are_laid_out() {
         ("type P(pub x:f64,y:f64=1.0)", "type P(pub x: f64, y: f64 = 1.0)\n"),
         ("sealed type P<T>(T) where T:Copy", "sealed type P<T>(T)\nwhere\n    T: Copy\n"),
         ("type S{Dot|Line(f64)}", "type S { Dot | Line(f64) }\n"),
-        (
-            "type S {\n/// One.\nA=1|\nB(x:u8)}",
-            "type S {\n    /// One.\n    A = 1 |\n    B(x: u8)\n}\n",
-        ),
+        ("type S {\n/// One.\nA=1|\nB(x:u8)}", "type S {\n    /// One.\n    A = 1 |\n    B(x: u8)\n}\n"),
         (
             "fn f(move self,move x:T,mut (a,b):P,code c:F)->R using alloc:Alloc<'_>{}",
             "fn f(move self, move x: T, mut (a, b): P, code c: F) -> R using alloc: Alloc<'_> {}\n",
@@ -91,7 +85,10 @@ fn the_forms_of_blaze_are_laid_out() {
         ("fn f(){let P{a}=move p;}", "fn f() {\n    let P { a } = move p;\n}\n"),
         ("fn f()->T?{g(.Some(1),.None)}", "fn f() -> T? {\n    g(.Some(1), .None)\n}\n"),
         ("fn f()->T ! own::E{}", "fn f() -> T ! own::E {}\n"),
-        ("fn f(){match x{.A=>1,.B(b)=>b}}", "fn f() {\n    match x {\n        .A => 1,\n        .B(b) => b,\n    }\n}\n"),
+        (
+            "fn f(){match x{.A=>1,.B(b)=>b}}",
+            "fn f() {\n    match x {\n        .A => 1,\n        .B(b) => b,\n    }\n}\n",
+        ),
         (
             "fn f(){match x{.A(y)=>{let z=y;z},.B=>{let z=1;z},}}",
             "fn f() {\n    match x {\n        .A(y) => {\n            let z = y;\n            z\n        },\n        .B => {\n            let z = 1;\n            z\n        },\n    }\n}\n",
@@ -103,10 +100,7 @@ fn the_forms_of_blaze_are_laid_out() {
         ("fn f(){rows.where(.cost>2).take(1);}", "fn f() {\n    rows.where(.cost > 2).take(1);\n}\n"),
         ("fn f(n:u8)yields (u8,u8){}", "fn f(n: u8) yields (u8, u8) {}\n"),
         ("unsafe(ptr,len) fn f(){}", "unsafe(ptr, len) fn f() {}\n"),
-        (
-            "fn f<T>() where for<F in fields(T)> F:Copy{}",
-            "fn f<T>()\nwhere\n    for<F in fields(T)> F: Copy,\n{\n}\n",
-        ),
+        ("fn f<T>() where for<F in fields(T)> F:Copy{}", "fn f<T>()\nwhere\n    for<F in fields(T)> F: Copy,\n{\n}\n"),
         ("fn f<T>() where each T:Copy{}", "fn f<T>()\nwhere\n    each T: Copy,\n{\n}\n"),
         ("type R=(w:f32,h:f32);", "type R = (w:f32,h:f32);\n"),
         ("fn f(){let (a:x,b:)=(a:1,b:);}", "fn f() {\n    let (a:x, b:) = (a: 1, b:);\n}\n"),
@@ -145,11 +139,7 @@ fn paths(src: &str) -> Vec<(Option<usize>, Vec<String>)> {
         .filter_map(|e| e.path())
         .map(|p| {
             let (qself, path) = lower.path(p);
-            let names = path
-                .segments
-                .iter()
-                .map(|s| s.ident.name.as_str().to_owned())
-                .collect();
+            let names = path.segments.iter().map(|s| s.ident.name.as_str().to_owned()).collect();
             (qself.map(|q| q.position), names)
         })
         .collect();
@@ -228,10 +218,7 @@ fn named_arguments_preserve_expressions_and_wrap_as_units() {
         formatted_twice("foo(offset:bar(len:n/2),path::x,a=b)", 100),
         "foo(offset: bar(len: n / 2), path::x, a = b)",
     );
-    assert_eq!(
-        formatted_twice("buf.read(offset :x+1,len: size::MAX)", 100),
-        "buf.read(offset: x + 1, len: size::MAX)",
-    );
+    assert_eq!(formatted_twice("buf.read(offset :x+1,len: size::MAX)", 100), "buf.read(offset: x + 1, len: size::MAX)",);
     assert_eq!(
         formatted_twice("read(offset:start_position,len:bytes_remaining,)", 36),
         "read(\n    offset: start_position,\n    len: bytes_remaining,\n)",
@@ -240,10 +227,7 @@ fn named_arguments_preserve_expressions_and_wrap_as_units() {
 
 #[test]
 fn borrowed_closure_parameters_keep_their_types_in_named_arguments() {
-    for src in [
-        "foo(cb: &|x: i32, y: i32| x + y)",
-        "foo(cb: &mut |x: i32, y: i32| x + y, len: n)",
-    ] {
+    for src in ["foo(cb: &|x: i32, y: i32| x + y)", "foo(cb: &mut |x: i32, y: i32| x + y, len: n)"] {
         assert_eq!(formatted_twice(src, 100), src);
     }
 }
@@ -316,10 +300,7 @@ fn long_postfix_match_breaks_before_the_dot() {
 
 #[test]
 fn match_headers_keep_comments_on_each_side_of_the_operator() {
-    assert_eq!(
-        formatted_twice("x/* a */./* b */match{}", 100),
-        "x /* a */ . /* b */ match {}",
-    );
+    assert_eq!(formatted_twice("x/* a */./* b */match{}", 100), "x /* a */ . /* b */ match {}",);
     let formatted = formatted_twice("x// left\n.// right\nmatch{}", 36);
     assert!(formatted.contains("// left\n"), "{formatted}");
     assert!(formatted.contains("// right\n"), "{formatted}");
@@ -342,10 +323,7 @@ fn match_headers_preserve_the_scrutinee_position() {
         ("(return x).match{}", "(return x).match {}"),
         ("(x+y).match{}", "(x + y).match {}"),
         ("x.match{}.match{_=>y}", "x.match {}.match {\n    _ => y,\n}"),
-        (
-            "a.b().match{Some(n) if n>0=>n,_=>0}",
-            "a.b().match {\n    Some(n) if n > 0 => n,\n    _ => 0,\n}",
-        ),
+        ("a.b().match{Some(n) if n>0=>n,_=>0}", "a.b().match {\n    Some(n) if n > 0 => n,\n    _ => 0,\n}"),
     ] {
         assert_eq!(formatted_twice(src, 100), want);
     }

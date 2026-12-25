@@ -14,10 +14,10 @@ use std::{collections::VecDeque, num::NonZero, time::Duration};
 
 use blaze_sim::{Broke, Config, Tape};
 
-use blaze_runtime::test::{CONTROL_SEEDS, root};
-use blaze_stop::Stopped;
-use blaze_runtime::{Cx, io::Io};
 use crate::local::{End, LocalKind, Pair, pair};
+use blaze_runtime::test::{CONTROL_SEEDS, root};
+use blaze_runtime::{Cx, io::Io};
+use blaze_stop::Stopped;
 
 #[derive(Clone, Copy, Debug)]
 enum Act {
@@ -80,9 +80,18 @@ fn acts(
                 let fits = len.min(room);
                 match end.write_all(&short, &bytes) {
                     Ok(()) if fits == len => {}
-                    Ok(()) => return Err(Broke::Oracle(format!("act {at}: a write of {len} into room for {room} said it wrote them all"))),
-                    Err(error) if fits < len && error.moved == fits && matches!(error.kind, LocalKind::Stopped(Stopped::Deadline { .. })) => {}
-                    Err(error) => return Err(Broke::Oracle(format!("act {at}: a write of {len} into room for {room}: {error}"))),
+                    Ok(()) => {
+                        return Err(Broke::Oracle(format!(
+                            "act {at}: a write of {len} into room for {room} said it wrote them all"
+                        )))
+                    }
+                    Err(error)
+                        if fits < len
+                            && error.moved == fits
+                            && matches!(error.kind, LocalKind::Stopped(Stopped::Deadline { .. })) => {}
+                    Err(error) => {
+                        return Err(Broke::Oracle(format!("act {at}: a write of {len} into room for {room}: {error}")))
+                    }
                 }
                 pipe.extend(&bytes[..fits]);
             }
@@ -100,9 +109,22 @@ fn acts(
                             )));
                         }
                     }
-                    Err(error) if wanted == 0 && most > 0 && matches!(error.kind, LocalKind::Stopped(Stopped::Deadline { .. })) => {}
-                    Ok(read) => return Err(Broke::Oracle(format!("act {at}: a read of at most {most} gave {read} bytes with {} unread", pipe.len()))),
-                    Err(error) => return Err(Broke::Oracle(format!("act {at}: a read of at most {most} with {} unread: {error}", pipe.len()))),
+                    Err(error)
+                        if wanted == 0
+                            && most > 0
+                            && matches!(error.kind, LocalKind::Stopped(Stopped::Deadline { .. })) => {}
+                    Ok(read) => {
+                        return Err(Broke::Oracle(format!(
+                            "act {at}: a read of at most {most} gave {read} bytes with {} unread",
+                            pipe.len()
+                        )))
+                    }
+                    Err(error) => {
+                        return Err(Broke::Oracle(format!(
+                            "act {at}: a read of at most {most} with {} unread: {error}",
+                            pipe.len()
+                        )))
+                    }
                 }
             }
         }
@@ -164,9 +186,7 @@ fn run(plan: &Plan, drops_chunk: bool) -> Result<(), Broke> {
 /// and once an end is finished its peer reads what was left, then 0.
 #[test]
 fn a_local_pair_delivers_in_order_exactly_once() {
-    blaze_sim::check(Config::cases(200), |tape| {
-        blaze_sim::case(plan(tape), false, run)
-    });
+    blaze_sim::check(Config::cases(200), |tape| blaze_sim::case(plan(tape), false, run));
 }
 
 #[test]

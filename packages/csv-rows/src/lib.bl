@@ -68,10 +68,10 @@ type Field(start: usize, end: usize, quotes: Quotes)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 type Quotes {
     /// There are none around it.
-    Bare
-    | Around
-    | /// There are some around it, and doubled ones in it.
-      Doubled
+    Bare |
+    Around |
+    /// There are some around it, and doubled ones in it.
+    Doubled
 }
 
 /// In a plain row that fits in one block, bit i marks a delimiter at byte i.
@@ -112,13 +112,17 @@ impl<'a> Row<'a> {
     #[inline]
     fn span(self, bits: u64, at: usize) -> Option<core::ops::Range<usize>> {
         let separators = bits.count_ones() as usize;
-        if at > separators || self.start == self.end { return None; }
+        if at > separators || self.start == self.end {
+            return None;
+        }
         if at == separators {
             let from = BLOCK - bits.leading_zeros() as usize;
             return Some(self.start + from..self.end);
         }
         let mut ends = bits;
-        let from = if at == 0 { 0 } else {
+        let from = if at == 0 {
+            0
+        } else {
             for _ in 1..at {
                 ends &= ends.wrapping_sub(1);
             }
@@ -229,9 +233,9 @@ pub type Rows<R>(pieces: pieces::Pieces<R>, dialect: Dialect, fields: Vec<Field>
 /// Why there are no more rows.
 #[derive(Debug)]
 pub type Fault {
-    Read(io::Error)
-    | /// The stream ends inside the quotes of this row. The first row is 1.
-      Open(row: u64)
+    Read(io::Error) |
+    /// The stream ends inside the quotes of this row. The first row is 1.
+    Open(row: u64)
 }
 
 impl From<io::Error> for Fault {
@@ -271,11 +275,17 @@ impl<R: Read> Rows<R> {
     }
 
     /// Like `each`, lending strings and checking UTF-8 once per input buffer where possible.
-    pub fn each_text<E: From<Fault>>(mut self, move mut f: impl FnMut(TextRow<'_>) -> Result<bool, E>) -> Result<(), E> {
+    pub fn each_text<E: From<Fault>>(
+        mut self,
+        move mut f: impl FnMut(TextRow<'_>) -> Result<bool, E>,
+    ) -> Result<(), E> {
         self.walk::<true, E>(|row: Row<'_>, text: &str| f(TextRow { row, text }))
     }
 
-    fn walk<const TEXT: bool, E: From<Fault>>(mut self, move mut f: impl FnMut(Row<'_>, &str) -> Result<bool, E>) -> Result<(), E> {
+    fn walk<const TEXT: bool, E: From<Fault>>(
+        mut self,
+        move mut f: impl FnMut(Row<'_>, &str) -> Result<bool, E>,
+    ) -> Result<(), E> {
         let dialect = self.dialect;
         let mut ended = false;
         loop {
@@ -288,9 +298,13 @@ impl<R: Read> Rows<R> {
             // delimiter mask so a caller reading one column pays only for it.
             if dialect.plain_rows() {
                 while let Some(bytes) = piece[taken..].first_chunk::<BLOCK>() {
-                    if !plain(bytes, dialect.quote) { break; }
+                    if !plain(bytes, dialect.quote) {
+                        break;
+                    }
                     let mut lines = positions(bytes, b'\n');
-                    if lines == 0 { break; }
+                    if lines == 0 {
+                        break;
+                    }
                     let separators = positions(bytes, dialect.delimiter);
                     let block = taken;
                     while lines != 0 {
@@ -415,11 +429,11 @@ type Scan<'a>(
 
 type Found {
     /// The row ends here, before its newline.
-    Row(usize)
-    | /// The rest of the piece is less than a row.
-      Unfinished
-    | /// The stream ends in quotes.
-      Open
+    Row(usize) |
+    /// The rest of the piece is less than a row.
+    Unfinished |
+    /// The stream ends in quotes.
+    Open
 }
 
 impl<'a> Scan<'a> {
@@ -442,7 +456,7 @@ impl<'a> Scan<'a> {
                 let mut bytes = [0; BLOCK];
                 bytes[..rest.len()].copy_from_slice(rest);
                 find(&bytes) & ((1 << rest.len()) - 1)
-            },
+            }
         };
         self.block = block;
     }
@@ -470,7 +484,9 @@ impl<'a> Scan<'a> {
         let piece = self.piece;
         let quote = self.dialect.quote;
         self.start = self.at;
-        while let (Some(mark), Some(&byte)) = (self.dialect.comment, piece.get(self.start)) && byte == mark {
+        while let (Some(mark), Some(&byte)) = (self.dialect.comment, piece.get(self.start))
+            && byte == mark
+        {
             match memchr::memchr2(b'\n', b'\r', &piece[self.start..]) {
                 Some(length) => match self.behind(self.start + length, ended) {
                     Some(next) => self.start = next,
@@ -507,13 +523,13 @@ impl<'a> Scan<'a> {
                 Some(&byte) if byte == self.dialect.delimiter => {
                     fields.push(field);
                     start = end + 1;
-                },
+                }
                 None if !ended => return .Unfinished,
                 None => {
                     fields.push(field);
                     self.at = end;
                     return .Row(end);
-                },
+                }
                 Some(_) => {
                     if end > self.start {
                         fields.push(field);
@@ -521,7 +537,7 @@ impl<'a> Scan<'a> {
                     let Some(next) = self.behind(end, ended) else { return .Unfinished };
                     self.at = next;
                     return .Row(end);
-                },
+                }
             }
         }
     }

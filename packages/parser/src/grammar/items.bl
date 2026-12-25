@@ -10,22 +10,19 @@ pub(crate) use self::{
     use_item::use_tree_list,
 };
 use super::{
-    BlockLike, Marker, Parser, Sink, TokenSet, abi, assoc_name, assoc_name_r, attributes,
-    depth_limit_error, error_block, error_let_stmt, expressions, generic_params, name, name_r,
-    name_ref, name_ref_or_self, opt_no_arrow_ret_type, opt_rename, opt_visibility,
-    opt_visibility_inner, params, paths, types, verify,
+    BlockLike, Marker, Parser, Sink, TokenSet, abi, assoc_name, assoc_name_r, attributes, depth_limit_error,
+    error_block, error_let_stmt, expressions, generic_params, name, name_r, name_ref, name_ref_or_self,
+    opt_no_arrow_ret_type, opt_rename, opt_visibility, opt_visibility_inner, params, paths, types, verify,
 };
 use crate::SyntaxKind::{
-    self, ARRAY_EXPR, ASYNC_KW, AUTO_KW, BANG, BLOCK_EXPR, BUILTIN_KW, COLON, COLON2, COMMA,
-    COMPTIME_KW, CONST_KW, CRATE_KW, DEFAULT_KW, DOT2, ENUM_KW, EOF, EQ, ERROR, EXTERN_BLOCK,
-    EXTERN_CRATE, EXTERN_ITEM_LIST, EXTERN_KW, FAT_ARROW, FINAL_KW, FN, FN_KW, FOR_EXPR, FOR_KW,
-    GEN_KW, GLOBAL_ASM_KW, IDENT, IF_KW, IMPL_KW, IMPL_RESTRICTION, IN_KW, ITEM_LIST,
-    LAZY_BODY, LET_KW, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MACHINE_DEF, MACHINE_KW, MACHINE_STATE,
-    MACHINE_TRANSITION, MACRO_CALL, MACRO_DEF, MACRO_KW, MACRO_RULES, MACRO_RULES_KW, MINUS, MODULE,
-    MOD_KW, MOVE_KW, MUT_KW, ON_KW, PIPE, PIPE2, POUND, PUB_KW, RET_TYPE, R_ANGLE, R_BRACK,
-    R_CURLY, R_PAREN, SAFE_KW, SELF_KW, SEMICOLON, STATE_KW, STATIC_KW, STRUCT_KW, SUPER_KW,
-    THIN_ARROW, TOKEN_TREE, TRAIT_KW, TUPLE_PAT, TYPE_ALIAS, TYPE_KW, UNDERSCORE, UNION_KW,
-    UNSAFE_KW, USE_KW, USING_CLAUSE, USING_KW, USING_PARAM, WHERE_KW,
+    self, ARRAY_EXPR, ASYNC_KW, AUTO_KW, BANG, BLOCK_EXPR, BUILTIN_KW, COLON, COLON2, COMMA, COMPTIME_KW, CONST_KW,
+    CRATE_KW, DEFAULT_KW, DOT2, ENUM_KW, EOF, EQ, ERROR, EXTERN_BLOCK, EXTERN_CRATE, EXTERN_ITEM_LIST, EXTERN_KW,
+    FAT_ARROW, FINAL_KW, FN, FN_KW, FOR_EXPR, FOR_KW, GEN_KW, GLOBAL_ASM_KW, IDENT, IF_KW, IMPL_KW, IMPL_RESTRICTION,
+    IN_KW, ITEM_LIST, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, LAZY_BODY, LET_KW, MACHINE_DEF, MACHINE_KW, MACHINE_STATE,
+    MACHINE_TRANSITION, MACRO_CALL, MACRO_DEF, MACRO_KW, MACRO_RULES, MACRO_RULES_KW, MINUS, MOD_KW, MODULE, MOVE_KW,
+    MUT_KW, ON_KW, PIPE, PIPE2, POUND, PUB_KW, R_ANGLE, R_BRACK, R_CURLY, R_PAREN, RET_TYPE, SAFE_KW, SELF_KW,
+    SEMICOLON, STATE_KW, STATIC_KW, STRUCT_KW, SUPER_KW, THIN_ARROW, TOKEN_TREE, TRAIT_KW, TUPLE_PAT, TYPE_ALIAS,
+    TYPE_KW, UNDERSCORE, UNION_KW, UNSAFE_KW, USE_KW, USING_CLAUSE, USING_KW, USING_PARAM, WHERE_KW,
 };
 
 // test mod_contents
@@ -43,23 +40,8 @@ pub(super) fn mod_contents<S: Sink>(p: &mut Parser<'_, S>, stop_on_r_curly: bool
 }
 
 pub(super) const ITEM_RECOVERY_SET: TokenSet = TokenSet::new(&[
-    FN_KW,
-    STRUCT_KW,
-    ENUM_KW,
-    IMPL_KW,
-    TRAIT_KW,
-    CONST_KW,
-    ASYNC_KW,
-    UNSAFE_KW,
-    EXTERN_KW,
-    STATIC_KW,
-    LET_KW,
-    MOD_KW,
-    PUB_KW,
-    CRATE_KW,
-    USE_KW,
-    MACRO_KW,
-    SEMICOLON,
+    FN_KW, STRUCT_KW, ENUM_KW, IMPL_KW, TRAIT_KW, CONST_KW, ASYNC_KW, UNSAFE_KW, EXTERN_KW, STATIC_KW, LET_KW, MOD_KW,
+    PUB_KW, CRATE_KW, USE_KW, MACRO_KW, SEMICOLON,
 ]);
 
 pub(super) fn item_or_macro<S: Sink>(
@@ -68,9 +50,7 @@ pub(super) fn item_or_macro<S: Sink>(
     is_in_extern: bool,
     is_in_trait: bool,
 ) {
-    if p.with_depth(|p| item_or_macro_here(p, stop_on_r_curly, is_in_extern, is_in_trait, true))
-        .is_none()
-    {
+    if p.with_depth(|p| item_or_macro_here(p, stop_on_r_curly, is_in_extern, is_in_trait, true)).is_none() {
         depth_limit_error(p);
     }
 }
@@ -178,9 +158,7 @@ pub(super) fn opt_impl_restriction<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     if !p.at(IMPL_KW) || p.nth(1) != L_PAREN {
         return false;
     }
-    if p.nth(2) != IN_KW
-        && !(matches!(p.nth(2), CRATE_KW | SUPER_KW | SELF_KW) && p.nth(3) == R_PAREN)
-    {
+    if p.nth(2) != IN_KW && !(matches!(p.nth(2), CRATE_KW | SUPER_KW | SELF_KW) && p.nth(3) == R_PAREN) {
         return false;
     }
     let m = p.start();
@@ -236,9 +214,7 @@ pub(super) fn opt_item<S: Sink>(
     }
 
     // `final fn` in a trait: a method no impl overrides (`#![feature(final_associated_functions)]`).
-    if p.at(FINAL_KW)
-        && (matches!(p.nth(1), CONST_KW | UNSAFE_KW | ASYNC_KW | EXTERN_KW)
-            || p.is_fn_after_modifiers(1))
+    if p.at(FINAL_KW) && (matches!(p.nth(1), CONST_KW | UNSAFE_KW | ASYNC_KW | EXTERN_KW) || p.is_fn_after_modifiers(1))
     {
         p.bump(FINAL_KW);
         has_mods = true;
@@ -275,7 +251,8 @@ pub(super) fn opt_item<S: Sink>(
 
     // test_err unsafe_block_in_mod
     // fn foo(){} unsafe { } fn bar(){}
-    if p.at(UNSAFE_KW) && p.nth(1) != L_CURLY
+    if p.at(UNSAFE_KW)
+        && p.nth(1) != L_CURLY
         && (p.nth(1) != L_PAREN || (p.blaze_enabled_at(0) && p.after_paren(1) != L_CURLY))
     {
         p.eat(UNSAFE_KW);
@@ -426,27 +403,17 @@ fn opt_item_without_modifiers<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Resu
         adt::enum_(p, m);
     } else if kind == IDENT && p.at_contextual_kw(UNION_KW) && la == IDENT {
         adt::union(p, m);
-    } else if kind == IDENT
-        && p.at_contextual_kw(MACHINE_KW)
-        && la == IDENT
-        && matches!(p.nth(2), L_CURLY | L_ANGLE)
-    {
+    } else if kind == IDENT && p.at_contextual_kw(MACHINE_KW) && la == IDENT && matches!(p.nth(2), L_CURLY | L_ANGLE) {
         machine_def(p, m);
     } else if kind == MACRO_KW {
         macro_def(p, m);
     } else if kind == IDENT && p.at_contextual_kw(MACRO_RULES_KW) && la == BANG && p.nth_at(2, IDENT) {
         macro_rules(p, m);
-    } else if kind == CONST_KW
-        && matches!(la, IDENT | UNDERSCORE | MUT_KW)
-        && !p.is_fn_after_modifiers(1)
-    {
+    } else if kind == CONST_KW && matches!(la, IDENT | UNDERSCORE | MUT_KW) && !p.is_fn_after_modifiers(1) {
         consts::konst(p, m);
     } else if kind == STATIC_KW && matches!(la, IDENT | UNDERSCORE | MUT_KW) {
         consts::static_(p, m);
-    } else if kind == IDENT
-        && p.at_contextual_kw(BUILTIN_KW)
-        && la == POUND
-        && p.nth_at_contextual_kw(2, GLOBAL_ASM_KW)
+    } else if kind == IDENT && p.at_contextual_kw(BUILTIN_KW) && la == POUND && p.nth_at_contextual_kw(2, GLOBAL_ASM_KW)
     {
         p.bump_remap(BUILTIN_KW);
         p.bump(POUND);
@@ -608,8 +575,7 @@ fn comptime_for_type_list<S: Sink>(p: &mut Parser<'_, S>) {
         while !p.at(EOF) && !p.at(R_BRACK) {
             if p.at(L_CURLY)
                 && !(p.records_gate()
-                    && (matches!(p.nth(1), R_CURLY | DOT2 | MINUS)
-                        || (p.nth_at(1, IDENT) && p.nth_at(2, COLON))))
+                    && (matches!(p.nth(1), R_CURLY | DOT2 | MINUS) || (p.nth_at(1, IDENT) && p.nth_at(2, COLON))))
             {
                 break;
             }
@@ -760,11 +726,7 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
     m.complete(p, FN);
 }
 
-fn eat_fn_contextual_mods<S: Sink>(
-    p: &mut Parser<'_, S>,
-    has_mods: &mut bool,
-    has_qualifier: &mut bool,
-) {
+fn eat_fn_contextual_mods<S: Sink>(p: &mut Parser<'_, S>, has_mods: &mut bool, has_qualifier: &mut bool) {
     if p.contextual_fn_modifier(0).is_none() || !p.is_fn_after_modifiers(1) {
         return;
     }
@@ -933,8 +895,7 @@ fn using_brace<S: Sink>(p: &Parser<'_, S>) -> bool {
         return false;
     }
     let name = 1 + usize::from(p.nth_at(1, MUT_KW));
-    p.nth_at(1, R_CURLY)
-        || (p.nth_at(name, IDENT) && p.nth_at(name + 1, COLON) && !p.nth_at(name + 1, COLON2))
+    p.nth_at(1, R_CURLY) || (p.nth_at(name, IDENT) && p.nth_at(name + 1, COLON) && !p.nth_at(name + 1, COLON2))
 }
 
 fn macro_call<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {

@@ -234,22 +234,14 @@ pub fn cmp_value_ref_total(a: ValueRef<'_>, b: ValueRef<'_>) -> Ordering {
 }
 
 /// Validates a row of values against a [`blaze_sql::schema::Table`] in strict mode.
-pub fn validate_row_against_table<A: Allocator>(
-    table: &Table<'_>,
-    values: &[Value<A>],
-) -> Result<(), DbError> {
+pub fn validate_row_against_table<A: Allocator>(table: &Table<'_>, values: &[Value<A>]) -> Result<(), DbError> {
     if values.len() != table.columns.len() {
         return Err(DbError::SchemaMismatch { reason: "row column count does not match table" });
     }
     for (idx, (col, val)) in table.columns.iter().zip(values.iter()).enumerate() {
         let col_idx = u32::try_from(idx)?;
         // A nullable Rust field still cannot supply NULL for a primary key.
-        validate_value_for_column(
-            val.as_value_ref(),
-            col.storage,
-            col.nullable && !col.primary_key,
-            col_idx,
-        )?;
+        validate_value_for_column(val.as_value_ref(), col.storage, col.nullable && !col.primary_key, col_idx)?;
     }
     Ok(())
 }
@@ -308,13 +300,12 @@ pub fn encode_row<A: Allocator>(values: &[Value<A>]) -> Result<Vec<u8>, DbError>
             Value::Text(s) => 5usize
                 .checked_add(s.as_str().len())
                 .ok_or(DbError::RowTooLarge { len: usize::MAX, max: MAX_ROW_BYTES })?,
-            Value::Blob(b) => 5usize
-                .checked_add(b.len())
-                .ok_or(DbError::RowTooLarge { len: usize::MAX, max: MAX_ROW_BYTES })?,
+            Value::Blob(b) => {
+                5usize.checked_add(b.len()).ok_or(DbError::RowTooLarge { len: usize::MAX, max: MAX_ROW_BYTES })?
+            }
         };
-        total_len = total_len
-            .checked_add(field_len)
-            .ok_or(DbError::RowTooLarge { len: usize::MAX, max: MAX_ROW_BYTES })?;
+        total_len =
+            total_len.checked_add(field_len).ok_or(DbError::RowTooLarge { len: usize::MAX, max: MAX_ROW_BYTES })?;
         if total_len > MAX_ROW_BYTES {
             return Err(DbError::RowTooLarge { len: total_len, max: MAX_ROW_BYTES });
         }
@@ -363,10 +354,7 @@ pub fn encode_row<A: Allocator>(values: &[Value<A>]) -> Result<Vec<u8>, DbError>
 }
 
 /// Decodes a `BZRW01` packed row byte slice into owned [`Value`]s.
-pub fn decode_row<A: Allocator + Copy>(
-    bytes: &[u8],
-    alloc: A,
-) -> Result<Row<A>, DbError> {
+pub fn decode_row<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Row<A>, DbError> {
     Ok(VerifiedRecord::parse(bytes, alloc, None)?.into_row())
 }
 
@@ -386,11 +374,7 @@ impl<A: Allocator + Copy> VerifiedRecord<A> {
 
     /// The public codec has no catalog. Engine reads supply the table so width
     /// is checked before reservation and each field is checked as it arrives.
-    pub(crate) fn parse(
-        bytes: &[u8],
-        alloc: A,
-        table: Option<&CatalogTable<A>>,
-    ) -> Result<Self, DbError> {
+    pub(crate) fn parse(bytes: &[u8], alloc: A, table: Option<&CatalogTable<A>>) -> Result<Self, DbError> {
         if bytes.len() < 8 {
             return Err(DbError::CorruptRecord { reason: "row shorter than BZRW01 header" });
         }
@@ -416,7 +400,9 @@ impl<A: Allocator + Copy> VerifiedRecord<A> {
         let mut cursor = 8usize;
         let mut row = Row::new(alloc);
         let heap = Erased::new(alloc);
-        with alloc = heap.handle() { row.values.try_reserve_exact(col_count)?; }
+        with alloc = heap.handle() {
+            row.values.try_reserve_exact(col_count)?;
+        }
 
         for index in 0..col_count {
             let Some(&tag) = bytes.get(cursor) else {
@@ -467,8 +453,8 @@ impl<A: Allocator + Copy> VerifiedRecord<A> {
                         return Err(DbError::CorruptRecord { reason: "truncated text payload" });
                     };
                     cursor = end;
-                    let text = str::from_utf8(slice)
-                        .map_err(|source| DbError::InvalidUtf8 { field: "text column", source })?;
+                    let text =
+                        str::from_utf8(slice).map_err(|source| DbError::InvalidUtf8 { field: "text column", source })?;
                     Value::Text(String::try_from_str_in(text, alloc)?)
                 }
                 TAG_BLOB => {
@@ -487,9 +473,7 @@ impl<A: Allocator + Copy> VerifiedRecord<A> {
                 _ => return Err(DbError::CorruptRecord { reason: "unknown row value tag" }),
             };
             if let Some(table) = table {
-                let column = table.columns.get(index).ok_or(DbError::CorruptCatalog {
-                    reason: "missing row column",
-                })?;
+                let column = table.columns.get(index).ok_or(DbError::CorruptCatalog { reason: "missing row column" })?;
                 validate_storage(
                     value.storage(),
                     column.storage,
@@ -517,22 +501,14 @@ impl<A: Allocator + Copy> VerifiedRecord<A> {
 #[must_use]
 pub fn f64_order_bits(v: f64) -> u64 {
     let bits = normalize_f64(v).to_bits();
-    if (bits >> 63) != 0 {
-        !bits
-    } else {
-        bits ^ (1u64 << 63)
-    }
+    if (bits >> 63) != 0 { !bits } else { bits ^ (1u64 << 63) }
 }
 
 /// Inverse of [`f64_order_bits`].
 #[inline]
 #[must_use]
 pub fn f64_from_order_bits(ord: u64) -> f64 {
-    let bits = if (ord >> 63) != 0 {
-        ord ^ (1u64 << 63)
-    } else {
-        !ord
-    };
+    let bits = if (ord >> 63) != 0 { ord ^ (1u64 << 63) } else { !ord };
     f64::from_bits(bits)
 }
 
@@ -606,10 +582,8 @@ pub fn encode_sort_key(val: ValueRef<'_>) -> Result<Vec<u8>, DbError> using allo
 ///
 /// Because [`append_sort_key`] is prefix-free for every type, byte-lexicographic order on the
 /// concatenated key matches `(indexed_col_val, pk_val)` tuple order identically.
-pub fn encode_composite_index_key(
-    indexed_val: ValueRef<'_>,
-    pk_val: ValueRef<'_>,
-) -> Result<Vec<u8>, DbError> using alloc: Alloc<'_> {
+pub fn encode_composite_index_key(indexed_val: ValueRef<'_>, pk_val: ValueRef<'_>) -> Result<Vec<u8>, DbError>
+using alloc: Alloc<'_> {
     let mut out = Vec::new();
     out.try_reserve_exact(32)?;
     append_sort_key(indexed_val, &mut out)?;
@@ -618,10 +592,8 @@ pub fn encode_composite_index_key(
 }
 
 /// The executor passes the primary key already checked against its table row.
-pub(crate) fn encode_index_with_pk(
-    val: ValueRef<'_>,
-    pk_key: &[u8],
-) -> Result<Vec<u8>, DbError> using alloc: Alloc<'_> {
+pub(crate) fn encode_index_with_pk(val: ValueRef<'_>, pk_key: &[u8]) -> Result<Vec<u8>, DbError> using alloc: Alloc<'_>
+{
     let mut out = encode_sort_key(val)?;
     let len = out.len().checked_add(pk_key.len()).ok_or(DbError::IntegerOverflow)?;
     if len > MAX_KEY_BYTES {
@@ -632,10 +604,7 @@ pub(crate) fn encode_index_with_pk(
 }
 
 /// Decodes one prefix-free sort key starting at `bytes[0]`, returning `(value, bytes_consumed)`.
-pub fn decode_sort_key_prefix<A: Allocator + Copy>(
-    bytes: &[u8],
-    alloc: A,
-) -> Result<(Value<A>, usize), DbError> {
+pub fn decode_sort_key_prefix<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<(Value<A>, usize), DbError> {
     let Some(&tag) = bytes.first() else {
         return Err(DbError::CorruptRecord { reason: "empty sort key" });
     };
@@ -679,10 +648,7 @@ pub fn decode_sort_key_prefix<A: Allocator + Copy>(
 }
 
 /// Decodes an entire single-value sort key, asserting no trailing bytes remain.
-pub fn decode_sort_key<A: Allocator + Copy>(
-    bytes: &[u8],
-    alloc: A,
-) -> Result<Value<A>, DbError> {
+pub fn decode_sort_key<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Value<A>, DbError> {
     let (val, consumed) = decode_sort_key_prefix(bytes, alloc)?;
     if consumed != bytes.len() {
         return Err(DbError::CorruptRecord { reason: "trailing bytes after sort key" });
@@ -703,9 +669,7 @@ pub fn split_composite_index_key<'a>(bytes: &'a [u8]) -> Result<(&'a [u8], &'a [
     };
     let second_len = sort_key_encoded_len(rest)?;
     if second_len != rest.len() {
-        return Err(DbError::CorruptRecord {
-            reason: "trailing bytes after composite index PK suffix",
-        });
+        return Err(DbError::CorruptRecord { reason: "trailing bytes after composite index PK suffix" });
     }
     Ok((first, rest))
 }
@@ -768,10 +732,10 @@ fn sort_key_encoded_len(bytes: &[u8]) -> Result<usize, DbError> {
                 if b == ESC_LEAD {
                     // NUL is a character boundary, so check UTF-8 without allocating.
                     if tag == TAG_TEXT {
-                        let chunk = bytes.get(start..i).ok_or(DbError::CorruptRecord {
-                            reason: "truncated text sort key",
-                        })?;
-                        str::from_utf8(chunk).map_err(|source| DbError::InvalidUtf8 { field: "text sort key", source })?;
+                        let chunk =
+                            bytes.get(start..i).ok_or(DbError::CorruptRecord { reason: "truncated text sort key" })?;
+                        str::from_utf8(chunk)
+                            .map_err(|source| DbError::InvalidUtf8 { field: "text sort key", source })?;
                     }
                     let Some(&next) = bytes.get(i + 1) else {
                         return Err(DbError::CorruptRecord { reason: "truncated escape in sort key" });
@@ -898,19 +862,11 @@ pub fn f64_to_i64(value: f64) -> Result<i64, DbError> {
 
     let sig = (1u64 << 52) | frac;
     let exp_u32 = u32::try_from(exp)?;
-    let mag = if exp_u32 <= 52 {
-        sig >> (52u32 - exp_u32)
-    } else {
-        sig << (exp_u32 - 52u32)
-    };
+    let mag = if exp_u32 <= 52 { sig >> (52u32 - exp_u32) } else { sig << (exp_u32 - 52u32) };
 
     // exp < 63 above bounds the magnitude to i64::MAX.
     let pos = i64::try_from(mag)?;
-    if negative {
-        pos.checked_neg().ok_or(DbError::IntegerOverflow)
-    } else {
-        Ok(pos)
-    }
+    if negative { pos.checked_neg().ok_or(DbError::IntegerOverflow) } else { Ok(pos) }
 }
 
 // ============================================================================
@@ -918,45 +874,48 @@ pub fn f64_to_i64(value: f64) -> Result<i64, DbError> {
 // ============================================================================
 
 fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, DbError> {
-    let arr = buf.get(off..).and_then(|s| s.first_chunk::<2>())
-        .ok_or(DbError::CorruptRecord { reason: "truncated u16" })?;
+    let arr =
+        buf.get(off..).and_then(|s| s.first_chunk::<2>()).ok_or(DbError::CorruptRecord { reason: "truncated u16" })?;
     Ok(u16::from_le_bytes(*arr))
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, DbError> {
-    let arr = buf.get(off..).and_then(|s| s.first_chunk::<4>())
-        .ok_or(DbError::CorruptRecord { reason: "truncated u32" })?;
+    let arr =
+        buf.get(off..).and_then(|s| s.first_chunk::<4>()).ok_or(DbError::CorruptRecord { reason: "truncated u32" })?;
     Ok(u32::from_le_bytes(*arr))
 }
 
 fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, DbError> {
-    let arr = buf.get(off..).and_then(|s| s.first_chunk::<8>())
-        .ok_or(DbError::CorruptRecord { reason: "truncated u64" })?;
+    let arr =
+        buf.get(off..).and_then(|s| s.first_chunk::<8>()).ok_or(DbError::CorruptRecord { reason: "truncated u64" })?;
     Ok(u64::from_le_bytes(*arr))
 }
 
 fn read_u64_be(buf: &[u8], off: usize) -> Result<u64, DbError> {
-    let arr = buf.get(off..).and_then(|s| s.first_chunk::<8>())
-        .ok_or(DbError::CorruptRecord { reason: "truncated u64" })?;
+    let arr =
+        buf.get(off..).and_then(|s| s.first_chunk::<8>()).ok_or(DbError::CorruptRecord { reason: "truncated u64" })?;
     Ok(u64::from_be_bytes(*arr))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_KEY_BYTES, TAG_BLOB, TAG_TEXT, Value, decode_row, decode_sort_key,
-        decode_sort_key_prefix, encode_row, validate_row_against_table,
+        MAX_KEY_BYTES, TAG_BLOB, TAG_TEXT, Value, decode_row, decode_sort_key, decode_sort_key_prefix, encode_row,
+        validate_row_against_table,
     };
+    use crate::{DbError, must_ok, must_some};
     use blaze_own::testing::TestHeap;
     use blaze_sql::desc::Storage;
     use blaze_sql::schema::Table;
-    use crate::{DbError, must_ok, must_some};
 
     #[test]
     fn nullable_field_cannot_supply_a_null_primary_key() {
         let mut column = blaze_sql::schema::Column {
-            name: "id", storage: Storage::Integer, rust: Storage::Integer.plain(),
-            nullable: true, primary_key: true,
+            name: "id",
+            storage: Storage::Integer,
+            rust: Storage::Integer.plain(),
+            nullable: true,
+            primary_key: true,
         };
         let values = [Value::<TestHeap>::Null];
         assert_eq!(

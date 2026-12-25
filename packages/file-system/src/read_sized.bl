@@ -42,12 +42,20 @@ impl fmt::Display for SizedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SizedError::Grew { file, len } => {
-                write!(f, "blaze_file_system read_sized of {file}: more than the {len} bytes asked; it grew since its length was looked at")
+                write!(
+                    f,
+                    "blaze_file_system read_sized of {file}: more than the {len} bytes asked; it grew since its length was looked at"
+                )
             }
             SizedError::Shrank { file, len, read } => {
-                write!(f, "blaze_file_system read_sized of {file}: {read} bytes, not the {len} asked; it shrank since its length was looked at, or is gone")
+                write!(
+                    f,
+                    "blaze_file_system read_sized of {file}: {read} bytes, not the {len} asked; it shrank since its length was looked at, or is gone"
+                )
             }
-            SizedError::TooLong { file, len } => write!(f, "blaze_file_system read_sized of {file}: {len} bytes and one more do not fit in an address"),
+            SizedError::TooLong { file, len } => {
+                write!(f, "blaze_file_system read_sized of {file}: {len} bytes and one more do not fit in an address")
+            }
             SizedError::Fs(error) => write!(f, "blaze_file_system read_sized: {error}"),
         }
     }
@@ -66,14 +74,22 @@ impl<P: Rights> Dir<P> {
 
     /// [`Dir::read_sized`] asking `past` bytes beyond `len`: 1, except in the test of the
     /// planted bug (0: a file that grew is read cut at `len`, and not noticed).
-    pub(crate) fn read_sized_past(&self, cx: &Cx, path: &Path, len: u64, past: usize, into: &mut Bytes<'_>) -> Result<usize, SizedError> {
+    pub(crate) fn read_sized_past(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        len: u64,
+        past: usize,
+        into: &mut Bytes<'_>,
+    ) -> Result<usize, SizedError> {
         let file = self.beneath(path);
         // clone: the error's name, a refcount.
         let too_long = || SizedError::TooLong { file: file.clone(), len };
         let asked = usize::try_from(len).ok().and_then(|len| len.checked_add(past)).ok_or_else(too_long)?;
         // clone: the effect's name, a refcount.
         let named = file.clone();
-        let done = call(&self.io, cx, FsOp::Read, &file, |tag| Effect::Read { file: named, at: 0, len: asked, tag }).map_err(SizedError::Fs)?;
+        let done = call(&self.io, cx, FsOp::Read, &file, |tag| Effect::Read { file: named, at: 0, len: asked, tag })
+            .map_err(SizedError::Fs)?;
         let bytes = match done {
             Done::Read(bytes) => bytes,
             done => return Err(SizedError::Fs(unexpected(FsOp::Read, &file, done))),

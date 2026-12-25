@@ -7,11 +7,7 @@ fn parse_tree(text: &str) -> (Vec<String>, Vec<String>) {
     parse_with_extensions(text, Edition::Edition2024, Extensions::NONE)
 }
 
-fn parse_with_extensions(
-    text: &str,
-    edition: Edition,
-    extensions: Extensions,
-) -> (Vec<String>, Vec<String>) {
+fn parse_with_extensions(text: &str, edition: Edition, extensions: Extensions) -> (Vec<String>, Vec<String>) {
     let lexed = LexedStr::new(edition, text);
     let input = lexed.to_input(edition);
     let output = TopEntryPoint::SourceFile.parse(input.tokens().with_extensions(extensions));
@@ -108,7 +104,8 @@ fn trait_delegation_by_clause_and_contextual_by_ident() {
 
 #[test]
 fn postfix_match_keeps_the_receiver_and_chains_suffixes() {
-    let (tree, errors) = parse_tree(r#"
+    let (tree, errors) = parse_tree(
+        r#"
         fn f() {
             x.match { 0 => 1, _ => 2 };
             x.foo().match { Some(v) => v, None => 0 }.bar();
@@ -116,15 +113,14 @@ fn postfix_match_keeps_the_receiver_and_chains_suffixes() {
             #[outer] x.match { #![inner] #[arm] v if p(v) => v.match { _ => 1 }, _ => 2 };
             match x.field { _ => x.r#match() };
         }
-    "#);
+    "#,
+    );
     assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
     assert_eq!(tree.iter().filter(|it| *it == "MATCH_EXPR").count(), 6);
     assert_eq!(tree.iter().filter(|it| *it == "MATCH_ARM_LIST").count(), 6);
     assert!(has_run(&tree, &["DOT \".\"", "MATCH_KW \"match\""]));
     assert!(has_run(&tree, &["METHOD_CALL_EXPR", "MATCH_EXPR", "METHOD_CALL_EXPR"]));
-    assert!(has_run(&tree, &[
-        "BIN_EXPR", "TRY_EXPR", "DO_EXPR", "AWAIT_EXPR", "MATCH_EXPR", "FIELD_EXPR",
-    ]));
+    assert!(has_run(&tree, &["BIN_EXPR", "TRY_EXPR", "DO_EXPR", "AWAIT_EXPR", "MATCH_EXPR", "FIELD_EXPR",]));
     assert!(has_run(&tree, &["MATCH_EXPR", "MATCH_KW \"match\""]));
 }
 
@@ -145,11 +141,13 @@ fn postfix_match_missing_arms_recovers_at_semicolon() {
 
 #[test]
 fn match_suffixes_leave_the_condition_body_intact() {
-    let (tree, errors) = parse_tree(r#"
+    let (tree, errors) = parse_tree(
+        r#"
         fn f() {
             if x.match { true => true, false => false } {}
         }
-    "#);
+    "#,
+    );
     assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
     assert_eq!(tree.iter().filter(|it| *it == "IF_EXPR").count(), 1);
     assert_eq!(tree.iter().filter(|it| *it == "MATCH_ARM_LIST").count(), 1);
@@ -166,11 +164,7 @@ fn errdefer_block_and_expr_and_contextual_ident() {
     "#;
     let (tree, errors) = parse_tree(src);
     assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
-    assert_eq!(
-        tree.iter().filter(|it| *it == "ERRDEFER_EXPR").count(),
-        2,
-        "expected 2 ERRDEFER_EXPR nodes: {tree:#?}"
-    );
+    assert_eq!(tree.iter().filter(|it| *it == "ERRDEFER_EXPR").count(), 2, "expected 2 ERRDEFER_EXPR nodes: {tree:#?}");
     assert!(
         has_run(&tree, &["ERRDEFER_EXPR", "ERRDEFER_KW \"errdefer\"", "WHITESPACE \" \"", "BLOCK_EXPR"]),
         "expected block form of errdefer: {tree:#?}"
@@ -200,10 +194,7 @@ fn errdefer_block_and_expr_and_contextual_ident() {
 #[test]
 fn interpolated_strings_are_no_longer_literals() {
     for extensions in [Extensions::NONE, Extensions::BLAZE_2027] {
-        for src in [
-            r#"fn f() { let s = f"hello {name}"; }"#,
-            r#"fn f() { match x { f"hello" => 1 } }"#,
-        ] {
+        for src in [r#"fn f() { let s = f"hello {name}"; }"#, r#"fn f() { match x { f"hello" => 1 } }"#] {
             let (tree, errors) = parse_with_extensions(src, Edition::Edition2024, extensions);
             assert!(!errors.is_empty(), "{src}: {tree:#?}");
             assert!(!tree.iter().any(|it| it.starts_with("F_STRING ")));
@@ -239,8 +230,7 @@ fn positional_arguments_keep_their_expression_shape() {
         let (tree, errors) = parse_with_extensions(src, Edition::Edition2024, extensions);
         assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
         assert!(!tree.iter().any(|it| it == "RECORD_EXPR_FIELD"));
-        let (tree, errors) =
-            parse_with_extensions("fn f() { foo(S { a: 1 }); }", Edition::Edition2024, extensions);
+        let (tree, errors) = parse_with_extensions("fn f() { foo(S { a: 1 }); }", Edition::Edition2024, extensions);
         assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
         assert_eq!(tree.iter().filter(|it| *it == "RECORD_EXPR_FIELD").count(), 1);
         assert!(tree.iter().any(|it| it == "RECORD_EXPR"));

@@ -1,8 +1,8 @@
 use core::{fmt, iter, marker::PhantomData, ops::Range};
 
 use crate::{
-    cursor, Direction, FlatTreeBuilder, NodeOrToken, SyntaxKind, SyntaxText, TextRange, TextSize,
-    TokenAtOffset, WalkEvent,
+    Direction, FlatTreeBuilder, NodeOrToken, SyntaxKind, SyntaxText, TextRange, TextSize, TokenAtOffset, WalkEvent,
+    cursor,
 };
 
 pub trait Language: Sized + Copy + fmt::Debug + Eq + Ord + core::hash::Hash {
@@ -76,10 +76,7 @@ impl<L: Language> SyntaxNode<L> {
         self.raw.prev_sibling_or_token().map(NodeOrToken::from)
     }
 
-    pub fn siblings_with_tokens(
-        &self,
-        direction: Direction,
-    ) -> impl Iterator<Item = SyntaxElement<L>> {
+    pub fn siblings_with_tokens(&self, direction: Direction) -> impl Iterator<Item = SyntaxElement<L>> {
         self.raw.siblings_with_tokens(direction).map(SyntaxElement::from)
     }
 }
@@ -137,10 +134,7 @@ impl<L: Language> SyntaxToken<L> {
         self.raw.prev_sibling_or_token().map(NodeOrToken::from)
     }
 
-    pub fn siblings_with_tokens(
-        &self,
-        direction: Direction,
-    ) -> impl Iterator<Item = SyntaxElement<L>> {
+    pub fn siblings_with_tokens(&self, direction: Direction) -> impl Iterator<Item = SyntaxElement<L>> {
         self.raw.siblings_with_tokens(direction).map(SyntaxElement::from)
     }
 }
@@ -237,11 +231,7 @@ impl<L: Language> SyntaxNode<L> {
     /// tokens) at `range` replaced by copies of `with`. The new tree has its own text, its
     /// ranges starting at 0, and its lazy nodes parsed into it.
     pub fn splice_children(&self, range: Range<usize>, with: &[SyntaxElement<L>]) -> SyntaxNode<L> {
-        SyntaxNode::from(
-            self.raw.splice_children_with(range, |builder| {
-                with.iter().for_each(|it| builder.element(it))
-            }),
-        )
+        SyntaxNode::from(self.raw.splice_children_with(range, |builder| with.iter().for_each(|it| builder.element(it))))
     }
 
     pub fn text(&self) -> SyntaxText {
@@ -341,11 +331,7 @@ impl<L: Language> SyntaxNode<L> {
         self.raw.child_or_token_at_range(range).map(SyntaxElement::from)
     }
 
-    pub(crate) fn flat_node_at_range(
-        &self,
-        range: TextRange,
-        kind: SyntaxKind,
-    ) -> Option<Option<SyntaxNode<L>>> {
+    pub(crate) fn flat_node_at_range(&self, range: TextRange, kind: SyntaxKind) -> Option<Option<SyntaxNode<L>>> {
         self.raw.flat_node_at_range(range, kind).map(|it| it.map(SyntaxNode::from))
     }
 
@@ -362,13 +348,9 @@ impl<L: Language> SyntaxNode<L> {
         iter::successors(Some(self.clone()), |it| it.child_or_token_at_range(range)?.into_node())
             .find(|it| it.text_range() == range && it.kind() == kind)
             .or_else(|| {
-                WalkEvent::find_empty(
-                    self.preorder(),
-                    range,
-                    Preorder::skip_subtree,
-                    Self::text_range,
-                    |node| node.kind() == kind,
-                )
+                WalkEvent::find_empty(self.preorder(), range, Preorder::skip_subtree, Self::text_range, |node| {
+                    node.kind() == kind
+                })
             })
     }
 

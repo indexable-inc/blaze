@@ -2,25 +2,25 @@
 
 pub mod channel;
 pub mod code;
+pub mod edit;
 mod explain;
 pub mod files;
+pub mod lines;
 pub mod plan;
 pub mod project;
 pub mod query;
 pub mod records;
 pub mod storage;
-pub mod lines;
-pub mod edit;
 
 pub use query::{Error, Query, Source};
 
 pub mod prelude {
     pub use crate::channel::{Channel, ChannelQuery, Codec, Disk, channel, channel_shape, channels, row_type};
     pub use crate::edit::edit;
+    pub use crate::files::{File, Size, ls, walk};
     pub use crate::lines::Line;
     pub use crate::records::records;
     pub use crate::storage::{read, write};
-    pub use crate::files::{File, Size, ls, walk};
     pub use crate::{Query, Show};
 }
 
@@ -126,7 +126,10 @@ impl Render for File {
     }
 }
 
-impl<S: Source, P: query::Checks<S>> Render for Query<S, P> where S::Row: ListingRow {
+impl<S: Source, P: query::Checks<S>> Render for Query<S, P>
+where
+    S::Row: ListingRow,
+{
     fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
         let rows = self.run()?;
         let width = rows.iter().map(|row| row.measure().len()).max().unwrap_or(0);

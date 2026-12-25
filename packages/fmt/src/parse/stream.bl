@@ -82,9 +82,10 @@ impl<'a> Parser<'a> {
         let mut tokens = Vec::new();
         flatten(stream, &mut tokens);
         let delims = Rc::new(DelimIndex::new(stream));
-        let bytes = tokens.first().zip(tokens.last()).map_or(0, |(first, last)| {
-            BytePos(last.span.hi().0.saturating_sub(first.span.lo().0)).to_usize()
-        });
+        let bytes = tokens
+            .first()
+            .zip(tokens.last())
+            .map_or(0, |(first, last)| BytePos(last.span.hi().0.saturating_sub(first.span.lo().0)).to_usize());
         let dummy = Token::new(TokenKind::Eof, Span::default());
         let mut parser = Parser {
             psess,
@@ -104,10 +105,7 @@ impl<'a> Parser<'a> {
     fn token_at(&self, i: usize, fallback: Span) -> Token {
         match self.tokens.get(i) {
             Some(t) => *t,
-            None => Token::new(
-                TokenKind::Eof,
-                self.tokens.last().map_or(fallback, |t| t.span),
-            ),
+            None => Token::new(TokenKind::Eof, self.tokens.last().map_or(fallback, |t| t.span)),
         }
     }
 
@@ -143,18 +141,11 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn require_token(&mut self, exp: Exp) -> PResult<()> {
-        if self.eat(exp) {
-            Ok(())
-        } else {
-            Err(self.err("expected a different token"))
-        }
+        if self.eat(exp) { Ok(()) } else { Err(self.err("expected a different token")) }
     }
 
     fn err(&self, message: impl Into<Cow<'static, str>>) -> PErr {
-        PErr {
-            span: self.token.span,
-            message: message.into(),
-        }
+        PErr { span: self.token.span, message: message.into() }
     }
 
     pub(crate) fn nonterminal_may_begin_with(kind: NonterminalKind, token: &Token) -> bool {
@@ -163,15 +154,13 @@ impl<'a> Parser<'a> {
                 token.can_begin_expr() && !token.is_keyword(kw::Let) && !token.is_keyword(kw::Const)
             }
             NonterminalKind::Expr(NtExprKind::Expr) => {
-                (token.can_begin_expr() || token.is_keyword(kw::Underscore))
-                    && !token.is_keyword(kw::Let)
+                (token.can_begin_expr() || token.is_keyword(kw::Underscore)) && !token.is_keyword(kw::Let)
             }
             NonterminalKind::Ty => token.can_begin_type(),
             NonterminalKind::Pat(pat_kind) => token.can_begin_pattern(pat_kind),
-            NonterminalKind::Item | NonterminalKind::Stmt | NonterminalKind::TT => !matches!(
-                token.kind,
-                TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket
-            ),
+            NonterminalKind::Item | NonterminalKind::Stmt | NonterminalKind::TT => {
+                !matches!(token.kind, TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket)
+            }
             NonterminalKind::Block
             | NonterminalKind::Ident
             | NonterminalKind::Lifetime
@@ -186,11 +175,9 @@ impl<'a> Parser<'a> {
     // ---- fragments ----
 
     pub(crate) fn parse_expr(&mut self) -> PResult<Box<ast::Expr>> {
-        self.fragment(
-            PrefixEntryPoint::Expr,
-            TopEntryPoint::Expr,
-            |lower, root| ra::Expr::cast(root).map(|e| lower.expr(e)),
-        )
+        self.fragment(PrefixEntryPoint::Expr, TopEntryPoint::Expr, |lower, root| {
+            ra::Expr::cast(root).map(|e| lower.expr(e))
+        })
     }
 
     pub(crate) fn parse_ty(&mut self) -> PResult<Box<ast::Ty>> {
@@ -199,49 +186,34 @@ impl<'a> Parser<'a> {
         })
     }
 
-    pub(crate) fn parse_pat_no_top_alt(
-        &mut self,
-        _expected: Option<()>,
-        _loc: Option<()>,
-    ) -> PResult<ast::Pat> {
-        self.fragment(
-            PrefixEntryPoint::Pat,
-            TopEntryPoint::Pattern,
-            |lower, root| ra::Pat::cast(root).map(|p| lower.pat_val(p)),
-        )
+    pub(crate) fn parse_pat_no_top_alt(&mut self, _expected: Option<()>, _loc: Option<()>) -> PResult<ast::Pat> {
+        self.fragment(PrefixEntryPoint::Pat, TopEntryPoint::Pattern, |lower, root| {
+            ra::Pat::cast(root).map(|p| lower.pat_val(p))
+        })
     }
 
-    pub(crate) fn parse_item(
-        &mut self,
-        _: ForceCollect,
-        _: AllowConstBlockItems,
-    ) -> PResult<Option<Box<ast::Item>>> {
+    pub(crate) fn parse_item(&mut self, _: ForceCollect, _: AllowConstBlockItems) -> PResult<Option<Box<ast::Item>>> {
         if self.token.kind == TokenKind::Eof {
             return Ok(None);
         }
-        self.fragment(
-            PrefixEntryPoint::Item,
-            TopEntryPoint::MacroItems,
-            |lower, root| {
-                // MacroItems accepts inner attributes alongside the item.
-                // The return type cannot represent those siblings.
-                let mut item = None;
-                for child in root.children_with_tokens() {
-                    match child {
-                        syntax::NodeOrToken::Token(t)
-                            if t.kind() == syntax::SyntaxKind::WHITESPACE => {}
-                        syntax::NodeOrToken::Token(_) => return None,
-                        syntax::NodeOrToken::Node(node) => {
-                            if item.is_some() {
-                                return None;
-                            }
-                            item = Some(ra::Item::cast(node)?);
+        self.fragment(PrefixEntryPoint::Item, TopEntryPoint::MacroItems, |lower, root| {
+            // MacroItems accepts inner attributes alongside the item.
+            // The return type cannot represent those siblings.
+            let mut item = None;
+            for child in root.children_with_tokens() {
+                match child {
+                    syntax::NodeOrToken::Token(t) if t.kind() == syntax::SyntaxKind::WHITESPACE => {}
+                    syntax::NodeOrToken::Token(_) => return None,
+                    syntax::NodeOrToken::Node(node) => {
+                        if item.is_some() {
+                            return None;
                         }
+                        item = Some(ra::Item::cast(node)?);
                     }
                 }
-                Some(lower.item(item?))
-            },
-        )
+            }
+            Some(lower.item(item?))
+        })
     }
 
     /// Parses the fragment starting at the current token with `prefix`, reparses exactly its
@@ -267,17 +239,15 @@ impl<'a> Parser<'a> {
         // the fragment or the window reaches the actual end of the stream.
         let mut width = tokens.len().min(16);
         let (text, k, prev_token) = loop {
-            let window = tokens
-                .get(..width)
-                .ok_or_else(|| self.err("invalid fragment window"))?;
-            let end = window
-                .last()
-                .ok_or_else(|| self.err("empty fragment window"))?
-                .span
-                .hi();
-            let text = file.snippet(Span::with_root_ctxt(lo, end))
+            let window = tokens.get(..width).ok_or_else(|| self.err("invalid fragment window"))?;
+            let end = window.last().ok_or_else(|| self.err("empty fragment window"))?.span.hi();
+            let text = file
+                .snippet(Span::with_root_ctxt(lo, end))
                 .map_err(|cause| self.err(format!("macro argument outside its file: {cause:?}")))?;
-            let remaining = self.remaining_bytes.get().checked_sub(text.len())
+            let remaining = self
+                .remaining_bytes
+                .get()
+                .checked_sub(text.len())
                 .ok_or_else(|| self.err("macro fragment parsing budget exhausted"))?;
             self.remaining_bytes.set(remaining);
             let lexed = LexedStr::new(ra_edition, text);
@@ -297,9 +267,7 @@ impl<'a> Parser<'a> {
                 }
                 // A truncated named call may reach the window boundary only
                 // on retry. Get real lookahead before reporting an error.
-                if width < tokens.len()
-                    && input.len().saturating_sub(consumed) < parser::Tokens::PAD
-                {
+                if width < tokens.len() && input.len().saturating_sub(consumed) < parser::Tokens::PAD {
                     Ok(None)
                 } else if let Some(reason) = failure {
                     Err(reason)
@@ -318,37 +286,32 @@ impl<'a> Parser<'a> {
             if consumed == 0 {
                 return Err(self.err("a fragment rust-analyzer could not parse"));
             }
-            let Some(last) = (0..lexed.len())
-                .filter(|&i| !lexed.kind(i).is_trivia())
-                .nth(consumed - 1)
-            else {
+            let Some(last) = (0..lexed.len()).filter(|&i| !lexed.kind(i).is_trivia()).nth(consumed - 1) else {
                 return Err(self.err("a fragment past the end"));
             };
             if let Some((i, reason)) = lexed.errors().find(|&(i, _)| i <= last) {
                 return Err(self.err(format!("fragment token {i}: {reason}")));
             }
             let frag_end = lexed.text_range(last).end;
-            let end_pos = lo.checked_add(frag_end)
-                .ok_or_else(|| self.err("fragment offset exceeds source map address space"))?;
-            let Some((k, token)) = window.iter().enumerate().find(|(_, t)| t.span.hi() == end_pos)
-            else {
+            let end_pos =
+                lo.checked_add(frag_end).ok_or_else(|| self.err("fragment offset exceeds source map address space"))?;
+            let Some((k, token)) = window.iter().enumerate().find(|(_, t)| t.span.hi() == end_pos) else {
                 return Err(self.err("a fragment ending inside a token"));
             };
             let fragment = text.get(..frag_end).ok_or_else(|| self.err("invalid fragment span"))?;
             break (fragment, self.pos + k, *token);
         };
-        let parse = parse_ra(text, ra_edition, top)
-            .map_err(|(at, reason)| self.err(format!("fragment byte {at}: {reason}")))?;
+        let parse =
+            parse_ra(text, ra_edition, top).map_err(|(at, reason)| self.err(format!("fragment byte {at}: {reason}")))?;
         let root = parse.root();
         if root.kind() == syntax::SyntaxKind::ERROR {
             return Err(self.err("a fragment rust-analyzer could not reparse"));
         }
         let lowering = Lower::new(lo, edition, &self.delims);
         let value = lower(&lowering, root);
-        lowering.finish().map_err(|unsupported| PErr {
-            span: unsupported.span,
-            message: Cow::Owned(unsupported.message),
-        })?;
+        lowering
+            .finish()
+            .map_err(|unsupported| PErr { span: unsupported.span, message: Cow::Owned(unsupported.message) })?;
         let value = value.ok_or_else(|| self.err("a fragment of another kind"))?;
 
         self.prev_token = prev_token;
@@ -372,10 +335,7 @@ impl<'a> Parser<'a> {
     /// rustc's `parse_visibility`.
     pub(crate) fn parse_visibility(&mut self, _: FollowedByType) -> PResult<ast::Visibility> {
         if !self.token.is_keyword(kw::Pub) {
-            return Ok(ast::Visibility {
-                kind: ast::VisibilityKind::Inherited,
-                span: self.token.span.shrink_to_lo(),
-            });
+            return Ok(ast::Visibility { kind: ast::VisibilityKind::Inherited, span: self.token.span.shrink_to_lo() });
         }
         self.bump();
         let lo = self.prev_token.span;
@@ -383,9 +343,7 @@ impl<'a> Parser<'a> {
             let in_path = self.look_ahead(1, |t| t.is_keyword(kw::In));
             let short = self.look_ahead(2, |t| t.kind == TokenKind::CloseParen)
                 && self.look_ahead(1, |t| {
-                    t.is_keyword(kw::Crate)
-                        || t.is_keyword(kw::Super)
-                        || t.is_keyword(kw::SelfLower)
+                    t.is_keyword(kw::Crate) || t.is_keyword(kw::Super) || t.is_keyword(kw::SelfLower)
                 });
             if in_path || short {
                 self.bump();
@@ -399,16 +357,10 @@ impl<'a> Parser<'a> {
                     id: ast::DUMMY_NODE_ID,
                     shorthand: !in_path,
                 };
-                return Ok(ast::Visibility {
-                    kind,
-                    span: lo.to(self.prev_token.span),
-                });
+                return Ok(ast::Visibility { kind, span: lo.to(self.prev_token.span) });
             }
         }
-        Ok(ast::Visibility {
-            kind: ast::VisibilityKind::Public,
-            span: lo,
-        })
+        Ok(ast::Visibility { kind: ast::VisibilityKind::Public, span: lo })
     }
 
     /// A path of plain segments, as in attributes and `pub(in ..)`.
@@ -430,10 +382,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        Ok(ast::Path {
-            span: lo.to(self.prev_token.span),
-            segments,
-        })
+        Ok(ast::Path { span: lo.to(self.prev_token.span), segments })
     }
 
     /// Steps over `#[..]` or `#![..]`; rustfmt only needs to get past it.
@@ -453,10 +402,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn parse_attr_item(&mut self, _: ForceCollect) -> PResult<()> {
         self.eat(Exp::Kw(kw::Unsafe));
         self.parse_mod_path()?;
-        if matches!(
-            self.token.kind,
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace
-        ) {
+        if matches!(self.token.kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
             self.skip_delimited();
         } else if self.eat(Exp::Tok(TokenKind::Eq)) {
             self.parse_expr()?;
@@ -620,15 +566,11 @@ pub(crate) fn parse_ra(
                 return;
             }
             let end = offset.saturating_add(len);
-            let Some(text) = self.text.get(offset..end)
-                .filter(|_| self.depth != 0 && offset == self.offset)
-            else {
+            let Some(text) = self.text.get(offset..end).filter(|_| self.depth != 0 && offset == self.offset) else {
                 self.error = Some((self.offset, "invalid parser token range".into()));
                 return;
             };
-            if super::lower::unsupported_syntax(kind)
-                || (kind == syntax::SyntaxKind::MUT_KW && text != "mut")
-            {
+            if super::lower::unsupported_syntax(kind) || (kind == syntax::SyntaxKind::MUT_KW && text != "mut") {
                 self.error = Some((offset, format!("unsupported syntax in blaze fmt: {kind:?}")));
                 return;
             }
@@ -657,7 +599,9 @@ pub(crate) fn parse_ra(
     let mut complete = entry.parse_into_tree(&input, &lexed, false, &mut sink);
     // Blaze extensions can change the meaning of valid Rust return-type macros.
     // Retry only grammar errors.
-    if sink.parse_error && let Some(error) = sink.error.take() {
+    if sink.parse_error
+        && let Some(error) = sink.error.take()
+    {
         let next = named_argument_input(&input).map_err(|cause| (0, cause))?;
         sink = make_sink();
         complete = entry.parse_into_tree(&next, &lexed, false, &mut sink);

@@ -34,8 +34,8 @@ use blaze_ids::ContentId;
 use blaze_own::{Erased, cap};
 
 use blaze_format_core::{
-    FormatError, Part, Persist, Record, RelSpan, SchemaHash, Slice, SpanRef,
-    WriteBuffer, Writer, WriterIn, declared, Verified, open_as, schema_of,
+    FormatError, Part, Persist, Record, RelSpan, SchemaHash, Slice, SpanRef, Verified, WriteBuffer, Writer, WriterIn,
+    declared, open_as, schema_of,
 };
 
 /// A [`Spans`] buffer's root.
@@ -164,14 +164,13 @@ impl SpansRef<'_> {
 }
 
 /// The schema a [`Spans`] buffer is written under, whatever its allocator.
-pub const SPANS_SCHEMA: SchemaHash =
-    schema_of(&[Part::Str("Spans"), Part::U64(1), Part::Schema(SpansRoot::SCHEMA)]);
+pub const SPANS_SCHEMA: SchemaHash = schema_of(&[Part::Str("Spans"), Part::U64(1), Part::Schema(SpansRoot::SCHEMA)]);
 
 /// A [`Spans`] buffer read in place.
 pub fn read_spans(buffer: &[u8]) -> Result<SpansRef<'_>, FormatError> {
     let root = open_as::<SpansRoot>(buffer, SPANS_SCHEMA)?;
-    let spans = Verified::<SpansRoot>::field::<_, { SpansRoot::SPANS }>(root, |record| &record.spans)
-        .items().as_slice();
+    let spans =
+        Verified::<SpansRoot>::field::<_, { SpansRoot::SPANS }>(root, |record| &record.spans).items().as_slice();
     Ok(SpansRef { anchor: root.anchor, spans })
 }
 

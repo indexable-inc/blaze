@@ -28,11 +28,7 @@ fn binary(x: f64) -> (u128, i32) {
     let [hi, lo, ..] = bits.to_be_bytes();
     let exponent = i32::from((u16::from_be_bytes([hi, lo]) >> 4) & 2047);
     let fraction = u128::from(bits & ((1u64 << 52) - 1));
-    if exponent == 0 {
-        (fraction, -1074)
-    } else {
-        (fraction | (1u128 << 52), exponent - 1075)
-    }
+    if exponent == 0 { (fraction, -1074) } else { (fraction | (1u128 << 52), exponent - 1075) }
 }
 
 fn endpoint(negative: bool) -> i64 {

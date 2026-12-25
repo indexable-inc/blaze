@@ -282,8 +282,7 @@ impl Trace {
     fn line(&mut self, now: Duration, what: fmt::Arguments<'_>) {
         // Writing into a `String` does not fail, and no `Debug` here does.
         _ = write!(self.text, "{:>14} ", now.as_nanos());
-        let mut line =
-            Capped { out: &mut self.text, room: LINE_MOST, more: 0, hash: Fnv1a64::new() };
+        let mut line = Capped { out: &mut self.text, room: LINE_MOST, more: 0, hash: Fnv1a64::new() };
         _ = line.write_fmt(what);
         let (more, hash) = (line.more, line.hash.finish());
         if more > 0 {
@@ -661,11 +660,9 @@ impl fmt::Display for Failed {
                     counts.effects, counts.failures, counts.cuts
                 )?;
                 match replay {
-                    Replay::Same => writeln!(
-                        f,
-                        "the seed replays: its second run gave the same {} bytes of trace",
-                        trace.len()
-                    )?,
+                    Replay::Same => {
+                        writeln!(f, "the seed replays: its second run gave the same {} bytes of trace", trace.len())?
+                    }
                     Replay::Diverged { line, first, second } => writeln!(
                         f,
                         "THE SEED DOES NOT REPLAY: its second run differs from line {line} of \

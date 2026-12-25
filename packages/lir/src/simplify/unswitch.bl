@@ -17,17 +17,18 @@ use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::Alloc;
 
 use super::{
-    scratch_filled, scratch_vec,
-    SimplifyError,
+    SimplifyError, at,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, br_arm_target, coalesce_cfg, copy_with_exit_args, dead,
-        each, emit_folded_br, for_each_use, forward_fixups_with_aliases, push_emit_val, push_mapped_extra,
-        scratch_owners, resolve_or_forward_fixups,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, br_arm_target, coalesce_cfg, copy_with_exit_args, dead, each,
+        emit_folded_br, for_each_use, forward_fixups_with_aliases, push_emit_val, push_mapped_extra,
+        resolve_or_forward_fixups, scratch_owners,
     },
-    at, idx_or_zero as to_idx, set_at, stream_fusion::known_defined, to_u32,
+    idx_or_zero as to_idx, scratch_filled, scratch_vec, set_at,
+    stream_fusion::known_defined,
+    to_u32,
 };
 use crate::{
-    GuardedVec, Block, BlockKind, Flags, Func, Op, Ty, View,
+    Block, BlockKind, Flags, Func, GuardedVec, Op, Ty, View,
     cfg::{AllPreds, CfgAnalysis, build_csr},
     func::{Conv, SigId},
     verify,
@@ -97,11 +98,7 @@ enum UnswitchKind<'a> {
     /// When `hoist_cmp` is `Some(cmp_inst)`, `cmp_inst` is a pure, flag-free `Icmp`/`Fcmp`
     /// defined inside `loop_blocks` whose operands are outer-loop-invariant (or pure constants)
     /// and is materialized in `preheader`.
-    InvariantBr {
-        inv_cond: u32,
-        br_inst: usize,
-        hoist_cmp: Option<usize>,
-    },
+    InvariantBr { inv_cond: u32, br_inst: usize, hoist_cmp: Option<usize> },
     /// Nested inner loop whose first-iteration header guard `cond(init_args)` is
     /// outer-loop-invariant (e.g. `0 < n` on `for q in 0..m { while lo < hi { ... } }`).
     ///
@@ -158,7 +155,6 @@ fn find_inner_loop_guard_candidate<'a, A: Allocator + Copy>(
     pos_true: &mut [u32],
     wave_alloc: Alloc<'a>,
 ) -> Option<UnswitchKind<'a>> {
-
     for &ih in loop_blocks {
         if ih == header || view.block_kind(Block(ih)) != BlockKind::Normal {
             continue;
@@ -820,25 +816,9 @@ fn analyze_invariant_br<'a, A: Allocator + Copy>(
             }
         }
         if !check_exit_edges_have_escaped_defs(
-            view,
-            inst_block,
-            &l_true_blocks,
-            &in_l_true,
-            br_blk,
-            br_inst,
-            true,
-            shared_exit,
-            &shared_escaped_vals,
+            view, inst_block, &l_true_blocks, &in_l_true, br_blk, br_inst, true, shared_exit, &shared_escaped_vals,
         ) || !check_exit_edges_have_escaped_defs(
-            view,
-            inst_block,
-            &l_false_blocks,
-            &in_l_false,
-            br_blk,
-            br_inst,
-            false,
-            shared_exit,
-            &shared_escaped_vals,
+            view, inst_block, &l_false_blocks, &in_l_false, br_blk, br_inst, false, shared_exit, &shared_escaped_vals,
         ) {
             return None;
         }
@@ -891,15 +871,20 @@ fn find_unswitch_candidate<'a, A: Allocator + Copy>(
     // search need only inspect users of the (bounded) loop's own definitions.
     let mut use_offsets = scratch_filled(view.len().saturating_add(1), 0u32, wave_alloc);
     let mut users: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
-    if !build_csr(&mut use_offsets, &mut *users, |v, n| with alloc = wave_alloc { v.resize(n, NONE) }, |emit| {
-        for (inst, &user) in inst_block.iter().enumerate() {
-            for_each_use(view, inst, |v| {
-                if at(&inst_block, to_idx(v)) != user {
-                    emit(to_idx(v), user);
-                }
-            });
-        }
-    }) {
+    if !build_csr(
+        &mut use_offsets,
+        &mut *users,
+        |v, n| with alloc = wave_alloc { v.resize(n, NONE) },
+        |emit| {
+            for (inst, &user) in inst_block.iter().enumerate() {
+                for_each_use(view, inst, |v| {
+                    if at(&inst_block, to_idx(v)) != user {
+                        emit(to_idx(v), user);
+                    }
+                });
+            }
+        },
+    ) {
         return None;
     }
 
@@ -922,7 +907,9 @@ fn find_unswitch_candidate<'a, A: Allocator + Copy>(
                 preheader = p;
             }
         }
-        if latches.is_empty() || outside_preds != 1 || preheader == NONE
+        if latches.is_empty()
+            || outside_preds != 1
+            || preheader == NONE
             || !cfg.strictly_dominates(preheader, header)
             || !latches.iter().all(|&l| cfg.dominates(header, l))
         {
@@ -985,8 +972,7 @@ fn find_unswitch_candidate<'a, A: Allocator + Copy>(
                     // A GPU helper can contain a workgroup barrier. Unswitching
                     // can move its call under a lane-varying branch.
                     matches!(op, Op::Asm | Op::GpuBarrier | Op::SubgroupOp | Op::GpuDeriv | Op::TexSample)
-                        || (gpu && matches!(op, Op::Call | Op::CallIndirect)
-                            && !view.flags(i).contains(Flags::PURE))
+                        || (gpu && matches!(op, Op::Call | Op::CallIndirect) && !view.flags(i).contains(Flags::PURE))
                 })
             {
                 cloneable = false;
@@ -1051,17 +1037,7 @@ fn find_unswitch_candidate<'a, A: Allocator + Copy>(
             }
             *remaining_analyses -= 1;
             if let Some(analysis) = analyze_invariant_br(
-                view,
-                preheader,
-                header,
-                &in_loop,
-                &exit_blocks,
-                &inst_block,
-                &preds,
-                bb,
-                term,
-                alloc,
-                wave_alloc,
+                view, preheader, header, &in_loop, &exit_blocks, &inst_block, &preds, bb, term, alloc, wave_alloc,
             ) {
                 for &lb in loop_blocks.iter() {
                     set_at(&mut in_loop, to_idx(lb), false);
@@ -1129,18 +1105,8 @@ fn find_unswitch_candidate<'a, A: Allocator + Copy>(
         };
 
         let Some(kind) = find_inner_loop_guard_candidate(
-            view,
-            &defined,
-            preheader,
-            header,
-            &loop_blocks,
-            &in_loop,
-            &inst_block,
-            &preds,
-            &escaped_vals,
-            &mut in_inner,
-            &mut pos_true,
-            wave_alloc,
+            view, &defined, preheader, header, &loop_blocks, &in_loop, &inst_block, &preds, &escaped_vals,
+            &mut in_inner, &mut pos_true, wave_alloc,
         ) else {
             for &bb in loop_blocks.iter() {
                 set_at(&mut in_loop, to_idx(bb), false);
@@ -1370,7 +1336,16 @@ pub fn unswitch_loops<A: Allocator + Copy>(
             if b_u32 == plan.preheader {
                 let term = range.end.saturating_sub(1);
                 for inst in range.start..term {
-                    let nv = copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
+                    let nv = copy_with_exit_args(
+                        &v,
+                        inst,
+                        &val_map_out,
+                        &blk_map_outside,
+                        None,
+                        &[],
+                        &mut func,
+                        &mut fixups_out,
+                    );
                     set_at(&mut val_map_out, inst, nv);
                     set_at(&mut val_map_true, inst, nv);
                     set_at(&mut val_map_false, inst, nv);
@@ -1421,13 +1396,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                             at(v.flags, *br_inst),
                         )
                     }
-                    UnswitchKind::InnerLoopGuard {
-                        inner_header,
-                        body_is_then,
-                        cond_inst,
-                        init_args,
-                        ..
-                    } => {
+                    UnswitchKind::InnerLoopGuard { inner_header, body_is_then, cond_inst, init_args, .. } => {
                         let mut pre_map = scratch_filled(len, NONE, wave_alloc);
                         for (dst, &src) in pre_map.iter_mut().zip(val_map_out.iter()) {
                             *dst = src;
@@ -1550,7 +1519,16 @@ pub fn unswitch_loops<A: Allocator + Copy>(
             } else {
                 let params = v.params(Block(b_u32));
                 for inst in params.start..params.end {
-                    let nv = copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
+                    let nv = copy_with_exit_args(
+                        &v,
+                        inst,
+                        &val_map_out,
+                        &blk_map_outside,
+                        None,
+                        &[],
+                        &mut func,
+                        &mut fixups_out,
+                    );
                     set_at(&mut val_map_out, inst, nv);
                     set_at(&mut val_map_true, inst, nv);
                     set_at(&mut val_map_false, inst, nv);
@@ -1577,7 +1555,8 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                     &mut fixups_out
                 };
                 for inst in params.end..range.end {
-                    let nv = copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, blk_fixups);
+                    let nv =
+                        copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, blk_fixups);
                     set_at(&mut val_map_out, inst, nv);
                     set_at(&mut val_map_true, inst, nv);
                     set_at(&mut val_map_false, inst, nv);
@@ -1595,16 +1574,8 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                     for inst in range {
                         if inst == *br_inst {
                             emit_folded_br(
-                                &v,
-                                inst,
-                                true,
-                                to_idx,
-                                &val_map_true,
-                                &blk_map_true,
-                                plan.direct_exit,
-                                &plan.escaped_vals,
-                                &mut func,
-                                &mut fixups_true,
+                                &v, inst, true, to_idx, &val_map_true, &blk_map_true, plan.direct_exit,
+                                &plan.escaped_vals, &mut func, &mut fixups_true,
                             );
                         } else {
                             let nv = copy_with_exit_args(
@@ -1721,11 +1692,8 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                             );
                             set_at(&mut val_map_true, inst, nv);
                         }
-                        let extra_esc: &[u32] = if plan.direct_exit == Some(*inner_exit) {
-                            plan.escaped_vals.as_slice()
-                        } else {
-                            &[]
-                        };
+                        let extra_esc: &[u32] =
+                            if plan.direct_exit == Some(*inner_exit) { plan.escaped_vals.as_slice() } else { &[] };
                         emit_inner_header_br(
                             EmitVal::resolve(&val_map_true, *cond_inst),
                             at(&blk_map_true, to_idx(*inner_body)),
@@ -1769,16 +1737,8 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                     for inst in range {
                         if inst == *br_inst {
                             emit_folded_br(
-                                &v,
-                                inst,
-                                false,
-                                to_idx,
-                                &val_map_false,
-                                &blk_map_false,
-                                plan.direct_exit,
-                                &plan.escaped_vals,
-                                &mut func,
-                                &mut fixups_false,
+                                &v, inst, false, to_idx, &val_map_false, &blk_map_false, plan.direct_exit,
+                                &plan.escaped_vals, &mut func, &mut fixups_false,
                             );
                         } else {
                             let nv = copy_with_exit_args(
@@ -1797,12 +1757,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                 }
             }
             UnswitchKind::InnerLoopGuard {
-                outer_entry_blk,
-                inner_header,
-                inner_exit,
-                init_args,
-                exit_args,
-                ..
+                outer_entry_blk, inner_header, inner_exit, init_args, exit_args, ..
             } => {
                 let ih_params = v.params(Block(*inner_header));
                 for &lb in plan.l_false_blocks.iter() {
@@ -1837,11 +1792,8 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                                 with alloc = wave_alloc { false_aliases.push((to_u32(ih_params.start + k), arg)) };
                             }
                         }
-                        let extra_esc: &[u32] = if plan.direct_exit == Some(*inner_exit) {
-                            plan.escaped_vals.as_slice()
-                        } else {
-                            &[]
-                        };
+                        let extra_esc: &[u32] =
+                            if plan.direct_exit == Some(*inner_exit) { plan.escaped_vals.as_slice() } else { &[] };
                         emit_jump_with_args(
                             at(&blk_map_false, to_idx(*inner_exit)),
                             exit_args.as_slice(),
@@ -1885,7 +1837,16 @@ pub fn unswitch_loops<A: Allocator + Copy>(
             let range = v.block(Block(b_u32));
             let params = v.params(Block(b_u32));
             for inst in params.start..params.end {
-                let nv = copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
+                let nv = copy_with_exit_args(
+                    &v,
+                    inst,
+                    &val_map_out,
+                    &blk_map_outside,
+                    None,
+                    &[],
+                    &mut func,
+                    &mut fixups_out,
+                );
                 set_at(&mut val_map_out, inst, nv);
                 set_at(&mut val_map_true, inst, nv);
                 set_at(&mut val_map_false, inst, nv);
@@ -1928,15 +1889,11 @@ pub fn unswitch_loops<A: Allocator + Copy>(
         total += 1;
     }
 
-    Ok(UnswitchOutput {
-        func: cur,
-        stats: UnswitchStats { loops_unswitched: total },
-    })
+    Ok(UnswitchOutput { func: cur, stats: UnswitchStats { loops_unswitched: total } })
 }
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::testing::TestHeap;
     use super::{Block, BlockKind, Op, Ty, at, to_idx, to_u32, unswitch_loops, verify};
     use crate::simplify::sound_tests::must_ok;
     use crate::{
@@ -1947,6 +1904,7 @@ mod tests {
         ifconv::if_convert,
         simplify::defined_param,
     };
+    use blaze_own::testing::TestHeap;
 
     #[test]
     fn unswitch_hoists_invariant_branch_out_of_loop_and_preserves_semantics() {
@@ -1991,10 +1949,14 @@ mod tests {
         // Verify evaluator equivalence across both `mode = true` and `mode = false`!
         for &m in &[0u128, 1u128] {
             for &nv in &[0u128, 1, 7, 25] {
-                let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(nv), Val::Int(m)], 10_000, TestHeap)) else {
+                let Outcome::Returned(a) =
+                    must_ok(eval::run_in(func.view(), &[Val::Int(nv), Val::Int(m)], 10_000, TestHeap))
+                else {
                     panic!("orig eval failed");
                 };
-                let Outcome::Returned(b) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv), Val::Int(m)], 10_000, TestHeap)) else {
+                let Outcome::Returned(b) =
+                    must_ok(eval::run_in(out.func.view(), &[Val::Int(nv), Val::Int(m)], 10_000, TestHeap))
+                else {
                     panic!("unswitched eval failed");
                 };
                 assert_eq!(a, b, "unswitch mismatch for n={nv}, mode={m}");
@@ -2046,12 +2008,7 @@ mod tests {
         //   entry -> h_q(q, sum) -> b_q -> h_bs(lo, hi) -> b_bs -> {lt_blk, ge_blk} -> h_bs
         //   h_bs -> end_bs(found) -> h_q
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[defined_param(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[defined_param(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let arr_slot = b.slot(16 * 8, 3, SlotKind::Temp);
         let keys_slot = b.slot(8 * 8, 3, SlotKind::Temp);
@@ -2144,7 +2101,8 @@ mod tests {
                 let Outcome::Returned(unsw) = must_ok(eval::run_in(out.func.view(), &args, 50_000, TestHeap)) else {
                     panic!("unswitched bsearch eval failed");
                 };
-                let Outcome::Returned(after_ifc) = must_ok(eval::run_in(ifc.func.view(), &args, 50_000, TestHeap)) else {
+                let Outcome::Returned(after_ifc) = must_ok(eval::run_in(ifc.func.view(), &args, 50_000, TestHeap))
+                else {
                     panic!("if_convert bsearch eval failed");
                 };
                 assert_eq!(orig, unsw, "unswitch bsearch mismatch for n={nv}, m={mv}");
@@ -2158,12 +2116,7 @@ mod tests {
         // 2-block inner loop whose header tests `i >= n` (exit on `then`, body on `else`):
         // `for q in 0..m { for i in 0..n { sum += q + i; } }`
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[defined_param(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[defined_param(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let [entry, h_q, b_q, h_i, b_i, end_i, exit] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);
@@ -2226,12 +2179,7 @@ mod tests {
     fn unswitch_hoists_loop_local_invariant_icmp_branch() {
         // Post-rotation outer loop whose body contains `c = icmp(Ult, 0, n); br(c, do_while, end_in)`.
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[defined_param(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[defined_param(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let [entry, h_q, b_q, do_in, end_in, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);

@@ -288,9 +288,7 @@ mod tests {
             let workers: Vec<_> = (0..THREADS)
                 .map(|worker| {
                     scope.spawn(move || {
-                        (0..VALUES)
-                            .map(|n| Interned::new(Racing((n + worker * 1_237) % VALUES)))
-                            .collect::<Vec<_>>()
+                        (0..VALUES).map(|n| Interned::new(Racing((n + worker * 1_237) % VALUES))).collect::<Vec<_>>()
                     })
                 })
                 .collect();
@@ -522,11 +520,7 @@ mod model {
         }
     }
 
-    fn intern(
-        storage: &InternStorage<Counted>,
-        history: &History<Set>,
-        value: u64,
-    ) -> Interned<Counted> {
+    fn intern(storage: &InternStorage<Counted>, history: &History<Set>, value: u64) -> Interned<Counted> {
         let mut handle = None;
         history.record(value, |&value| {
             let (copy, dropped) = Counted::new(value);

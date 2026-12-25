@@ -10,19 +10,13 @@ use crate::span::symbol::kw;
 
 use crate::parse::session::ParseSess;
 
-pub(crate) fn parse_cfg_if<'a>(
-    psess: &'a ParseSess,
-    mac: &'a ast::MacCall,
-) -> Result<Vec<ast::Item>, String> {
+pub(crate) fn parse_cfg_if<'a>(psess: &'a ParseSess, mac: &'a ast::MacCall) -> Result<Vec<ast::Item>, String> {
     catch_unwind(AssertUnwindSafe(|| parse_cfg_if_inner(psess, mac)))
         .map_err(|payload| super::cfg_parse_failure("cfg_if!", payload))?
         .map_err(String::from)
 }
 
-fn parse_cfg_if_inner<'a>(
-    psess: &'a ParseSess,
-    mac: &'a ast::MacCall,
-) -> Result<Vec<ast::Item>, &'static str> {
+fn parse_cfg_if_inner<'a>(psess: &'a ParseSess, mac: &'a ast::MacCall) -> Result<Vec<ast::Item>, &'static str> {
     let mut parser = Parser::new(psess, &mac.args.tokens);
 
     let mut items = vec![];
@@ -46,12 +40,10 @@ fn parse_cfg_if_inner<'a>(
             // As such, we just need to advance the parser past the attribute and up to
             // to the opening brace.
             // See also https://github.com/rust-lang/rust/pull/79433
-            parser
-                .parse_attribute(InnerAttrPolicy::Permitted)
-                .map_err(|e| {
-                    e.cancel();
-                    "Failed to parse attributes"
-                })?;
+            parser.parse_attribute(InnerAttrPolicy::Permitted).map_err(|e| {
+                e.cancel();
+                "Failed to parse attributes"
+            })?;
         }
 
         super::parse_cfg_block(&mut parser, &mut items, super::CfgMacro::If)?;

@@ -36,11 +36,7 @@ impl fmt::Debug for FaceIssue {
 }
 
 fn x1c_pla() -> DfmOpts<'static, 'static> {
-    DfmOpts {
-        printer: printer_profile(PrinterId::BambuX1C),
-        material: material_profile(MaterialId::Pla),
-        ..
-    }
+    DfmOpts { printer: printer_profile(PrinterId::BambuX1C), material: material_profile(MaterialId::Pla), .. }
 }
 
 fn heap() -> Alloc<'static> {
@@ -348,7 +344,8 @@ fn check2_build_volume_and_exclusion_zone_caught() {
     // 2) Placed inside Bambu X1C front-left filament cutter exclusion zone (0..18 x 0..28 mm).
     let mut excl = TestMesh::default();
     excl.add_box_mm(2.0, 2.0, 0.0, 15.0, 15.0, 15.0, 0, 0);
-    let rep_excl = audit_dfm(excl.view(), DfmOpts { bed_placement: BedPlacement::AsPlaced, ..x1c_pla() }, heap()).expect("audit");
+    let rep_excl =
+        audit_dfm(excl.view(), DfmOpts { bed_placement: BedPlacement::AsPlaced, ..x1c_pla() }, heap()).expect("audit");
     assert_eq!(rep_excl.build_volume.severity, DfmSeverity::Fail);
     assert!(rep_excl.build_volume.exclusion_hits > 0);
     assert_eq!(rep_excl.build_volume.first_exclusion, Some("front-left filament cutter"));
@@ -393,7 +390,8 @@ fn check3_excessive_overhang_caught_and_planted_bug_control() {
     assert!(rep.overhang.worst_angle.as_degrees() > 60.0);
 
     // Planted-bug control: skipping overhang audit misses the 63.4° flare.
-    let planted = audit_dfm_planted(m.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipOverhangs).expect("planted");
+    let planted =
+        audit_dfm_planted(m.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipOverhangs).expect("planted");
     assert_eq!(planted.overhang.severity, DfmSeverity::Pass);
 
     // SLS powder bed supports overhangs natively.
@@ -424,7 +422,8 @@ fn check4_planted_floating_island_and_hanging_jhook_caught() {
 
     // Planted-bug control: SkipFloatingIslands misses it.
     let planted =
-        audit_dfm_planted(floating.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipFloatingIslands).expect("planted");
+        audit_dfm_planted(floating.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipFloatingIslands)
+            .expect("planted");
     assert_eq!(planted.floating_islands.severity, DfmSeverity::Pass);
 
     // 2) Single watertight manifold upside-down J-hook whose hanging tip starts in mid-air at z = 10 mm!
@@ -492,7 +491,8 @@ fn check6_thin_wall_mesh_and_sdf_integration() {
     assert_eq!(rep.min_wall.severity, DfmSeverity::Fail);
     assert!(rep.min_wall.min_measured_wall.expect("measured") < Length::mm(0.5));
 
-    let planted = audit_dfm_planted(thin.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipMinWall).expect("planted");
+    let planted = audit_dfm_planted(thin.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipMinWall)
+        .expect("planted");
     assert_eq!(planted.min_wall.severity, DfmSeverity::Pass);
 
     // 2) Direct blaze_cad::min_wall SDF integration.
@@ -533,7 +533,8 @@ fn check7_tip_over_com_stability_caught_and_planted_control() {
     assert_eq!(rep_l.stability.severity, DfmSeverity::Fail);
 
     // Planted-bug control: SkipStability misses it.
-    let planted = audit_dfm_planted(l.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipStability).expect("planted");
+    let planted =
+        audit_dfm_planted(l.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipStability).expect("planted");
     assert_eq!(planted.stability.severity, DfmSeverity::Pass);
 }
 
@@ -620,7 +621,8 @@ fn auto_orient_strictly_improves_inverted_l_bracket() {
     assert_eq!(oriented_rep.stability.severity, DfmSeverity::Pass);
 
     // Planted-bug control: IdentityOnly fails to improve.
-    let planted = auto_orient_planted(l.view(), OrientOpts { dfm: x1c_pla(), .. }, heap(), OrientPlant::IdentityOnly).expect("planted");
+    let planted = auto_orient_planted(l.view(), OrientOpts { dfm: x1c_pla(), .. }, heap(), OrientPlant::IdentityOnly)
+        .expect("planted");
     assert!(!planted.improved());
     assert_eq!(planted.best_unsupported_ceilings, 1);
 }
@@ -650,9 +652,9 @@ fn heatmap_classification_and_png_determinism() {
     assert_eq!(audits.len(), l.triangles.len());
     assert!(audits.iter().any(|a| a.severity == DfmSeverity::Pass && a.rgba == COLOR_PASS));
     assert!(
-        audits
-            .iter()
-            .any(|a| a.severity == DfmSeverity::Fail && a.issue == FaceIssue::UnsupportedCeiling && a.rgba == COLOR_FAIL)
+        audits.iter().any(|a| a.severity == DfmSeverity::Fail
+            && a.issue == FaceIssue::UnsupportedCeiling
+            && a.rgba == COLOR_FAIL)
     );
 
     let rgb = on_heap(face_colors_rgb(&audits, heap()).expect("rgb"));

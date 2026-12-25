@@ -1,7 +1,7 @@
 //! Sans-IO OpenSSH `known_hosts` parser extracting unhashed hostnames & `[host]:port` entries.
 
-use blaze_own::{Alloc, AllocFailure};
 use blaze_own::cap::BTreeSet;
+use blaze_own::{Alloc, AllocFailure};
 
 use crate::config::parse_port;
 use crate::{Guarded, List, MAX_LINE_BYTES, Text};
@@ -30,8 +30,7 @@ pub fn parse_known_hosts<'a>(text: &str, limit: usize, alloc: Alloc<'a>) -> List
     }
 }
 
-fn collect_hosts<'a>(text: &str, limit: usize) -> Result<List<'a, KnownHost<'a>>, AllocFailure>
-using alloc: Alloc<'a> {
+fn collect_hosts<'a>(text: &str, limit: usize) -> Result<List<'a, KnownHost<'a>>, AllocFailure> using alloc: Alloc<'a> {
     let mut out = List::new();
     if text.len() > MAX_FILE_BYTES {
         return Ok(out);
@@ -87,7 +86,10 @@ fn endpoint(part: &str) -> Option<(&str, Option<u16>)> {
             return None;
         }
     } else if host.strip_suffix('.').unwrap_or(host).split('.').any(|label| {
-        label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
             || !label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     }) {
         return None;
@@ -196,9 +198,10 @@ fn known_hosts_counts_blank_lines_against_scan_limit() {
     for _ in 0..MAX_LINES {
         assert!(raw.try_push('\n').is_ok());
     }
-    assert!(raw.try_push_str(
-        "host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    ).is_ok());
+    assert!(
+        raw.try_push_str("host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .is_ok()
+    );
     assert!(parse_known_hosts(raw.as_str(), usize::MAX, alloc).is_empty());
     let Some(at_limit) = raw.as_str().strip_prefix('\n') else { panic!("fixture") };
     assert_eq!(parse_known_hosts(at_limit, usize::MAX, alloc).len(), 1);

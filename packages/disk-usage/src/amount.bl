@@ -22,7 +22,7 @@ impl Unit {
         match text {
             "human-readable" => return Some(.Fitting(1024)),
             "si" => return Some(.Fitting(1000)),
-            _ => {},
+            _ => {}
         }
         let bytes = size(text).filter(|bytes| *bytes > 0)?;
         let after = match text.starts_with(|c: char| c.is_ascii_digit()) {
@@ -31,7 +31,7 @@ impl Unit {
                 let text = text.to_ascii_uppercase().replace("IB", "iB");
                 // 1000 has a small letter.
                 if text == "KB" { "kB".to_owned() } else { text }
-            },
+            }
         };
         Some(.Blocks { bytes, after })
     }

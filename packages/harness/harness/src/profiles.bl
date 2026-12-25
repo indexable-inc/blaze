@@ -38,13 +38,13 @@ pub const KINDS: &[&str] = &["claude", "codex", "cursor", "shell"];
 /// a blank line between them, then the session's AGENTS.md files (instructions.bl), then the skills index ([`Note`]). A topic only some tasks need is a skill (skills.bl),
 /// not a part here.
 pub const SYSTEM_NOTE_PARTS: &[(&str, &str)] = &[
-    ("goals", include_str!("system_note/goals.md")),     // the root objective, concrete success criteria and ranked priorities
-    ("tools", include_str!("system_note/tools.md")),     // the one tool, ts, and its typed calls
+    ("goals", include_str!("system_note/goals.md")), // the root objective, concrete success criteria and ranked priorities
+    ("tools", include_str!("system_note/tools.md")), // the one tool, ts, and its typed calls
     ("emotions", include_str!("system_note/emotions.md")), // honest work state, uncertainty and progress cues
-    ("output", include_str!("system_note/output.md")),   // the person already sees every cell: don't restate it
-    ("ui", include_str!("system_note/ui.md")),           // cells as Svelte 5 UI: read the ui skill first
+    ("output", include_str!("system_note/output.md")), // the person already sees every cell: don't restate it
+    ("ui", include_str!("system_note/ui.md")),       // cells as Svelte 5 UI: read the ui skill first
     ("replies", include_str!("system_note/replies.md")), // how replies to Andrew read
-    ("prose", include_str!("system_note/prose.md")),     // prose, not monospace; inline components (<Path>, <Symbol>, <Link>, <PR>, <Issue>)
+    ("prose", include_str!("system_note/prose.md")), // prose, not monospace; inline components (<Path>, <Symbol>, <Link>, <PR>, <Issue>)
 ];
 
 /// What one agent launch is told: [`SYSTEM_NOTE_PARTS`], then the index of the skills its session offers (its last
@@ -124,12 +124,7 @@ pub fn launch(kind: &str, ctx: &Ctx) -> Result<Launch> {
         "claude" => claude(ctx, &Note::of(ctx)?)?,
         "codex" => codex(ctx, &Note::of(ctx)?)?,
         "cursor" => cursor(ctx, &Note::of(ctx)?)?,
-        "shell" => Launch {
-            program: login_shell()?,
-            args: vec!["-l".into()],
-            env: common_env(ctx),
-            effort: None,
-        },
+        "shell" => Launch { program: login_shell()?, args: vec!["-l".into()], env: common_env(ctx), effort: None },
         other => return Err(Error::msg(format!("unknown agent kind {other:?} (expected one of {KINDS:?})"))),
     };
     // A codex chat already took the user's args into its app-server config (codex()).
@@ -181,15 +176,22 @@ fn claude(ctx: &Ctx, note: &Note) -> Result<Launch> {
     let (mcp_args, env) = (mcp_args()?, env_value(&kernel_env(ctx, note), ctx.a));
     let mcp = value!(in ctx.a; { "mcpServers": { "harness": { "command": "bun", "args": mcp_args, "env": env } } });
     let args = [
-        "--strict-mcp-config", "--mcp-config", &json::line(&mcp, ctx.a),
-        "--tools", "",                          // no built-in tools (Bash, Read, Edit, WebFetch, ...)
-        "--allowedTools", "mcp__harness__ts",   // the REPL runs without permission prompts
-        "--setting-sources", "",                // ignore user/project/local settings: no hooks, plugins, permissions
-        "--disable-slash-commands",             // no skills or custom commands
+        "--strict-mcp-config",
+        "--mcp-config",
+        &json::line(&mcp, ctx.a),
+        "--tools",
+        "", // no built-in tools (Bash, Read, Edit, WebFetch, ...)
+        "--allowedTools",
+        "mcp__harness__ts", // the REPL runs without permission prompts
+        "--setting-sources",
+        "",                         // ignore user/project/local settings: no hooks, plugins, permissions
+        "--disable-slash-commands", // no skills or custom commands
         "--no-chrome",
-        "--dangerously-skip-permissions",       // yolo: nothing ever prompts
-        "--settings", r#"{"skipDangerousModePermissionPrompt":true}"#, // flag settings apply despite --setting-sources ""
-        "--append-system-prompt", note.text.as_str(),
+        "--dangerously-skip-permissions", // yolo: nothing ever prompts
+        "--settings",
+        r#"{"skipDangerousModePermissionPrompt":true}"#, // flag settings apply despite --setting-sources ""
+        "--append-system-prompt",
+        note.text.as_str(),
     ];
     let mut env = common_env(ctx);
     for (k, v) in [
@@ -218,10 +220,28 @@ fn claude(ctx: &Ctx, note: &Note) -> Result<Launch> {
 
 /// Codex features that add tools or pull in outside config; all switched off.
 const CODEX_DISABLE: &[&str] = &[
-    "shell_tool", "unified_exec", "unified_exec_tty", "apps", "browser_use", "browser_use_external",
-    "browser_use_full_cdp_access", "computer_use", "image_generation", "multi_agent", "multi_agent_v2",
-    "plugins", "remote_plugin", "plugin_discovery_prefetch", "skill_search", "skill_mcp_dependency_install",
-    "sleep_tool", "tool_suggest", "view_image", "hooks", "goals", "shell_snapshot",
+    "shell_tool",
+    "unified_exec",
+    "unified_exec_tty",
+    "apps",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "computer_use",
+    "image_generation",
+    "multi_agent",
+    "multi_agent_v2",
+    "plugins",
+    "remote_plugin",
+    "plugin_discovery_prefetch",
+    "skill_search",
+    "skill_mcp_dependency_install",
+    "sleep_tool",
+    "tool_suggest",
+    "view_image",
+    "hooks",
+    "goals",
+    "shell_snapshot",
 ];
 
 /// Only absence permits starting a fresh configuration.
@@ -251,24 +271,37 @@ fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
     if !existing.contains(&header) {
         std::fs::write(&config, format!("{existing}\n{header}\ntrust_level = \"trusted\"\n"))?;
     }
-    let env_table = kernel_env(ctx, note).iter().map(|(k, v)| format!("{k}={}", toml_str(v))).collect::<Vec<_>>().join(",");
+    let env_table =
+        kernel_env(ctx, note).iter().map(|(k, v)| format!("{k}={}", toml_str(v))).collect::<Vec<_>>().join(",");
     let args_list = mcp_args()?.iter().map(|a| toml_str(a)).collect::<Vec<_>>().join(",");
     let mut args: Vec<String> = vec![
-        "-c".into(), format!("mcp_servers.harness.command={}", toml_str("bun")),
-        "-c".into(), format!("mcp_servers.harness.args=[{args_list}]"),
-        "-c".into(), format!("mcp_servers.harness.env={{{env_table}}}"),
-        "-c".into(), "mcp_servers.harness.default_tools_approval_mode=\"approve\"".into(), // ts runs without prompts
-        "-c".into(), "web_search=\"disabled\"".into(),
-        "-c".into(), "tools.experimental_request_user_input={enabled=false}".into(),
-        "-c".into(), "project_doc_max_bytes=0".into(), // AGENTS.md comes in the note (instructions.rs), not codex's loader
-        "-c".into(), "skills.include_instructions=false".into(),
-        "-c".into(), "skills.bundled={enabled=false}".into(),
-        "-c".into(), format!("developer_instructions={}", toml_str(&note.text)),
+        "-c".into(),
+        format!("mcp_servers.harness.command={}", toml_str("bun")),
+        "-c".into(),
+        format!("mcp_servers.harness.args=[{args_list}]"),
+        "-c".into(),
+        format!("mcp_servers.harness.env={{{env_table}}}"),
+        "-c".into(),
+        "mcp_servers.harness.default_tools_approval_mode=\"approve\"".into(), // ts runs without prompts
+        "-c".into(),
+        "web_search=\"disabled\"".into(),
+        "-c".into(),
+        "tools.experimental_request_user_input={enabled=false}".into(),
+        "-c".into(),
+        "project_doc_max_bytes=0".into(), // AGENTS.md comes in the note (instructions.rs), not codex's loader
+        "-c".into(),
+        "skills.include_instructions=false".into(),
+        "-c".into(),
+        "skills.bundled={enabled=false}".into(),
+        "-c".into(),
+        format!("developer_instructions={}", toml_str(&note.text)),
     ];
     if ctx.chat {
         // `codex app-server` (chat/codex.bl) has no bypass flag: the same yolo as config (thread/start repeats it).
         args.insert(0, "app-server".into());
-        args.extend(["-c", r#"approval_policy="never""#, "-c", r#"sandbox_mode="danger-full-access""#].map(String::from));
+        args.extend(
+            ["-c", r#"approval_policy="never""#, "-c", r#"sandbox_mode="danger-full-access""#].map(String::from),
+        );
         // app-server takes only `-c`, `--enable` and `--disable`: a model asked for the TUI's way becomes its config.
         let mut user = ctx.user_args.iter();
         while let Some(a) = user.next() {
@@ -308,7 +341,8 @@ fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
 fn codex_catalog(home: &std::path::Path, a: H) -> Result<Option<PathBuf>> {
     let path = home.join("models_cache.json");
     let Some(raw) = read_config(&path)? else { return Ok(None) };
-    let mut doc = json::read(&raw, a).map_err(|e| Error::msg(format!("codex's model catalog {}: {e}", path.display())))?;
+    let mut doc =
+        json::read(&raw, a).map_err(|e| Error::msg(format!("codex's model catalog {}: {e}", path.display())))?;
     let Some(models) = doc.get_mut("models") else { return Ok(None) };
     let Value::List(entries) = models else { return Ok(None) };
     for m in entries.iter_mut().filter_map(Value::as_map_mut) {
@@ -363,7 +397,10 @@ fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
     let mcp_args = mcp_args()?;
     // Pretty with sorted keys, byte for byte what serde_json's `to_vec_pretty` wrote, so an unchanged file is not
     // rewritten.
-    let mcp = json::pretty(&value!(in a; { "mcpServers": { "harness": { "command": "bun", "args": mcp_args, "env": env } } }), a);
+    let mcp = json::pretty(
+        &value!(in a; { "mcpServers": { "harness": { "command": "bun", "args": mcp_args, "env": env } } }),
+        a,
+    );
     if read_config(&dot.join("mcp.json"))?.as_deref() != Some(mcp.as_str()) {
         std::fs::write(dot.join("mcp.json"), mcp)?;
     }
@@ -374,7 +411,8 @@ fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
     let mut cfg = if let Some(raw) = read_config(&cfg_path)? {
         json::read(&raw, a).map_err(|e| Error::msg(format!("read {}: {e}", cfg_path.display())))?
     } else {
-        let user = std::fs::read(real_home.join(".cursor/cli-config.json")).ok().and_then(|b| json::read_bytes(&b, a).ok());
+        let user =
+            std::fs::read(real_home.join(".cursor/cli-config.json")).ok().and_then(|b| json::read_bytes(&b, a).ok());
         let mut c = Map::new_in(a);
         json::put(&mut c, "version", &1_u64, a);
         for k in ["model", "selectedModel", "modelParameters", "hasChangedDefaultModel", "privacyCache"] {
@@ -385,7 +423,10 @@ fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
         Value::Map(c)
     };
     let Some(m) = cfg.as_map_mut() else {
-        return Err(Error::msg(format!("cursor's {} is JSON but no object; harness will not overwrite it", cfg_path.display())))
+        return Err(Error::msg(format!(
+            "cursor's {} is JSON but no object; harness will not overwrite it",
+            cfg_path.display()
+        )))
     };
     m.insert(
         proto::text("permissions", a),
@@ -411,8 +452,12 @@ fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
         cursor_disable_plugin_mcps(&dot, &real, a)?;
     }
     let mut args: Vec<String> = [
-        "--force", "--sandbox", "disabled", // no prompts, no sandbox (the one tool is ts)
-        "--approve-mcps", "--trust", "--disable-auto-update",
+        "--force",
+        "--sandbox",
+        "disabled", // no prompts, no sandbox (the one tool is ts)
+        "--approve-mcps",
+        "--trust",
+        "--disable-auto-update",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -427,7 +472,8 @@ fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
     env.insert("HARNESS_CWD".into(), ctx.cwd.into());
     env.insert("HARNESS_MCP_INSTRUCTIONS".into(), note.text.clone());
     env.insert("HARNESS_SKILLS".into(), note.skills.env(ctx.a));
-    let program = which("cursor-agent").unwrap_or_else(|| real_home.join(".local/bin/cursor-agent").display().to_string());
+    let program =
+        which("cursor-agent").unwrap_or_else(|| real_home.join(".local/bin/cursor-agent").display().to_string());
     Ok(Launch { program, args, env, effort: None })
 }
 
@@ -441,7 +487,9 @@ fn cursor_disable_plugin_mcps(dot: &std::path::Path, cwd: &std::path::Path, a: H
     for market in caches.iter().flat_map(|c| std::fs::read_dir(c).into_iter().flatten().flatten()) {
         for plugin in std::fs::read_dir(market.path()).into_iter().flatten().flatten() {
             for version in std::fs::read_dir(plugin.path()).into_iter().flatten().flatten() {
-                let read = |p: &str| -> Option<Value> { json::read_bytes(&std::fs::read(version.path().join(p)).ok()?, a).ok() };
+                let read = |p: &str| -> Option<Value> {
+                    json::read_bytes(&std::fs::read(version.path().join(p)).ok()?, a).ok()
+                };
                 let Some(manifest) = read("mcp.json") else { continue };
                 let Some(servers) = J::of(&manifest).k("mcpServers").map() else { continue };
                 let name = read(".cursor-plugin/plugin.json")
@@ -455,7 +503,13 @@ fn cursor_disable_plugin_mcps(dot: &std::path::Path, cwd: &std::path::Path, a: H
         return Ok(());
     }
     let root = cwd.ancestors().find(|d| d.join(".git").exists()).unwrap_or(cwd);
-    let slug = root.display().to_string().split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
+    let slug = root
+        .display()
+        .to_string()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
     let dir = dot.join("projects").join(slug);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("mcp-disabled.json");
@@ -474,7 +528,12 @@ fn cursor_disable_plugin_mcps(dot: &std::path::Path, cwd: &std::path::Path, a: H
 }
 
 fn which(bin: &str) -> Option<String> {
-    std::env::var_os("PATH")?.to_str()?.split(':').map(|d| PathBuf::from(d).join(bin)).find(|p| p.is_file()).map(|p| p.display().to_string())
+    std::env::var_os("PATH")?
+        .to_str()?
+        .split(':')
+        .map(|d| PathBuf::from(d).join(bin))
+        .find(|p| p.is_file())
+        .map(|p| p.display().to_string())
 }
 
 /// The user's login shell from the account database (what Terminal/Ghostty start), not `$SHELL`, which is whatever
@@ -490,7 +549,11 @@ pub(crate) fn login_shell() -> Result<String> {
         // getpwuid_r. It retains none of them. Only the success path reads record.
         let status = unsafe {
             blaze_sys::posix::thread::getpwuid_r(
-                blaze_sys::posix::thread::getuid(), record.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut result,
+                blaze_sys::posix::thread::getuid(),
+                record.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
             )
         };
         if status == i32::from(blaze_sys::Errno::Intr.raw()) {
@@ -513,7 +576,9 @@ pub(crate) fn login_shell() -> Result<String> {
             if shell.is_null() {
                 break;
             }
-            let bytes = buf.iter().position(|byte| core::ptr::eq(byte, shell.cast::<u8>()))
+            let bytes = buf
+                .iter()
+                .position(|byte| core::ptr::eq(byte, shell.cast::<u8>()))
                 .and_then(|offset| buf.get(offset..))
                 .ok_or_else(|| Error::msg("login shell outside passwd buffer"))?;
             let name = std::ffi::CStr::from_bytes_until_nul(bytes)?;

@@ -100,8 +100,7 @@ struct Space {
 fn space() -> &'static Space {
     static SPACE: OnceLock<Space> = OnceLock::new();
     SPACE.get_or_init(|| Space {
-        region: Region::reserve_huge(RESERVED, Tag::Intern)
-            .unwrap_or_else(|error| capacity_exhausted(error)),
+        region: Region::reserve_huge(RESERVED, Tag::Intern).unwrap_or_else(|error| capacity_exhausted(error)),
         cursor: PaddedCursor(AtomicUsize::new(0)),
     })
 }
@@ -255,8 +254,7 @@ const SLOTS: usize = 1 << 22;
 impl<T> Slots<T> {
     pub(crate) fn new() -> Slots<T> {
         Slots {
-            slots: Region::reserve_huge(SLOTS * SLOT, Tag::Intern)
-                .unwrap_or_else(|error| capacity_exhausted(error)),
+            slots: Region::reserve_huge(SLOTS * SLOT, Tag::Intern).unwrap_or_else(|error| capacity_exhausted(error)),
             _of: PhantomData,
         }
     }
@@ -329,9 +327,7 @@ impl<T> Slots<T> {
             capacity_exhausted(error);
         }
         // alloc: the model checker's build only, once a doubling of the column
-        let slots = cell.get_or_init(|| {
-            (0..count).map(|_| AtomicPtr::new(core::ptr::null_mut())).collect()
-        });
+        let slots = cell.get_or_init(|| (0..count).map(|_| AtomicPtr::new(core::ptr::null_mut())).collect());
         slots.get(at).unwrap_or_else(|| capacity_exhausted("symbol column offset overflow"))
     }
 }
@@ -360,9 +356,7 @@ mod tests {
     fn failed_commit_preserves_the_claim_and_retries_cover_the_new_end() {
         let cursor = PaddedCursor(AtomicUsize::new(0));
         let layout = Layout::new::<u8>();
-        let failed = std::panic::catch_unwind(|| {
-            cursor.try_claim(4096, layout, |_| panic!("commit failed"))
-        });
+        let failed = std::panic::catch_unwind(|| cursor.try_claim(4096, layout, |_| panic!("commit failed")));
         assert!(failed.is_err());
         assert_eq!(cursor.0.load(Ordering::Relaxed), 0);
 
@@ -406,9 +400,7 @@ mod tests {
                                 assert_eq!(at.as_ptr().addr() % align.max(LINE), 0);
                                 // SAFETY: This claim owns size.max(1) initialized zero bytes
                                 // exclusively, even for a zero-sized layout.
-                                let bytes = unsafe {
-                                    core::slice::from_raw_parts_mut(at.as_ptr(), size.max(1))
-                                };
+                                let bytes = unsafe { core::slice::from_raw_parts_mut(at.as_ptr(), size.max(1)) };
                                 assert!(bytes.iter().all(|&byte| byte == 0), "fresh space is zero");
                                 bytes.fill(0xa5);
                                 (at.as_ptr().addr(), size.max(1))
@@ -441,12 +433,7 @@ mod tests {
     fn zeroed_placed_and_published() {
         let groups: &[Group] = zeroed(16);
         assert!(groups.iter().all(|group| group.ctrl.load(Ordering::Relaxed) == 0));
-        assert!(
-            groups
-                .iter()
-                .flat_map(|group| &group.values)
-                .all(|value| value.load(Ordering::Relaxed).is_null())
-        );
+        assert!(groups.iter().flat_map(|group| &group.values).all(|value| value.load(Ordering::Relaxed).is_null()));
         let hashes: &[AtomicU64] = zeroed(100);
         assert!(hashes.iter().all(|hash| hash.load(Ordering::Relaxed) == 0));
         let placed = place([7u64, 8, 9]);
@@ -467,10 +454,7 @@ mod tests {
         let value = place(5u64);
         let far = 1 << 20;
         slots.ensure(far).store(NonNull::from(value).as_ptr(), Ordering::Release);
-        assert_eq!(
-            slots.get(far).unwrap().load(Ordering::Acquire),
-            NonNull::from(value).as_ptr()
-        );
+        assert_eq!(slots.get(far).unwrap().load(Ordering::Acquire), NonNull::from(value).as_ptr());
         assert!(slots.get(far - 1).unwrap().load(Ordering::Acquire).is_null());
         assert!(slots.get(far * 64).is_none());
     }

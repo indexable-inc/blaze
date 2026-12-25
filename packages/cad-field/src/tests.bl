@@ -25,16 +25,17 @@ use blaze_sim::{Broken, Config, NoPlant, Planted, Tape as Draw, check, controls}
 use blaze_units::{Angle, Length};
 
 use crate::eval::{eval_box_each, eval_point_each};
-use crate::{
-    Axis, BlendOpts, Boolean, BoxOpts, CadError, CadPlant, CapsuleOpts, CompileOpts, ConeOpts, CylinderOpts, DetailOpts, DistanceOpts,
-    DistanceStopOpts, Edge, EdgeSelect, EllipsoidOpts, EvalError, Gap, Graph, GraphOpts, GridOpts, GuideRail, GuidedLoftOpts,
-    GuidedStation, GyroidOpts, HalfSpaceOpts, Lanes, Level, Limits, LoftContinuity, Node, NodeId, NodeKind, OffsetOpts, Placement, Points,
-    Profile, ProfileOpts, RadiusProfile, RadiusStop, RailPoint, RayOpts, ScaleOpts, Scratch, Shape, ShellOpts, Solid, SphereOpts,
-    SweepCrossSection, SweepFrame, SweepFramesOpts, SweepPolylineOpts, TaperOpts, Tape, TorusOpts, TwistOpts, VariableBlendOpts,
-    VariableOffsetOpts, compile, distance_between, distance_between_stopping, eval_box, eval_grad, eval_grads, eval_grads_with, eval_point,
-    eval_points, eval_points_with, ray, simplify_with,
-};
 use crate::level::{Bound, Exact, Inside, Outside};
+use crate::{
+    Axis, BlendOpts, Boolean, BoxOpts, CadError, CadPlant, CapsuleOpts, CompileOpts, ConeOpts, CylinderOpts,
+    DetailOpts, DistanceOpts, DistanceStopOpts, Edge, EdgeSelect, EllipsoidOpts, EvalError, Gap, Graph, GraphOpts,
+    GridOpts, GuideRail, GuidedLoftOpts, GuidedStation, GyroidOpts, HalfSpaceOpts, Lanes, Level, Limits,
+    LoftContinuity, Node, NodeId, NodeKind, OffsetOpts, Placement, Points, Profile, ProfileOpts, RadiusProfile,
+    RadiusStop, RailPoint, RayOpts, ScaleOpts, Scratch, Shape, ShellOpts, Solid, SphereOpts, SweepCrossSection,
+    SweepFrame, SweepFramesOpts, SweepPolylineOpts, Tape, TaperOpts, TorusOpts, TwistOpts, VariableBlendOpts,
+    VariableOffsetOpts, compile, distance_between, distance_between_stopping, eval_box, eval_grad, eval_grads,
+    eval_grads_with, eval_point, eval_points, eval_points_with, ray, simplify_with,
+};
 
 // ---- what a test finds ------------------------------------------------------------------------
 
@@ -121,10 +122,10 @@ fn alloc() -> Alloc<'static> {
 
 fn test_vec<T: Copy>(items: impl IntoIterator<Item = T>) -> crate::Buffers<Vec<T>> {
     let iter = items.into_iter();
-    let mut values: crate::Buffers<Vec<T>> = LinearGuard::new(
-        with alloc = alloc() { ok(Vec::try_with_capacity(iter.size_hint().0)) },
-        |v: Vec<T>| v.drop_with(alloc()),
-    );
+    let mut values: crate::Buffers<Vec<T>> =
+        LinearGuard::new(with alloc = alloc() { ok(Vec::try_with_capacity(iter.size_hint().0)) }, |v: Vec<T>| {
+            v.drop_with(alloc())
+        });
     with alloc = alloc() {
         for item in iter {
             values.push(item);
@@ -278,7 +279,11 @@ fn leaf_spec(t: &Draw, lang: Lang) -> Leaf {
             let small = um(t, 1_000, 4_000, "minor");
             Prim::Torus(small + um(t, 1_000, 10_000, "major beyond minor"), small)
         }
-        _ => Prim::Ellipsoid([um(t, 2_000, 12_000, "radius x"), um(t, 2_000, 12_000, "radius y"), um(t, 2_000, 12_000, "radius z")]),
+        _ => Prim::Ellipsoid([
+            um(t, 2_000, 12_000, "radius x"),
+            um(t, 2_000, 12_000, "radius y"),
+            um(t, 2_000, 12_000, "radius z"),
+        ]),
     };
     let wrap = if matches!(prim, Prim::Ellipsoid(_)) {
         Wrap::Plain
@@ -365,7 +370,12 @@ fn leaf<P: Planted<CadPlant>>(g: &mut Graph<'_, P>, l: &Leaf) -> Result<Solid<Bo
     g.place(s, Placement::shift(nm(l.at[0]), nm(l.at[1]), nm(l.at[2])))
 }
 
-fn join<P: Planted<CadPlant>>(g: &mut Graph<'_, P>, j: Join, a: Solid<Bound>, b: Solid<Bound>) -> Result<Solid<Bound>, crate::CadError> {
+fn join<P: Planted<CadPlant>>(
+    g: &mut Graph<'_, P>,
+    j: Join,
+    a: Solid<Bound>,
+    b: Solid<Bound>,
+) -> Result<Solid<Bound>, crate::CadError> {
     let blend = |r: i64| BlendOpts { radius: nm(r), .. };
     match j {
         Join::Sharp(Boolean::Union) => g.union(a, b),
@@ -412,7 +422,12 @@ fn build<P: Planted<CadPlant>>(g: &mut Graph<'_, P>, spec: &[Step]) -> Result<So
 fn generated(result: Result<Solid<Bound>, CadError>) -> Result<Option<Solid<Bound>>, Broken<CadBroken>> {
     match result {
         Ok(solid) => Ok(Some(solid)),
-        Err(CadError::Argument { .. } | CadError::Unbounded { .. } | CadError::Overlap { .. } | CadError::ShortSide { .. }) => Ok(None),
+        Err(
+            CadError::Argument { .. }
+            | CadError::Unbounded { .. }
+            | CadError::Overlap { .. }
+            | CadError::ShortSide { .. },
+        ) => Ok(None),
         Err(error @ (CadError::Alloc(_) | CadError::Full { .. } | CadError::Foreign { .. })) => Err(harness(error)),
     }
 }
@@ -422,7 +437,11 @@ fn built<P: Planted<CadPlant>>(t: &Draw, g: &mut Graph<'_, P>, spec: &[Step]) ->
     Ok(solid.id())
 }
 
-fn tape_of<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, a: Alloc<'a>) -> Result<Tape<'a>, Broken<CadBroken>> {
+fn tape_of<'a, P: Planted<CadPlant>>(
+    g: &Graph<'_, P>,
+    root: NodeId,
+    a: Alloc<'a>,
+) -> Result<Tape<'a>, Broken<CadBroken>> {
     compile(g, root, CompileOpts { alloc: a, .. }).map_err(harness)
 }
 
@@ -446,7 +465,11 @@ fn points_in(t: &Draw, b: &Aabb3) -> [Vec3; 16] {
     let inside = |a: f64, b: f64, u: f64| (a + (b - a) * u).max(a).min(b);
     core::array::from_fn(|k| {
         if k < 8 {
-            Vec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z })
+            Vec3::new(
+                if k & 1 == 0 { lo.x } else { hi.x },
+                if k & 2 == 0 { lo.y } else { hi.y },
+                if k & 4 == 0 { lo.z } else { hi.z },
+            )
         } else {
             Vec3::new(
                 inside(lo.x, hi.x, t.unit_f64("u")),
@@ -480,7 +503,13 @@ fn containment(t: &Draw, plant: impl Planted<CadPlant>) -> R {
         }));
         if let Some((j, value)) = escaped {
             let iv = boxes[j];
-            return broken(CadBroken::Escapes { instr: j, op: tape.buffers.prog[j].op.name(), value, lo: iv.lo(), hi: iv.hi() });
+            return broken(CadBroken::Escapes {
+                instr: j,
+                op: tape.buffers.prog[j].op.name(),
+                value,
+                lo: iv.lo(),
+                hi: iv.hi(),
+            });
         }
     }
     Ok(())
@@ -508,10 +537,9 @@ impl blaze_sim::Plant<CadBroken> for ContainPlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::IntervalNotOutward => blaze_sim::Expect::new(
-                stringify!(CadBroken::Escapes { .. }),
-                |broken| matches!(broken, CadBroken::Escapes { .. }),
-            ),
+            Self::IntervalNotOutward => blaze_sim::Expect::new(stringify!(CadBroken::Escapes { .. }), |broken| {
+                matches!(broken, CadBroken::Escapes { .. })
+            }),
         }
     }
 }
@@ -577,10 +605,11 @@ impl blaze_sim::Plant<CadBroken> for SimplifyPlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::SimplifyWrongSide => blaze_sim::Expect::new(
-                stringify!(CadBroken::SimplifiedDiffers { .. }),
-                |broken| matches!(broken, CadBroken::SimplifiedDiffers { .. }),
-            ),
+            Self::SimplifyWrongSide => {
+                blaze_sim::Expect::new(stringify!(CadBroken::SimplifiedDiffers { .. }), |broken| {
+                    matches!(broken, CadBroken::SimplifiedDiffers { .. })
+                })
+            }
         }
     }
 }
@@ -703,14 +732,14 @@ impl blaze_sim::Plant<CadBroken> for LevelPlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::EllipsoidExact => blaze_sim::Expect::new(
-                stringify!(CadBroken::NotExact { .. }),
-                |broken| matches!(broken, CadBroken::NotExact { .. }),
-            ),
-            Self::SmoothUnionWrongSign => blaze_sim::Expect::new(
-                stringify!(CadBroken::BlendCrossesSharp { .. }),
-                |broken| matches!(broken, CadBroken::BlendCrossesSharp { .. }),
-            ),
+            Self::EllipsoidExact => blaze_sim::Expect::new(stringify!(CadBroken::NotExact { .. }), |broken| {
+                matches!(broken, CadBroken::NotExact { .. })
+            }),
+            Self::SmoothUnionWrongSign => {
+                blaze_sim::Expect::new(stringify!(CadBroken::BlendCrossesSharp { .. }), |broken| {
+                    matches!(broken, CadBroken::BlendCrossesSharp { .. })
+                })
+            }
         }
     }
 }
@@ -749,7 +778,11 @@ fn gradients(t: &Draw, plant: impl Planted<CadPlant>) -> R {
         if !f.is_finite() {
             continue;
         }
-        let mut diff = |h: f64| axes.map(|e| (ok(eval_point(&tape, p + e * h, &mut s)) - ok(eval_point(&tape, p - e * h, &mut s))) / (2.0 * h));
+        let mut diff = |h: f64| {
+            axes.map(|e| {
+                (ok(eval_point(&tape, p + e * h, &mut s)) - ok(eval_point(&tape, p - e * h, &mut s))) / (2.0 * h)
+            })
+        };
         let (n1, n2) = (diff(1e-6), diff(2.5e-7));
         // Smooth here: the two step sizes agree (a kink within a step makes them differ).
         if (0..3).any(|i| !n1[i].is_finite() || (n1[i] - n2[i]).abs() > 1e-3) {
@@ -785,10 +818,9 @@ impl blaze_sim::Plant<CadBroken> for GradPlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::GradAbsSignIgnored => blaze_sim::Expect::new(
-                stringify!(CadBroken::GradientOff { .. }),
-                |broken| matches!(broken, CadBroken::GradientOff { .. }),
-            ),
+            Self::GradAbsSignIgnored => blaze_sim::Expect::new(stringify!(CadBroken::GradientOff { .. }), |broken| {
+                matches!(broken, CadBroken::GradientOff { .. })
+            }),
         }
     }
 }
@@ -862,7 +894,9 @@ fn shape_ref(s: &Shape, p: Vec3) -> f64 {
         Shape::Superellipsoid { .. } => f64::NAN,
         Shape::Gyroid { period, thickness } => {
             let k = 2.0 * core::f64::consts::PI / mm(period);
-            let g = (k * p.x).sin() * (k * p.y).cos() + (k * p.y).sin() * (k * p.z).cos() + (k * p.z).sin() * (k * p.x).cos();
+            let g = (k * p.x).sin() * (k * p.y).cos()
+                + (k * p.y).sin() * (k * p.z).cos()
+                + (k * p.z).sin() * (k * p.x).cos();
             g.abs() / (k * 3f64.sqrt()) - 0.5 * mm(thickness)
         }
     }
@@ -971,10 +1005,11 @@ impl blaze_sim::Plant<CadBroken> for RefPlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::PlacementShiftDropped => blaze_sim::Expect::new(
-                stringify!(CadBroken::ReferenceDiffers { .. }),
-                |broken| matches!(broken, CadBroken::ReferenceDiffers { .. }),
-            ),
+            Self::PlacementShiftDropped => {
+                blaze_sim::Expect::new(stringify!(CadBroken::ReferenceDiffers { .. }), |broken| {
+                    matches!(broken, CadBroken::ReferenceDiffers { .. })
+                })
+            }
         }
     }
 }
@@ -1000,7 +1035,12 @@ fn tape_matches_reference_controls() {
 
 // ---- 6. lanes == scalar --------------------------------------------------------------------------
 
-fn lane_inputs(t: &Draw) -> Result<(Tape<'static>, crate::Buffers<Vec<f64>>, crate::Buffers<Vec<f64>>, crate::Buffers<Vec<f64>>), Broken<CadBroken>> {
+fn lane_inputs(
+    t: &Draw,
+) -> Result<
+    (Tape<'static>, crate::Buffers<Vec<f64>>, crate::Buffers<Vec<f64>>, crate::Buffers<Vec<f64>>),
+    Broken<CadBroken>,
+> {
     let mut g = graph(NoPlant);
     let mut model = spec(t, ALL);
     // A division in every tape: a scale by a factor whose reciprocal is inexact.
@@ -1058,10 +1098,9 @@ impl blaze_sim::Plant<CadBroken> for LanePlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::VectorDivReciprocal => blaze_sim::Expect::new(
-                stringify!(CadBroken::LanesDiffer { .. }),
-                |broken| matches!(broken, CadBroken::LanesDiffer { .. }),
-            ),
+            Self::VectorDivReciprocal => blaze_sim::Expect::new(stringify!(CadBroken::LanesDiffer { .. }), |broken| {
+                matches!(broken, CadBroken::LanesDiffer { .. })
+            }),
         }
     }
 }
@@ -1143,10 +1182,9 @@ impl blaze_sim::Plant<CadBroken> for DigestPlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::DigestDropsParameter => blaze_sim::Expect::new(
-                stringify!(CadBroken::DigestBlind { .. }),
-                |broken| matches!(broken, CadBroken::DigestBlind { .. }),
-            ),
+            Self::DigestDropsParameter => blaze_sim::Expect::new(stringify!(CadBroken::DigestBlind { .. }), |broken| {
+                matches!(broken, CadBroken::DigestBlind { .. })
+            }),
         }
     }
 }
@@ -1180,11 +1218,7 @@ fn spellings<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     let same = |x: Result<Solid<Bound>, crate::CadError>, y: Result<Solid<Bound>, crate::CadError>, what| -> R {
         let x = x.map_err(harness)?;
         let y = y.map_err(harness)?;
-        if x.id() == y.id() {
-            Ok(())
-        } else {
-            broken(CadBroken::SpellingsDiffer { what })
-        }
+        if x.id() == y.id() { Ok(()) } else { broken(CadBroken::SpellingsDiffer { what }) }
     };
     let r = BlendOpts { radius: nm(um(t, 500, 4_000, "blend")), .. };
     let x = g.union(a, b);
@@ -1244,10 +1278,11 @@ impl blaze_sim::Plant<CadBroken> for SpellPlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::OperandsUnordered => blaze_sim::Expect::new(
-                stringify!(CadBroken::SpellingsDiffer { .. }),
-                |broken| matches!(broken, CadBroken::SpellingsDiffer { .. }),
-            ),
+            Self::OperandsUnordered => {
+                blaze_sim::Expect::new(stringify!(CadBroken::SpellingsDiffer { .. }), |broken| {
+                    matches!(broken, CadBroken::SpellingsDiffer { .. })
+                })
+            }
         }
     }
 }
@@ -1317,10 +1352,9 @@ impl blaze_sim::Plant<CadBroken> for FramePlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::FrameKeptInGeometry => blaze_sim::Expect::new(
-                stringify!(CadBroken::GeometryRekeyed),
-                |broken| matches!(broken, CadBroken::GeometryRekeyed),
-            ),
+            Self::FrameKeptInGeometry => blaze_sim::Expect::new(stringify!(CadBroken::GeometryRekeyed), |broken| {
+                matches!(broken, CadBroken::GeometryRekeyed)
+            }),
         }
     }
 }
@@ -1346,12 +1380,18 @@ fn rotation_keeps_geometry_controls() {
 
 // ---- 10. one change rekeys exactly its path -----------------------------------------------------------
 
-fn row_of_spheres<P: Planted<CadPlant>>(g: &mut Graph<'_, P>, radii: &[i64], step: i64) -> Result<Solid<Bound>, crate::CadError> {
+fn row_of_spheres<P: Planted<CadPlant>>(
+    g: &mut Graph<'_, P>,
+    radii: &[i64],
+    step: i64,
+) -> Result<Solid<Bound>, crate::CadError> {
     let mut layer = test_vec([]);
     for (i, r) in (1i64..).zip(radii) {
         let s = g.sphere(SphereOpts { radius: nm(*r), .. })?;
         let x = i * step;
-        with alloc = alloc() { layer.push(g.place(s, Placement::shift(nm(x), Length::ZERO, Length::ZERO))?.weaken::<Bound>()) };
+        with alloc = alloc() {
+            layer.push(g.place(s, Placement::shift(nm(x), Length::ZERO, Length::ZERO))?.weaken::<Bound>())
+        };
     }
     while layer.len() > 1 {
         let mut next = test_vec([]);
@@ -1405,10 +1445,9 @@ impl blaze_sim::Plant<CadBroken> for ConsPlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::NoHashConsing => blaze_sim::Expect::new(
-                stringify!(CadBroken::RekeyedTooMuch { .. }),
-                |broken| matches!(broken, CadBroken::RekeyedTooMuch { .. }),
-            ),
+            Self::NoHashConsing => blaze_sim::Expect::new(stringify!(CadBroken::RekeyedTooMuch { .. }), |broken| {
+                matches!(broken, CadBroken::RekeyedTooMuch { .. })
+            }),
         }
     }
 }
@@ -1489,10 +1528,9 @@ impl blaze_sim::Plant<CadBroken> for RegionPlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::TapeDigestSkipsConsts => blaze_sim::Expect::new(
-                stringify!(CadBroken::RegionKey { .. }),
-                |broken| matches!(broken, CadBroken::RegionKey { .. }),
-            ),
+            Self::TapeDigestSkipsConsts => blaze_sim::Expect::new(stringify!(CadBroken::RegionKey { .. }), |broken| {
+                matches!(broken, CadBroken::RegionKey { .. })
+            }),
         }
     }
 }
@@ -1593,10 +1631,9 @@ impl blaze_sim::Plant<CadBroken> for FarPlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::SimplifyKeepsBothSides => blaze_sim::Expect::new(
-                stringify!(CadBroken::FarKept { .. }),
-                |broken| matches!(broken, CadBroken::FarKept { .. }),
-            ),
+            Self::SimplifyKeepsBothSides => blaze_sim::Expect::new(stringify!(CadBroken::FarKept { .. }), |broken| {
+                matches!(broken, CadBroken::FarKept { .. })
+            }),
         }
     }
 }
@@ -1745,10 +1782,9 @@ impl blaze_sim::Plant<CadBroken> for TripPlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::EncodeConstsAsF32 => blaze_sim::Expect::new(
-                stringify!(CadBroken::RoundTrip { .. }),
-                |broken| matches!(broken, CadBroken::RoundTrip { .. }),
-            ),
+            Self::EncodeConstsAsF32 => blaze_sim::Expect::new(stringify!(CadBroken::RoundTrip { .. }), |broken| {
+                matches!(broken, CadBroken::RoundTrip { .. })
+            }),
         }
     }
 }
@@ -1786,7 +1822,12 @@ fn grad_lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
         for i in 0..n {
             let (sv, sg) = ok(eval_grad(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut s));
             if !same_bits(sv, vals[i]) {
-                return broken(CadBroken::GradLanesDiffer { lanes: name, component: "val", scalar: sv, vector: vals[i] });
+                return broken(CadBroken::GradLanesDiffer {
+                    lanes: name,
+                    component: "val",
+                    scalar: sv,
+                    vector: vals[i],
+                });
             }
             for (comp, a, b) in [("gx", sg.x, grads[i].x), ("gy", sg.y, grads[i].y), ("gz", sg.z, grads[i].z)] {
                 if !same_bits(a, b) {
@@ -1820,10 +1861,11 @@ impl blaze_sim::Plant<CadBroken> for GradLanePlant {
     fn breaks(self) -> blaze_sim::Expect<CadBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::VectorDivReciprocal => blaze_sim::Expect::new(
-                stringify!(CadBroken::GradLanesDiffer { .. }),
-                |broken| matches!(broken, CadBroken::GradLanesDiffer { .. }),
-            ),
+            Self::VectorDivReciprocal => {
+                blaze_sim::Expect::new(stringify!(CadBroken::GradLanesDiffer { .. }), |broken| {
+                    matches!(broken, CadBroken::GradLanesDiffer { .. })
+                })
+            }
         }
     }
 }
@@ -1907,7 +1949,12 @@ fn scratch_reuse_matches_fresh_across_varied_tapes() -> Result<(), AllocFailure>
             ok(eval_grads(tape, pts, &mut v1, &mut g1, lanes, &mut reused));
             ok(eval_grads(tape, pts, &mut v2, &mut g2, lanes, &mut fresh));
             for i in 0..xs.len() {
-                assert!(same_bits(v1[i], v2[i]) && same_bits(g1[i].x, g2[i].x) && same_bits(g1[i].y, g2[i].y) && same_bits(g1[i].z, g2[i].z));
+                assert!(
+                    same_bits(v1[i], v2[i])
+                        && same_bits(g1[i].x, g2[i].x)
+                        && same_bits(g1[i].y, g2[i].y)
+                        && same_bits(g1[i].z, g2[i].z)
+                );
             }
         }
         let (iv1, ch1) = eval_box(tape, &b, &mut reused)?;
@@ -1978,7 +2025,9 @@ fn balanced_csg_combinators_and_sweep_polyline() {
     let mut spheres = test_vec([]);
     for i in 0..16 {
         let sp = ok(g.sphere(SphereOpts { radius: nm(4_000_000), .. }));
-        with alloc = alloc() { spheres.push(ok(g.place(sp, Placement::shift(nm(i * 6_000_000), Length::ZERO, Length::ZERO)))) };
+        with alloc = alloc() {
+            spheres.push(ok(g.place(sp, Placement::shift(nm(i * 6_000_000), Length::ZERO, Length::ZERO))))
+        };
     }
     let u_all: Solid<Outside> = ok(g.union_all(&spheres));
     assert_eq!(g.level(u_all.id()), Level::Outside);
@@ -2075,10 +2124,20 @@ fn gyroid_prop(t: &Draw) -> R {
         for i in 0..xs.len() {
             let (sv, sg) = ok(eval_grad(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut sc));
             if !same_bits(sv, vals[i]) {
-                return broken(CadBroken::GradLanesDiffer { lanes: name, component: "val", scalar: sv, vector: vals[i] });
+                return broken(CadBroken::GradLanesDiffer {
+                    lanes: name,
+                    component: "val",
+                    scalar: sv,
+                    vector: vals[i],
+                });
             }
             if !same_bits(sg.x, grads[i].x) || !same_bits(sg.y, grads[i].y) || !same_bits(sg.z, grads[i].z) {
-                return broken(CadBroken::GradLanesDiffer { lanes: name, component: "g", scalar: sg.x, vector: grads[i].x });
+                return broken(CadBroken::GradLanesDiffer {
+                    lanes: name,
+                    component: "g",
+                    scalar: sg.x,
+                    vector: grads[i].x,
+                });
             }
         }
     }
@@ -2131,7 +2190,11 @@ fn gyroid_bounded_intersection_and_validation() {
     let v0 = ok(eval_point(&tape, Vec3::ZERO, &mut sc));
     assert!((v0 - (-0.0005)).abs() < 1e-12);
     // Ray from outside hits the bounded gyroid lattice.
-    let hit = ok(ray(&tape, RayOpts { origin: Vec3::new(-0.05, 0.0, 0.0), dir: Vec3::new(1.0, 0.0, 0.0), max_t: 0.2, .. }, &mut sc));
+    let hit = ok(ray(
+        &tape,
+        RayOpts { origin: Vec3::new(-0.05, 0.0, 0.0), dir: Vec3::new(1.0, 0.0, 0.0), max_t: 0.2, .. },
+        &mut sc,
+    ));
     assert!(hit.is_some());
 }
 
@@ -2191,11 +2254,20 @@ fn ray_aabb_clipping_skips_misses_and_jumps_to_entry() {
     assert!(miss.is_none());
 
     // Ray starting 1000 m away hits exact sphere surface in <= 4 steps after jumping to t_enter.
-    let far_hit = some(ok(ray(
-        &t_sp,
-        RayOpts { origin: Vec3::new(-1000.0, 0.0, 0.0), dir: Vec3::new(1.0, 0.0, 0.0), max_t: 2000.0, most_steps: 4, .. },
-        &mut sc,
-    )), "far ray hits sphere");
+    let far_hit = some(
+        ok(ray(
+            &t_sp,
+            RayOpts {
+                origin: Vec3::new(-1000.0, 0.0, 0.0),
+                dir: Vec3::new(1.0, 0.0, 0.0),
+                max_t: 2000.0,
+                most_steps: 4,
+                ..
+            },
+            &mut sc,
+        )),
+        "far ray hits sphere",
+    );
     assert!((far_hit.t - 999.99).abs() < 1e-9, "got t = {}", far_hit.t);
     let n = some(far_hit.normal, "sphere normal");
     assert!((n.x - (-1.0)).abs() < 1e-9 && n.y.abs() < 1e-9 && n.z.abs() < 1e-9);
@@ -2203,34 +2275,50 @@ fn ray_aabb_clipping_skips_misses_and_jumps_to_entry() {
     // Ray hitting a box face dead-on (surface coincides with AABB face).
     let bx = ok(g.cuboid(BoxOpts { size: [nm(20_000_000); 3], .. }));
     let t_bx = ok(compile(&g, bx.id(), CompileOpts { alloc: alloc(), .. }));
-    let face_hit = some(ok(ray(
-        &t_bx,
-        RayOpts { origin: Vec3::new(-5.0, 0.0, 0.0), dir: Vec3::new(1.0, 0.0, 0.0), max_t: 20.0, .. },
-        &mut sc,
-    )), "ray hits box face");
+    let face_hit = some(
+        ok(ray(
+            &t_bx,
+            RayOpts { origin: Vec3::new(-5.0, 0.0, 0.0), dir: Vec3::new(1.0, 0.0, 0.0), max_t: 20.0, .. },
+            &mut sc,
+        )),
+        "ray hits box face",
+    );
     assert!((face_hit.t - 4.99).abs() < 1e-9, "got t = {}", face_hit.t);
 
     // Ray starting inside returns t = 0.
-    let inside_hit = some(ok(ray(
-        &t_sp,
-        RayOpts { origin: Vec3::ZERO, dir: Vec3::new(1.0, 0.0, 0.0), max_t: 1.0, most_steps: 0, .. },
-        &mut sc,
-    )), "inside hit");
+    let inside_hit = some(
+        ok(ray(
+            &t_sp,
+            RayOpts { origin: Vec3::ZERO, dir: Vec3::new(1.0, 0.0, 0.0), max_t: 1.0, most_steps: 0, .. },
+            &mut sc,
+        )),
+        "inside hit",
+    );
     assert_eq!(inside_hit.t, 0.0);
 
     // Empty solid misses immediately.
     let empty = ok(g.empty());
     let t_empty = ok(compile(&g, empty.id(), CompileOpts { alloc: alloc(), .. }));
-    assert!(ok(ray(&t_empty, RayOpts { origin: Vec3::ZERO, dir: Vec3::new(1.0, 0.0, 0.0), max_t: 10.0, most_steps: 0, .. }, &mut sc)).is_none());
+    assert!(
+        ok(ray(
+            &t_empty,
+            RayOpts { origin: Vec3::ZERO, dir: Vec3::new(1.0, 0.0, 0.0), max_t: 10.0, most_steps: 0, .. },
+            &mut sc
+        ))
+        .is_none()
+    );
 
     // Partially unbounded HalfSpace (z <= 0).
     let hs = ok(g.half_space(HalfSpaceOpts { .. }));
     let t_hs = ok(compile(&g, hs.id(), CompileOpts { alloc: alloc(), .. }));
-    let hs_hit = some(ok(ray(
-        &t_hs,
-        RayOpts { origin: Vec3::new(0.0, 0.0, 2.0), dir: Vec3::new(0.0, 0.0, -1.0), max_t: 10.0, .. },
-        &mut sc,
-    )), "hits half-space");
+    let hs_hit = some(
+        ok(ray(
+            &t_hs,
+            RayOpts { origin: Vec3::new(0.0, 0.0, 2.0), dir: Vec3::new(0.0, 0.0, -1.0), max_t: 10.0, .. },
+            &mut sc,
+        )),
+        "hits half-space",
+    );
     assert!((hs_hit.t - 2.0).abs() < 1e-9);
     // Ray above z = 0 pointing +z misses immediately.
     let hs_miss = ok(ray(
@@ -2278,7 +2366,9 @@ fn distance_between_aabb_lb_and_early_stops() {
     // Standard `distance_between` settles accurately around 0.08m.
     let exact_gap = ok(distance_between(&t1, &t2, DistanceOpts { tolerance: 1e-4, .. }, &mut sc));
     match exact_gap {
-        Gap::Settled(iv) => assert!(iv.lo() <= 0.08 + 1e-9 && iv.hi() >= 0.08 - 1e-9 && iv.hi() - iv.lo() <= 1e-4, "got {:?}", iv),
+        Gap::Settled(iv) => {
+            assert!(iv.lo() <= 0.08 + 1e-9 && iv.hi() >= 0.08 - 1e-9 && iv.hi() - iv.lo() <= 1e-4, "got {:?}", iv)
+        }
         other @ (Gap::BudgetSpent { .. } | Gap::Empty) => panic!("expected Settled, got {other:?}"),
     }
 
@@ -2304,7 +2394,11 @@ fn grid3_coarse_summary_sound_and_round_trips() -> Result<(), AllocFailure> {
     for k in 0..dims[2] {
         for j in 0..dims[1] {
             for i in 0..dims[0] {
-                let p = Vec3::new(origin[0] + f64::from(i) * step, origin[1] + f64::from(j) * step, origin[2] + f64::from(k) * step);
+                let p = Vec3::new(
+                    origin[0] + f64::from(i) * step,
+                    origin[1] + f64::from(j) * step,
+                    origin[2] + f64::from(k) * step,
+                );
                 with alloc = alloc() { values.push(p.length() - r) };
             }
         }
@@ -2314,14 +2408,7 @@ fn grid3_coarse_summary_sound_and_round_trips() -> Result<(), AllocFailure> {
     let rd = ok(g.redistance(sp));
     ok(g.attach_grid(
         rd,
-        GridOpts {
-            origin: origin_nm.map(nm),
-            step: nm(step_nm),
-            dims,
-            values: &values,
-            band: nm(2_000_000),
-            ..
-        },
+        GridOpts { origin: origin_nm.map(nm), step: nm(step_nm), dims, values: &values, band: nm(2_000_000), .. },
     ));
     let tape = ok(compile(&g, rd.id(), CompileOpts { alloc: alloc(), .. }));
 
@@ -2411,11 +2498,10 @@ fn check_grad_matches_fd(tape: &Tape<'_>, p: Vec3, sc: &mut Scratch<'_>) {
 fn guided_loft_rails_continuity_and_invariants() -> Result<(), AllocFailure> {
     let mut g = graph(NoPlant);
     let p_circ = ok(g.profile(ProfileOpts { profile: Profile::Circle { radius: Length::mm(10.0) }, .. }));
-    let p_rrect = ok(g
-        .profile(ProfileOpts {
-            profile: Profile::RoundedRect { width: Length::mm(20.0), height: Length::mm(20.0), radius: Length::mm(5.0) },
-            ..
-        }));
+    let p_rrect = ok(g.profile(ProfileOpts {
+        profile: Profile::RoundedRect { width: Length::mm(20.0), height: Length::mm(20.0), radius: Length::mm(5.0) },
+        ..
+    }));
 
     // Natural C2 side rail: exact mid-span value at z = 25 mm is 19.0625 mm (0.0190625 m).
     let side_pts = [
@@ -2434,14 +2520,13 @@ fn guided_loft_rails_continuity_and_invariants() -> Result<(), AllocFailure> {
         GuidedStation { z: Length::mm(50.0), profile: p_rrect, .. },
         GuidedStation { z: Length::mm(100.0), profile: p_circ, .. },
     ];
-    let loft = ok(g
-        .guided_loft(GuidedLoftOpts {
-            stations: &stations,
-            side_rail: Some(GuideRail { points: &side_pts }),
-            ridge_rail: Some(GuideRail { points: &ridge_pts }),
-            continuity: LoftContinuity::CurvatureC2,
-            ..
-        }));
+    let loft = ok(g.guided_loft(GuidedLoftOpts {
+        stations: &stations,
+        side_rail: Some(GuideRail { points: &side_pts }),
+        ridge_rail: Some(GuideRail { points: &ridge_pts }),
+        continuity: LoftContinuity::CurvatureC2,
+        ..
+    }));
     assert_eq!(g.level(loft.id()), Level::Bound);
 
     let tape = ok(compile(&g, loft.id(), CompileOpts { alloc: alloc(), .. }));
@@ -2527,26 +2612,24 @@ fn guided_loft_rails_continuity_and_invariants() -> Result<(), AllocFailure> {
 
     // Digest sensitivity & deduplication: changing one rail control point changes digest;
     // rebuilding identical loft reuses the exact same NodeId.
-    let loft_dup = ok(g
-        .guided_loft(GuidedLoftOpts {
-            stations: &stations,
-            side_rail: Some(GuideRail { points: &side_pts }),
-            ridge_rail: Some(GuideRail { points: &ridge_pts }),
-            continuity: LoftContinuity::CurvatureC2,
-            ..
-        }));
+    let loft_dup = ok(g.guided_loft(GuidedLoftOpts {
+        stations: &stations,
+        side_rail: Some(GuideRail { points: &side_pts }),
+        ridge_rail: Some(GuideRail { points: &ridge_pts }),
+        continuity: LoftContinuity::CurvatureC2,
+        ..
+    }));
     assert_eq!(loft_dup.id(), loft.id());
 
     let mut side_bumped = side_pts;
     side_bumped[1].value = Length::mm(22.5);
-    let loft_changed = ok(g
-        .guided_loft(GuidedLoftOpts {
-            stations: &stations,
-            side_rail: Some(GuideRail { points: &side_bumped }),
-            ridge_rail: Some(GuideRail { points: &ridge_pts }),
-            continuity: LoftContinuity::CurvatureC2,
-            ..
-        }));
+    let loft_changed = ok(g.guided_loft(GuidedLoftOpts {
+        stations: &stations,
+        side_rail: Some(GuideRail { points: &side_bumped }),
+        ridge_rail: Some(GuideRail { points: &ridge_pts }),
+        continuity: LoftContinuity::CurvatureC2,
+        ..
+    }));
     assert_ne!(g.digest(loft_changed.id()), g.digest(loft.id()));
 
     // Center rails, twist, and cap_round compile and stay interval-sound.
@@ -2558,18 +2641,21 @@ fn guided_loft_rails_continuity_and_invariants() -> Result<(), AllocFailure> {
         GuidedStation { z: Length::mm(0.0), profile: p_rrect, scale: [1.0, 0.8], twist: Angle::ZERO, .. },
         GuidedStation { z: Length::mm(100.0), profile: p_rrect, scale: [1.3, 1.1], twist: Angle::degrees(30.0), .. },
     ];
-    let twisted = ok(g
-        .guided_loft(GuidedLoftOpts {
-            stations: &twisted_stations,
-            center_x_rail: Some(GuideRail { points: &cx_pts }),
-            continuity: LoftContinuity::SmoothC1,
-            cap_round: Length::mm(3.0),
-            ..
-        }));
+    let twisted = ok(g.guided_loft(GuidedLoftOpts {
+        stations: &twisted_stations,
+        center_x_rail: Some(GuideRail { points: &cx_pts }),
+        continuity: LoftContinuity::SmoothC1,
+        cap_round: Length::mm(3.0),
+        ..
+    }));
     let t_tw = ok(compile(&g, twisted.id(), CompileOpts { alloc: alloc(), .. }));
     // Centerline at z = 50 mm is shifted to x = 4 mm (inside the solid).
     assert!(ok(eval_point(&t_tw, Vec3::new(0.004, 0.0, 0.050), &mut sc)) < 0.0);
-    check_box_contains_samples(&t_tw, &Aabb3::new(Vec3::new(-0.015, -0.015, -0.002), Vec3::new(0.025, 0.015, 0.020)), &mut sc)?;
+    check_box_contains_samples(
+        &t_tw,
+        &Aabb3::new(Vec3::new(-0.015, -0.015, -0.002), Vec3::new(0.025, 0.015, 0.020)),
+        &mut sc,
+    )?;
 
     // Validation errors.
     assert!(matches!(
@@ -2599,26 +2685,25 @@ fn variable_blends_and_offsets_selective_and_sound() -> Result<(), AllocFailure>
     let sharp = ok(g.union(box_a, box_b));
 
     // 1. Variable round union with Linear profile along (+5, +5, z) selected by Capsule.
-    let v_round = ok(g
-        .variable_round_union(
-            box_a,
-            box_b,
-            VariableBlendOpts {
-                profile: RadiusProfile::Linear {
-                    from: [Length::mm(5.0), Length::mm(5.0), Length::mm(-20.0)],
-                    to: [Length::mm(5.0), Length::mm(5.0), Length::mm(20.0)],
-                    r0: Length::mm(2.0),
-                    r1: Length::mm(6.0),
-                },
-                select: EdgeSelect::Capsule {
-                    a: [Length::mm(5.0), Length::mm(5.0), Length::mm(-20.0)],
-                    b: [Length::mm(5.0), Length::mm(5.0), Length::mm(20.0)],
-                    radius: Length::mm(4.0),
-                    fade: Length::mm(3.0),
-                },
-                ..
+    let v_round = ok(g.variable_round_union(
+        box_a,
+        box_b,
+        VariableBlendOpts {
+            profile: RadiusProfile::Linear {
+                from: [Length::mm(5.0), Length::mm(5.0), Length::mm(-20.0)],
+                to: [Length::mm(5.0), Length::mm(5.0), Length::mm(20.0)],
+                r0: Length::mm(2.0),
+                r1: Length::mm(6.0),
             },
-        ));
+            select: EdgeSelect::Capsule {
+                a: [Length::mm(5.0), Length::mm(5.0), Length::mm(-20.0)],
+                b: [Length::mm(5.0), Length::mm(5.0), Length::mm(20.0)],
+                radius: Length::mm(4.0),
+                fade: Length::mm(3.0),
+            },
+            ..
+        },
+    ));
 
     let t_sharp = ok(compile(&g, sharp.id(), CompileOpts { alloc: alloc(), .. }));
     let t_round = ok(compile(&g, v_round.id(), CompileOpts { alloc: alloc(), .. }));
@@ -2650,20 +2735,19 @@ fn variable_blends_and_offsets_selective_and_sound() -> Result<(), AllocFailure>
         RadiusStop { at: Length::mm(0.0), radius: Length::mm(4.0) },
         RadiusStop { at: Length::mm(15.0), radius: Length::mm(1.0) },
     ];
-    let v_diff = ok(g
-        .variable_round_difference(
-            block,
-            slot,
-            VariableBlendOpts {
-                profile: RadiusProfile::Curve { origin: [Length::ZERO; 3], axis: [0.0, 0.0, 1.0], stops: &stops },
-                select: EdgeSelect::Box {
-                    lo: [Length::mm(-10.0), Length::mm(4.0), Length::mm(-16.0)],
-                    hi: [Length::mm(10.0), Length::mm(16.0), Length::mm(16.0)],
-                    fade: Length::mm(2.0),
-                },
-                ..
+    let v_diff = ok(g.variable_round_difference(
+        block,
+        slot,
+        VariableBlendOpts {
+            profile: RadiusProfile::Curve { origin: [Length::ZERO; 3], axis: [0.0, 0.0, 1.0], stops: &stops },
+            select: EdgeSelect::Box {
+                lo: [Length::mm(-10.0), Length::mm(4.0), Length::mm(-16.0)],
+                hi: [Length::mm(10.0), Length::mm(16.0), Length::mm(16.0)],
+                fade: Length::mm(2.0),
             },
-        ));
+            ..
+        },
+    ));
     let t_diff = ok(compile(&g, v_diff.id(), CompileOpts { alloc: alloc(), .. }));
     // Pocket lip edge where block (+Y=15mm) meets slot (+X=6mm): more rounded at z = 0 (r = 4mm) than z = 14mm (r ≈ 1mm).
     let d_mid = ok(eval_point(&t_diff, Vec3::new(0.006, 0.015, 0.0), &mut sc));
@@ -2671,20 +2755,19 @@ fn variable_blends_and_offsets_selective_and_sound() -> Result<(), AllocFailure>
     assert!(d_mid > d_end && d_end > 0.0, "expected larger difference round at z=0: mid={d_mid} end={d_end}");
 
     // 3. Variable chamfer union with EdgeSelect::Ball.
-    let v_chamf = ok(g
-        .variable_chamfer_union(
-            box_a,
-            box_b,
-            VariableBlendOpts {
-                profile: RadiusProfile::Constant(Length::mm(4.0)),
-                select: EdgeSelect::Ball {
-                    center: [Length::mm(5.0), Length::mm(5.0), Length::ZERO],
-                    radius: Length::mm(4.0),
-                    fade: Length::mm(2.0),
-                },
-                ..
+    let v_chamf = ok(g.variable_chamfer_union(
+        box_a,
+        box_b,
+        VariableBlendOpts {
+            profile: RadiusProfile::Constant(Length::mm(4.0)),
+            select: EdgeSelect::Ball {
+                center: [Length::mm(5.0), Length::mm(5.0), Length::ZERO],
+                radius: Length::mm(4.0),
+                fade: Length::mm(2.0),
             },
-        ));
+            ..
+        },
+    ));
     let t_chamf = ok(compile(&g, v_chamf.id(), CompileOpts { alloc: alloc(), .. }));
     assert!(ok(eval_point(&t_chamf, Vec3::new(0.005, 0.005, 0.0), &mut sc)) < 0.0);
     assert!(ok(eval_point(&t_chamf, Vec3::new(-0.005, -0.005, 0.0), &mut sc)).abs() < 1e-12);
@@ -2775,8 +2858,8 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
         }
     });
 
-    let channel = ok(g
-        .sweep_frames(SweepFramesOpts { frames: &frames, section: SweepCrossSection::Channel, closed: false, .. }));
+    let channel =
+        ok(g.sweep_frames(SweepFramesOpts { frames: &frames, section: SweepCrossSection::Channel, closed: false, .. }));
     let t_chan = ok(compile(&g, channel.id(), CompileOpts { alloc: alloc(), .. }));
     let mut sc = Scratch::new(alloc());
 
@@ -2791,7 +2874,8 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
             assert!(fp < 0.0, "frame {i} point not inside swept channel: fp={fp}");
         }
         if i + 1 < N {
-            let q = Vec3::new(frames[i + 1].point[0].as_m(), frames[i + 1].point[1].as_m(), frames[i + 1].point[2].as_m());
+            let q =
+                Vec3::new(frames[i + 1].point[0].as_m(), frames[i + 1].point[1].as_m(), frames[i + 1].point[2].as_m());
             let mid = (p + q) * 0.5;
             assert!(ok(eval_point(&t_chan, mid, &mut sc)) < 0.0, "segment {i} midpoint not inside swept channel");
         }
@@ -2800,10 +2884,17 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
     // Verify tapered depth (along normal) and width (along binormal) near start vs near end.
     let mut seg_check = |idx: usize, depth_in: f64, depth_out: f64, width_in: f64, width_out: f64| {
         let a = Vec3::new(frames[idx].point[0].as_m(), frames[idx].point[1].as_m(), frames[idx].point[2].as_m());
-        let b = Vec3::new(frames[idx + 1].point[0].as_m(), frames[idx + 1].point[1].as_m(), frames[idx + 1].point[2].as_m());
+        let b = Vec3::new(
+            frames[idx + 1].point[0].as_m(),
+            frames[idx + 1].point[1].as_m(),
+            frames[idx + 1].point[2].as_m(),
+        );
         let mid = (a + b) * 0.5;
         let z_ax = some((b - a).normalized(), "nonzero frame vector");
-        let n_avg = some((Vec3::from_array(frames[idx].normal) + Vec3::from_array(frames[idx + 1].normal)).normalized(), "nonzero frame vector");
+        let n_avg = some(
+            (Vec3::from_array(frames[idx].normal) + Vec3::from_array(frames[idx + 1].normal)).normalized(),
+            "nonzero frame vector",
+        );
         let y_ax = some((n_avg - z_ax * n_avg.dot(z_ax)).normalized(), "nonzero frame vector");
         let x_ax = some(y_ax.cross(z_ax).normalized(), "nonzero frame vector");
         assert!(ok(eval_point(&t_chan, mid + y_ax * depth_in, &mut sc)) < 0.0);
@@ -2817,8 +2908,16 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
     seg_check(7, 0.0020, 0.0040, 0.0035, 0.0060);
 
     // Interval soundness over boxes along the swept channel.
-    check_box_contains_samples(&t_chan, &Aabb3::new(Vec3::new(0.044, -0.005, -0.004), Vec3::new(0.056, 0.015, 0.006)), &mut sc)?;
-    check_box_contains_samples(&t_chan, &Aabb3::new(Vec3::new(-0.005, 0.044, 0.004), Vec3::new(0.015, 0.056, 0.016)), &mut sc)?;
+    check_box_contains_samples(
+        &t_chan,
+        &Aabb3::new(Vec3::new(0.044, -0.005, -0.004), Vec3::new(0.056, 0.015, 0.006)),
+        &mut sc,
+    )?;
+    check_box_contains_samples(
+        &t_chan,
+        &Aabb3::new(Vec3::new(-0.005, 0.044, 0.004), Vec3::new(0.015, 0.056, 0.016)),
+        &mut sc,
+    )?;
 
     // Closed circular bead with smooth joins around a 6-frame ring.
     let ring: [SweepFrame; 6] = core::array::from_fn(|k| {
@@ -2833,14 +2932,13 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
             depth: Length::mm(d),
         }
     });
-    let bead = ok(g
-        .sweep_frames(SweepFramesOpts {
-            frames: &ring,
-            section: SweepCrossSection::Circular,
-            closed: true,
-            smooth_join: Length::mm(0.5),
-            ..
-        }));
+    let bead = ok(g.sweep_frames(SweepFramesOpts {
+        frames: &ring,
+        section: SweepCrossSection::Circular,
+        closed: true,
+        smooth_join: Length::mm(0.5),
+        ..
+    }));
     let t_bead = ok(compile(&g, bead.id(), CompileOpts { alloc: alloc(), .. }));
     for i in 0..6 {
         let j = (i + 1) % 6;
@@ -2849,7 +2947,11 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
         assert!(ok(eval_point(&t_bead, a, &mut sc)) < 0.0);
         assert!(ok(eval_point(&t_bead, (a + b) * 0.5, &mut sc)) < 0.0);
     }
-    check_box_contains_samples(&t_bead, &Aabb3::new(Vec3::new(0.020, -0.010, -0.006), Vec3::new(0.036, 0.010, 0.006)), &mut sc)?;
+    check_box_contains_samples(
+        &t_bead,
+        &Aabb3::new(Vec3::new(0.020, -0.010, -0.006), Vec3::new(0.036, 0.010, 0.006)),
+        &mut sc,
+    )?;
 
     // Exercise HalfRound, VGroove, and Rectangular cross sections.
     for sec in [
@@ -2869,7 +2971,11 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
 
     // Validation checks.
     assert!(matches!(
-        g.sweep_frames(SweepFramesOpts { frames: &frames[..2], section: SweepCrossSection::Rectangular { round: nm(i64::MAX) }, .. }),
+        g.sweep_frames(SweepFramesOpts {
+            frames: &frames[..2],
+            section: SweepCrossSection::Rectangular { round: nm(i64::MAX) },
+            ..
+        }),
         Err(CadError::Argument { kind: NodeKind::SweepFrames, arg: "round", .. })
     ));
     assert!(matches!(
@@ -2900,16 +3006,15 @@ fn involute_gear_tooth_count_pitch_radius_and_bore() {
     assert!((r_outer.as_mm() - 18.0).abs() < 1e-9);
     assert!((r_root.as_mm() - 13.5).abs() < 1e-9);
 
-    let gear = ok(g
-        .involute_gear(crate::GearOpts {
-            teeth,
-            module,
-            height,
-            bore: Some(bore),
-            root_fillet: Length::mm(0.4),
-            name: Some("spur16"),
-            ..
-        }));
+    let gear = ok(g.involute_gear(crate::GearOpts {
+        teeth,
+        module,
+        height,
+        bore: Some(bore),
+        root_fillet: Length::mm(0.4),
+        name: Some("spur16"),
+        ..
+    }));
     let t = ok(compile(&g, gear.id(), CompileOpts { alloc: alloc(), .. }));
 
     // Center bore is empty, hub is solid, outside tip radius is empty.
@@ -2937,13 +3042,7 @@ fn involute_gear_tooth_count_pitch_radius_and_bore() {
 
     // Property sweep across several tooth counts (no bore, with and without fillet).
     for z in [8u32, 12, 20] {
-        let s = ok(g
-            .involute_gear(crate::GearOpts {
-                teeth: z,
-                module: Length::mm(1.5),
-                height: Length::mm(6.0),
-                ..
-            }));
+        let s = ok(g.involute_gear(crate::GearOpts { teeth: z, module: Length::mm(1.5), height: Length::mm(6.0), .. }));
         let tp = ok(compile(&g, s.id(), CompileOpts { alloc: alloc(), .. }));
         assert!(ok(eval_point(&tp, Vec3::ZERO, &mut sc)) < 0.0);
         let rp = crate::gear_pitch_radius(z, Length::mm(1.5)).as_m();
@@ -2982,16 +3081,15 @@ fn helical_thread_pitch_periodicity_and_lead_chamfer() {
     let pitch = Length::mm(2.0);
     let turns = 5.0;
 
-    let thread = ok(g
-        .helical_thread(crate::ThreadOpts {
-            minor_r,
-            major_r,
-            pitch,
-            turns,
-            profile: crate::ThreadProfile::IsoMetric60,
-            name: Some("m10x2"),
-            ..
-        }));
+    let thread = ok(g.helical_thread(crate::ThreadOpts {
+        minor_r,
+        major_r,
+        pitch,
+        turns,
+        profile: crate::ThreadProfile::IsoMetric60,
+        name: Some("m10x2"),
+        ..
+    }));
     let t = ok(compile(&g, thread.id(), CompileOpts { alloc: alloc(), .. }));
 
     // Core inside, outside major radius outside.
@@ -3016,16 +3114,15 @@ fn helical_thread_pitch_periodicity_and_lead_chamfer() {
     assert!((va - vb).abs() < 1e-6, "helical half-turn phase mismatch: {va} vs {vb}");
 
     // Trapezoidal profile with lead chamfer removes outer crest corner at ends.
-    let trap = ok(g
-        .helical_thread(crate::ThreadOpts {
-            minor_r,
-            major_r,
-            pitch,
-            turns,
-            lead_chamfer: Length::mm(0.8),
-            profile: crate::ThreadProfile::Trapezoidal,
-            ..
-        }));
+    let trap = ok(g.helical_thread(crate::ThreadOpts {
+        minor_r,
+        major_r,
+        pitch,
+        turns,
+        lead_chamfer: Length::mm(0.8),
+        profile: crate::ThreadProfile::Trapezoidal,
+        ..
+    }));
     let t_trap = ok(compile(&g, trap.id(), CompileOpts { alloc: alloc(), .. }));
     // At z = +half_h - 0.05 mm, the chamfered outer radius is ~4.25 mm, so r = 4.9 mm is outside.
     assert!(ok(eval_point(&t_trap, Vec3::new(0.0049, 0.0, 0.00495), &mut sc)) > 0.0);
@@ -3064,18 +3161,13 @@ fn extrude_profile_with_holes_multi_hole() {
         Profile::Polygon { points: &hole_left },
         Profile::Polygon { points: &hole_right },
     ];
-    let plate = ok(g
-        .extrude_profile_with_holes(
-            crate::ProfileWithHoles {
-                outer: Profile::RoundedRect {
-                    width: Length::mm(60.0),
-                    height: Length::mm(30.0),
-                    radius: Length::mm(4.0),
-                },
-                holes: &holes,
-            },
-            crate::ExtrudeOpts { height: Length::mm(8.0), name: Some("bracket"), .. },
-        ));
+    let plate = ok(g.extrude_profile_with_holes(
+        crate::ProfileWithHoles {
+            outer: Profile::RoundedRect { width: Length::mm(60.0), height: Length::mm(30.0), radius: Length::mm(4.0) },
+            holes: &holes,
+        },
+        crate::ExtrudeOpts { height: Length::mm(8.0), name: Some("bracket"), .. },
+    ));
     let t = ok(compile(&g, plate.id(), CompileOpts { alloc: alloc(), .. }));
 
     // Solid web points inside; all 3 holes strictly outside throughout z including near caps.
@@ -3102,12 +3194,7 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
     ];
     let w_arc = [1.0, core::f64::consts::FRAC_1_SQRT_2, 1.0];
     let k_arc = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-    let arc = crate::NurbsCurve3 {
-        degree: 2,
-        control_points: &ctrl_arc,
-        weights: &w_arc,
-        knots: &k_arc,
-    };
+    let arc = crate::NurbsCurve3 { degree: 2, control_points: &ctrl_arc, weights: &w_arc, knots: &k_arc };
 
     // Endpoint interpolation.
     let p0 = ok(arc.eval(0.0));
@@ -3142,15 +3229,13 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
         [Length::mm(40.0), Length::mm(10.0), Length::mm(60.0)],
     ];
     let w3 = [1.0, 1.5, 0.8, 1.2, 1.0];
-    let k3 = LinearGuard::new(ok(crate::clamped_uniform_knots(ctrl3.len(), 3, alloc())), |v: Vec<_>| v.drop_with(alloc()));
-    let curve = crate::NurbsCurve3 {
-        degree: 3,
-        control_points: &ctrl3,
-        weights: &w3,
-        knots: &k3,
-    };
-    let frames = LinearGuard::new(ok(curve
-        .sample_bishop_frames(10, Length::mm(4.0), Length::mm(4.0), Vec3::new(0.0, 1.0, 0.0), alloc())), |v: Vec<_>| v.drop_with(alloc()));
+    let k3 =
+        LinearGuard::new(ok(crate::clamped_uniform_knots(ctrl3.len(), 3, alloc())), |v: Vec<_>| v.drop_with(alloc()));
+    let curve = crate::NurbsCurve3 { degree: 3, control_points: &ctrl3, weights: &w3, knots: &k3 };
+    let frames = LinearGuard::new(
+        ok(curve.sample_bishop_frames(10, Length::mm(4.0), Length::mm(4.0), Vec3::new(0.0, 1.0, 0.0), alloc())),
+        |v: Vec<_>| v.drop_with(alloc()),
+    );
     assert_eq!(frames.len(), 10);
     for fr in frames.iter() {
         let t_v = Vec3::from_array(fr.tangent);
@@ -3159,12 +3244,7 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
         assert!((n_v.length() - 1.0).abs() < 1e-9);
         assert!(t_v.dot(n_v).abs() < 1e-9);
     }
-    let swept = ok(g
-        .sweep_frames(SweepFramesOpts {
-            frames: &frames,
-            section: SweepCrossSection::Circular,
-            ..
-        }));
+    let swept = ok(g.sweep_frames(SweepFramesOpts { frames: &frames, section: SweepCrossSection::Circular, .. }));
     let ts = ok(compile(&g, swept.id(), CompileOpts { alloc: alloc(), .. }));
     assert!(ok(eval_point(&ts, ok(curve.eval(0.5)), &mut sc)) < 0.0);
 
@@ -3175,12 +3255,11 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
         GuidedStation { z: Length::mm(0.0), profile: prof_c, .. },
         GuidedStation { z: Length::mm(60.0), profile: prof_c, .. },
     ];
-    let loft = ok(g
-        .guided_loft(GuidedLoftOpts {
-            stations: &stations,
-            center_x_rail: Some(GuideRail { points: &rail_pts }),
-            ..
-        }));
+    let loft = ok(g.guided_loft(GuidedLoftOpts {
+        stations: &stations,
+        center_x_rail: Some(GuideRail { points: &rail_pts }),
+        ..
+    }));
     let tl = ok(compile(&g, loft.id(), CompileOpts { alloc: alloc(), .. }));
     let mid_p = ok(curve.eval(0.5));
     assert!(ok(eval_point(&tl, Vec3::new(mid_p.x, 0.0, mid_p.z), &mut sc)) < 0.0);
@@ -3194,8 +3273,10 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
     };
     assert!((bez.eval(0.0) - Vec3::ZERO).length() < 1e-12);
     assert!((bez.eval(1.0) - Vec3::new(0.030, 0.0, 0.020)).length() < 1e-12);
-    let bframes = LinearGuard::new(ok(bez
-        .sample_bishop_frames(8, Length::mm(3.0), Length::mm(3.0), Vec3::new(0.0, 0.0, 1.0), alloc())), |v: Vec<_>| v.drop_with(alloc()));
+    let bframes = LinearGuard::new(
+        ok(bez.sample_bishop_frames(8, Length::mm(3.0), Length::mm(3.0), Vec3::new(0.0, 0.0, 1.0), alloc())),
+        |v: Vec<_>| v.drop_with(alloc()),
+    );
     let bswept = ok(g.sweep_frames(SweepFramesOpts { frames: &bframes, .. }));
     let tb = ok(compile(&g, bswept.id(), CompileOpts { alloc: alloc(), .. }));
     assert!(ok(eval_point(&tb, bez.eval(0.5), &mut sc)) < 0.0);
@@ -3206,14 +3287,13 @@ fn text3d_watertight_emboss_and_engrave() -> Result<(), AllocFailure> {
     let mut g = Graph::new(GraphOpts { alloc: alloc(), .. });
     let mut sc = Scratch::new(alloc());
 
-    let label = ok(g
-        .text3d(crate::Text3dOpts {
-            text: "BLAZE-09!",
-            height: Length::mm(10.0),
-            depth: Length::mm(2.0),
-            name: Some("serial"),
-            ..
-        }));
+    let label = ok(g.text3d(crate::Text3dOpts {
+        text: "BLAZE-09!",
+        height: Length::mm(10.0),
+        depth: Length::mm(2.0),
+        name: Some("serial"),
+        ..
+    }));
     let t = ok(compile(&g, label.id(), CompileOpts { alloc: alloc(), .. }));
     let b = t.aabb();
     assert!(b.hi.z <= 0.001 + 1e-6 && b.lo.z >= -0.001 - 1e-6);
@@ -3224,33 +3304,25 @@ fn text3d_watertight_emboss_and_engrave() -> Result<(), AllocFailure> {
     assert!(ok(eval_point(&t, Vec3::new(0.0, 0.0, -0.003), &mut sc)) > 0.0);
 
     // Single glyph "I" centered at origin has vertical centerline stroke at x = 0, y = 0, z = 0.
-    let glyph_i = ok(g
-        .text3d(crate::Text3dOpts {
-            text: "I",
-            height: Length::mm(10.0),
-            depth: Length::mm(2.0),
-            ..
-        }));
+    let glyph_i = ok(g.text3d(crate::Text3dOpts { text: "I", height: Length::mm(10.0), depth: Length::mm(2.0), .. }));
     let ti = ok(compile(&g, glyph_i.id(), CompileOpts { alloc: alloc(), .. }));
     assert!(ok(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0), &mut sc)) < 0.0);
     assert!(ok(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0009), &mut sc)) < 0.0);
     assert!(ok(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0011), &mut sc)) > 0.0);
-    check_box_contains_samples(&ti, &Aabb3::new(Vec3::new(-0.005, -0.006, -0.002), Vec3::new(0.005, 0.006, 0.002)), &mut sc)?;
+    check_box_contains_samples(
+        &ti,
+        &Aabb3::new(Vec3::new(-0.005, -0.006, -0.002), Vec3::new(0.005, 0.006, 0.002)),
+        &mut sc,
+    )?;
 
     // Emboss and engrave onto a plate cleanly.
-    let plate = ok(g
-        .cuboid(BoxOpts {
-            size: [Length::mm(30.0), Length::mm(16.0), Length::mm(4.0)],
-            ..
-        }));
-    let raised = ok(g
-        .place(glyph_i, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(2.5))));
+    let plate = ok(g.cuboid(BoxOpts { size: [Length::mm(30.0), Length::mm(16.0), Length::mm(4.0)], .. }));
+    let raised = ok(g.place(glyph_i, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(2.5))));
     let embossed = ok(g.union(plate, raised));
     let te = ok(compile(&g, embossed.id(), CompileOpts { alloc: alloc(), .. }));
     assert!(ok(eval_point(&te, Vec3::new(0.0, 0.0, 0.003), &mut sc)) < 0.0);
 
-    let recessed = ok(g
-        .place(glyph_i, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(1.5))));
+    let recessed = ok(g.place(glyph_i, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(1.5))));
     let engraved = ok(g.difference(plate, recessed));
     let tg = ok(compile(&g, engraved.id(), CompileOpts { alloc: alloc(), .. }));
     assert!(ok(eval_point(&tg, Vec3::new(0.0, 0.0, 0.0018), &mut sc)) > 0.0);

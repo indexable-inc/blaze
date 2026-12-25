@@ -4,17 +4,17 @@ type Id = code_store::Id;
 type Digest = code_store::Digest;
 
 #[derive(Debug)]
-pub type Error {
-    Disk(store::Error) |
-    Rejected
-}
+pub type Error { Disk(store::Error) | Rejected }
 
 impl super::Branch<'_> {
     /// Stage outside the store handle. Keep the read root pinned. For a
     /// retry, reopen against the same read and repeat the check.
-    pub fn transaction<'b>(self, author: Digest, message: Digest, changes: &'b mut [code_store::Change])
-        -> Result<code_store::Transaction<'b>,code_store::Error>
-    {
+    pub fn transaction<'b>(
+        self,
+        author: Digest,
+        message: Digest,
+        changes: &'b mut [code_store::Change],
+    ) -> Result<code_store::Transaction<'b>, code_store::Error> {
         let mut n = 0;
         for c in self.imported.changes(self.read()) {
             *changes.get_mut(n).ok_or(code_store::Error::Scratch)? = c;
@@ -26,23 +26,34 @@ impl super::Branch<'_> {
 
 /// Supply the union of old and new edges. The checker sees the exact delta
 /// and the intersection with concurrent changes. Never reuse a verdict.
-pub fn publish(cx: &runtime::Cx, db: &store::Store<'_>, branch: &str,
-    proposal: &code_store::Proposal<'_>, verdict: code_store::Verdict)
-    -> Result<code_store::Landing,Error>
-{
+pub fn publish(
+    cx: &runtime::Cx,
+    db: &store::Store<'_>,
+    branch: &str,
+    proposal: &code_store::Proposal<'_>,
+    verdict: code_store::Verdict,
+) -> Result<code_store::Landing, Error> {
     let append = proposal.verdict(verdict).ok_or(Error::Rejected)?;
     code_store::disk::land(cx, db, branch, &append).map_err(Error::Disk)
 }
 
 /// Follow writes to this identity, including removals, across session
 /// boundaries. Start with the pinned branch head and resume at the parent.
-pub fn history(cx: &runtime::Cx, db: &store::Store<'_>, mut cursor: code_store::Root, id: Id,
-    move mut visit: impl FnMut(Digest, &code_store::disk::Record) -> bool) -> Result<(),store::Error>
-{
+pub fn history(
+    cx: &runtime::Cx,
+    db: &store::Store<'_>,
+    mut cursor: code_store::Root,
+    id: Id,
+    move mut visit: impl FnMut(Digest, &code_store::disk::Record) -> bool,
+) -> Result<(), store::Error> {
     while cursor.is_some() {
         let found = code_store::disk::why(cx, db, cursor, id)?;
-        let Some((at, record)) = found else { break; };
-        if !visit(at, &record) { break; }
+        let Some((at, record)) = found else {
+            break;
+        };
+        if !visit(at, &record) {
+            break;
+        }
         cursor = record.parent;
     }
     Ok(())

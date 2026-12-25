@@ -63,11 +63,7 @@ pub fn damerau_levenshtein(a: &str, b: &str) -> Option<usize> {
             let sub = prev1[j - 1].saturating_add(cost);
             let mut cell = del.min(ins).min(sub);
 
-            if i > 1
-                && j > 1
-                && a_i == bb[j - 2].to_ascii_lowercase()
-                && ab[i - 2].to_ascii_lowercase() == b_j
-            {
+            if i > 1 && j > 1 && a_i == bb[j - 2].to_ascii_lowercase() && ab[i - 2].to_ascii_lowercase() == b_j {
                 let trans = prev2[j - 2].saturating_add(1);
                 if trans < cell {
                     cell = trans;
@@ -112,12 +108,7 @@ fn starts_with_ignore_ascii_case(candidate: &str, prefix: &str) -> bool {
     }
 }
 
-fn consider_distance<'a>(
-    query: &str,
-    compare: &str,
-    canonical: &'a str,
-    best: &mut Option<(&'a str, usize)>,
-) {
+fn consider_distance<'a>(query: &str, compare: &str, canonical: &'a str, best: &mut Option<(&'a str, usize)>) {
     let Some(dist) = damerau_levenshtein(query, compare) else {
         return;
     };

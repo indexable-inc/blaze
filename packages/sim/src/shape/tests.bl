@@ -52,14 +52,7 @@ mod edge_first {
         let mut with_pair = 0;
         for seed in 0..u64::from(CASES) {
             let tape = seeded(seed);
-            let keys = vec_shaped(
-                &tape,
-                0..=64,
-                "keys",
-                |tape| tape.next_u64("key"),
-                Elements::Free,
-                repetition,
-            );
+            let keys = vec_shaped(&tape, 0..=64, "keys", |tape| tape.next_u64("key"), Elements::Free, repetition);
             if has_equal_pair(&keys) {
                 with_pair += 1;
             }
@@ -149,11 +142,7 @@ mod edge_first {
         let keys_of = |tape: &Tape| tape.vec(0..=64, "keys", |tape| tape.next_u64("key"));
         let verdict = crate::search(Config::DEFAULT, |tape| {
             let keys = keys_of(tape);
-            if has_equal_pair(&keys) {
-                Err(Broke::Oracle(format!("an equal pair in {keys:?}")))
-            } else {
-                Ok(())
-            }
+            if has_equal_pair(&keys) { Err(Broke::Oracle(format!("an equal pair in {keys:?}"))) } else { Ok(()) }
         });
         let Verdict::Failed(failed) = &verdict else {
             panic!("no case of {} repeated a key: {verdict:?}", Config::DEFAULT.cases)
@@ -163,10 +152,7 @@ mod edge_first {
         let Ok(first) = usize::try_from(failed.first_len) else {
             panic!("a u32 fits a 64-bit usize");
         };
-        println!(
-            "shrunk from {first} to {} choices: keys {keys:?}",
-            failed.least.choices.len()
-        );
+        println!("shrunk from {first} to {} choices: keys {keys:?}", failed.least.choices.len());
         assert!(has_equal_pair(&keys), "the least tape {:?} lost the repeat: {keys:?}", failed.least);
         assert!(
             failed.least.choices.len() < first,
@@ -241,10 +227,8 @@ mod edge_first {
             let held = model.contains(&key);
             if map.contains(key) != held {
                 model.drop_with(alloc);
-                let names: Vec<String> = ops[..=at]
-                    .iter()
-                    .map(|&(kind, key)| format!("{} {key}", KINDS[kind]))
-                    .collect();
+                let names: Vec<String> =
+                    ops[..=at].iter().map(|&(kind, key)| format!("{} {key}", KINDS[kind])).collect();
                 return Err(Broke::Oracle(format!(
                     "key {key} is in the map: {}, in the model: {}, after [{}]",
                     map.contains(key),

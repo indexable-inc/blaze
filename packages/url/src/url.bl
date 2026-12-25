@@ -72,9 +72,7 @@ impl UrlWhy {
         match self {
             UrlWhy::TooLong => "exceeds 64 KiB",
             UrlWhy::NoScheme => "has no `scheme:`",
-            UrlWhy::BadScheme => {
-                "has a scheme that is not a letter then letters, digits, `+`, `-` or `.`"
-            }
+            UrlWhy::BadScheme => "has a scheme that is not a letter then letters, digits, `+`, `-` or `.`",
             UrlWhy::Empty => "has nothing after its scheme",
             UrlWhy::Forbidden => "holds whitespace, a control character, a backslash or an invalid percent escape",
             UrlWhy::UserInfo => "names a user before its host: a secret does not ride in a URL",
@@ -110,7 +108,14 @@ fn is_scheme(raw: &str) -> bool {
 
 impl Scheme {
     /// `raw`, checked and put in lower case.
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "lowercasing only mutates a freshly allocated Arc<str>")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "lowercasing only mutates a freshly allocated Arc<str>"
+    )]
     pub fn new(raw: &str) -> Result<Scheme, UrlError> {
         bounded_input(raw)?;
         if !is_scheme(raw) {

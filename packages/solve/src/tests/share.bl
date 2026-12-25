@@ -5,8 +5,8 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use std::sync::Mutex;
 use alloc::vec::Vec;
+use std::sync::Mutex;
 
 use blaze_own::Alloc;
 
@@ -59,7 +59,13 @@ impl GoalShare for Table {
             return Err(ShareRefused::Collision { digest: key.digest });
         }
         let ans = r.ans.as_ref().map(|(c, v, w)| SharedAns { certainty: *c, via: *v, words: w });
-        see(SharedGoal { ans, required_depth: r.required_depth, overflow: r.overflow, reads: &r.reads, reads_digest: r.reads_digest });
+        see(SharedGoal {
+            ans,
+            required_depth: r.required_depth,
+            overflow: r.overflow,
+            reads: &r.reads,
+            reads_digest: r.reads_digest,
+        });
         Ok(true)
     }
 
@@ -127,7 +133,12 @@ fn world_of(text: &str) -> Result<(World, crate::testing::parse::FileA), String>
 
 /// Every goal of every case of `text`, each its own body, in `order` (indices into the goals
 /// as written), over `table`.
-fn bodies(world: &World, f: &crate::testing::parse::FileA, table: Option<&Table>, reversed: bool) -> Result<Vec<Out>, String> {
+fn bodies(
+    world: &World,
+    f: &crate::testing::parse::FileA,
+    table: Option<&Table>,
+    reversed: bool,
+) -> Result<Vec<Out>, String> {
     let mut asks = Vec::new();
     for case in &f.cases {
         for g in &case.goals {
@@ -162,17 +173,27 @@ fn bodies(world: &World, f: &crate::testing::parse::FileA, table: Option<&Table>
         let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let mut src = Body { world, table };
         let answer = solver
-            .evaluate_from(&mut tys, &mut src, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
+            .evaluate_from(
+                &mut tys,
+                &mut src,
+                TypingMode::Analysis,
+                Goal { env, pred: c.pred, bound: c.bound },
+                &mut reads,
+            )
             .map_err(|s| format!("line {}: the solver stopped: {s:?}", g.line))?;
-        let projection_output = if let Pred::Projection { term, .. } = c.pred {
-            Some(tys.kind(tys.shallow_resolve(term)))
-        } else {
-            None
-        };
+        let projection_output =
+            if let Pred::Projection { term, .. } = c.pred { Some(tys.kind(tys.shallow_resolve(term))) } else { None };
         let mut rs: Vec<Read> = reads.iter().copied().collect();
         rs.sort_unstable();
         rs.dedup();
-        outs.push(Out { line: g.line, answer, reads: rs, stats: solver.stats(), hits: solver.goal_hits().len(), projection_output });
+        outs.push(Out {
+            line: g.line,
+            answer,
+            reads: rs,
+            stats: solver.stats(),
+            hits: solver.goal_hits().len(),
+            projection_output,
+        });
     }
     outs.sort_by_key(|o| o.line);
     Ok(outs)

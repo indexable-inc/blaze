@@ -5,24 +5,61 @@ use crate::pairs::{PairParts, rewrite_pair};
 use crate::rewrite::{RewriteContext, RewriteResult};
 use crate::shape::Shape;
 
-use crate::ast::ExprKind as E;
 use crate::ast;
+use crate::ast::ExprKind as E;
 
 fn needs_space_before_range(context: &RewriteContext<'_>, lhs: &ast::Expr) -> bool {
     match lhs.kind {
         ast::ExprKind::Lit(token_lit) => lit_ends_in_dot(&token_lit, context),
         ast::ExprKind::Unary(_, ref expr) => needs_space_before_range(context, expr),
         ast::ExprKind::Binary(_, _, ref rhs_expr) => needs_space_before_range(context, rhs_expr),
-        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
-        | E::Move(..) | E::Cast(..) | E::Type(..) | E::Let(..) | E::If(..) | E::While(..)
-        | E::ForLoop(..) | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..)
-        | E::Gen(..) | E::Await(..) | E::Use(..) | E::PrefixedBlock(..) | E::Assign(..)
-        | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
-        | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
-        | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
-        | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
-        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
-        | E::Err(..) | E::Dummy => false,
+        E::Array(..)
+        | E::ConstBlock(..)
+        | E::Call(..)
+        | E::MethodCall(..)
+        | E::Tup(..)
+        | E::Move(..)
+        | E::Cast(..)
+        | E::Type(..)
+        | E::Let(..)
+        | E::If(..)
+        | E::While(..)
+        | E::ForLoop(..)
+        | E::Loop(..)
+        | E::Match(..)
+        | E::Closure(..)
+        | E::Block(..)
+        | E::Gen(..)
+        | E::Await(..)
+        | E::Use(..)
+        | E::PrefixedBlock(..)
+        | E::Assign(..)
+        | E::AssignOp(..)
+        | E::Field(..)
+        | E::Index(..)
+        | E::Range(..)
+        | E::Underscore
+        | E::Path(..)
+        | E::AddrOf(..)
+        | E::Break(..)
+        | E::Continue(..)
+        | E::Ret(..)
+        | E::InlineAsm(..)
+        | E::OffsetOf(..)
+        | E::MacCall(..)
+        | E::Struct(..)
+        | E::Repeat(..)
+        | E::Paren(..)
+        | E::Try(..)
+        | E::Yield(..)
+        | E::Yeet(..)
+        | E::Become(..)
+        | E::IncludedBytes(..)
+        | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..)
+        | E::Err(..)
+        | E::Dummy => false,
     }
 }
 
@@ -49,14 +86,9 @@ pub(crate) fn rewrite_range(
     let sp_delim = format!("{}{delim}{}", space(before), space(after));
 
     match (lhs, rhs) {
-        (Some(lhs), Some(rhs)) => rewrite_pair(
-            lhs,
-            rhs,
-            PairParts::infix(&sp_delim),
-            context,
-            shape,
-            context.config.binop_separator(),
-        ),
+        (Some(lhs), Some(rhs)) => {
+            rewrite_pair(lhs, rhs, PairParts::infix(&sp_delim), context, shape, context.config.binop_separator())
+        }
         (None, Some(rhs)) => rewrite_unary_prefix(context, &sp_delim, rhs, shape),
         (Some(lhs), None) => rewrite_unary_suffix(context, &sp_delim, lhs, shape),
         (None, None) => Ok(sp_delim),

@@ -6,7 +6,6 @@
 //! line-start index so every logical offset maps back to its exact raw byte offset and 1-based
 //! physical `(line, col)` in `O(log N)` (`O(1)` when a file has no splices).
 
-
 use core::fmt;
 
 use blaze_ids::ContentId;
@@ -23,11 +22,7 @@ pub const MAX_SOURCE_BYTES: u32 = NONE - 1;
 /// Mirrors [`crate::Origin`]: stores no line or column numbers, only the header id and raw
 /// byte range `[at, at + len)`.
 #[derive(PartialOrd, Ord)]
-pub type Span(
-    pub header: HeaderId,
-    pub at: u32,
-    pub len: u32,
-)
+pub type Span(pub header: HeaderId, pub at: u32, pub len: u32)
 
 impl Span {
     /// Sentinel span for compiler-synthesized tokens (predefined macros, `-D` defines).
@@ -84,11 +79,7 @@ impl Span {
 
 /// Errors produced when adding or splicing files in [`SourceMap`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type SourceError {
-    Alloc(AllocFailure) |
-    FileTooLarge( len: usize ) |
-    TooManyFiles
-}
+pub type SourceError { Alloc(AllocFailure) | FileTooLarge(len: usize) | TooManyFiles }
 
 impl From<AllocFailure> for SourceError {
     #[inline]
@@ -120,10 +111,7 @@ impl fmt::Display for SourceError {
 ///
 /// For any logical offset `pos >= logical_pos` (and before the next entry), the raw offset in
 /// the original file is `pos + cumulative_removed`.
-pub type SpliceEntry(
-    pub logical_pos: u32,
-    pub cumulative_removed: u32,
-)
+pub type SpliceEntry(pub logical_pos: u32, pub cumulative_removed: u32)
 
 /// One loaded source file (or synthetic macro buffer) after Phase 1–2 normalization.
 ///
@@ -225,11 +213,7 @@ impl SourceFile {
             // splice immediately after the token does not inflate the token's raw length.
             self.logical_to_raw(logical_end - 1).saturating_add(1)
         };
-        Span {
-            header: self.header,
-            at: raw_start,
-            len: raw_end.saturating_sub(raw_start),
-        }
+        Span { header: self.header, at: raw_start, len: raw_end.saturating_sub(raw_start) }
     }
 
     /// Returns 1-based physical `(line, column)` for a raw byte offset in this file.
@@ -270,9 +254,7 @@ impl<'a> DropWith<Alloc<'a>> for SourceFile {
 
 /// Phase 1–2 source file registry with **zero stored allocators** (`16 B` header).
 #[blaze::linear]
-pub type SourceMap(
-    files: CompactVec<SourceFile>,
-)
+pub type SourceMap(files: CompactVec<SourceFile>)
 
 impl SourceMap {
     /// Creates an empty source map with zero allocations.
@@ -303,21 +285,13 @@ impl SourceMap {
     }
 
     /// Adds a real source file loaded from `(root, path)` and performs Phase 1–2 splicing.
-    pub fn add_file(
-        mut self,
-        move root: Root,
-        move path: RelPath<'_>,
-        raw: &[u8],
-    ) -> Result<HeaderId, SourceError> using alloc: Alloc<'_> {
+    pub fn add_file(mut self, move root: Root, move path: RelPath<'_>, raw: &[u8]) -> Result<HeaderId, SourceError>
+    using alloc: Alloc<'_> {
         self.add_internal(root, path.as_str(), raw, false)
     }
 
     /// Adds a synthetic source buffer (e.g., `<predefined>` or `<command-line>`).
-    pub fn add_synthetic(
-        mut self,
-        label: &str,
-        raw: &[u8],
-    ) -> Result<HeaderId, SourceError> using alloc: Alloc<'_> {
+    pub fn add_synthetic(mut self, label: &str, raw: &[u8]) -> Result<HeaderId, SourceError> using alloc: Alloc<'_> {
         self.add_internal(Root::Shelf, label, raw, true)
     }
 
@@ -332,10 +306,7 @@ impl SourceMap {
             .ok()
             .filter(|&n| n <= MAX_SOURCE_BYTES)
             .ok_or(SourceError::FileTooLarge { len: raw.len() })?;
-        let id_raw = u32::try_from(self.files.len())
-            .ok()
-            .filter(|&n| n < NONE)
-            .ok_or(SourceError::TooManyFiles)?;
+        let id_raw = u32::try_from(self.files.len()).ok().filter(|&n| n < NONE).ok_or(SourceError::TooManyFiles)?;
         let header = HeaderId(id_raw);
 
         // Match the import read list, before BOM removal and line splicing.
@@ -440,9 +411,7 @@ fn splice_phase_1_2(
                 return Ok(());
             }
         }
-        splices
-            .try_push(SpliceEntry { logical_pos, cumulative_removed: *removed })
-            .map_err(|r| r.why)
+        splices.try_push(SpliceEntry { logical_pos, cumulative_removed: *removed }).map_err(|r| r.why)
     }
 
     // Strip UTF-8 BOM if present at byte 0.

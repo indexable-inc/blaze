@@ -92,10 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for chunk in files.chunks_exact(32).cycle().take(400) {
         let began = Instant::now();
-        effects.extend((0u64..).zip(chunk).map(|(at, file)| Effect::Stat {
-            file: file.share(),
-            tag: Tag(at),
-        }));
+        effects.extend((0u64..).zip(chunk).map(|(at, file)| Effect::Stat { file: file.share(), tag: Tag(at) }));
         round(&mut driver, &mut effects, &mut done);
         us.push(began.elapsed().as_secs_f64() * 1e6 / 32.0);
     }

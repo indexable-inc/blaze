@@ -47,8 +47,8 @@ mod write;
 mod tests;
 
 pub use doc::{Children, Date, Datetime, Document, Item, Kind, Offset, Origin, Time};
-pub use plant::TomlPlant;
 pub use edit::{Edit, EditError, EditWhat};
+pub use plant::TomlPlant;
 pub use write::{
     DocumentOptions, StringForm, Unwritable, WriteError, write_document, write_dotted_key, write_inline, write_key,
     write_string, write_string_in_form,
@@ -183,7 +183,9 @@ pub enum What {
 impl Show for What {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
-            What::TooLarge { len, most } => out.str("the text is ").int(len).str(" bytes, past the limit of ").int(most),
+            What::TooLarge { len, most } => {
+                out.str("the text is ").int(len).str(" bytes, past the limit of ").int(most)
+            }
             What::TooDeep { most } => out.str("more than ").int(most).str(" arrays and inline tables are open"),
             What::TooManyNodes { most } => out.str("more than ").int(most).str(" tables, arrays and values"),
             What::KeyTooLong { most } => out.str("a dotted key of more than ").int(most).str(" parts"),
@@ -202,11 +204,18 @@ impl Show for What {
             What::Duplicate { first } => out.str("the key is already defined at byte ").int(first),
             What::Redefined { first } => out.str("the table is already defined at byte ").int(first),
             What::NotATable { first } => out.str("the key at byte ").int(first).str(" is not a table"),
-            What::Closed { first } => out.str("the inline table or array at byte ").int(first).str(" is closed once written"),
-            What::NotAnArrayOfTables { first } => out.str("the key at byte ").int(first).str(" is not an array of tables"),
-            What::Memory(blaze_own::AllocFailure::Refused { what, layout }) => {
-                out.str("the allocator refused ").int(layout.size()).str(" bytes for the document's `").str(what).str("`")
+            What::Closed { first } => {
+                out.str("the inline table or array at byte ").int(first).str(" is closed once written")
             }
+            What::NotAnArrayOfTables { first } => {
+                out.str("the key at byte ").int(first).str(" is not an array of tables")
+            }
+            What::Memory(blaze_own::AllocFailure::Refused { what, layout }) => out
+                .str("the allocator refused ")
+                .int(layout.size())
+                .str(" bytes for the document's `")
+                .str(what)
+                .str("`"),
             What::Memory(blaze_own::AllocFailure::CapacityOverflow { what, .. }) => {
                 out.str("the document's `").str(what).str("` would pass the largest size an allocation may have")
             }

@@ -17,8 +17,8 @@ use core::{fmt, net::SocketAddr};
 use blaze_core::{Done, Effect};
 use blaze_own::{Alloc, cap::Vec};
 
-use blaze_runtime::{cx::Cx, io::Io, narrow::Allowed};
 use crate::{Addr, HostPort, NetError, NetKind, NetOp};
+use blaze_runtime::{cx::Cx, io::Io, narrow::Allowed};
 
 /// Name lookup: from [`crate::Net::resolver`].
 #[derive(Clone)]
@@ -44,7 +44,10 @@ impl Resolver {
     /// The first address `name` resolves to, with its port.
     pub fn lookup(&self, cx: &Cx, name: &HostPort) -> Result<SocketAddr, NetError> {
         self.resolve(cx, name, |addresses| {
-            addresses.first().copied().ok_or_else(|| crate::error(NetOp::Lookup, &Addr::Tcp(name.clone()), NetKind::NoSuchName))
+            addresses
+                .first()
+                .copied()
+                .ok_or_else(|| crate::error(NetOp::Lookup, &Addr::Tcp(name.clone()), NetKind::NoSuchName))
         })
     }
 
@@ -77,7 +80,9 @@ impl Resolver {
             return accept(&[found]);
         }
         // In a simulated world, `SimHost::names` overrides DNS when an entry is scripted.
-        if let Some(Some(ip)) = self.io.script(|host| host.names.iter().find(|(it, _)| it == name.host()).map(|(_, ip)| *ip)) {
+        if let Some(Some(ip)) =
+            self.io.script(|host| host.names.iter().find(|(it, _)| it == name.host()).map(|(_, ip)| *ip))
+        {
             return accept(&[SocketAddr::new(ip, name.port())]);
         }
         // Native (and simulations without a `SimHost` override): resolve through `Effect::Resolve`.

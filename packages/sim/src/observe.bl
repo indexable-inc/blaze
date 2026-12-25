@@ -158,12 +158,7 @@ impl Entry {
     fn never_varied_into<A: Allocator>(&self, out: &mut String<A>) {
         blaze_own::text::format_into(
             out,
-            format_args!(
-                "  `{}` never varied ({} cases, always {})\n",
-                self.label,
-                self.cases,
-                self.least
-            ),
+            format_args!("  `{}` never varied ({} cases, always {})\n", self.label, self.cases, self.least),
         );
     }
 }
@@ -370,11 +365,7 @@ pub fn plant_lines_into<A: Allocator>(plant: &str, caught: Caught, out: &mut Str
     if caught.weak() {
         blaze_own::text::format_into(
             out,
-            format_args!(
-                "  weak: plant {plant} needed {} of {} cases\n",
-                caught.case,
-                caught.cases
-            ),
+            format_args!("  weak: plant {plant} needed {} of {} cases\n", caught.case, caught.cases),
         );
     }
 }

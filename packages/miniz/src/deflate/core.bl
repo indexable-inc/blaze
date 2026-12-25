@@ -7,16 +7,16 @@ use core::convert::TryInto;
 use core::{cmp, mem};
 
 use super::super::*;
-use super::deflate_flags::*;
 use super::CompressionLevel;
+use super::deflate_flags::*;
+use crate::DataFormat;
 use crate::deflate::buffer::{
-    update_hash, HashBuffers, LocalBuf, LZ_CODE_BUF_MASK, LZ_CODE_BUF_SIZE, LZ_DICT_FULL_SIZE,
-    LZ_HASH_BITS, LZ_HASH_SHIFT, LZ_HASH_SIZE, OUT_BUF_SIZE,
+    HashBuffers, LZ_CODE_BUF_MASK, LZ_CODE_BUF_SIZE, LZ_DICT_FULL_SIZE, LZ_HASH_BITS, LZ_HASH_SHIFT, LZ_HASH_SIZE,
+    LocalBuf, OUT_BUF_SIZE, update_hash,
 };
 use crate::deflate::stored::compress_stored;
 use crate::deflate::zlib;
-use crate::shared::{update_adler32, HUFFMAN_LENGTH_ORDER, MZ_ADLER32_INIT};
-use crate::DataFormat;
+use crate::shared::{HUFFMAN_LENGTH_ORDER, MZ_ADLER32_INIT, update_adler32};
 
 // Currently not bubbled up outside this module, so can fill in with more
 // context eventually if needed.
@@ -33,17 +33,15 @@ const MAX_SUPPORTED_HUFF_CODESIZE: usize = 15;
 // Conventiently our table is large enough that we can get away with using an
 // offset of 256 which results in very efficient code.
 const LEN_SYM: [u8; 256] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15,
-    15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19,
-    19, 19, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
-    21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23,
-    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
-    24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
-    25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
-    26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 27, 27,
-    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
-    27, 27, 27, 27, 27, 27, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
-    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 29,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15, 16, 16, 16,
+    16, 17, 17, 17, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 20, 20, 20, 20,
+    20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 22,
+    22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+    25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 29,
 ];
 
 const LEN_SYM_OFFSET: usize = 256;
@@ -386,10 +384,7 @@ impl CompressorOxide {
 
     /// Create a new `CompressorOxide` with the given flags.
     ///
-    pub fn with_format_and_level(
-        data_format: DataFormat,
-        level: CompressionLevel,
-    ) -> CompressorOxide {
+    pub fn with_format_and_level(data_format: DataFormat, level: CompressionLevel) -> CompressorOxide {
         let flags = create_comp_flags_from_zip_params(
             level as i32,
             data_format.to_window_bits(),
@@ -447,11 +442,7 @@ impl CompressorOxide {
 
     /// Returns whether the compressor is wrapping the data in a zlib format or not.
     pub const fn data_format(&self) -> DataFormat {
-        if (self.params.flags & TDEFL_WRITE_ZLIB_HEADER) != 0 {
-            DataFormat::Zlib
-        } else {
-            DataFormat::Raw
-        }
+        if (self.params.flags & TDEFL_WRITE_ZLIB_HEADER) != 0 { DataFormat::Zlib } else { DataFormat::Raw }
     }
 
     /// Reset the state of the compressor, keeping the same parameters.
@@ -518,9 +509,7 @@ impl CompressorOxide {
             data_format.to_window_bits(),
             CompressionStrategy::Default as i32,
         );
-        if data_format == DataFormat::Zlib
-            && window_bits_from_flags(flags) > self.params.window_bits_max
-        {
+        if data_format == DataFormat::Zlib && window_bits_from_flags(flags) > self.params.window_bits_max {
             return;
         }
         self.params.update_flags(flags);
@@ -555,11 +544,7 @@ pub struct CallbackFunc<'a> {
 }
 
 impl CallbackFunc<'_> {
-    fn flush_output(
-        &mut self,
-        saved_output: SavedOutputBufferOxide,
-        params: &mut ParamsOxide,
-    ) -> i32 {
+    fn flush_output(&mut self, saved_output: SavedOutputBufferOxide, params: &mut ParamsOxide) -> i32 {
         // TODO: As this could be unsafe since
         // we can't verify the function pointer
         // this whole function should maybe be unsafe as well.
@@ -579,15 +564,10 @@ struct CallbackBuf<'a> {
 }
 
 impl CallbackBuf<'_> {
-    fn flush_output(
-        &mut self,
-        saved_output: SavedOutputBufferOxide,
-        params: &mut ParamsOxide,
-    ) -> i32 {
+    fn flush_output(&mut self, saved_output: SavedOutputBufferOxide, params: &mut ParamsOxide) -> i32 {
         if saved_output.local {
             let n = cmp::min(saved_output.pos, self.out_buf.len() - params.out_buf_ofs);
-            (self.out_buf[params.out_buf_ofs..params.out_buf_ofs + n])
-                .copy_from_slice(&params.local_buf.b[..n]);
+            (self.out_buf[params.out_buf_ofs..params.out_buf_ofs + n]).copy_from_slice(&params.local_buf.b[..n]);
 
             params.out_buf_ofs += n;
             if saved_output.pos != n {
@@ -608,11 +588,7 @@ enum CallbackOut<'a> {
 }
 
 impl CallbackOut<'_> {
-    fn new_output_buffer<'b>(
-        &'b mut self,
-        local_buf: &'b mut [u8],
-        out_buf_ofs: usize,
-    ) -> OutputBufferOxide<'b> {
+    fn new_output_buffer<'b>(&'b mut self, local_buf: &'b mut [u8], out_buf_ofs: usize) -> OutputBufferOxide<'b> {
         let is_local;
         let buf_len = OUT_BUF_SIZE - 16;
         let chosen_buffer = match *self {
@@ -626,13 +602,7 @@ impl CallbackOut<'_> {
             }
         };
 
-        OutputBufferOxide {
-            inner: chosen_buffer,
-            inner_pos: 0,
-            local: is_local,
-            bit_buffer: 0,
-            bits_in: 0,
-        }
+        OutputBufferOxide { inner: chosen_buffer, inner_pos: 0, local: is_local, bit_buffer: 0, bits_in: 0 }
     }
 }
 
@@ -672,11 +642,7 @@ impl<'a> CallbackOxide<'a> {
         }
     }
 
-    fn flush_output(
-        &mut self,
-        saved_output: SavedOutputBufferOxide,
-        params: &mut ParamsOxide,
-    ) -> i32 {
+    fn flush_output(&mut self, saved_output: SavedOutputBufferOxide, params: &mut ParamsOxide) -> i32 {
         if saved_output.pos == 0 {
             return params.flush_remaining as i32;
         }
@@ -906,10 +872,7 @@ impl Default for HuffmanOxide {
 }
 
 impl HuffmanOxide {
-    fn radix_sort_symbols<'a>(
-        symbols0: &'a mut [SymFreq],
-        symbols1: &'a mut [SymFreq],
-    ) -> &'a mut [SymFreq] {
+    fn radix_sort_symbols<'a>(symbols0: &'a mut [SymFreq], symbols1: &'a mut [SymFreq]) -> &'a mut [SymFreq] {
         let mut hist = [[0; 256]; 2];
 
         for freq in symbols0.iter() {
@@ -1025,13 +988,7 @@ impl HuffmanOxide {
         }
     }
 
-    fn optimize_table(
-        &mut self,
-        table_num: usize,
-        table_len: usize,
-        code_size_limit: usize,
-        static_table: bool,
-    ) {
+    fn optimize_table(&mut self, table_num: usize, table_len: usize, code_size_limit: usize, static_table: bool) {
         let mut num_codes = [0i32; 32 + 1];
         let mut next_code = [0u32; MAX_SUPPORTED_HUFF_CODESIZE + 1];
 
@@ -1040,30 +997,19 @@ impl HuffmanOxide {
                 num_codes[code_size as usize] += 1;
             }
         } else {
-            let mut symbols0 = [SymFreq {
-                key: 0,
-                sym_index: 0,
-            }; MAX_HUFF_SYMBOLS];
-            let mut symbols1 = [SymFreq {
-                key: 0,
-                sym_index: 0,
-            }; MAX_HUFF_SYMBOLS];
+            let mut symbols0 = [SymFreq { key: 0, sym_index: 0 }; MAX_HUFF_SYMBOLS];
+            let mut symbols1 = [SymFreq { key: 0, sym_index: 0 }; MAX_HUFF_SYMBOLS];
 
             let mut num_used_symbols = 0;
             for i in 0..table_len {
                 if self.count[table_num][i] != 0 {
-                    symbols0[num_used_symbols] = SymFreq {
-                        key: self.count[table_num][i],
-                        sym_index: i as u16,
-                    };
+                    symbols0[num_used_symbols] = SymFreq { key: self.count[table_num][i], sym_index: i as u16 };
                     num_used_symbols += 1;
                 }
             }
 
-            let symbols = Self::radix_sort_symbols(
-                &mut symbols0[..num_used_symbols],
-                &mut symbols1[..num_used_symbols],
-            );
+            let symbols =
+                Self::radix_sort_symbols(&mut symbols0[..num_used_symbols], &mut symbols1[..num_used_symbols]);
             Self::calculate_minimum_redundancy(symbols);
 
             for symbol in symbols.iter() {
@@ -1076,12 +1022,7 @@ impl HuffmanOxide {
             self.codes[table_num].fill(0);
 
             let mut last = num_used_symbols;
-            for (i, &num_item) in num_codes
-                .iter()
-                .enumerate()
-                .take(code_size_limit + 1)
-                .skip(1)
-            {
+            for (i, &num_item) in num_codes.iter().enumerate().take(code_size_limit + 1).skip(1) {
                 let first = last - num_item as usize;
                 for symbol in &symbols[first..last] {
                     self.code_sizes[table_num][symbol.sym_index as usize] = i as u8;
@@ -1097,10 +1038,8 @@ impl HuffmanOxide {
             next_code[i] = j as u32;
         }
 
-        for (&code_size, huff_code) in self.code_sizes[table_num]
-            .iter()
-            .take(table_len)
-            .zip(self.codes[table_num].iter_mut().take(table_len))
+        for (&code_size, huff_code) in
+            self.code_sizes[table_num].iter().take(table_len).zip(self.codes[table_num].iter_mut().take(table_len))
         {
             if code_size == 0 {
                 continue;
@@ -1137,19 +1076,9 @@ impl HuffmanOxide {
         self.optimize_table(0, MAX_HUFF_SYMBOLS_0, 15, false);
         self.optimize_table(1, MAX_HUFF_SYMBOLS_1, 15, false);
 
-        let num_lit_codes = 286
-            - &self.code_sizes[0][257..286]
-                .iter()
-                .rev()
-                .take_while(|&x| *x == 0)
-                .count();
+        let num_lit_codes = 286 - &self.code_sizes[0][257..286].iter().rev().take_while(|&x| *x == 0).count();
 
-        let num_dist_codes = 30
-            - &self.code_sizes[1][1..30]
-                .iter()
-                .rev()
-                .take_while(|&x| *x == 0)
-                .count();
+        let num_dist_codes = 30 - &self.code_sizes[1][1..30].iter().rev().take_while(|&x| *x == 0).count();
 
         let mut code_sizes_to_pack = [0u8; MAX_HUFF_SYMBOLS_0 + MAX_HUFF_SYMBOLS_1];
         let mut packed_code_sizes = [0u8; MAX_HUFF_SYMBOLS_0 + MAX_HUFF_SYMBOLS_1];
@@ -1161,11 +1090,7 @@ impl HuffmanOxide {
         code_sizes_to_pack[num_lit_codes..total_code_sizes_to_pack]
             .copy_from_slice(&self.code_sizes[1][..num_dist_codes]);
 
-        let mut rle = Rle {
-            z_count: 0,
-            repeat_count: 0,
-            prev_code_size: 0xFF,
-        };
+        let mut rle = Rle { z_count: 0, repeat_count: 0, prev_code_size: 0xFF };
 
         self.count[HUFF_CODES_TABLE][..MAX_HUFF_SYMBOLS_2].fill(0);
 
@@ -1217,10 +1142,7 @@ impl HuffmanOxide {
         num_bit_lengths = cmp::max(4, num_bit_lengths + 1);
         output.put_bits(num_bit_lengths as u32 - 4, 4);
         for &swizzle in &HUFFMAN_LENGTH_ORDER[..num_bit_lengths] {
-            output.put_bits(
-                u32::from(self.code_sizes[HUFF_CODES_TABLE][swizzle as usize]),
-                3,
-            );
+            output.put_bits(u32::from(self.code_sizes[HUFF_CODES_TABLE][swizzle as usize]), 3);
         }
 
         let mut packed_code_size_index = 0;
@@ -1233,10 +1155,7 @@ impl HuffmanOxide {
                 u32::from(self.code_sizes[HUFF_CODES_TABLE][code]),
             );
             if code >= 16 {
-                output.put_bits(
-                    u32::from(packed_code_sizes[packed_code_size_index]),
-                    [2, 3, 7][code - 16],
-                );
+                output.put_bits(u32::from(packed_code_sizes[packed_code_size_index]), [2, 3, 7][code - 16]);
                 packed_code_size_index += 1;
             }
         }
@@ -1262,10 +1181,7 @@ pub(crate) struct DictOxide {
 }
 
 const fn probes_from_flags(flags: u32) -> [u32; 2] {
-    [
-        1 + ((flags & 0xFFF) + 2) / 3,
-        1 + (((flags & 0xFFF) >> 2) + 2) / 3,
-    ]
+    [1 + ((flags & 0xFFF) + 2) / 3, 1 + (((flags & 0xFFF) >> 2) + 2) / 3]
 }
 
 impl DictOxide {
@@ -1349,11 +1265,7 @@ impl DictOxide {
         let pos = lookahead_pos & LZ_DICT_SIZE_MASK;
         let mut probe_pos = pos;
         // Number of probes into the hash chains.
-        let mut num_probes_left = if match_len < 32 {
-            self.max_probes[0]
-        } else {
-            self.max_probes[1]
-        };
+        let mut num_probes_left = if match_len < 32 { self.max_probes[0] } else { self.max_probes[1] };
 
         // Read the last byte of the current match, and the next one, used to compare matches.
         let mut c01: u16 = read_u16_le(&self.b.dict, pos + match_len as usize - 1);
@@ -1384,10 +1296,7 @@ impl DictOxide {
                     // rather than MAX_MATCH_LEN to work
                     // because the compiler isn't super smart....
                     #[allow(clippy::int_plus_one)]
-                    if next_probe_pos == 0
-                        || dist > max_dist
-                        || match_len as usize - 1 >= MAX_MATCH_LEN
-                    {
+                    if next_probe_pos == 0 || dist > max_dist || match_len as usize - 1 >= MAX_MATCH_LEN {
                         // We reached the end of the hash chain, or the next value is further away
                         // than the maximum allowed distance, so return the best match we found, if
                         // any.
@@ -1447,8 +1356,7 @@ impl DictOxide {
                         // Optimization: use saturating_sub makes the compiler able to evade the bounds check
                         // at the cost of some extra instructions since it avoids any possibility of wraparound.
                         // need to see if we can find a better way to do this since this is still a bit costly.
-                        c01 =
-                            read_u16_le(&self.b.dict, (pos + match_len as usize).saturating_sub(1));
+                        c01 = read_u16_le(&self.b.dict, (pos + match_len as usize).saturating_sub(1));
                     }
                     continue 'outer;
                 }
@@ -1559,10 +1467,7 @@ impl LZOxide {
     #[cfg(target_arch = "wasm32")]
     fn new() -> Self {
         LZOxide {
-            codes: vec![0; LZ_CODE_BUF_SIZE]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap(),
+            codes: vec![0; LZ_CODE_BUF_SIZE].into_boxed_slice().try_into().unwrap(),
             code_position: 1,
             flag_position: 0,
             total_bytes: 0,
@@ -1572,13 +1477,7 @@ impl LZOxide {
 
     #[cfg(not(target_arch = "wasm32"))]
     const fn new() -> Self {
-        LZOxide {
-            codes: [0; LZ_CODE_BUF_SIZE],
-            code_position: 1,
-            flag_position: 0,
-            total_bytes: 0,
-            num_flags_left: 8,
-        }
+        LZOxide { codes: [0; LZ_CODE_BUF_SIZE], code_position: 1, flag_position: 0, total_bytes: 0, num_flags_left: 8 }
     }
 
     fn write_code(&mut self, val: u8) {
@@ -1624,10 +1523,7 @@ fn compress_lz_codes(
     lz_code_buf_used_len: usize,
 ) -> Result<bool> {
     let mut flags = 1;
-    let mut bb = BitBuffer {
-        bit_buffer: u64::from(output.bit_buffer),
-        bits_in: output.bits_in,
-    };
+    let mut bb = BitBuffer { bit_buffer: u64::from(output.bit_buffer), bits_in: output.bits_in };
 
     // Help out the compiler know this variable won't be larger than
     // the buffer length since the constants won't propagate through the function call.
@@ -1657,10 +1553,7 @@ fn compress_lz_codes(
             debug_assert!(huff.code_sizes[0][LEN_SYM[match_len] as usize + LEN_SYM_OFFSET] != 0);
             let len_sym = (LEN_SYM[match_len] & 31) as usize + LEN_SYM_OFFSET;
 
-            bb.put_fast(
-                u64::from(huff.codes[0][len_sym]),
-                u32::from(huff.code_sizes[0][len_sym]),
-            );
+            bb.put_fast(u64::from(huff.codes[0][len_sym]), u32::from(huff.code_sizes[0][len_sym]));
             bb.put_fast(
                 match_len as u64 & u64::from(BITMASKS[(LEN_EXTRA[match_len] & 7) as usize]),
                 u32::from(LEN_EXTRA[match_len]),
@@ -1675,14 +1568,8 @@ fn compress_lz_codes(
             }
 
             debug_assert!(huff.code_sizes[1][sym] != 0);
-            bb.put_fast(
-                u64::from(huff.codes[1][sym]),
-                u32::from(huff.code_sizes[1][sym]),
-            );
-            bb.put_fast(
-                u64::from(match_dist) & u64::from(BITMASKS[num_extra_bits & 15]),
-                num_extra_bits as u32,
-            );
+            bb.put_fast(u64::from(huff.codes[1][sym]), u32::from(huff.code_sizes[1][sym]));
+            bb.put_fast(u64::from(match_dist) & u64::from(BITMASKS[num_extra_bits & 15]), num_extra_bits as u32);
         } else {
             // The lz code was a literal
             for _ in 0..3 {
@@ -1691,10 +1578,7 @@ fn compress_lz_codes(
                 i += 1;
 
                 debug_assert!(huff.code_sizes[0][lit as usize] != 0);
-                bb.put_fast(
-                    u64::from(huff.codes[0][lit as usize]),
-                    u32::from(huff.code_sizes[0][lit as usize]),
-                );
+                bb.put_fast(u64::from(huff.codes[0][lit as usize]), u32::from(huff.code_sizes[0][lit as usize]));
 
                 if flags & 1 == 1 || i >= lz_code_buf_used_len {
                     break;
@@ -1715,10 +1599,7 @@ fn compress_lz_codes(
     }
 
     // Output the end of block symbol.
-    output.put_bits(
-        u32::from(huff.codes[0][256]),
-        u32::from(huff.code_sizes[0][256]),
-    );
+    output.put_bits(u32::from(huff.codes[0][256]), u32::from(huff.code_sizes[0][256]));
 
     Ok(true)
 }
@@ -1738,16 +1619,10 @@ fn compress_block(
     compress_lz_codes(huff, output, &lz.codes, lz.code_position)
 }
 
-pub(crate) fn flush_block(
-    d: &mut CompressorOxide,
-    callback: &mut CallbackOxide,
-    flush: TDEFLFlush,
-) -> Result<i32> {
+pub(crate) fn flush_block(d: &mut CompressorOxide, callback: &mut CallbackOxide, flush: TDEFLFlush) -> Result<i32> {
     let mut saved_buffer;
     {
-        let mut output = callback
-            .out
-            .new_output_buffer(&mut d.params.local_buf.b, d.params.out_buf_ofs);
+        let mut output = callback.out.new_output_buffer(&mut d.params.local_buf.b, d.params.out_buf_ofs);
         output.bit_buffer = d.params.saved_bit_buffer;
         output.bits_in = d.params.saved_bits_in;
 
@@ -1765,10 +1640,7 @@ pub(crate) fn flush_block(
             // TODO: Don't think this second condition should be here but need to verify.
             let use_raw_block = (d.params.flags & TDEFL_FORCE_ALL_RAW_BLOCKS != 0)
                 && (d.dict.lookahead_pos - d.dict.code_buf_dict_pos) <= d.dict.size;
-            debug_assert_eq!(
-                use_raw_block,
-                d.params.flags & TDEFL_FORCE_ALL_RAW_BLOCKS != 0
-            );
+            debug_assert_eq!(use_raw_block, d.params.flags & TDEFL_FORCE_ALL_RAW_BLOCKS != 0);
 
             debug_assert!(d.params.flush_remaining == 0);
             d.params.flush_ofs = 0;
@@ -1782,8 +1654,7 @@ pub(crate) fn flush_block(
             saved_buffer = output.save();
 
             let comp_success = if !use_raw_block {
-                let use_static = (d.params.flags & TDEFL_FORCE_ALL_STATIC_BLOCKS != 0)
-                    || (d.lz.total_bytes < 48);
+                let use_static = (d.params.flags & TDEFL_FORCE_ALL_STATIC_BLOCKS != 0) || (d.lz.total_bytes < 48);
                 compress_block(&mut d.huff, &mut output, &d.lz, use_static)?
             } else {
                 false
@@ -1817,8 +1688,7 @@ pub(crate) fn flush_block(
 
                 // Write the actual bytes.
                 let start = d.dict.code_buf_dict_pos & LZ_DICT_SIZE_MASK;
-                let end =
-                    (d.dict.code_buf_dict_pos + d.lz.total_bytes as usize) & LZ_DICT_SIZE_MASK;
+                let end = (d.dict.code_buf_dict_pos + d.lz.total_bytes as usize) & LZ_DICT_SIZE_MASK;
                 let dict = &mut d.dict.b.dict;
                 if start < end {
                     // The data does not wrap around.
@@ -1946,9 +1816,7 @@ fn compress_normal(d: &mut CompressorOxide, callback: &mut CallbackOxide) -> boo
         let num_bytes_to_process = cmp::min(in_buf_left.len(), MAX_MATCH_LEN - lookahead_size);
         let bytes_to_process = &in_buf_left[..num_bytes_to_process];
 
-        if lookahead_size + d.dict.size >= usize::from(MIN_MATCH_LEN) - 1
-            && num_bytes_to_process > 0
-        {
+        if lookahead_size + d.dict.size >= usize::from(MIN_MATCH_LEN) - 1 && num_bytes_to_process > 0 {
             let dictb = &mut d.dict.b;
 
             let mut dst_pos = (lookahead_pos + lookahead_size) & LZ_DICT_SIZE_MASK;
@@ -1990,11 +1858,8 @@ fn compress_normal(d: &mut CompressorOxide, callback: &mut CallbackOxide) -> boo
                 lookahead_size += 1;
                 if lookahead_size + d.dict.size >= MIN_MATCH_LEN.into() {
                     let ins_pos = lookahead_pos + lookahead_size - 3;
-                    let hash = ((u32::from(dictb.dict[ins_pos & LZ_DICT_SIZE_MASK])
-                        << (LZ_HASH_SHIFT * 2))
-                        ^ ((u32::from(dictb.dict[(ins_pos + 1) & LZ_DICT_SIZE_MASK])
-                            << LZ_HASH_SHIFT)
-                            ^ u32::from(c)))
+                    let hash = ((u32::from(dictb.dict[ins_pos & LZ_DICT_SIZE_MASK]) << (LZ_HASH_SHIFT * 2))
+                        ^ ((u32::from(dictb.dict[(ins_pos + 1) & LZ_DICT_SIZE_MASK]) << LZ_HASH_SHIFT) ^ u32::from(c)))
                         & (LZ_HASH_SIZE as u32 - 1);
 
                     dictb.next[ins_pos & LZ_DICT_SIZE_MASK] = dictb.hash[hash as usize];
@@ -2012,35 +1877,20 @@ fn compress_normal(d: &mut CompressorOxide, callback: &mut CallbackOxide) -> boo
 
         let mut len_to_move = 1;
         let mut cur_match_dist = 0;
-        let mut cur_match_len = if saved_match_len != 0 {
-            saved_match_len
-        } else {
-            u32::from(MIN_MATCH_LEN) - 1
-        };
+        let mut cur_match_len = if saved_match_len != 0 { saved_match_len } else { u32::from(MIN_MATCH_LEN) - 1 };
         let cur_pos = lookahead_pos & LZ_DICT_SIZE_MASK;
         if d.params.flags & TDEFL_RLE_MATCHES != 0 {
             // If TDEFL_RLE_MATCHES is set, we only look for repeating sequences of the current byte.
             if d.dict.size != 0 {
                 let c = d.dict.b.dict[(cur_pos.wrapping_sub(1)) & LZ_DICT_SIZE_MASK];
-                cur_match_len = d.dict.b.dict[cur_pos..(cur_pos + lookahead_size)]
-                    .iter()
-                    .take_while(|&x| *x == c)
-                    .count() as u32;
-                if cur_match_len < MIN_MATCH_LEN.into() {
-                    cur_match_len = 0
-                } else {
-                    cur_match_dist = 1
-                }
+                cur_match_len =
+                    d.dict.b.dict[cur_pos..(cur_pos + lookahead_size)].iter().take_while(|&x| *x == c).count() as u32;
+                if cur_match_len < MIN_MATCH_LEN.into() { cur_match_len = 0 } else { cur_match_dist = 1 }
             }
         } else {
             // Try to find a match for the bytes at the current position.
-            let dist_len = d.dict.find_match(
-                lookahead_pos,
-                d.dict.size,
-                lookahead_size as u32,
-                cur_match_dist,
-                cur_match_len,
-            );
+            let dist_len =
+                d.dict.find_match(lookahead_pos, d.dict.size, lookahead_size as u32, cur_match_dist, cur_match_len);
             cur_match_dist = dist_len.0;
             cur_match_len = dist_len.1;
         }
@@ -2070,15 +1920,8 @@ fn compress_normal(d: &mut CompressorOxide, callback: &mut CallbackOxide) -> boo
                 saved_match_len = 0;
             }
         } else if cur_match_dist == 0 {
-            record_literal(
-                &mut d.huff,
-                &mut d.lz,
-                d.dict.b.dict[cmp::min(cur_pos, d.dict.b.dict.len() - 1)],
-            );
-        } else if d.params.greedy_parsing
-            || (d.params.flags & TDEFL_RLE_MATCHES != 0)
-            || cur_match_len >= 128
-        {
+            record_literal(&mut d.huff, &mut d.lz, d.dict.b.dict[cmp::min(cur_pos, d.dict.b.dict.len() - 1)]);
+        } else if d.params.greedy_parsing || (d.params.flags & TDEFL_RLE_MATCHES != 0) || cur_match_len >= 128 {
             // If we are using lazy matching, check for matches at the next byte if the current
             // match was shorter than 128 bytes.
             record_match(&mut d.huff, &mut d.lz, cur_match_len, cur_match_dist);
@@ -2104,8 +1947,7 @@ fn compress_normal(d: &mut CompressorOxide, callback: &mut CallbackOxide) -> boo
             d.dict.lookahead_size = lookahead_size;
             d.dict.lookahead_pos = lookahead_pos;
 
-            let n = flush_block(d, callback, TDEFLFlush::None)
-                .unwrap_or(TDEFLStatus::PutBufFailed as i32);
+            let n = flush_block(d, callback, TDEFLFlush::None).unwrap_or(TDEFLStatus::PutBufFailed as i32);
             if n != 0 {
                 d.params.saved_lit = saved_lit;
                 d.params.saved_match_dist = saved_match_dist;
@@ -2141,10 +1983,7 @@ fn compress_fast(d: &mut CompressorOxide, callback: &mut CallbackOxide) -> bool 
 
     while src_pos < in_buf.len() || (d.params.flush != TDEFLFlush::None && lookahead_size > 0) {
         let mut dst_pos = (lookahead_pos + lookahead_size) & LZ_DICT_SIZE_MASK;
-        let mut num_bytes_to_process = cmp::min(
-            in_buf.len() - src_pos,
-            COMP_FAST_LOOKAHEAD_SIZE - lookahead_size,
-        );
+        let mut num_bytes_to_process = cmp::min(in_buf.len() - src_pos, COMP_FAST_LOOKAHEAD_SIZE - lookahead_size);
         lookahead_size += num_bytes_to_process;
 
         while num_bytes_to_process != 0 {
@@ -2172,8 +2011,7 @@ fn compress_fast(d: &mut CompressorOxide, callback: &mut CallbackOxide) -> bool 
 
             let first_trigram = d.dict.read_unaligned_u32(cur_pos) & 0xFF_FFFF;
 
-            let hash = (first_trigram ^ (first_trigram >> (24 - (LZ_HASH_BITS - 8))))
-                & LEVEL1_HASH_SIZE_MASK;
+            let hash = (first_trigram ^ (first_trigram >> (24 - (LZ_HASH_BITS - 8)))) & LEVEL1_HASH_SIZE_MASK;
 
             let mut probe_pos = usize::from(d.dict.b.hash[hash as usize]);
             d.dict.b.hash[hash as usize] = lookahead_pos as u16;
@@ -2202,11 +2040,7 @@ fn compress_fast(d: &mut CompressorOxide, callback: &mut CallbackOxide) -> bool 
                             }
                         }
 
-                        if cur_match_dist == 0 {
-                            0
-                        } else {
-                            MAX_MATCH_LEN as u32
-                        }
+                        if cur_match_dist == 0 { 0 } else { MAX_MATCH_LEN as u32 }
                     })();
 
                     if cur_match_len < MIN_MATCH_LEN.into()
@@ -2236,12 +2070,10 @@ fn compress_fast(d: &mut CompressorOxide, callback: &mut CallbackOxide) -> bool 
                         if cur_match_dist < 512 {
                             d.huff.count[1][SMALL_DIST_SYM[cur_match_dist as usize] as usize] += 1;
                         } else {
-                            d.huff.count[1]
-                                [LARGE_DIST_SYM[(cur_match_dist >> 8) as usize] as usize] += 1;
+                            d.huff.count[1][LARGE_DIST_SYM[(cur_match_dist >> 8) as usize] as usize] += 1;
                         }
 
-                        d.huff.count[0][(LEN_SYM
-                            [(cur_match_len - u32::from(MIN_MATCH_LEN)) as usize & 255]
+                        d.huff.count[0][(LEN_SYM[(cur_match_len - u32::from(MIN_MATCH_LEN)) as usize & 255]
                             as usize
                             & 31)
                             + LEN_SYM_OFFSET] += 1;
@@ -2372,11 +2204,7 @@ pub fn compress(
     out_buf: &mut [u8],
     flush: TDEFLFlush,
 ) -> (TDEFLStatus, usize, usize) {
-    compress_inner(
-        d,
-        &mut CallbackOxide::new_callback_buf(in_buf, out_buf),
-        flush,
-    )
+    compress_inner(d, &mut CallbackOxide::new_callback_buf(in_buf, out_buf), flush)
 }
 
 /// Main compression function. Callbacks output.
@@ -2395,12 +2223,7 @@ pub fn compress_to_output(
 ) -> (TDEFLStatus, usize) {
     let res = compress_inner(
         d,
-        &mut CallbackOxide::new_callback_func(
-            in_buf,
-            CallbackFunc {
-                put_buf_func: &mut callback_func,
-            },
-        ),
+        &mut CallbackOxide::new_callback_func(in_buf, CallbackFunc { put_buf_func: &mut callback_func }),
         flush,
     );
 
@@ -2445,11 +2268,7 @@ fn compress_inner(
     };
 
     if !compress_success {
-        return (
-            d.params.prev_return_status,
-            d.params.src_pos,
-            d.params.out_buf_ofs,
-        );
+        return (d.params.prev_return_status, d.params.src_pos, d.params.out_buf_ofs);
     }
 
     if let Some(in_buf) = callback.in_buf {
@@ -2466,19 +2285,9 @@ fn compress_inner(
         match flush_block(d, callback, flush) {
             Err(_) => {
                 d.params.prev_return_status = TDEFLStatus::PutBufFailed;
-                return (
-                    d.params.prev_return_status,
-                    d.params.src_pos,
-                    d.params.out_buf_ofs,
-                );
+                return (d.params.prev_return_status, d.params.src_pos, d.params.out_buf_ofs);
             }
-            Ok(x) if x < 0 => {
-                return (
-                    d.params.prev_return_status,
-                    d.params.src_pos,
-                    d.params.out_buf_ofs,
-                )
-            }
+            Ok(x) if x < 0 => return (d.params.prev_return_status, d.params.src_pos, d.params.out_buf_ofs),
             _ => {
                 d.params.finished = d.params.flush == TDEFLFlush::Finish;
                 if d.params.flush == TDEFLFlush::Full {
@@ -2511,20 +2320,12 @@ fn compress_inner(
 pub const fn create_comp_flags_from_zip_params(level: i32, window_bits: i32, strategy: i32) -> u32 {
     let num_probes = (if level >= 0 {
         // Manual min since cmp::min is not const.
-        if level > 10 {
-            10
-        } else {
-            level
-        }
+        if level > 10 { 10 } else { level }
         //cmp::min(10, level)
     } else {
         CompressionLevel::DefaultLevel as i32
     }) as usize;
-    let greedy = if level <= 3 {
-        TDEFL_GREEDY_PARSING_FLAG
-    } else {
-        0
-    };
+    let greedy = if level <= 3 { TDEFL_GREEDY_PARSING_FLAG } else { 0 };
     let mut comp_flags = NUM_PROBES[num_probes] as u32 | greedy;
 
     if window_bits > 0 {
@@ -2548,9 +2349,7 @@ pub const fn create_comp_flags_from_zip_params(level: i32, window_bits: i32, str
 
 /// Check if the window is
 const fn window_bits_from_flags(flags: u32) -> u8 {
-    if (flags & TDEFL_FORCE_ALL_RAW_BLOCKS & TDEFL_RLE_MATCHES) != 0
-        || (flags & MAX_PROBES_MASK) == 0
-    {
+    if (flags & TDEFL_FORCE_ALL_RAW_BLOCKS & TDEFL_RLE_MATCHES) != 0 || (flags & MAX_PROBES_MASK) == 0 {
         1
     } else if (flags & MAX_PROBES_MASK) == 1 {
         12

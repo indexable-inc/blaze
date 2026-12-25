@@ -25,14 +25,14 @@
 //! and the column's codes taken to shrink by the same ratio. The smallest estimate wins, a
 //! tie going to the earlier of [`StrScheme::ALL`]; then only the winner is encoded.
 
-use blaze_int::Int;
 use crate::Dict;
+use blaze_int::Int;
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
 use super::block::GetCost;
 use super::fsst::{self, Decoder, Table};
 use super::ints::{DictUse, IntPolicy, encode_ints, ints_size};
-use super::{EncError, Output, IntView, len32, patch32, read8, read32};
+use super::{EncError, IntView, Output, len32, patch32, read8, read32};
 
 const KIND_PLAIN: u8 = 0;
 const KIND_FSST: u8 = 1;
@@ -100,10 +100,9 @@ using alloc: Alloc<'a> {
     let mut at = 0u64;
     ends.push(0);
     for s in strs {
-        at = at.checked_add(s.len().widen_to::<u64>()).ok_or(EncError::TooLong {
-            what: "a string column's bytes",
-            len: usize::MAX,
-        })?;
+        at = at
+            .checked_add(s.len().widen_to::<u64>())
+            .ok_or(EncError::TooLong { what: "a string column's bytes", len: usize::MAX })?;
         ends.push(at);
     }
     Ok((ends, usize::try_from(at).unwrap_or(usize::MAX)))
@@ -154,10 +153,7 @@ fn fsst_estimate(strs: &[&[u8]]) -> Result<(Table, usize), EncError> using alloc
     Ok((table, size))
 }
 
-fn write_plain(
-    strs: &[&[u8]],
-    #[blaze::consumes] out: &mut Vec<u8>,
-) -> Result<(), EncError> using alloc: Alloc<'_> {
+fn write_plain(strs: &[&[u8]], #[blaze::consumes] out: &mut Vec<u8>) -> Result<(), EncError> using alloc: Alloc<'_> {
     let (ends, _) = ends(strs)?;
     out.put(&[KIND_PLAIN])?;
     out.put(&len32(strs.len(), "a string column")?.to_le_bytes())?;
@@ -171,11 +167,8 @@ fn write_plain(
     Ok(())
 }
 
-fn write_fsst(
-    strs: &[&[u8]],
-    table: &Table,
-    #[blaze::consumes] out: &mut Vec<u8>,
-) -> Result<(), EncError> using alloc: Alloc<'_> {
+fn write_fsst(strs: &[&[u8]], table: &Table, #[blaze::consumes] out: &mut Vec<u8>) -> Result<(), EncError>
+using alloc: Alloc<'_> {
     let mut ends = super::scratch(offset_count(strs.len())?)?;
     let mut codes = super::scratch(0)?;
     ends.push(0u64);
@@ -200,8 +193,7 @@ pub fn encode_strs(
     strs: &[&[u8]],
     policy: StrPolicy,
     #[blaze::consumes] out: &mut Vec<u8>,
-) -> Result<StrChoice, EncError>
-using alloc: Alloc<'_> {
+) -> Result<StrChoice, EncError> using alloc: Alloc<'_> {
     let count = len32(strs.len(), "a string column")?;
     let start = out.len();
     let codes_policy = IntPolicy { max_get: policy.max_get.min(GetCost::Log), dict: DictUse::Never, only: None };
@@ -232,7 +224,9 @@ using alloc: Alloc<'_> {
                 codes_size.saturating_add(plain_size(dict.values())?),
                 codes_size.saturating_add(dict_fsst_size),
             ];
-            StrScheme::ALL.into_iter().zip(sizes)
+            StrScheme::ALL
+                .into_iter()
+                .zip(sizes)
                 .min_by_key(|&(_, size)| size)
                 .map(|(scheme, _)| scheme)
                 .ok_or(EncError::Corrupt { what: "no string schemes", at: start })?
@@ -317,7 +311,9 @@ impl<'a> Flat<'a> {
         }
         let mut start = data_at;
         for i in 1..=n {
-            let end = usize::try_from(offsets.get(i)).ok().and_then(|off| data_at.checked_add(off))
+            let end = usize::try_from(offsets.get(i))
+                .ok()
+                .and_then(|off| data_at.checked_add(off))
                 .ok_or(corrupt("a string offset past the address space", offsets_at))?;
             let row = bytes.get(start..end).ok_or(corrupt("invalid string offsets", offsets_at))?;
             if let Some(decoder) = &fsst {
@@ -383,7 +379,8 @@ impl<'a> StrView<'a> {
                 if size != inner_size {
                     return Err(EncError::Corrupt { what: "a dictionary's strings of another size", at: 5 });
                 }
-                let encoded = rest.get(size..).ok_or(EncError::Corrupt { what: "missing dictionary codes", at: 9 + size })?;
+                let encoded =
+                    rest.get(size..).ok_or(EncError::Corrupt { what: "missing dictionary codes", at: 9 + size })?;
                 let (codes, codes_size) = IntView::open_at(encoded, 9 + size)?;
                 if codes.len() != n {
                     return Err(EncError::Corrupt { what: "a dictionary's codes of another count", at: 1 });
@@ -438,25 +435,22 @@ impl<'a> StrView<'a> {
     /// `buf` (at least [`StrView::need`] long).
     #[inline(always)]
     pub fn get<'b>(&'b self, i: usize, buf: &'b mut [u8]) -> Result<&'b [u8], EncError> {
-        let (flat, row) = self.row(i)
-            .ok_or(EncError::Corrupt { what: "a row without a string", at: 1 })?;
+        let (flat, row) = self.row(i).ok_or(EncError::Corrupt { what: "a row without a string", at: 1 })?;
         flat.get(row, buf)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EncError, Flat, IntPolicy, IntView, Output, StrView, encode_ints, fsst, fsst_estimate, patch32, write_fsst};
+    use super::{
+        EncError, Flat, IntPolicy, IntView, Output, StrView, encode_ints, fsst, fsst_estimate, patch32, write_fsst,
+    };
     use crate::enc::tests::{buffer, global};
 
     #[test]
     fn opening_checks_each_offset_and_each_symbol_within_its_row() {
-        for (ends, codes) in [
-            ([2, 2, 2], [255, 1]),
-            ([0, 3, 2], [255, 1]),
-            ([0, 1, 2], [255, 1]),
-            ([0, 0, 2], [0, 0]),
-        ] {
+        for (ends, codes) in [([2, 2, 2], [255, 1]), ([0, 3, 2], [255, 1]), ([0, 1, 2], [255, 1]), ([0, 0, 2], [0, 0])]
+        {
             let mut data = buffer();
             with alloc = global() {
                 // Two rows, empty symbol table. Only escapes are legal.
@@ -505,9 +499,7 @@ mod tests {
     #[test]
     fn a_single_large_string_cannot_extend_the_sample() {
         let mut bytes = alloc::vec![b'a'; 2 * fsst::SAMPLE];
-        let estimate = |s: &[u8]| {
-            with alloc = global() { fsst_estimate(&[s]) }.expect("a bounded sample").1
-        };
+        let estimate = |s: &[u8]| with alloc = global() { fsst_estimate(&[s]) }.expect("a bounded sample").1;
         let size = estimate(&bytes);
         bytes[fsst::SAMPLE..].fill(b'z');
         assert_eq!(estimate(&bytes), size);

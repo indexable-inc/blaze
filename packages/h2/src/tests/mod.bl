@@ -95,7 +95,8 @@ fn request_targets_and_authority_agree_in_both_directions() {
         (b"G/ET", b"/", b"example.org", false),
     ];
     for &(method, path, authority, valid) in cases {
-        let head = RequestHead { method, path: Some(path), scheme: Some(b"https"), authority: Some(authority), fields: &[] };
+        let head =
+            RequestHead { method, path: Some(path), scheme: Some(b"https"), authority: Some(authority), fields: &[] };
         let mut wire = Fields::new_in(alloc());
         ok(wire.push(b":method", method, false), "append wire field");
         ok(wire.push(b":scheme", b"https", false), "append wire field");
@@ -107,13 +108,8 @@ fn request_targets_and_authority_agree_in_both_directions() {
 
     let host = Field::new(b"host", b"EXAMPLE.org");
     let fields = [host, host];
-    let request = RequestHead {
-        method: b"GET",
-        path: Some(b"/"),
-        scheme: Some(b"https"),
-        authority: None,
-        fields: &[],
-    };
+    let request =
+        RequestHead { method: b"GET", path: Some(b"/"), scheme: Some(b"https"), authority: None, fields: &[] };
     assert!(head::check_outgoing_request(&request).is_err());
     let urn = RequestHead { scheme: Some(b"urn"), path: Some(b"example:thing"), ..request };
     ok(head::check_outgoing_request(&urn), "head check outgoing request");
@@ -299,7 +295,10 @@ fn te_allows_only_trailers_across_request_field_lines() {
 
 #[test]
 fn pseudo_fields_are_unique_before_regular_fields_and_absent_in_trailers() {
-    use crate::{Field, Fields, HeadWhy, head::{self, Pseudo}};
+    use crate::{
+        Field, Fields, HeadWhy,
+        head::{self, Pseudo},
+    };
 
     let request = [
         (Field::new(b":method", b"GET"), Pseudo::Method),

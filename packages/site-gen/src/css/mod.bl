@@ -9,8 +9,8 @@
 mod docs;
 mod home;
 
-use blaze_own::{Alloc, AllocFailure};
 use crate::RenderBuffer;
+use blaze_own::{Alloc, AllocFailure};
 
 /// One CSS `@font-face` declaration.
 #[derive(Clone, Copy)]

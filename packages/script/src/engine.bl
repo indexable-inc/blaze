@@ -41,15 +41,15 @@ use self::process::run_to_end;
 pub(crate) use self::process::{Ended, Unran, capture};
 pub use self::process::{Ran, argv, cargo, first_chars, last_chars, reference_env, repr_cut, run, scrubbed, text};
 pub use self::status::{
-    BlazeStatus, DaemonStatus, Mark, Table, Work, blaze_status, blaze_status_of, json_answer,
-    report_lines, required, work_count, worked_lines,
+    BlazeStatus, DaemonStatus, Mark, Table, Work, blaze_status, blaze_status_of, json_answer, report_lines, required,
+    work_count, worked_lines,
 };
 pub(crate) use self::storage::unique;
-use self::storage::{make_dirs, remove_file_if_there, remove_tree};
 pub use self::storage::{
     CLONES, Layout, build_dir_name, cannot_clone, default_build_dir, empty_home, layout, seed_store, store_of,
     work_bases, work_dir,
 };
+use self::storage::{make_dirs, remove_file_if_there, remove_tree};
 
 /// The environment of a command: every variable, by name.
 pub type Env = BTreeMap<String, String>;
@@ -280,8 +280,8 @@ fn proof_answer(step: &str, proof: &Path, cwd: &Path, given: &Value) -> Result<(
             if status != 0 && status != 1 {
                 return failed(format!("{step}: `blaze-v2-proof` exited {status}"));
             }
-            let answer = json::parse_bytes(&stdout)
-                .map_err(|e| Fault::Failed(format!("{step}: invalid proof JSON: {e}")))?;
+            let answer =
+                json::parse_bytes(&stdout).map_err(|e| Fault::Failed(format!("{step}: invalid proof JSON: {e}")))?;
             Ok((status, answer))
         }
     }
@@ -291,10 +291,7 @@ fn proof_answer(step: &str, proof: &Path, cwd: &Path, given: &Value) -> Result<(
 /// (`blaze_v2_proof::tree`); the directories named in `skip` at the top are left out.
 pub fn tree_digest(root: &Path, skip: &[String], proof: &Path) -> Result<String, Fault> {
     let tree = absolute_argument(root)?;
-    let given = json::object([
-        ("tree", json::of(&tree)),
-        ("skip", json::of(&skip)),
-    ]);
+    let given = json::object([("tree", json::of(&tree)), ("skip", json::of(&skip))]);
     let step = format!("tree digest of {}", shown(root));
     let (status, said) = proof_answer(&step, proof, root, &given)?;
     if status != 0 {
@@ -315,10 +312,7 @@ pub fn first_difference_by(proof: &Path, a: &Path, b: &Path) -> Result<String, F
     let step = format!("where {} and {} first differ", shown(a), shown(b));
     let first = absolute_argument(a)?;
     let second = absolute_argument(b)?;
-    let given = json::object([
-        ("first", json::of(&first)),
-        ("second", json::of(&second)),
-    ]);
+    let given = json::object([("first", json::of(&first)), ("second", json::of(&second))]);
     let cwd = Path::new(&first).parent().ok_or_else(|| Fault::Failed(format!("{step}: missing parent directory")))?;
     let (status, said) = proof_answer(&step, proof, cwd, &given)?;
     let Some(difference) = said.get("differs_at") else {
@@ -352,7 +346,8 @@ pub fn first_difference_by(proof: &Path, a: &Path, b: &Path) -> Result<String, F
 pub fn toolchain_identity(blaze: &Path, env: &Env) -> Result<String, Fault> {
     let step = format!("`{} toolchain --json`", shown(blaze));
     // A bare program name uses PATH. Anchor explicit paths before switching to the root.
-    let program = if utf8_path(blaze)?.contains('/') { absolute_argument(blaze)? } else { utf8_path(blaze)?.to_owned() };
+    let program =
+        if utf8_path(blaze)?.contains('/') { absolute_argument(blaze)? } else { utf8_path(blaze)?.to_owned() };
     let words = vec![program, "toolchain".to_owned(), "--json".to_owned()];
     Ok(pystr::strip(&run(&step, &words, &root(), env, 900.0, true)?.stdout).to_owned())
 }
@@ -397,8 +392,11 @@ pub fn dev_backend_args(dev_backend: &str, command: &str, args: &[String]) -> Ve
         return args.to_vec();
     }
     let profile = profile_of(command, args);
-    let forced =
-        ["-Zcodegen-backend".to_owned(), "--config".to_owned(), format!("profile.{profile}.codegen-backend=\"{dev_backend}\"")];
+    let forced = [
+        "-Zcodegen-backend".to_owned(),
+        "--config".to_owned(),
+        format!("profile.{profile}.codegen-backend=\"{dev_backend}\""),
+    ];
     let at = args.iter().position(|it| it == "--").unwrap_or(args.len());
     let mut out = args[..at].to_vec();
     out.extend(forced);
@@ -491,10 +489,14 @@ impl Engine {
         let mut env = scrubbed();
         env.insert("BLAZE_HOME".to_owned(), utf8_path(home)?.to_owned());
         env.insert("BLAZE_STATS".to_owned(), "1".to_owned());
-        let dir = self.blaze.parent().filter(|p| p.is_absolute())
+        let dir = self
+            .blaze
+            .parent()
+            .filter(|p| p.is_absolute())
             .ok_or_else(|| Fault::Failed("expected an absolute engine path".to_owned()))?;
         let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let paths = std::iter::once(dir.to_owned()).chain(std::env::split_paths(&inherited).filter(|p| !p.as_os_str().is_empty()));
+        let paths = std::iter::once(dir.to_owned())
+            .chain(std::env::split_paths(&inherited).filter(|p| !p.as_os_str().is_empty()));
         let path = std::env::join_paths(paths).map_err(|e| Fault::Failed(format!("building PATH: {e}")))?;
         env.insert("PATH".to_owned(), path.into_string().map_err(|_| Fault::Failed("non-UTF-8 PATH".to_owned()))?);
         if let Some(target) = target {
@@ -507,7 +509,15 @@ impl Engine {
     }
 
     /// `blaze COMMAND ARGS` in `ws`.
-    pub fn command(&self, step: &str, command: &str, args: &[String], ws: &Path, env: &Env, timeout: f64) -> Result<Ran, Fault> {
+    pub fn command(
+        &self,
+        step: &str,
+        command: &str,
+        args: &[String],
+        ws: &Path,
+        env: &Env,
+        timeout: f64,
+    ) -> Result<Ran, Fault> {
         let mut words = vec![utf8_path(&self.blaze)?.to_owned(), command.to_owned()];
         words.extend_from_slice(args);
         run(step, &words, ws, env, timeout, false)
@@ -545,14 +555,27 @@ impl Engine {
         let env = self.env(&home, None, &[])?;
         let blaze = shown(&self.blaze);
         let what = format!("preflight of {blaze}");
-        let said = run(&format!("{what}: `blaze --version`"), &[blaze.clone(), "--version".to_owned()], &home, &env, 60.0, true)?.stdout;
+        let said = run(
+            &format!("{what}: `blaze --version`"),
+            &[blaze.clone(), "--version".to_owned()],
+            &home,
+            &env,
+            60.0,
+            true,
+        )?
+        .stdout;
         let words = pystr::split_whitespace(&said);
         if words.len() < 2 || words[0] != "blaze" {
-            return failed(format!("{what}: `blaze --version` said {}, not `blaze <version> ...`", repr_str(pystr::strip(&said))));
+            return failed(format!(
+                "{what}: `blaze --version` said {}, not `blaze <version> ...`",
+                repr_str(pystr::strip(&said))
+            ));
         }
         self.version = pystr::strip(&said).to_owned();
         let version = self.version.clone();
-        let listed = run(&format!("{what}: `blaze --help`"), &[blaze.clone(), "--help".to_owned()], &home, &env, 60.0, true)?.stdout;
+        let listed =
+            run(&format!("{what}: `blaze --help`"), &[blaze.clone(), "--help".to_owned()], &home, &env, 60.0, true)?
+                .stdout;
         let missing: Vec<String> =
             HELP_LISTS.iter().filter(|name| !help_lists(&listed, name)).map(|name| format!("`{name}`")).collect();
         if !missing.is_empty() {
@@ -568,9 +591,11 @@ impl Engine {
             return failed(format!("{what}: a daemon (pid {}) answers in the new home {}", daemon.pid, shown(&home)));
         }
         let want = layout(&home);
-        for (name, got, wanted) in
-            [("home", &status.home, &want.home), ("state", &status.state, &want.state), ("socket", &status.socket, &want.socket)]
-        {
+        for (name, got, wanted) in [
+            ("home", &status.home, &want.home),
+            ("state", &status.state, &want.state),
+            ("socket", &status.socket, &want.socket),
+        ] {
             if real_path(Path::new(got))? != real_path(wanted)? {
                 return failed(format!(
                     "{what} ({version}): with BLAZE_HOME={}, `blaze status --json` says its {name} is {got}, and the harness lays out {} (storelib.layout): the daemon's rule for where it keeps things moved, and the layout has to follow it",
@@ -590,7 +615,15 @@ impl Engine {
 
     /// `blaze COMMAND ARGS` (build, run, test, check), with what it did recorded by its home. A
     /// command that fails is returned as it is; what it said is the caller's to compare.
-    pub fn build(&self, step: &str, ws: &Path, env: &Env, args: &[String], command: &str, timeout: f64) -> Result<Ran, Fault> {
+    pub fn build(
+        &self,
+        step: &str,
+        ws: &Path,
+        env: &Env,
+        args: &[String],
+        command: &str,
+        timeout: f64,
+    ) -> Result<Ran, Fault> {
         let args = dev_backend_args(&self.spec.dev_backend, command, args);
         let ran = self.command(step, command, &args, ws, env, timeout)?;
         let home = env.get("BLAZE_HOME").cloned().unwrap_or_default();
@@ -600,9 +633,16 @@ impl Engine {
             let mut words = vec!["blaze".to_owned(), command.to_owned()];
             words.extend(args.iter().cloned());
             let label = format!("{step} (`{}`)", words.join(" "));
-            let mut lines = if args.iter().any(|it| it == "--message-format=json") { worked_lines(&ran.stdout) } else { Vec::new() };
+            let mut lines = if args.iter().any(|it| it == "--message-format=json") {
+                worked_lines(&ran.stdout)
+            } else {
+                Vec::new()
+            };
             if lines.len() > 1 {
-                return failed(format!("{label}: {} `blaze-work` lines; a request reports what it did once", lines.len()));
+                return failed(format!(
+                    "{label}: {} `blaze-work` lines; a request reports what it did once",
+                    lines.len()
+                ));
             }
             let line = lines.pop();
             records.worked.entry(home.clone()).or_default().push((label, line));
@@ -628,7 +668,8 @@ impl Engine {
         let began = Instant::now();
         let mut said = "it was not asked".to_owned();
         let blaze = shown(&self.blaze);
-        let limit = Duration::try_from_secs_f64(timeout).map_err(|e| Fault::Failed(format!("invalid ready timeout: {e}")))?;
+        let limit =
+            Duration::try_from_secs_f64(timeout).map_err(|e| Fault::Failed(format!("invalid ready timeout: {e}")))?;
         while began.elapsed() < limit {
             let left = limit.saturating_sub(began.elapsed());
             match blaze_status(&blaze, env, ws, left.as_secs_f64().min(300.0)) {
@@ -654,8 +695,11 @@ impl Engine {
         let records = self.records();
         let since: Vec<(String, Option<Map>)> =
             records.worked.get(&key).map(|all| all.iter().skip(from).cloned().collect()).unwrap_or_default();
-        let reports: Vec<String> =
-            records.reported.get(&key).map(|all| all.iter().skip(from).flatten().cloned().collect()).unwrap_or_default();
+        let reports: Vec<String> = records
+            .reported
+            .get(&key)
+            .map(|all| all.iter().skip(from).flatten().cloned().collect())
+            .unwrap_or_default();
         drop(records);
         if since.is_empty() {
             return failed(format!("what the daemon of {key} did: no build, test or run since the mark"));
@@ -667,7 +711,8 @@ impl Engine {
         let total = |field: &str| -> Result<u64, Fault> {
             let mut sum = 0u64;
             for (label, line) in &lines {
-                sum = sum.checked_add(work_count(label, line, field)?)
+                sum = sum
+                    .checked_add(work_count(label, line, field)?)
                     .ok_or_else(|| Fault::Failed(format!("{label}: total {field} exceeds u64")))?;
             }
             Ok(sum)
@@ -676,7 +721,9 @@ impl Engine {
         for (label, line) in &lines {
             let items: &[Value] = match line.get("links") {
                 None => &[],
-                Some(value) => value.as_list().ok_or_else(|| Fault::Failed(format!("{label}: expected a list of links")))?,
+                Some(value) => {
+                    value.as_list().ok_or_else(|| Fault::Failed(format!("{label}: expected a list of links")))?
+                }
             };
             for it in items {
                 let Value::Map(it) = it else {
@@ -727,7 +774,9 @@ impl Engine {
         };
         for (k, v) in inputs.iter() {
             let Some(hex) = v.as_str() else {
-                return failed(format!("`blaze codegen-inputs --format=json` printed no object of hex strings:\n{said}"));
+                return failed(format!(
+                    "`blaze codegen-inputs --format=json` printed no object of hex strings:\n{said}"
+                ));
             };
             out.insert(k.to_owned(), hex.to_owned());
         }
@@ -739,7 +788,10 @@ impl Engine {
         let home = env.get("BLAZE_HOME").cloned().unwrap_or_default();
         let last = self.records().worked.get(&home).and_then(|kept| kept.last().cloned());
         let Some((label, line)) = last else {
-            return failed(format!("the critical path of the last build of {}: no build of it went through the harness", shown(ws)));
+            return failed(format!(
+                "the critical path of the last build of {}: no build of it went through the harness",
+                shown(ws)
+            ));
         };
         let line = required(&label, line.as_ref())?;
         Ok(work_count(&label, line, "critical_path_us")? as f64 / 1e6)
@@ -759,7 +811,10 @@ impl Engine {
             let Value::Map(sizes) = sizes else {
                 return failed(format!("{label}: {} is not {{\"elements\": N, \"bytes\": N}}", repr(sizes)));
             };
-            out.insert(name.to_owned(), Table { elements: work_count(&label, sizes, "elements")?, bytes: work_count(&label, sizes, "bytes")? });
+            out.insert(
+                name.to_owned(),
+                Table { elements: work_count(&label, sizes, "elements")?, bytes: work_count(&label, sizes, "bytes")? },
+            );
         }
         Ok(out)
     }
@@ -771,7 +826,8 @@ impl Engine {
         let output = utf8_path(to)?;
         // A trace left from before is removed, or said: else the check below finds it.
         remove_file_if_there(to).map_err(|e| Fault::os(&e, to))?;
-        self.command("the trace", "trace", &["--out".to_owned(), output.to_owned()], ws, env, 600.0)?.checked("the trace")?;
+        self.command("the trace", "trace", &["--out".to_owned(), output.to_owned()], ws, env, 600.0)?
+            .checked("the trace")?;
         if !to.is_file() {
             return failed(format!("`blaze trace --out {}` exited 0 and wrote no file", shown(to)));
         }

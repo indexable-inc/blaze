@@ -25,7 +25,9 @@ pub(super) fn element(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, 
     let id = v.id();
     let hot = b.live.as_deref().is_some_and(|l| l.drops.over == Some(id));
     if let Some(live) = b.live.as_deref_mut() {
-        live.drops.zones.insert(id, Zone { cell: b.cell.to_owned(), handler: control::handler(node, "onDrop"), pane: b.pane });
+        live.drops
+            .zones
+            .insert(id, Zone { cell: b.cell.to_owned(), handler: control::handler(node, "onDrop"), pane: b.pane });
     }
     let label = match words(node, "label") {
         l if l.is_empty() => "Drop files here".to_owned(),
@@ -88,7 +90,9 @@ impl App {
             .zones
             .iter()
             .filter(|(_, zone)| zone.pane.w <= 0.0 || zone.pane.contains(x, y))
-            .filter_map(|(id, _)| w.entity_from_id(*id).try_cloned::<&Laid>().filter(|l| l.contains(x, y)).map(|l| (*id, l.w * l.h)))
+            .filter_map(|(id, _)| {
+                w.entity_from_id(*id).try_cloned::<&Laid>().filter(|l| l.contains(x, y)).map(|l| (*id, l.w * l.h))
+            })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(id, _)| id)
     }

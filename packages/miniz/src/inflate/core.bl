@@ -26,14 +26,13 @@
 //! application usage, as long as you keep track of the number of disposable bytes.
 
 use super::*;
-use crate::shared::{update_adler32, HUFFMAN_LENGTH_ORDER};
+use crate::shared::{HUFFMAN_LENGTH_ORDER, update_adler32};
 use ::core::cell::Cell;
 
 use ::core::cmp;
 use ::core::convert::TryInto;
 
 use self::output_buffer::{InputWrapper, OutputBuffer};
-
 
 pub const TINFL_LZ_DICT_SIZE: usize = 32_768;
 
@@ -53,10 +52,7 @@ struct HuffmanTable {
 
 impl HuffmanTable {
     const fn new() -> HuffmanTable {
-        HuffmanTable {
-            look_up: [0; FAST_LOOKUP_SIZE as usize],
-            tree: [0; MAX_HUFF_TREE_SIZE],
-        }
+        HuffmanTable { look_up: [0; FAST_LOOKUP_SIZE as usize], tree: [0; MAX_HUFF_TREE_SIZE] }
     }
 
     /// Look for a symbol in the fast lookup table.
@@ -297,11 +293,7 @@ impl Default for DecompressorOxide {
             table_sizes: [0; MAX_HUFF_TABLES],
             bit_buf: 0,
             // TODO:(oyvindln) Check that copies here are optimized out in release mode.
-            tables: [
-                HuffmanTable::new(),
-                HuffmanTable::new(),
-                HuffmanTable::new(),
-            ],
+            tables: [HuffmanTable::new(), HuffmanTable::new(), HuffmanTable::new()],
             code_size_literal: [0; MAX_HUFF_SYMBOLS_0],
             code_size_dist: [0; MAX_HUFF_SYMBOLS_1],
             code_size_huffman: [0; MAX_HUFF_SYMBOLS_2],
@@ -488,11 +480,7 @@ const fn validate_zlib_header(cmf: u32, flg: u32, flags: u32, mask: usize) -> Ac
     // Zlib doesn't allow window sizes above 32 * 1024.
     failed |= window_size > 32_768;
 
-    if failed {
-        Action::Jump(BadZlibHeader)
-    } else {
-        Action::Jump(ReadBlockHeader)
-    }
+    if failed { Action::Jump(BadZlibHeader) } else { Action::Jump(ReadBlockHeader) }
 }
 
 enum Action {
@@ -546,10 +534,7 @@ where
                 } else if l.num_bits > FAST_LOOKUP_BITS.into() {
                     let mut code_len = u32::from(FAST_LOOKUP_BITS);
                     loop {
-                        temp = i32::from(
-                            r.tables[table].tree
-                                [(!temp + ((l.bit_buf >> code_len) & 1) as i32) as usize],
-                        );
+                        temp = i32::from(r.tables[table].tree[(!temp + ((l.bit_buf >> code_len) & 1) as i32) as usize]);
                         code_len += 1;
                         if temp >= 0 || l.num_bits < code_len + 1 {
                             break;
@@ -632,13 +617,7 @@ where
 /// not enough bytes left.
 #[inline]
 #[allow(clippy::while_immutable_condition)]
-fn read_bits<F>(
-    l: &mut LocalVars,
-    amount: u32,
-    in_iter: &mut InputWrapper,
-    flags: u32,
-    f: F,
-) -> Action
+fn read_bits<F>(l: &mut LocalVars, amount: u32, in_iter: &mut InputWrapper, flags: u32, f: F) -> Action
 where
     F: FnOnce(&mut LocalVars, BitBuffer) -> Action,
 {
@@ -698,11 +677,7 @@ fn start_static_table(r: &mut DecompressorOxide) {
     r.code_size_dist[0..32].fill(5);
 }
 
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "arm64ec",
-    target_arch = "loongarch64"
-))]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm64ec", target_arch = "loongarch64"))]
 #[inline]
 const fn reverse_bits(n: u16) -> u16 {
     // armv7 and newer, and loongarch have a cpu instruction for bit reversal so
@@ -710,13 +685,7 @@ const fn reverse_bits(n: u16) -> u16 {
     n.reverse_bits()
 }
 
-#[cfg(all(
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm64ec",
-        target_arch = "loongarch64"
-    )),
-))]
+#[cfg(all(not(any(target_arch = "aarch64", target_arch = "arm64ec", target_arch = "loongarch64")),))]
 fn reverse_bits(n: u16) -> u16 {
     static REVERSED_BITS_LOOKUP: [u16; 512] = {
         let mut table = [0; 512];
@@ -787,12 +756,7 @@ fn init_tree(r: &mut DecompressorOxide, l: &mut LocalVars) -> Option<Action> {
         // is not over-subscribed at any step (matching zlib's inftrees.c).
         {
             let mut left = 1i32;
-            for (i, (&ts, next)) in total_symbols
-                .iter()
-                .zip(next_code[1..].iter_mut())
-                .enumerate()
-                .skip(1)
-            {
+            for (i, (&ts, next)) in total_symbols.iter().zip(next_code[1..].iter_mut()).enumerate().skip(1) {
                 if ts > 0 {
                     max_code_len = i as u32;
                 }
@@ -928,18 +892,14 @@ fn transfer(
     // special case that comes up surprisingly often. in the case that `source_pos`
     // is 1 less than `out_pos`, we can say that the entire range will be the same
     // value and optimize this to be a simple `memset`
-    let source_diff = if source_pos > out_pos {
-        source_pos - out_pos
-    } else {
-        out_pos - source_pos
-    };
+    let source_diff = if source_pos > out_pos { source_pos - out_pos } else { out_pos - source_pos };
 
     // The last 3 bytes can wrap as those are dealt with separately at the end.
     // Use wrapping_sub rather than saturating for performance reasons here as
     // if source_pos + match_len  is < 3 we just want to jump to the end
     // condition anyhow.
-    let not_wrapping = (out_buf_size_mask == usize::MAX)
-        || ((source_pos + match_len).wrapping_sub(3) < out_slice.len());
+    let not_wrapping =
+        (out_buf_size_mask == usize::MAX) || ((source_pos + match_len).wrapping_sub(3) < out_slice.len());
 
     let end_pos = ((match_len >> 2) * 4) + out_pos;
     if not_wrapping && source_diff == 1 && out_pos > source_pos {
@@ -998,13 +958,7 @@ fn transfer(
 
 /// Presumes that there is at least match_len bytes in output left.
 #[inline]
-fn apply_match(
-    out_slice: &mut [u8],
-    out_pos: usize,
-    dist: usize,
-    match_len: usize,
-    out_buf_size_mask: usize,
-) {
+fn apply_match(out_slice: &mut [u8], out_pos: usize, dist: usize, match_len: usize, out_buf_size_mask: usize) {
     debug_assert!(out_pos.checked_add(match_len).unwrap() <= out_slice.len());
 
     let source_pos = out_pos.wrapping_sub(dist) & out_buf_size_mask;
@@ -1184,8 +1138,7 @@ fn decompress_fast(
             }
 
             let position = out_buf.position();
-            if (l.dist as usize > out_buf.position()
-                && (flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF != 0))
+            if (l.dist as usize > out_buf.position() && (flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF != 0))
                 || (l.dist as usize > out_buf.get_ref().len())
             {
                 // We encountered a distance that refers a position before
@@ -1194,13 +1147,7 @@ fn decompress_fast(
                 break TINFLStatus::Failed;
             }
 
-            apply_match(
-                out_buf.get_mut(),
-                position,
-                l.dist as usize,
-                l.counter as usize,
-                out_buf_size_mask,
-            );
+            apply_match(out_buf.get_mut(), position, l.dist as usize, l.counter as usize, out_buf_size_mask);
 
             out_buf.set_position(position + l.counter as usize);
         }
@@ -1323,48 +1270,40 @@ pub fn decompress_with_limit(
                 }
             }
 
-            ReadZlibCmf => {
-                read_byte(&mut in_iter, flags, |cmf| {
-                    r.z_header0 = u32::from(cmf);
-                    Action::Jump(State::ReadZlibFlg)
-                })
-            }
+            ReadZlibCmf => read_byte(&mut in_iter, flags, |cmf| {
+                r.z_header0 = u32::from(cmf);
+                Action::Jump(State::ReadZlibFlg)
+            }),
 
-            ReadZlibFlg => {
-                read_byte(&mut in_iter, flags, |flg| {
-                    r.z_header1 = u32::from(flg);
-                    validate_zlib_header(r.z_header0, r.z_header1, flags, out_buf_size_mask)
-                })
-            }
+            ReadZlibFlg => read_byte(&mut in_iter, flags, |flg| {
+                r.z_header1 = u32::from(flg);
+                validate_zlib_header(r.z_header0, r.z_header1, flags, out_buf_size_mask)
+            }),
 
             // Read the block header and jump to the relevant section depending on the block type.
-            ReadBlockHeader => {
-                read_bits(&mut l, 3, &mut in_iter, flags, |l, bits| {
-                    r.finish = (bits & 1) as u8;
-                    r.block_type = ((bits >> 1) & 3) as u8;
-                    match r.block_type {
-                        0 => Action::Jump(BlockTypeNoCompression),
-                        1 => {
-                            start_static_table(r);
-                            init_tree(r, l).unwrap_or(Action::End(TINFLStatus::Failed))
-                        },
-                        2 => {
-                            l.counter = 0;
-                            Action::Jump(ReadTableSizes)
-                        },
-                        3 => Action::Jump(BlockTypeUnexpected),
-                        _ => unreachable!()
+            ReadBlockHeader => read_bits(&mut l, 3, &mut in_iter, flags, |l, bits| {
+                r.finish = (bits & 1) as u8;
+                r.block_type = ((bits >> 1) & 3) as u8;
+                match r.block_type {
+                    0 => Action::Jump(BlockTypeNoCompression),
+                    1 => {
+                        start_static_table(r);
+                        init_tree(r, l).unwrap_or(Action::End(TINFLStatus::Failed))
                     }
-                })
-            }
+                    2 => {
+                        l.counter = 0;
+                        Action::Jump(ReadTableSizes)
+                    }
+                    3 => Action::Jump(BlockTypeUnexpected),
+                    _ => unreachable!(),
+                }
+            }),
 
             // Raw/Stored/uncompressed block.
-            BlockTypeNoCompression => {
-                pad_to_bytes(&mut l, &mut in_iter, flags, |l| {
-                    l.counter = 0;
-                    Action::Jump(RawHeader)
-                })
-            }
+            BlockTypeNoCompression => pad_to_bytes(&mut l, &mut in_iter, flags, |l| {
+                l.counter = 0;
+                Action::Jump(RawHeader)
+            }),
 
             // Check that the raw block header is correct.
             RawHeader => {
@@ -1409,12 +1348,10 @@ pub fn decompress_with_limit(
             }
 
             // Read the byte from the bit buffer.
-            RawReadFirstByte => {
-                read_bits(&mut l, 8, &mut in_iter, flags, |l, bits| {
-                    l.dist = bits as u32;
-                    Action::Jump(RawStoreFirstByte)
-                })
-            }
+            RawReadFirstByte => read_bits(&mut l, 8, &mut in_iter, flags, |l, bits| {
+                l.dist = bits as u32;
+                Action::Jump(RawStoreFirstByte)
+            }),
 
             // Write the byte we just read to the output buffer.
             RawStoreFirstByte => {
@@ -1451,11 +1388,7 @@ pub fn decompress_with_limit(
                     // Raw block lengths are limited to 64 * 1024, so casting through usize and u32
                     // is not an issue.
                     let space_left = out_buf.bytes_left();
-                    let bytes_to_copy = cmp::min(cmp::min(
-                        space_left,
-                        in_iter.bytes_left()),
-                        l.counter as usize
-                    );
+                    let bytes_to_copy = cmp::min(cmp::min(space_left, in_iter.bytes_left()), l.counter as usize);
 
                     out_buf.write_slice(&in_iter.as_slice()[..bytes_to_copy]);
 
@@ -1472,8 +1405,7 @@ pub fn decompress_with_limit(
                 if l.counter < 3 {
                     let num_bits = [5, 5, 4][l.counter as usize];
                     read_bits(&mut l, num_bits, &mut in_iter, flags, |l, bits| {
-                        r.table_sizes[l.counter as usize] =
-                            bits as u16 + MIN_TABLE_SIZES[l.counter as usize];
+                        r.table_sizes[l.counter as usize] = bits as u16 + MIN_TABLE_SIZES[l.counter as usize];
                         l.counter += 1;
                         Action::None
                     })
@@ -1488,8 +1420,7 @@ pub fn decompress_with_limit(
                     // See miniz_oxide issue #130 and https://github.com/madler/zlib/issues/82.
                     if r.table_sizes[LITLEN_TABLE] <= 286 && r.table_sizes[DIST_TABLE] <= 30 {
                         Action::Jump(ReadHufflenTableCodeSize)
-                    }
-                    else {
+                    } else {
                         Action::Jump(BadDistOrLiteralTableLength)
                     }
                 }
@@ -1503,8 +1434,7 @@ pub fn decompress_with_limit(
                         // These lengths are not stored in a normal ascending order, but rather one
                         // specified by the deflate specification intended to put the most used
                         // values at the front as trailing zero lengths do not have to be stored.
-                        r.code_size_huffman[HUFFMAN_LENGTH_ORDER[l.counter as usize] as usize] =
-                                bits as u8;
+                        r.code_size_huffman[HUFFMAN_LENGTH_ORDER[l.counter as usize] as usize] = bits as u8;
                         l.counter += 1;
                         Action::None
                     })
@@ -1516,34 +1446,29 @@ pub fn decompress_with_limit(
 
             ReadLitlenDistTablesCodeSize => {
                 if l.counter < u32::from(r.table_sizes[LITLEN_TABLE]) + u32::from(r.table_sizes[DIST_TABLE]) {
-                    decode_huffman_code(
-                        r, &mut l, HUFFLEN_TABLE,
-                        flags, &mut in_iter, |r, l, symbol| {
-                            l.dist = symbol as u32;
-                            if l.dist < 16 {
-                                r.len_codes[l.counter as usize & LEN_CODES_MASK] = l.dist as u8;
-                                l.counter += 1;
-                                Action::None
-                            } else if l.dist == 16 && l.counter == 0 {
-                                Action::Jump(BadCodeSizeDistPrevLookup)
-                            } else {
-                                // Last value is a dummy to allow mask.
-                                l.num_extra = [2, 3, 7, 0][(l.dist as usize - 16) & 3];
-                                Action::Jump(ReadExtraBitsCodeSize)
-                            }
+                    decode_huffman_code(r, &mut l, HUFFLEN_TABLE, flags, &mut in_iter, |r, l, symbol| {
+                        l.dist = symbol as u32;
+                        if l.dist < 16 {
+                            r.len_codes[l.counter as usize & LEN_CODES_MASK] = l.dist as u8;
+                            l.counter += 1;
+                            Action::None
+                        } else if l.dist == 16 && l.counter == 0 {
+                            Action::Jump(BadCodeSizeDistPrevLookup)
+                        } else {
+                            // Last value is a dummy to allow mask.
+                            l.num_extra = [2, 3, 7, 0][(l.dist as usize - 16) & 3];
+                            Action::Jump(ReadExtraBitsCodeSize)
                         }
-                    )
+                    })
                 } else if l.counter != u32::from(r.table_sizes[LITLEN_TABLE]) + u32::from(r.table_sizes[DIST_TABLE]) {
                     Action::Jump(BadCodeSizeSum)
                 } else {
-
                     r.code_size_literal[..r.table_sizes[LITLEN_TABLE] as usize]
                         .copy_from_slice(&r.len_codes[..r.table_sizes[LITLEN_TABLE] as usize & LEN_CODES_MASK]);
 
                     let dist_table_start = r.table_sizes[LITLEN_TABLE] as usize;
                     debug_assert!(dist_table_start < r.len_codes.len());
-                    let dist_table_end = (r.table_sizes[LITLEN_TABLE] +
-                                          r.table_sizes[DIST_TABLE]) as usize;
+                    let dist_table_end = (r.table_sizes[LITLEN_TABLE] + r.table_sizes[DIST_TABLE]) as usize;
                     let code_size_dist_end = r.table_sizes[DIST_TABLE] as usize;
                     debug_assert!(dist_table_end < r.len_codes.len());
                     debug_assert!(code_size_dist_end < r.code_size_dist.len());
@@ -1575,9 +1500,7 @@ pub fn decompress_with_limit(
                     debug_assert!(fill_start < r.len_codes.len());
                     debug_assert!(fill_end < r.len_codes.len());
 
-                    r.len_codes[
-                            fill_start & LEN_CODES_MASK..fill_end & LEN_CODES_MASK
-                        ].fill(val);
+                    r.len_codes[fill_start & LEN_CODES_MASK..fill_end & LEN_CODES_MASK].fill(val);
                     l.counter += extra_bits as u32;
                     Action::Jump(ReadLitlenDistTablesCodeSize)
                 })
@@ -1587,38 +1510,19 @@ pub fn decompress_with_limit(
                 if in_iter.bytes_left() < 4 || out_buf.bytes_left() < 2 {
                     // See if we can decode a literal with the data we have left.
                     // Jumps to next state (WriteSymbol) if successful.
-                    decode_huffman_code(
-                        r,
-                        &mut l,
-                        LITLEN_TABLE,
-                        flags,
-                        &mut in_iter,
-                        |_r, l, symbol| {
-                            l.counter = symbol as u32;
-                            Action::Jump(WriteSymbol)
-                        },
-                    )
+                    decode_huffman_code(r, &mut l, LITLEN_TABLE, flags, &mut in_iter, |_r, l, symbol| {
+                        l.counter = symbol as u32;
+                        Action::Jump(WriteSymbol)
+                    })
                 } else if
                 // If there is enough space, use the fast inner decompression
                 // function.
-                    out_buf.bytes_left() >= 259 &&
-                    in_iter.bytes_left() >= 14
-                {
-                    let (status, new_state) = decompress_fast(
-                        r,
-                        &mut in_iter,
-                        &mut out_buf,
-                        flags,
-                        &mut l,
-                        out_buf_size_mask,
-                    );
+                out_buf.bytes_left() >= 259 && in_iter.bytes_left() >= 14 {
+                    let (status, new_state) =
+                        decompress_fast(r, &mut in_iter, &mut out_buf, flags, &mut l, out_buf_size_mask);
 
                     state = new_state;
-                    if status == TINFLStatus::Done {
-                        Action::Jump(new_state)
-                    } else {
-                        Action::End(status)
-                    }
+                    if status == TINFLStatus::Done { Action::Jump(new_state) } else { Action::End(status) }
                 } else {
                     fill_bit_buffer(&mut l, &mut in_iter);
 
@@ -1640,23 +1544,21 @@ pub fn decompress_with_limit(
 
                         let (symbol, code_len) = r.tables[LITLEN_TABLE].lookup(l.bit_buf);
 
-                            l.bit_buf >>= code_len;
-                            l.num_bits -= code_len;
-                            // The previous symbol was a literal, so write it directly and check
-                            // the next one.
-                            out_buf.write_byte(l.counter as u8);
-                            if (symbol & 256) != 0 {
-                                l.counter = symbol as u32;
-                                // The symbol is a length value.
-                                Action::Jump(HuffDecodeOuterLoop1)
-                            } else {
-                                // The symbol is a literal, so write it directly and continue.
-                                out_buf.write_byte(symbol as u8);
-                                Action::None
-                            }
-
+                        l.bit_buf >>= code_len;
+                        l.num_bits -= code_len;
+                        // The previous symbol was a literal, so write it directly and check
+                        // the next one.
+                        out_buf.write_byte(l.counter as u8);
+                        if (symbol & 256) != 0 {
+                            l.counter = symbol as u32;
+                            // The symbol is a length value.
+                            Action::Jump(HuffDecodeOuterLoop1)
+                        } else {
+                            // The symbol is a literal, so write it directly and continue.
+                            out_buf.write_byte(symbol as u8);
+                            Action::None
+                        }
                     }
-
                 }
             }
 
@@ -1675,8 +1577,7 @@ pub fn decompress_with_limit(
                 // Mask the top bits since they may contain length info.
                 l.counter &= 511;
 
-                if l.counter
-                    == 256 {
+                if l.counter == 256 {
                     // We hit the end of block symbol.
                     Action::Jump(BlockDone)
                 } else if l.counter > 285 {
@@ -1688,16 +1589,11 @@ pub fn decompress_with_limit(
                     // Mask the value to avoid bounds checks
                     // We could use get_unchecked later if can statically verify that
                     // this will never go out of bounds.
-                    l.num_extra =
-                        LENGTH_EXTRA[(l.counter - 257) as usize & BASE_EXTRA_MASK];
+                    l.num_extra = LENGTH_EXTRA[(l.counter - 257) as usize & BASE_EXTRA_MASK];
                     l.counter = u32::from(LENGTH_BASE[(l.counter - 257) as usize & BASE_EXTRA_MASK]);
                     // Length and distance codes have a number of extra bits depending on
                     // the base, which together with the base gives us the exact value.
-                    if l.num_extra != 0 {
-                        Action::Jump(ReadExtraBitsLitlen)
-                    } else {
-                        Action::Jump(DecodeDistance)
-                    }
+                    if l.num_extra != 0 { Action::Jump(ReadExtraBitsLitlen) } else { Action::Jump(DecodeDistance) }
                 }
             }
 
@@ -1744,16 +1640,15 @@ pub fn decompress_with_limit(
             }
 
             HuffDecodeOuterLoop2 => {
-                if (l.dist as usize > out_buf.position() &&
-                    (flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF != 0)) || (l.dist as usize > out_buf.get_ref().len())
+                if (l.dist as usize > out_buf.position() && (flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF != 0))
+                    || (l.dist as usize > out_buf.get_ref().len())
                 {
                     // We encountered a distance that refers a position before
                     // the start of the decoded data, so we can't continue.
                     Action::Jump(DistanceOutOfBounds)
                 } else {
                     let out_pos = out_buf.position();
-                    let source_pos = out_buf.position()
-                        .wrapping_sub(l.dist as usize) & out_buf_size_mask;
+                    let source_pos = out_buf.position().wrapping_sub(l.dist as usize) & out_buf_size_mask;
 
                     let out_len = out_buf.bytes_left();
                     let match_end_pos = out_buf.position() + l.counter as usize;
@@ -1765,19 +1660,9 @@ pub fn decompress_with_limit(
                     {
                         // Not enough space for all of the data in the output buffer,
                         // so copy what we have space for.
-                        if l.counter == 0 {
-                            Action::Jump(DecodeLitlen)
-                        } else {
-                            Action::Jump(WriteLenBytesToEnd)
-                        }
+                        if l.counter == 0 { Action::Jump(DecodeLitlen) } else { Action::Jump(WriteLenBytesToEnd) }
                     } else {
-                        apply_match(
-                            out_buf.get_mut(),
-                            out_pos,
-                            l.dist as usize,
-                            l.counter as usize,
-                            out_buf_size_mask
-                        );
+                        apply_match(out_buf.get_mut(), out_pos, l.dist as usize, l.counter as usize, out_buf_size_mask);
                         out_buf.set_position(out_pos + l.counter as usize);
                         Action::Jump(DecodeLitlen)
                     }
@@ -1787,9 +1672,7 @@ pub fn decompress_with_limit(
             WriteLenBytesToEnd => {
                 if out_buf.bytes_left() > 0 {
                     let out_pos = out_buf.position();
-                    let source_pos = out_buf.position()
-                        .wrapping_sub(l.dist as usize) & out_buf_size_mask;
-
+                    let source_pos = out_buf.position().wrapping_sub(l.dist as usize) & out_buf_size_mask;
 
                     let len = cmp::min(out_buf.bytes_left(), l.counter as usize);
 
@@ -1797,11 +1680,7 @@ pub fn decompress_with_limit(
 
                     out_buf.set_position(out_pos + len);
                     l.counter -= len as u32;
-                    if l.counter == 0 {
-                        Action::Jump(DecodeLitlen)
-                    } else {
-                        Action::None
-                    }
+                    if l.counter == 0 { Action::Jump(DecodeLitlen) } else { Action::None }
                 } else {
                     Action::End(TINFLStatus::HasMoreOutput)
                 }
@@ -1869,9 +1748,7 @@ pub fn decompress_with_limit(
         }
     };
 
-    let in_undo = if status != TINFLStatus::NeedsMoreInput
-        && status != TINFLStatus::FailedCannotMakeProgress
-    {
+    let in_undo = if status != TINFLStatus::NeedsMoreInput && status != TINFLStatus::FailedCannotMakeProgress {
         undo_bytes(&mut l, (in_buf.len() - in_iter.bytes_left()) as u32) as usize
     } else {
         0
@@ -1880,10 +1757,7 @@ pub fn decompress_with_limit(
     // Make sure HasMoreOutput overrides NeedsMoreInput if the output buffer is full.
     // (Unless the missing input is the adler32 value in which case we don't need to write anything.)
     // TODO: May want to see if we can do this in a better way.
-    if status == TINFLStatus::NeedsMoreInput
-        && out_buf.bytes_left() == 0
-        && state != State::ReadAdler32
-    {
+    if status == TINFLStatus::NeedsMoreInput && out_buf.bytes_left() == 0 && state != State::ReadAdler32 {
         status = TINFLStatus::HasMoreOutput
     }
 
@@ -1909,17 +1783,10 @@ pub fn decompress_with_limit(
         r.check_adler32 = update_adler32(r.check_adler32, &out_buf.get_ref()[out_pos..out_buf_pos]);
 
         // Once we are done, check if the checksum matches with the one provided in the zlib header.
-        if status == TINFLStatus::Done
-            && flags & TINFL_FLAG_PARSE_ZLIB_HEADER != 0
-            && r.check_adler32 != r.z_adler32
-        {
+        if status == TINFLStatus::Done && flags & TINFL_FLAG_PARSE_ZLIB_HEADER != 0 && r.check_adler32 != r.z_adler32 {
             status = TINFLStatus::Adler32Mismatch;
         }
     }
 
-    (
-        status,
-        in_buf.len() - in_iter.bytes_left() - in_undo,
-        out_buf.position() - out_pos,
-    )
+    (status, in_buf.len() - in_iter.bytes_left() - in_undo, out_buf.position() - out_pos)
 }

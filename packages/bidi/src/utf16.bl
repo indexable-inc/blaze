@@ -9,22 +9,21 @@
 
 use super::TextSource;
 
+use crate::{
+    HardcodedBidiData, Level, ParagraphInfo, ParagraphInfoFlags, Resolved, compute_bidi_info_for_para,
+    compute_initial_info,
+};
 use alloc::vec::Vec;
 use core::char;
 use core::ops::Range;
-use crate::{compute_bidi_info_for_para, compute_initial_info, HardcodedBidiData, Level, ParagraphInfo, ParagraphInfoFlags, Resolved};
 
 /// Resolve each paragraph from its first strong character outside isolates.
 pub fn resolve(text: &[u16]) -> Resolved {
     let data_source = &HardcodedBidiData;
     let mut paragraphs = Vec::<ParagraphInfo>::new();
     let mut flags = Vec::<ParagraphInfoFlags>::new();
-    let (original_classes, _, _, _) = compute_initial_info(
-        data_source,
-        text,
-        None,
-        Some((&mut paragraphs, &mut flags)),
-    );
+    let (original_classes, _, _, _) =
+        compute_initial_info(data_source, text, None, Some((&mut paragraphs, &mut flags)));
 
     let mut levels = Vec::<Level>::with_capacity(text.len());
     let mut processing_classes = original_classes.clone();
@@ -91,10 +90,7 @@ impl<'text> TextSource<'text> for [u16] {
                 return Some((ch, ch.len_utf16()));
             }
         } else {
-            debug_assert!(
-                false,
-                "Why did decode_utf16 return None when we're not at the end?"
-            );
+            debug_assert!(false, "Why did decode_utf16 return None when we're not at the end?");
             return None;
         }
         // Failed to decode UTF-16: we must have encountered an unpaired surrogate.
@@ -189,11 +185,7 @@ pub struct Utf16CharIter<'text> {
 
 impl<'text> Utf16CharIter<'text> {
     pub fn new(text: &'text [u16]) -> Self {
-        Utf16CharIter {
-            text,
-            cur_pos: 0,
-            end_pos: text.len(),
-        }
+        Utf16CharIter { text, cur_pos: 0, end_pos: text.len() }
     }
 }
 

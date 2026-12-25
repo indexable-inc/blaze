@@ -8,7 +8,7 @@ pub mod blade;
 mod panel;
 pub mod platform;
 pub mod tether;
-pub use panel::{Airflow,Panel};
+pub use panel::{Airflow, Panel};
 
 /// Position and velocity along one axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -52,7 +52,9 @@ fn moving_the_target_preserves_momentum() {
     assert_eq!(lift, Motion(x: 3.0, v: 2.0));
     lift.spring(4.0, 2.0, 1.0, 0.25);
     assert_eq!(lift, Motion(x: 3.5, v: 2.0));
-    for _ in 0..600 { lift.spring(-4.0, 5.0, 3.0, 1.0/30.0); }
+    for _ in 0..600 {
+        lift.spring(-4.0, 5.0, 3.0, 1.0 / 30.0);
+    }
     assert!((lift.x + 4.0).abs() < 1e-10);
     assert!(lift.v.abs() < 1e-10);
 }
@@ -62,5 +64,5 @@ fn response_depends_on_elapsed_time() {
     assert_eq!(response(0.0, 1.0), 0.0);
     assert_eq!(response(4.0, 0.0), 0.0);
     let half = response(4.0, 0.125);
-    assert!((half + (1.0-half)*half - response(4.0, 0.25)).abs() < 1e-15);
+    assert!((half + (1.0 - half) * half - response(4.0, 0.25)).abs() < 1e-15);
 }

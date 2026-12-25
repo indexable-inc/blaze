@@ -127,11 +127,7 @@ enum Node<'a> {
     Literal(&'a str),
     EscapedVar(&'a str),
     RawVar(&'a str),
-    SectionStart {
-        key: &'a str,
-        inverted: bool,
-        end_idx: usize,
-    },
+    SectionStart { key: &'a str, inverted: bool, end_idx: usize },
     SectionEnd,
 }
 
@@ -145,11 +141,7 @@ struct OpenSection<'a> {
 enum Frame<'v, A: Allocator> {
     Inverted,
     Single,
-    List {
-        items: &'v [Value<A>],
-        next_index: usize,
-        body_start_pc: usize,
-    },
+    List { items: &'v [Value<A>], next_index: usize, body_start_pc: usize },
 }
 
 /// A compiled Mustache-style template backed by a flat bytecode arena in `alloc`.
@@ -159,9 +151,7 @@ pub struct Template<'a, A: Allocator> {
 
 impl<A: Allocator> fmt::Debug for Template<'_, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Template")
-            .field("nodes", &self.nodes.as_slice())
-            .finish()
+        f.debug_struct("Template").field("nodes", &self.nodes.as_slice()).finish()
     }
 }
 
@@ -195,16 +185,9 @@ fn push_node<'a, A: Allocator>(
 
 impl<'a, A: Allocator + Copy> Template<'a, A> {
     /// Compile Mustache template source `src` into a flat bytecode arena in `alloc`.
-    pub fn compile_in(
-        src: &'a str,
-        limits: TemplateLimits,
-        alloc: A,
-    ) -> Result<Template<'a, A>, TemplateError> {
+    pub fn compile_in(src: &'a str, limits: TemplateLimits, alloc: A) -> Result<Template<'a, A>, TemplateError> {
         if src.len() > limits.most_template_bytes {
-            return Err(TemplateError::TemplateTooLarge {
-                bytes: src.len(),
-                limit: limits.most_template_bytes,
-            });
+            return Err(TemplateError::TemplateTooLarge { bytes: src.len(), limit: limits.most_template_bytes });
         }
 
         let mut nodes: Vec<Node<'a>, A> = Vec::new_in(alloc);
@@ -278,11 +261,7 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
                         return Err(TemplateError::TooDeep { limit: limits.most_depth });
                     }
                     let start_idx = nodes.len();
-                    push_node(
-                        &mut nodes,
-                        Node::SectionStart { key, inverted, end_idx: 0 },
-                        limits.most_nodes,
-                    )?;
+                    push_node(&mut nodes, Node::SectionStart { key, inverted, end_idx: 0 }, limits.most_nodes)?;
                     let section = OpenSection { key, start_idx, offset: tag_start };
                     with alloc = grant { open_sections.try_push(section) }.map_err(|r| TemplateError::Alloc(r.why))?;
                 }
@@ -304,10 +283,7 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
                             Node::SectionStart { end_idx: target, .. } => {
                                 *target = end_idx;
                             }
-                            Node::Literal(_)
-                            | Node::EscapedVar(_)
-                            | Node::RawVar(_)
-                            | Node::SectionEnd => {}
+                            Node::Literal(_) | Node::EscapedVar(_) | Node::RawVar(_) | Node::SectionEnd => {}
                         }
                     }
                 }
@@ -354,12 +330,7 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
         contexts.try_push(data).map_err(|r| TemplateError::Alloc(r.why))?;
         let mut frames = LinearGuard::new(cap::Vec::<Frame<'_, A>>::new(), move |v| v.drop_with(alloc));
 
-        let mut bw = BoundedWriter {
-            inner: out,
-            written: 0,
-            limit: limits.most_output_bytes,
-            err: None,
-        };
+        let mut bw = BoundedWriter { inner: out, written: 0, limit: limits.most_output_bytes, err: None };
 
         let mut pc = 0usize;
         let mut steps = 0usize;
@@ -397,9 +368,7 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
                             if frames.len() >= limits.most_depth {
                                 return Err(TemplateError::TooDeep { limit: limits.most_depth });
                             }
-                            frames
-                                .try_push(Frame::Inverted)
-                                .map_err(|r| TemplateError::Alloc(r.why))?;
+                            frames.try_push(Frame::Inverted).map_err(|r| TemplateError::Alloc(r.why))?;
                             pc += 1;
                         }
                     } else {
@@ -415,13 +384,9 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
                             Value::List(items) => {
                                 if let Some(first) = items.first() {
                                     if frames.len() >= limits.most_depth {
-                                        return Err(TemplateError::TooDeep {
-                                            limit: limits.most_depth,
-                                        });
+                                        return Err(TemplateError::TooDeep { limit: limits.most_depth });
                                     }
-                                    contexts
-                                        .try_push(first)
-                                        .map_err(|r| TemplateError::Alloc(r.why))?;
+                                    contexts.try_push(first).map_err(|r| TemplateError::Alloc(r.why))?;
                                     frames
                                         .try_push(Frame::List {
                                             items: items.as_slice(),
@@ -442,16 +407,10 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
                             | Value::Bytes(_)
                             | Value::Map(_) => {
                                 if frames.len() >= limits.most_depth {
-                                    return Err(TemplateError::TooDeep {
-                                        limit: limits.most_depth,
-                                    });
+                                    return Err(TemplateError::TooDeep { limit: limits.most_depth });
                                 }
-                                contexts
-                                    .try_push(val)
-                                    .map_err(|r| TemplateError::Alloc(r.why))?;
-                                frames
-                                    .try_push(Frame::Single)
-                                    .map_err(|r| TemplateError::Alloc(r.why))?;
+                                contexts.try_push(val).map_err(|r| TemplateError::Alloc(r.why))?;
+                                frames.try_push(Frame::Single).map_err(|r| TemplateError::Alloc(r.why))?;
                                 pc += 1;
                             }
                         }
@@ -491,12 +450,7 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
     }
 
     /// Render this compiled template against `data` into a new [`String`] in `alloc`.
-    pub fn render_in(
-        &self,
-        data: &Value<A>,
-        limits: TemplateLimits,
-        alloc: A,
-    ) -> Result<String<A>, TemplateError> {
+    pub fn render_in(&self, data: &Value<A>, limits: TemplateLimits, alloc: A) -> Result<String<A>, TemplateError> {
         self.render_in_planted(data, limits, alloc, false)
     }
 
@@ -556,12 +510,7 @@ fn lookup_step<'v, A: Allocator>(val: &'v Value<A>, seg: &str) -> Option<&'v Val
             let idx = seg.parse::<usize>().ok()?;
             list.get(idx)
         }
-        Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::Text(_)
-        | Value::Bytes(_) => None,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => None,
     }
 }
 
@@ -670,10 +619,7 @@ fn write_fmt_checked<W: fmt::Write>(
     }
 }
 
-fn write_html_escaped<W: fmt::Write>(
-    text: &str,
-    out: &mut BoundedWriter<'_, W>,
-) -> Result<(), TemplateError> {
+fn write_html_escaped<W: fmt::Write>(text: &str, out: &mut BoundedWriter<'_, W>) -> Result<(), TemplateError> {
     let bytes = text.as_bytes();
     let mut seg_start = 0usize;
     let mut i = 0usize;
@@ -718,11 +664,7 @@ fn render_value<W: fmt::Write, A: Allocator>(
         Value::Int(n) => write_fmt_checked(out, format_args!("{n}")),
         Value::Float(f) => write_fmt_checked(out, format_args!("{f}")),
         Value::Text(s) => {
-            if escape_html {
-                write_html_escaped(s.as_str(), out)
-            } else {
-                out.write_str_checked(s.as_str())
-            }
+            if escape_html { write_html_escaped(s.as_str(), out) } else { out.write_str_checked(s.as_str()) }
         }
     }
 }
@@ -751,19 +693,15 @@ mod tests {
         let alloc = h.alloc();
 
         let mut root = Map::new_in(alloc);
-        insert_kv(
-            &mut root,
-            "html",
-            text_val("<script>alert(\"x\" & 'y')</script>", alloc),
-            alloc,
-        );
+        insert_kv(&mut root, "html", text_val("<script>alert(\"x\" & 'y')</script>", alloc), alloc);
         insert_kv(&mut root, "count", Value::Int(Int::from_i64(-42)), alloc);
         insert_kv(&mut root, "pi", Value::Float(3.5), alloc);
         insert_kv(&mut root, "flag", Value::Bool(true), alloc);
         insert_kv(&mut root, "nothing", Value::Null, alloc);
         let data = Value::Map(root);
 
-        let src = "esc={{html}}|raw1={{{html}}}|raw2={{&html}}|n={{count}}|f={{pi}}|b={{flag}}|z={{nothing}}|m={{missing}}";
+        let src =
+            "esc={{html}}|raw1={{{html}}}|raw2={{&html}}|n={{count}}|f={{pi}}|b={{flag}}|z={{nothing}}|m={{missing}}";
         let rendered = render_in(src, &data, TemplateLimits::SHIPPED, alloc).expect("render");
         assert_eq!(
             rendered.as_str(),
@@ -880,11 +818,7 @@ mod tests {
 
         // Node limit.
         assert_eq!(
-            Template::compile_in(
-                "a{{x}}b",
-                TemplateLimits { most_nodes: 2, ..TemplateLimits::SHIPPED },
-                alloc,
-            ),
+            Template::compile_in("a{{x}}b", TemplateLimits { most_nodes: 2, ..TemplateLimits::SHIPPED }, alloc,),
             Err(TemplateError::TooManyNodes { limit: 2 })
         );
 
@@ -893,12 +827,7 @@ mod tests {
         insert_kv(&mut root, "s", text_val("0123456789", alloc), alloc);
         let data = Value::Map(root);
         assert_eq!(
-            render_in(
-                "{{s}}",
-                &data,
-                TemplateLimits { most_output_bytes: 5, ..TemplateLimits::SHIPPED },
-                alloc,
-            ),
+            render_in("{{s}}", &data, TemplateLimits { most_output_bytes: 5, ..TemplateLimits::SHIPPED }, alloc,),
             Err(TemplateError::OutputTooLarge { limit: 5 })
         );
 
@@ -961,15 +890,11 @@ mod tests {
         let s = rendered.as_str();
         if s.contains('<') || s.contains('>') || s.contains('"') || s.contains('\'') {
             return Err(Broke::Oracle(
-                format_in!(alloc, "unescaped HTML character leaked into output: {s:?}")
-                    .as_str()
-                    .into(),
+                format_in!(alloc, "unescaped HTML character leaked into output: {s:?}").as_str().into(),
             ));
         }
         if s.contains("<script") {
-            return Err(Broke::Oracle(
-                format_in!(alloc, "unescaped <script leaked: {s:?}").as_str().into(),
-            ));
+            return Err(Broke::Oracle(format_in!(alloc, "unescaped <script leaked: {s:?}").as_str().into()));
         }
         Ok(())
     }
@@ -989,10 +914,8 @@ mod tests {
         let h = heap();
         blaze_sim::check(Config::cases(256), |tape| {
             let alloc = h.alloc();
-            const TOKENS: &[&str] = &[
-                "{{", "}}", "{{{", "}}}", "#", "^", "/", "!", "&", ".", "a", "b", " ", "\n", "{",
-                "}", "a.b", "0",
-            ];
+            const TOKENS: &[&str] =
+                &["{{", "}}", "{{{", "}}}", "#", "^", "/", "!", "&", ".", "a", "b", " ", "\n", "{", "}", "a.b", "0"];
             let len = tape.int_in(0usize..=32, "token_count");
             let mut src = OwnString::new_in(alloc);
             for _ in 0..len {
@@ -1021,9 +944,7 @@ mod tests {
                 match tpl.render_in(&data, tight, alloc) {
                     Ok(rendered) => {
                         if rendered.len() > tight.most_output_bytes {
-                            return Err(Broke::Oracle(
-                                format_in!(alloc, "output exceeded byte limit").as_str().into(),
-                            ));
+                            return Err(Broke::Oracle(format_in!(alloc, "output exceeded byte limit").as_str().into()));
                         }
                     }
                     Err(
@@ -1034,9 +955,7 @@ mod tests {
                     ) => {}
                     Err(other) => {
                         return Err(Broke::Oracle(
-                            format_in!(alloc, "unexpected render error: {other}")
-                                .as_str()
-                                .into(),
+                            format_in!(alloc, "unexpected render error: {other}").as_str().into(),
                         ));
                     }
                 }

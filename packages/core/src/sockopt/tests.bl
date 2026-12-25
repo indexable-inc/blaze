@@ -20,8 +20,8 @@ use std::{
 use blaze_sys::posix::net;
 
 use super::{
-    Ask, Bytes, Congestion, Dscp, FastOpen, KeepAlive, Linger, MulticastV4, Opt, Platform, Pmtu,
-    Seconds, Side, Tcp, TcpOptions, UdpOptions, Why, accepted, buffers, check_tcp, check_udp, listen_tcp,
+    Ask, Bytes, Congestion, Dscp, FastOpen, KeepAlive, Linger, MulticastV4, Opt, Platform, Pmtu, Seconds, Side, Tcp,
+    TcpOptions, UdpOptions, Why, accepted, buffers, check_tcp, check_udp, listen_tcp,
     native::{Call, Knob, apply_tcp, apply_tcp_in, get_int, get_linger, get_multicast_u8, get_name, knob},
 };
 use crate::dgram::{Batch, Ecn, Head, Slots};
@@ -50,8 +50,9 @@ fn every_tcp(side: Side) -> TcpOptions {
     let fast_open_listen = match (side, Platform::HOST) {
         (Side::Listen, Platform::Linux) => Ask::Must(FastOpen::Queue(16)),
         (Side::Listen, Platform::Macos) => Ask::Must(FastOpen::On),
-        (Side::Listen, Platform::Simulated | Platform::Other)
-        | (Side::Connect | Side::Accepted | Side::Bind, _) => Ask::Leave,
+        (Side::Listen, Platform::Simulated | Platform::Other) | (Side::Connect | Side::Accepted | Side::Bind, _) => {
+            Ask::Leave
+        }
     };
     let connect = side == Side::Connect;
     TcpOptions {
@@ -156,7 +157,11 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
         let mut into = [0u8; 16];
         let len = get_name(fd, knob_of(Call::Congestion, v6), &mut into).map_err(|error| error.to_string())?;
         if &into[..len] != name.as_bytes() {
-            return Err(format!("TCP_CONGESTION reads back {:?}, asked {}", String::from_utf8_lossy(&into[..len]), name.as_str()));
+            return Err(format!(
+                "TCP_CONGESTION reads back {:?}, asked {}",
+                String::from_utf8_lossy(&into[..len]),
+                name.as_str()
+            ));
         }
     }
     if let Some(dscp) = options.dscp.value() {
@@ -314,11 +319,8 @@ fn an_accepted_connection_carries_the_listen_s_options() {
 #[test]
 fn a_batch_of_datagrams_crosses_loopback_with_its_marks() {
     let asked = 1u32 << 18;
-    let tuning = UdpOptions {
-        recv_buffer: Ask::Must(Bytes(asked)),
-        reuse_address: Ask::Must(true),
-        ..UdpOptions::DEFAULT
-    };
+    let tuning =
+        UdpOptions { recv_buffer: Ask::Must(Bytes(asked)), reuse_address: Ask::Must(true), ..UdpOptions::DEFAULT };
     let options = crate::dgram::Options { ecn: true, local_address: true, tuning, ..crate::dgram::Options::default() };
     let at: SocketAddr = crate::ok("127.0.0.1:0".parse());
     let sender = crate::ok(crate::net::udp::bind(at, options));
@@ -340,7 +342,8 @@ fn a_batch_of_datagrams_crosses_loopback_with_its_marks() {
         assert!(Instant::now() < deadline, "the send did not end in 5 s");
         sent = crate::ok(crate::net::udp::send(&sender, false, &batch, sent));
     }
-    let want: [(&[u8], Ecn); 4] = [(b"first", Ecn::Ect0), (b"aaaa", Ecn::Ect1), (b"bbbb", Ecn::Ect1), (b"cc", Ecn::Ect1)];
+    let want: [(&[u8], Ecn); 4] =
+        [(b"first", Ecn::Ect0), (b"aaaa", Ecn::Ect1), (b"bbbb", Ecn::Ect1), (b"cc", Ecn::Ect1)];
     let (mut into, mut seen) = (Batch::new(), 0);
     while seen < want.len() {
         assert!(Instant::now() < deadline, "{seen} of {} datagrams arrived in 5 s", want.len());

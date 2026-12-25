@@ -6,18 +6,18 @@ mod owned;
 pub use describe::{page, sample_list};
 mod wire;
 pub use wire::{Wire, WireError, decode, encode};
-mod event;
-mod sample;
-pub mod report;
 pub mod arguments;
+mod event;
+pub mod report;
+mod sample;
 
 pub use event::*;
 pub use sample::*;
 
-mod request;
 mod client;
+mod request;
+pub use client::{ByteStream, ClientError, Session};
 pub use request::{FunctionRef, Request};
-pub use client::{ByteStream, Session, ClientError};
 
 /// Local code sessions share one immutable index across agents.
 pub use session_store as code;

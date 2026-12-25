@@ -80,10 +80,7 @@ fn test_parse_simple_code_samples() -> Result<(), tree_sitter::LanguageError> {
         };
 
         let root = tree.root_node();
-        assert!(
-            root.child_count() > 0 || !root.byte_range().is_empty(),
-            "Empty parse tree for {lang:?}"
-        );
+        assert!(root.child_count() > 0 || !root.byte_range().is_empty(), "Empty parse tree for {lang:?}");
         assert!(!root.has_error(), "{lang:?} sample parsed with errors: {code}");
     }
     Ok(())

@@ -8,15 +8,11 @@ use blaze_ed25519::sha512::Sha512;
 use blaze_int::Cast;
 
 use crate::dealer::{trusted_dealer_keygen, trusted_dealer_split};
-use crate::dkg::{
-    self, Round1Package, Round1SecretPackage, Round2Package, Round2Packages, Round2SecretPackage,
-};
+use crate::dkg::{self, Round1Package, Round1SecretPackage, Round2Package, Round2Packages, Round2SecretPackage};
 use crate::group::{BASEPOINT_BYTES, GROUP_ORDER_L, GroupElement, Point, Scalar, lagrange_coefficient};
 use crate::hash::{CONTEXT_STRING, h1, h2, h2_challenge, h3, h4_message, h5};
 use crate::keys::{KeyPackage, PublicKeyPackage, SigningShare};
-use crate::signing::{
-    SignatureShare, SigningCommitments, SigningPackage, aggregate, commit, sign,
-};
+use crate::signing::{SignatureShare, SigningCommitments, SigningPackage, aggregate, commit, sign};
 use crate::{FrostError, ParticipantId};
 
 fn pid(raw: u16) -> ParticipantId {
@@ -34,10 +30,8 @@ fn make_seed(tag: u8) -> [u8; 32] {
 fn make_entropy(tag: u8, round: u8) -> [u8; 64] {
     let mut entropy = [0u8; 64];
     for (idx, byte) in entropy.iter_mut().enumerate() {
-        *byte = tag
-            .wrapping_mul(53)
-            .wrapping_add(round.wrapping_mul(17))
-            .wrapping_add(Cast::<usize, u8>::truncate(idx));
+        *byte =
+            tag.wrapping_mul(53).wrapping_add(round.wrapping_mul(17)).wrapping_add(Cast::<usize, u8>::truncate(idx));
     }
     entropy
 }
@@ -53,8 +47,7 @@ fn run_dkg<const N: usize>(
 
     for (idx, &id) in ids.iter().enumerate() {
         let seed = make_seed(seed_offset.wrapping_add(Cast::<usize, u8>::truncate(idx + 1)));
-        let (secret, pkg) = dkg::part1(id, min_signers, max_signers, &seed)
-            .expect("honest DKG part1 must succeed");
+        let (secret, pkg) = dkg::part1(id, min_signers, max_signers, &seed).expect("honest DKG part1 must succeed");
         *r1_secrets.get_mut(idx).expect("slot") = Some(secret);
         *r1_pkgs.get_mut(idx).expect("slot") = Some(pkg);
     }
@@ -78,8 +71,7 @@ fn run_dkg<const N: usize>(
             }
         }
         let secret = r1_secrets.get_mut(i).expect("slot").take().expect("r1 secret present");
-        let (r2_sec, r2_out) =
-            dkg::part2(move secret, &peers[..count]).expect("honest DKG part2 must succeed");
+        let (r2_sec, r2_out) = dkg::part2(move secret, &peers[..count]).expect("honest DKG part2 must succeed");
         *r2_secrets.get_mut(i).expect("slot") = Some(r2_sec);
         *r2_outbound.get_mut(i).expect("slot") = Some(r2_out);
     }
@@ -122,12 +114,8 @@ fn run_dkg<const N: usize>(
         let r2_sec = r2_secrets.get_mut(i).expect("slot").take().expect("r2 secret present");
         let (kp, pkp) = match in_count {
             2 => {
-                let arr = [
-                    incoming_r2[0].take().expect("r2[0]"),
-                    incoming_r2[1].take().expect("r2[1]"),
-                ];
-                dkg::part3(move r2_sec, &peers_r1[..peer_count], &arr)
-                    .expect("honest 3-party DKG part3 must succeed")
+                let arr = [incoming_r2[0].take().expect("r2[0]"), incoming_r2[1].take().expect("r2[1]")];
+                dkg::part3(move r2_sec, &peers_r1[..peer_count], &arr).expect("honest 3-party DKG part3 must succeed")
             }
             4 => {
                 let arr = [
@@ -136,8 +124,7 @@ fn run_dkg<const N: usize>(
                     incoming_r2[2].take().expect("r2[2]"),
                     incoming_r2[3].take().expect("r2[3]"),
                 ];
-                dkg::part3(move r2_sec, &peers_r1[..peer_count], &arr)
-                    .expect("honest 5-party DKG part3 must succeed")
+                dkg::part3(move r2_sec, &peers_r1[..peer_count], &arr).expect("honest 5-party DKG part3 must succeed")
             }
             other => panic!("test helper supports N=3 or N=5, got {other} peers"),
         };
@@ -165,8 +152,7 @@ fn scalar_arithmetic_and_inversion_mod_l() {
 
     let mut l_minus_1_bytes = l_bytes;
     l_minus_1_bytes[0] -= 1;
-    let l_minus_1 =
-        Scalar::from_canonical_bytes(&l_minus_1_bytes).expect("L - 1 must be canonical");
+    let l_minus_1 = Scalar::from_canonical_bytes(&l_minus_1_bytes).expect("L - 1 must be canonical");
     assert_eq!(l_minus_1.add(&Scalar::ONE), Scalar::ZERO);
     assert_eq!(Scalar::ZERO.sub(&Scalar::ONE), l_minus_1);
     assert_eq!(Scalar::ONE.neg(), l_minus_1);
@@ -218,8 +204,9 @@ fn edwards25519_strict_canonical_and_prime_order_validation() {
     let pb = Point::mul_base(&b);
     assert!(pa.add(&pb).equals(&Point::mul_base(&a.add(&b))));
     assert!(pb.scalar_mul(&a).equals(&Point::mul_base(&a.mul(&b))));
-    assert!(Point::multi_scalar_mul(&[(a, Point::BASEPOINT), (b, Point::BASEPOINT)])
-        .equals(&Point::mul_base(&a.add(&b))));
+    assert!(
+        Point::multi_scalar_mul(&[(a, Point::BASEPOINT), (b, Point::BASEPOINT)]).equals(&Point::mul_base(&a.add(&b)))
+    );
 
     // Identity (0, 1) rejected.
     let mut identity_bytes = [0u8; 32];
@@ -275,15 +262,9 @@ fn lagrange_interpolation_and_validation() {
     assert_eq!(reconstructed, a0);
 
     // Duplicate participant rejected.
-    assert_eq!(
-        lagrange_coefficient(pid(1), &[pid(1), pid(2), pid(1)]),
-        Err(FrostError::DuplicateParticipant(pid(1)))
-    );
+    assert_eq!(lagrange_coefficient(pid(1), &[pid(1), pid(2), pid(1)]), Err(FrostError::DuplicateParticipant(pid(1))));
     // Missing participant rejected.
-    assert_eq!(
-        lagrange_coefficient(pid(3), &[pid(1), pid(2)]),
-        Err(FrostError::UnknownParticipant(pid(3)))
-    );
+    assert_eq!(lagrange_coefficient(pid(3), &[pid(1), pid(2)]), Err(FrostError::UnknownParticipant(pid(3))));
 }
 
 #[test]
@@ -291,7 +272,8 @@ fn rfc9591_appendix_e1_ed25519() {
     let pk = GroupElement::from_bytes(
         b"\x15\xd2\x1c\xcd\x7e\xe4\x29\x59\x56\x2f\xc8\xaa\x63\x22\x4c\x88\
           \x51\xfb\x3e\xc8\x5a\x3f\xaf\x66\x04\x0d\x38\x0f\xb9\x73\x86\x73",
-    ).expect("group key");
+    )
+    .expect("group key");
     let shares = [
         b"\x92\x9d\xcc\x59\x04\x07\xaa\xe7\xd3\x88\x76\x1c\xdd\xb0\xc0\xdb\
           \x6f\x56\x27\xae\xa8\xe2\x17\xf4\xa0\x33\xf2\xec\x83\xd9\x35\x09",
@@ -304,10 +286,8 @@ fn rfc9591_appendix_e1_ed25519() {
         let share = SigningShare::from_bytes(*shares.get(usize::from(id - 1)).expect("share bytes")).expect("share");
         KeyPackage::new(pid(id), move share, pk, 2, 3).expect("key package")
     });
-    let roster = [&p1, &p2, &p3].map(|key| crate::VerifyingShareEntry {
-        identifier: key.identifier(),
-        verifying_share: key.verifying_share(),
-    });
+    let roster = [&p1, &p2, &p3]
+        .map(|key| crate::VerifyingShareEntry { identifier: key.identifier(), verifying_share: key.verifying_share() });
     let public = PublicKeyPackage::new(pk, &roster, 2).expect("public package");
     let (n1, c1) = commit(
         &p1,
@@ -315,14 +295,16 @@ fn rfc9591_appendix_e1_ed25519() {
           \x77\x61\xf1\xf5\xd3\xcb\x58\x3d\xfc\xb9\xbb\xaf\x8d\x4c\x9f\xec\
           \x69\xcd\x85\xf6\x31\xd5\xf7\xf2\x72\x1e\xd5\xe4\x05\x19\xb1\x36\
           \x6f\x34\x0a\x87\xc2\xf6\x85\x63\x63\xdb\xdc\xda\x34\x8a\x75\x01",
-    ).expect("P1 commitments");
+    )
+    .expect("P1 commitments");
     let (n3, c3) = commit(
         &p3,
         b"\x86\xd6\x4a\x26\x00\x59\xe4\x95\xd0\xfb\x4f\xcc\x17\xea\x3d\xa7\
           \x45\x23\x91\xba\xa4\x94\xd4\xb0\x03\x21\x09\x8e\xd2\xa0\x06\x2f\
           \x13\xe6\xb2\x5a\xfb\x2e\xba\x51\x71\x6a\x9a\x7d\x44\x13\x0c\x0d\
           \xba\xe0\x00\x4a\x9e\xf8\xd7\xb5\x55\x0c\x8a\x0e\x07\xc6\x17\x75",
-    ).expect("P3 commitments");
+    )
+    .expect("P3 commitments");
     let package = SigningPackage::new(&[c3, c1], b"test").expect("sorted commitments");
     let s1 = sign(move n1, &p1, &package).expect("P1");
     let s3 = sign(move n3, &p3, &package).expect("P3");
@@ -395,23 +377,25 @@ fn pedersen_dkg_2_of_3_signs_and_verifies_with_blaze_ed25519() {
         }; 3];
 
         for (slot_idx, &member) in quorum.iter().enumerate() {
-            let (n, c) = commit(kps.get(member).expect("key package"), &make_entropy(Cast::<usize, u8>::truncate(member + 1), round))
-                .expect("commit must succeed");
+            let (n, c) = commit(
+                kps.get(member).expect("key package"),
+                &make_entropy(Cast::<usize, u8>::truncate(member + 1), round),
+            )
+            .expect("commit must succeed");
             *nonces.get_mut(slot_idx).expect("slot") = Some(n);
             *commits.get_mut(slot_idx).expect("slot") = c;
         }
 
-        let signing_pkg =
-            SigningPackage::new(&commits[..quorum.len()], msg).expect("valid signing package");
+        let signing_pkg = SigningPackage::new(&commits[..quorum.len()], msg).expect("valid signing package");
 
         let mut shares = [SignatureShare { identifier: pid(1), share: Scalar::ZERO }; 3];
         for (slot_idx, &member) in quorum.iter().enumerate() {
             let n = nonces.get_mut(slot_idx).expect("nonce slot").take().expect("nonce present");
-            *shares.get_mut(slot_idx).expect("share slot") = sign(move n, kps.get(member).expect("key package"), &signing_pkg).expect("sign must succeed");
+            *shares.get_mut(slot_idx).expect("share slot") =
+                sign(move n, kps.get(member).expect("key package"), &signing_pkg).expect("sign must succeed");
         }
 
-        let sig =
-            aggregate(&signing_pkg, &shares[..quorum.len()], &pubkeys).expect("aggregate succeeds");
+        let sig = aggregate(&signing_pkg, &shares[..quorum.len()], &pubkeys).expect("aggregate succeeds");
 
         // Direct standard RFC 8032 Ed25519 verification!
         assert_eq!(blaze_ed25519::verify(pubkeys.group_public_key().as_bytes(), msg, &sig), Ok(()));
@@ -442,23 +426,25 @@ fn pedersen_dkg_3_of_5_signs_and_verifies_with_blaze_ed25519() {
         }; 5];
 
         for (slot_idx, &member) in quorum.iter().enumerate() {
-            let (n, c) = commit(kps.get(member).expect("key package"), &make_entropy(Cast::<usize, u8>::truncate(member + 1), round))
-                .expect("commit must succeed");
+            let (n, c) = commit(
+                kps.get(member).expect("key package"),
+                &make_entropy(Cast::<usize, u8>::truncate(member + 1), round),
+            )
+            .expect("commit must succeed");
             *nonces.get_mut(slot_idx).expect("slot") = Some(n);
             *commits.get_mut(slot_idx).expect("slot") = c;
         }
 
-        let signing_pkg =
-            SigningPackage::new(&commits[..quorum.len()], msg).expect("valid signing package");
+        let signing_pkg = SigningPackage::new(&commits[..quorum.len()], msg).expect("valid signing package");
 
         let mut shares = [SignatureShare { identifier: pid(1), share: Scalar::ZERO }; 5];
         for (slot_idx, &member) in quorum.iter().enumerate() {
             let n = nonces.get_mut(slot_idx).expect("nonce slot").take().expect("nonce present");
-            *shares.get_mut(slot_idx).expect("share slot") = sign(move n, kps.get(member).expect("key package"), &signing_pkg).expect("sign must succeed");
+            *shares.get_mut(slot_idx).expect("share slot") =
+                sign(move n, kps.get(member).expect("key package"), &signing_pkg).expect("sign must succeed");
         }
 
-        let sig =
-            aggregate(&signing_pkg, &shares[..quorum.len()], &pubkeys).expect("aggregate succeeds");
+        let sig = aggregate(&signing_pkg, &shares[..quorum.len()], &pubkeys).expect("aggregate succeeds");
         assert_eq!(blaze_ed25519::verify(pubkeys.group_public_key().as_bytes(), msg, &sig), Ok(()));
     }
 }
@@ -472,20 +458,16 @@ fn trusted_dealer_keygen_and_split_verify_under_blaze_ed25519() {
 
     let msg = b"trusted dealer split RFC 8032 verification";
     let signers = [pid(1), pid(3), pid(5)];
-    let (n1, c1) = commit(split.for_participant(signers[0]).expect("kp1"), &make_entropy(1, 20))
-        .expect("commit 1");
-    let (n3, c3) = commit(split.for_participant(signers[1]).expect("kp3"), &make_entropy(3, 20))
-        .expect("commit 3");
-    let (n5, c5) = commit(split.for_participant(signers[2]).expect("kp5"), &make_entropy(5, 20))
-        .expect("commit 5");
+    let (n1, c1) = commit(split.for_participant(signers[0]).expect("kp1"), &make_entropy(1, 20)).expect("commit 1");
+    let (n3, c3) = commit(split.for_participant(signers[1]).expect("kp3"), &make_entropy(3, 20)).expect("commit 3");
+    let (n5, c5) = commit(split.for_participant(signers[2]).expect("kp5"), &make_entropy(5, 20)).expect("commit 5");
 
     let signing_pkg = SigningPackage::new(&[c5, c1, c3], msg).expect("signing package");
     let s1 = sign(move n1, split.for_participant(signers[0]).expect("kp1"), &signing_pkg).expect("s1");
     let s3 = sign(move n3, split.for_participant(signers[1]).expect("kp3"), &signing_pkg).expect("s3");
     let s5 = sign(move n5, split.for_participant(signers[2]).expect("kp5"), &signing_pkg).expect("s5");
 
-    let sig = aggregate(&signing_pkg, &[s3, s5, s1], split.public_key_package())
-        .expect("aggregate must succeed");
+    let sig = aggregate(&signing_pkg, &[s3, s5, s1], split.public_key_package()).expect("aggregate must succeed");
     assert_eq!(blaze_ed25519::verify(expected_pk.as_bytes(), msg, &sig), Ok(()));
 
     // Also verify trusted_dealer_keygen end-to-end.
@@ -498,10 +480,7 @@ fn trusted_dealer_keygen_and_split_verify_under_blaze_ed25519() {
     let ds1 = sign(move dn1, kp1, &dpkg).expect("ds1");
     let ds2 = sign(move dn2, kp2, &dpkg).expect("ds2");
     let dsig = aggregate(&dpkg, &[ds1, ds2], dealer.public_key_package()).expect("dsig");
-    assert_eq!(
-        blaze_ed25519::verify(dealer.public_key_package().group_public_key().as_bytes(), msg, &dsig),
-        Ok(())
-    );
+    assert_eq!(blaze_ed25519::verify(dealer.public_key_package().group_public_key().as_bytes(), msg, &dsig), Ok(()));
 }
 
 #[test]
@@ -514,10 +493,7 @@ fn cheater_detection_and_adversarial_fault_rejection() {
 
     // 1. Tampered signature share identifies the exact culprit ParticipantId.
     let (n1, c1) = commit(kp1, &make_entropy(1, 30)).expect("c1");
-    assert_eq!(
-        SigningPackage::new(&[c1], msg),
-        Err(FrostError::InsufficientSigners { required: 2, actual: 1 })
-    );
+    assert_eq!(SigningPackage::new(&[c1], msg), Err(FrostError::InsufficientSigners { required: 2, actual: 1 }));
     let (n2, c2) = commit(kp2, &make_entropy(2, 30)).expect("c2");
     let (n3, c3) = commit(kp3, &make_entropy(3, 30)).expect("c3");
     let pkg = SigningPackage::new(&[c1, c2, c3], msg).expect("pkg");
@@ -532,16 +508,12 @@ fn cheater_detection_and_adversarial_fault_rejection() {
     );
 
     // 2. Duplicate participant IDs in SigningPackage rejected.
-    assert_eq!(
-        SigningPackage::new(&[c1, c2, c1], msg),
-        Err(FrostError::DuplicateParticipant(pid(1)))
-    );
+    assert_eq!(SigningPackage::new(&[c1, c2, c1], msg), Err(FrostError::DuplicateParticipant(pid(1))));
 
     // 3. Below-threshold (< t = 3) quorum rejected in both sign and aggregate.
     let (n1_small, c1_small) = commit(kp1, &make_entropy(1, 31)).expect("c1_small");
     let (_, c2_small) = commit(kp2, &make_entropy(2, 31)).expect("c2_small");
-    let under_quorum_pkg =
-        SigningPackage::new(&[c1_small, c2_small], msg).expect("package of 2 commitments");
+    let under_quorum_pkg = SigningPackage::new(&[c1_small, c2_small], msg).expect("package of 2 commitments");
     assert_eq!(
         sign(move n1_small, kp1, &under_quorum_pkg),
         Err(FrostError::InsufficientSigners { required: 3, actual: 2 })
@@ -577,16 +549,9 @@ fn cheater_detection_and_adversarial_fault_rejection() {
         SigningPackage::new(&[sc1, sc2], msg).expect("ordered"),
         SigningPackage::new(&[sc2, sc1], msg).expect("reversed")
     );
-    let extra_commit = SigningCommitments {
-        identifier: pid(3),
-        hiding: c3.hiding,
-        binding: c3.binding,
-    };
+    let extra_commit = SigningCommitments { identifier: pid(3), hiding: c3.hiding, binding: c3.binding };
     let oversized_pkg = SigningPackage::new(&[sc1, sc2, extra_commit], msg).expect("3 commits");
-    assert_eq!(
-        sign(move sn1, skp1, &oversized_pkg),
-        Err(FrostError::TooManyParticipants { max: 2, actual: 3 })
-    );
+    assert_eq!(sign(move sn1, skp1, &oversized_pkg), Err(FrostError::TooManyParticipants { max: 2, actual: 3 }));
 }
 
 #[test]
@@ -597,7 +562,8 @@ fn dkg_rejects_cancelled_polynomial_before_releasing_shares() {
     peer.commitment = crate::VerifiableSecretSharingCommitment::new(&[
         peer.commitment.group_public_key(),
         GroupElement::from_point(&opposite).expect("nonzero opposite"),
-    ]).expect("two commitments");
+    ])
+    .expect("two commitments");
     assert_eq!(dkg::part2(move secret, &[peer]).err(), Some(FrostError::IdentityElement));
 }
 
@@ -637,16 +603,8 @@ fn dkg_rejects_bad_pok_bad_vss_and_transcript_mismatch() {
     let (r2s1_t, _) = dkg::part2(move s1_t, &[r2_good, r3]).expect("p1 r2 transcript");
     let (_, r2_alt) = dkg::part1(pid(2), 2, 3, &make_seed(99)).expect("p2 alt r1");
     let (_, r3_alt) = dkg::part1(pid(3), 2, 3, &make_seed(3)).expect("p3 r1 repeat");
-    let dummy_share_2 = Round2Package::new(
-        pid(2),
-        pid(1),
-        SigningShare::from_scalar(Scalar::ONE).expect("non-zero"),
-    );
-    let dummy_share_3 = Round2Package::new(
-        pid(3),
-        pid(1),
-        SigningShare::from_scalar(Scalar::ONE).expect("non-zero"),
-    );
+    let dummy_share_2 = Round2Package::new(pid(2), pid(1), SigningShare::from_scalar(Scalar::ONE).expect("non-zero"));
+    let dummy_share_3 = Round2Package::new(pid(3), pid(1), SigningShare::from_scalar(Scalar::ONE).expect("non-zero"));
     assert_eq!(
         dkg::part3(move r2s1_t, &[r2_alt, r3_alt], &[dummy_share_2, dummy_share_3]).err(),
         Some(FrostError::TranscriptMismatch)

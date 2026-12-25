@@ -26,10 +26,7 @@
 //! it), so every interleaving of these protocols is explored; `raw/tests.bl` checks each with a
 //! planted bug ([`Plant`]) the model must catch.
 
-#![expect(
-    unsafe_code,
-    reason = "a lock's data is reached through its word: each `unsafe` says what the word orders"
-)]
+#![expect(unsafe_code, reason = "a lock's data is reached through its word: each `unsafe` says what the word orders")]
 
 use blaze_own::LinearGuard;
 use core::{
@@ -137,7 +134,8 @@ mod windows_clock {
                 "blaze-lock: QueryPerformanceFrequency returned non-positive frequency {raw}"
             )),
             Err(err) => crate::fatal(format_args!(
-                "blaze-lock: QueryPerformanceFrequency failed with Windows error {}", err.code()
+                "blaze-lock: QueryPerformanceFrequency failed with Windows error {}",
+                err.code()
             )),
         };
         let freq = raw.unsigned_abs();
@@ -151,7 +149,8 @@ mod windows_clock {
             Ok(raw) if raw >= 0 => raw.unsigned_abs(),
             Ok(raw) => crate::fatal(format_args!("blaze-lock: negative QueryPerformanceCounter {raw}")),
             Err(err) => crate::fatal(format_args!(
-                "blaze-lock: QueryPerformanceCounter failed with Windows error {}", err.code()
+                "blaze-lock: QueryPerformanceCounter failed with Windows error {}",
+                err.code()
             )),
         };
         let ns = u128::from(ticks) * 1_000_000_000u128 / u128::from(freq);
@@ -327,9 +326,7 @@ impl Word {
             ns / 1_000_000 + u128::from(ns % 1_000_000 != 0)
         });
         loop {
-            let step = remaining.map_or(INFINITE, |ms| {
-                u32::try_from(ms).unwrap_or(MAX_FINITE_MS).min(MAX_FINITE_MS)
-            });
+            let step = remaining.map_or(INFINITE, |ms| u32::try_from(ms).unwrap_or(MAX_FINITE_MS).min(MAX_FINITE_MS));
             match park(&self.value, expected, step) {
                 Ok(ParkOutcome::Woken) => return false,
                 Ok(ParkOutcome::TimedOut) => match remaining {
@@ -337,9 +334,9 @@ impl Word {
                     Some(ms) if ms <= u128::from(step) => return true,
                     Some(ms) => remaining = Some(ms - u128::from(step)),
                 },
-                Err(err) => crate::fatal(format_args!(
-                    "blaze-lock: WaitOnAddress failed with Windows error {}", err.code()
-                )),
+                Err(err) => {
+                    crate::fatal(format_args!("blaze-lock: WaitOnAddress failed with Windows error {}", err.code()))
+                }
             }
         }
     }
@@ -385,8 +382,7 @@ impl Word {
                 false
             }
             Some(within) => {
-                let (held, timed) =
-                    cond.wait_timeout(held, within).unwrap_or_else(|e| e.into_inner());
+                let (held, timed) = cond.wait_timeout(held, within).unwrap_or_else(|e| e.into_inner());
                 drop(held);
                 timed.timed_out()
             }
@@ -494,12 +490,7 @@ impl RawMutex {
         let started = within.map(Clock::start);
         let mut state = spin_while(&self.word.value, |it| it == HELD);
         if state == FREE {
-            match self.word.value.compare_exchange(
-                FREE,
-                HELD,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
+            match self.word.value.compare_exchange(FREE, HELD, Ordering::Acquire, Ordering::Relaxed) {
                 Ok(_) => return true,
                 Err(now) => state = now,
             }
@@ -775,11 +766,7 @@ impl RawRwLock {
             core::hint::spin_loop();
             return None;
         }
-        if self
-            .queued
-            .compare_exchange(count, count + 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if self.queued.compare_exchange(count, count + 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
             return None;
         }
         let registration = QueuedWriter { lock: self, acquired: false };
@@ -928,24 +915,14 @@ impl RawRwLock {
 
     #[inline]
     pub(crate) fn write(&self) {
-        if self
-            .state
-            .value
-            .compare_exchange_weak(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if self.state.value.compare_exchange_weak(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed).is_err() {
             let _ = self.write_contended(None);
         }
     }
 
     #[inline]
     pub(crate) fn write_within(&self, within: Duration) -> bool {
-        if self
-            .state
-            .value
-            .compare_exchange(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
+        if self.state.value.compare_exchange(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return true;
         }
         !within.is_zero() && self.write_contended(Some(within))
@@ -1049,11 +1026,7 @@ impl RawRwLock {
         _ = plant;
         // Only readers wait: wake all of them.
         if state == READERS_WAITING
-            && self
-                .state
-                .value
-                .compare_exchange(state, 0, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
+            && self.state.value.compare_exchange(state, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok()
         {
             self.state.wake(true);
         }
@@ -1066,9 +1039,7 @@ impl RawRwLock {
 
     /// Spins while a writer holds it and nobody waits.
     fn spin_read(&self) -> u32 {
-        spin_while(&self.state.value, |it| {
-            is_write_locked(it) && !has_readers_waiting(it) && !has_writers_waiting(it)
-        })
+        spin_while(&self.state.value, |it| is_write_locked(it) && !has_readers_waiting(it) && !has_writers_waiting(it))
     }
 
     /// Spins while it is held and no writer waits.
@@ -1223,11 +1194,7 @@ impl Cond {
 
     /// Lets `guard`'s lock go, sleeps until a notify (or `within` passes, or for nothing), and
     /// takes the lock again: whether `within` passed.
-    pub fn wait<T: ?Sized>(
-        &self,
-        guard: &mut MutexGuard<'_, T>,
-        within: Option<Duration>,
-    ) -> bool {
+    pub fn wait<T: ?Sized>(&self, guard: &mut MutexGuard<'_, T>, within: Option<Duration>) -> bool {
         // Read under the lock: a notify after a change the waiter has not seen moves it later.
         let seq = self.seq.value.load(Ordering::Relaxed);
         // wakes: `notify`, after the change the waiter waits for

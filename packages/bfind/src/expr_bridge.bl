@@ -5,13 +5,13 @@
 
 use core::fmt;
 
+use bfind_expr::GuardedVec;
 use bfind_expr::{
-    DEFAULT_RRF_K, FieldKind, FileKind, LeafPred, NumRange, ParsedQuery, PositiveTerms,
-    QueryBranch, QueryExpr, QueryHints, RangeFilter, TimeRange, ValidatedExpr, write_explain_ast,
-    extract_positive_terms, parse_query_json, parse_query_str, parse_query_tab,
+    DEFAULT_RRF_K, FieldKind, FileKind, LeafPred, NumRange, ParsedQuery, PositiveTerms, QueryBranch, QueryExpr,
+    QueryHints, RangeFilter, TimeRange, ValidatedExpr, extract_positive_terms, parse_query_json, parse_query_str,
+    parse_query_tab, write_explain_ast,
 };
 use bfind_extract::{CodeLang, CodeSymbol, ImageMetadata, MediaMetadata, PdfDoc, SymbolKind};
-use bfind_expr::GuardedVec;
 use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 use blaze_search::signals::query_signature;
 
@@ -19,8 +19,8 @@ use crate::format::{Output, RenderError};
 use crate::ignore::FileClass;
 use crate::query::{MAX_EXT_FILTERS, MAX_TERMS, Query, QueryTerm, TypeFilter};
 use crate::tokenize::{
-    TokenIter, contains_ignore_ascii_case, eq_ignore_ascii_case, find_literal, find_token_sequence_span,
-    fold_ascii, is_compound_identifier,
+    TokenIter, contains_ignore_ascii_case, eq_ignore_ascii_case, find_literal, find_token_sequence_span, fold_ascii,
+    is_compound_identifier,
 };
 
 /// Bound the aggregate work per document, including all alternations and predicates.
@@ -50,8 +50,7 @@ fn check_expr(
         QueryExpr::Regex { pattern, .. } => {
             *regex_bytes = regex_bytes.checked_sub(pattern.len()).ok_or("regex byte limit exceeded")?;
         }
-        QueryExpr::Term { .. } | QueryExpr::Phrase { .. } | QueryExpr::Range(_)
-        | QueryExpr::SimilarTo { .. } => {}
+        QueryExpr::Term { .. } | QueryExpr::Phrase { .. } | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => {}
     }
     Ok(())
 }
@@ -155,17 +154,10 @@ impl<'a> CompiledQuery<'a> {
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
-        let expr = parse_query_str(input, alloc).map_err(|err| {
-            QueryCompileError::new(alloc, format_args!("query syntax error: {err}"))
-        })?;
+        let expr = parse_query_str(input, alloc)
+            .map_err(|err| QueryCompileError::new(alloc, format_args!("query syntax error: {err}")))?;
         let hints = QueryHints { case_sensitive, ..QueryHints::DEFAULT };
-        Self::from_parsed(
-            Some(input),
-            ParsedQuery::single(expr, hints, alloc),
-            case_sensitive,
-            extra_exts,
-            alloc,
-        )
+        Self::from_parsed(Some(input), ParsedQuery::single(expr, hints, alloc), case_sensitive, extra_exts, alloc)
     }
 
     /// Compiles an LLM-first `--query-tab` structured query via `bfind_expr::parse_query_tab`.
@@ -175,9 +167,8 @@ impl<'a> CompiledQuery<'a> {
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
-        let parsed = parse_query_tab(tab_text.as_bytes(), alloc).map_err(|err| {
-            QueryCompileError::new(alloc, format_args!("--query-tab error: {err}"))
-        })?;
+        let parsed = parse_query_tab(tab_text.as_bytes(), alloc)
+            .map_err(|err| QueryCompileError::new(alloc, format_args!("--query-tab error: {err}")))?;
         Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc)
     }
 
@@ -188,9 +179,8 @@ impl<'a> CompiledQuery<'a> {
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
-        let parsed = parse_query_json(json_text.as_bytes(), alloc).map_err(|err| {
-            QueryCompileError::new(alloc, format_args!("--query-json error: {err}"))
-        })?;
+        let parsed = parse_query_json(json_text.as_bytes(), alloc)
+            .map_err(|err| QueryCompileError::new(alloc, format_args!("--query-json error: {err}")))?;
         Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc)
     }
 
@@ -209,8 +199,8 @@ impl<'a> CompiledQuery<'a> {
         }
         let mut filter_bytes = bfind_expr::MAX_QUERY_BYTES;
         for ext in extra_exts {
-            filter_bytes = filter_bytes.checked_sub(ext.len())
-                .ok_or_else(|| compile_error("extension filters exceed 64 KiB"))?;
+            filter_bytes =
+                filter_bytes.checked_sub(ext.len()).ok_or_else(|| compile_error("extension filters exceed 64 KiB"))?;
             if ext.as_str().contains('\0') {
                 return Err(compile_error("extension filter contains NUL"));
             }
@@ -225,14 +215,9 @@ impl<'a> CompiledQuery<'a> {
         };
         let case_sensitive = cli_case_sensitive || parsed.hints.case_sensitive;
         let hints = QueryHints { case_sensitive, ..parsed.hints };
-        let rrf_k = if parsed.rrf_k.is_finite() && parsed.rrf_k > 0.0 {
-            parsed.rrf_k
-        } else {
-            DEFAULT_RRF_K
-        };
-        let expression_error = |err: bfind_expr::ParseError| {
-            QueryCompileError::new(alloc, format_args!("query expression: {err}"))
-        };
+        let rrf_k = if parsed.rrf_k.is_finite() && parsed.rrf_k > 0.0 { parsed.rrf_k } else { DEFAULT_RRF_K };
+        let expression_error =
+            |err: bfind_expr::ParseError| QueryCompileError::new(alloc, format_args!("query expression: {err}"));
         let positive = extract_positive_terms(&parsed.expr, alloc).map_err(expression_error)?;
 
         let (display_query, force_strict) = match raw_input {
@@ -242,14 +227,12 @@ impl<'a> CompiledQuery<'a> {
                 (display, raw_uses_strict_boolean_syntax(input))
             }
             None => {
-                let display = format_parsed_display(&parsed, alloc).map_err(|err| {
-                    QueryCompileError::new(alloc, format_args!("formatting query: {err}"))
-                })?;
+                let display = format_parsed_display(&parsed, alloc)
+                    .map_err(|err| QueryCompileError::new(alloc, format_args!("formatting query: {err}")))?;
                 (display, parsed.branches.is_empty())
             }
         };
-        let raw = OwnString::try_from_str_in(display_query.as_str(), alloc)
-            .map_err(allocation_error)?;
+        let raw = OwnString::try_from_str_in(display_query.as_str(), alloc).map_err(allocation_error)?;
         let mut acc = BridgeAcc::new(alloc, case_sensitive);
         for ext in extra_exts {
             let mut s = OwnString::new_in(alloc);
@@ -291,12 +274,9 @@ impl<'a> CompiledQuery<'a> {
             if b_compiled.depth_filter.is_none() {
                 b_compiled.depth_filter = acc.depth_filter;
             }
-            compiled_branches.try_push(CompiledBranch {
-                terms,
-                lang,
-                weight,
-                compiled: b_compiled,
-            }).map_err(|err| allocation_error(err.why))?;
+            compiled_branches
+                .try_push(CompiledBranch { terms, lang, weight, compiled: b_compiled })
+                .map_err(|err| allocation_error(err.why))?;
         }
 
         // If ALL terms were stopwords, un-mark them so literal stopword searches work!
@@ -307,15 +287,11 @@ impl<'a> CompiledQuery<'a> {
         }
 
         let filter_only = acc.terms.is_empty()
-            && (!acc.ext_filters.is_empty()
-                || !acc.path_filters.is_empty()
-                || acc.type_filter != TypeFilter::Any);
+            && (!acc.ext_filters.is_empty() || !acc.path_filters.is_empty() || acc.type_filter != TypeFilter::Any);
         let has_termless_branch = expr_satisfiable_without_positive_terms(&expr);
         let strict_boolean = force_strict || acc.requires_strict_eval || filter_only;
-        let allows_termless_match = acc.has_metadata_or_range_filter
-            || acc.similar_target.is_some()
-            || filter_only
-            || has_termless_branch;
+        let allows_termless_match =
+            acc.has_metadata_or_range_filter || acc.similar_target.is_some() || filter_only || has_termless_branch;
 
         let legacy = Query {
             raw,
@@ -359,17 +335,11 @@ impl<'a> CompiledQuery<'a> {
     /// True if the query has no terms AND no filters/predicates/branches.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.legacy.is_empty()
-            && self.branches.is_empty()
-            && !self.allows_termless_match
-            && !self.strict_boolean
+        self.legacy.is_empty() && self.branches.is_empty() && !self.allows_termless_match && !self.strict_boolean
     }
 
     /// Collects all unique order-independent Navboost query signatures (main query + any RRF branches).
-    pub fn try_query_signatures(
-        &self,
-        alloc: SharedAlloc<'a>,
-    ) -> Result<GuardedVec<'a, u64>, AllocFailure> {
+    pub fn try_query_signatures(&self, alloc: SharedAlloc<'a>) -> Result<GuardedVec<'a, u64>, AllocFailure> {
         let mut sigs = GuardedVec::new_in(alloc);
         let main_sig = query_signature(self.display_query.as_str());
         if main_sig != 0 {
@@ -439,31 +409,16 @@ impl<'a> CompiledQuery<'a> {
     }
 
     /// Formats a crisp human- and LLM-readable `--explain` plan for this compiled query.
-    pub fn try_format_explain(
-        &self,
-        alloc: SharedAlloc<'a>,
-    ) -> Result<OwnString<SharedAlloc<'a>>, RenderError<'a>> {
+    pub fn try_format_explain(&self, alloc: SharedAlloc<'a>) -> Result<OwnString<SharedAlloc<'a>>, RenderError<'a>> {
         let mut out = Output(OwnString::new_in(alloc));
         out.write_str("AST:        ")?;
         out.write_with(|sink| write_explain_ast(&self.expr, sink))?;
         writeln!(out)?;
         if !self.branches.is_empty() {
-            writeln!(
-                out,
-                "Mode:       multi-branch-rrf (k={:.0}, {} branches)",
-                self.rrf_k,
-                self.branches.len()
-            )?;
+            writeln!(out, "Mode:       multi-branch-rrf (k={:.0}, {} branches)", self.rrf_k, self.branches.len())?;
             for (bi, b) in self.branches.iter().enumerate() {
                 let lang = b.lang.as_ref().map(|l| l.as_str()).unwrap_or("any");
-                writeln!(
-                    out,
-                    "Branch #{}:  [lang={} weight={:.2}] {}",
-                    bi + 1,
-                    lang,
-                    b.weight,
-                    b.terms.as_str()
-                )?;
+                writeln!(out, "Branch #{}:  [lang={} weight={:.2}] {}", bi + 1, lang, b.weight, b.terms.as_str())?;
             }
         } else {
             writeln!(
@@ -682,19 +637,11 @@ impl<'a> BridgeAcc<'a> {
         }
     }
 
-    fn push_term(
-        &mut self,
-        raw: &str,
-        clause_id: u16,
-        boost: f32,
-        fuzzy_max_dist: u8,
-    ) -> Result<bool, AllocFailure> {
+    fn push_term(&mut self, raw: &str, clause_id: u16, boost: f32, fuzzy_max_dist: u8) -> Result<bool, AllocFailure> {
         if self.terms.len() >= MAX_TERMS {
             return Ok(false);
         }
-        if let Some(qt) =
-            QueryTerm::new_with_boost_and_fuzzy(raw, clause_id, boost, fuzzy_max_dist, self.alloc)?
-        {
+        if let Some(qt) = QueryTerm::new_with_boost_and_fuzzy(raw, clause_id, boost, fuzzy_max_dist, self.alloc)? {
             self.terms.try_push(qt).map_err(|err| err.why)?;
             return Ok(true);
         }
@@ -908,23 +855,10 @@ impl<'a> BridgeAcc<'a> {
                     }
                     None
                     | Some(
-                        FieldKind::Name
-                        | FieldKind::Dir
-                        | FieldKind::Path
-                        | FieldKind::Ext
-                        | FieldKind::Lang
-                        | FieldKind::Kind
-                        | FieldKind::Sym
-                        | FieldKind::Fn
-                        | FieldKind::Struct
-                        | FieldKind::Enum
-                        | FieldKind::Trait
-                        | FieldKind::Impl
-                        | FieldKind::Import
-                        | FieldKind::Def
-                        | FieldKind::Title
-                        | FieldKind::Author
-                        | FieldKind::Transcript,
+                        FieldKind::Name | FieldKind::Dir | FieldKind::Path | FieldKind::Ext | FieldKind::Lang
+                        | FieldKind::Kind | FieldKind::Sym | FieldKind::Fn | FieldKind::Struct | FieldKind::Enum
+                        | FieldKind::Trait | FieldKind::Impl | FieldKind::Import | FieldKind::Def | FieldKind::Title
+                        | FieldKind::Author | FieldKind::Transcript,
                     ) => {
                         // Positive term (free text, code symbol name, name, title, transcript, etc.)
                         // goes into `legacy.terms` so trigram lookup & BM25F score & prune at hardware speed!
@@ -1024,12 +958,7 @@ impl<'a> BridgeAcc<'a> {
                 self.needs_subtitles = true;
             }
             FileKind::Image => self.needs_image_meta = true,
-            FileKind::Code
-            | FileKind::Doc
-            | FileKind::Audio
-            | FileKind::Config
-            | FileKind::Dir
-            | FileKind::File => {}
+            FileKind::Code | FileKind::Doc | FileKind::Audio | FileKind::Config | FileKind::Dir | FileKind::File => {}
         }
     }
 
@@ -1197,9 +1126,7 @@ pub fn matches_lang(lang: &str, ext: Option<&str>) -> bool {
 /// matching any positive text literal term (e.g. `foo OR NOT bar`, `NOT bar`, `ext:rs`, `size:>1mb`).
 fn expr_satisfiable_without_positive_terms(expr: &QueryExpr<'_>) -> bool {
     match expr {
-        QueryExpr::And(items) => {
-            !items.is_empty() && items.iter().all(expr_satisfiable_without_positive_terms)
-        }
+        QueryExpr::And(items) => !items.is_empty() && items.iter().all(expr_satisfiable_without_positive_terms),
         QueryExpr::Or(items) => items.iter().any(expr_satisfiable_without_positive_terms),
         QueryExpr::Not(_) | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => true,
         QueryExpr::Field { field, inner } => match field {
@@ -1209,18 +1136,9 @@ fn expr_satisfiable_without_positive_terms(expr: &QueryExpr<'_>) -> bool {
             | FieldKind::Lang
             | FieldKind::Kind
             | FieldKind::Codec => true,
-            FieldKind::Name
-            | FieldKind::Sym
-            | FieldKind::Fn
-            | FieldKind::Struct
-            | FieldKind::Enum
-            | FieldKind::Trait
-            | FieldKind::Impl
-            | FieldKind::Import
-            | FieldKind::Def
-            | FieldKind::Title
-            | FieldKind::Author
-            | FieldKind::Transcript => expr_satisfiable_without_positive_terms(inner),
+            FieldKind::Name | FieldKind::Sym | FieldKind::Fn | FieldKind::Struct | FieldKind::Enum
+            | FieldKind::Trait | FieldKind::Impl | FieldKind::Import | FieldKind::Def | FieldKind::Title
+            | FieldKind::Author | FieldKind::Transcript => expr_satisfiable_without_positive_terms(inner),
         },
         QueryExpr::Term { .. } | QueryExpr::Phrase { .. } | QueryExpr::Regex { .. } => false,
     }
@@ -1296,17 +1214,29 @@ fn eval_term_leaf(
                 }
             }
             if let Some(pdf) = ctx.pdf {
-                if pdf.title.as_ref().is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
-                    || pdf.author.as_ref().is_some_and(|a| match_text_bytes(a.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                if pdf
+                    .title
+                    .as_ref()
+                    .is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                    || pdf
+                        .author
+                        .as_ref()
+                        .is_some_and(|a| match_text_bytes(a.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
                     || match_text_bytes(pdf.text.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)
                 {
                     return true;
                 }
             }
             if let Some(v) = ctx.video {
-                if v.title.as_ref().is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
-                    || v.description.as_ref().is_some_and(|d| match_text_bytes(d.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
-                    || v.comment.as_ref().is_some_and(|c| match_text_bytes(c.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                if v.title
+                    .as_ref()
+                    .is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                    || v.description
+                        .as_ref()
+                        .is_some_and(|d| match_text_bytes(d.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                    || v.comment
+                        .as_ref()
+                        .is_some_and(|c| match_text_bytes(c.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
                 {
                     return true;
                 }
@@ -1320,12 +1250,16 @@ fn eval_term_leaf(
             }
             false
         }
-        Some(FieldKind::Name) => match_text_bytes(ctx.basename.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive),
+        Some(FieldKind::Name) => {
+            match_text_bytes(ctx.basename.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)
+        }
         Some(FieldKind::Dir) => {
             let hay = if ctx.is_dir { ctx.rel_path } else { ctx.parent };
             match_text_bytes(hay.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)
         }
-        Some(FieldKind::Path) => match_text_bytes(ctx.rel_path.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive),
+        Some(FieldKind::Path) => {
+            match_text_bytes(ctx.rel_path.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)
+        }
         Some(FieldKind::Ext) => {
             let wanted = lower.trim_start_matches('.');
             ctx.ext.is_some_and(|e| eq_ignore_ascii_case(e.as_bytes(), wanted.as_bytes()))
@@ -1354,12 +1288,19 @@ fn eval_term_leaf(
         }
         Some(FieldKind::Title) => {
             if let Some(pdf) = ctx.pdf {
-                if pdf.title.as_ref().is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)) {
+                if pdf
+                    .title
+                    .as_ref()
+                    .is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                {
                     return true;
                 }
             }
             if let Some(v) = ctx.video {
-                if v.title.as_ref().is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)) {
+                if v.title
+                    .as_ref()
+                    .is_some_and(|t| match_text_bytes(t.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                {
                     return true;
                 }
             }
@@ -1375,12 +1316,19 @@ fn eval_term_leaf(
         }
         Some(FieldKind::Author) => {
             if let Some(pdf) = ctx.pdf {
-                if pdf.author.as_ref().is_some_and(|a| match_text_bytes(a.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)) {
+                if pdf
+                    .author
+                    .as_ref()
+                    .is_some_and(|a| match_text_bytes(a.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                {
                     return true;
                 }
             }
             if let Some(v) = ctx.video {
-                if v.artist.as_ref().is_some_and(|a| match_text_bytes(a.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)) {
+                if v.artist
+                    .as_ref()
+                    .is_some_and(|a| match_text_bytes(a.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive))
+                {
                     return true;
                 }
             }
@@ -1391,20 +1339,13 @@ fn eval_term_leaf(
             v.video_codec.is_some_and(|c| contains_ignore_ascii_case(c.as_bytes(), lower.as_bytes()))
                 || v.audio_codec.is_some_and(|c| contains_ignore_ascii_case(c.as_bytes(), lower.as_bytes()))
         }
-        Some(FieldKind::Transcript) => {
-            ctx.subtitle_text.is_some_and(|sub| {
-                match_text_bytes(sub.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)
-            })
-        }
+        Some(FieldKind::Transcript) => ctx
+            .subtitle_text
+            .is_some_and(|sub| match_text_bytes(sub.as_bytes(), raw, lower, fuzzy_max_dist, ctx.case_sensitive)),
     }
 }
 
-fn eval_phrase_leaf(
-    field: Option<FieldKind>,
-    text: &str,
-    max_slop: u16,
-    ctx: &DocEvalContext<'_, '_>,
-) -> bool {
+fn eval_phrase_leaf(field: Option<FieldKind>, text: &str, max_slop: u16, ctx: &DocEvalContext<'_, '_>) -> bool {
     let check_hay = |hay: &[u8]| -> bool {
         if max_slop == 0 {
             find_literal(hay, text.as_bytes(), ctx.case_sensitive).is_some()
@@ -1424,8 +1365,7 @@ fn eval_phrase_leaf(
                 || ctx.video.and_then(|v| v.title.as_ref()).is_some_and(|t| check_hay(t.as_bytes()))
                 || ctx.image.is_some_and(|img| {
                     img.text_entries.iter().any(|e| {
-                        contains_ignore_ascii_case(e.keyword.as_bytes(), b"title")
-                            && check_hay(e.text.as_bytes())
+                        contains_ignore_ascii_case(e.keyword.as_bytes(), b"title") && check_hay(e.text.as_bytes())
                     })
                 })
         }
@@ -1435,19 +1375,9 @@ fn eval_phrase_leaf(
         }
         None
         | Some(
-            FieldKind::Dir
-            | FieldKind::Ext
-            | FieldKind::Lang
-            | FieldKind::Kind
-            | FieldKind::Sym
-            | FieldKind::Fn
-            | FieldKind::Struct
-            | FieldKind::Enum
-            | FieldKind::Trait
-            | FieldKind::Impl
-            | FieldKind::Import
-            | FieldKind::Def
-            | FieldKind::Codec,
+            FieldKind::Dir | FieldKind::Ext | FieldKind::Lang | FieldKind::Kind | FieldKind::Sym | FieldKind::Fn
+            | FieldKind::Struct | FieldKind::Enum | FieldKind::Trait | FieldKind::Impl | FieldKind::Import
+            | FieldKind::Def | FieldKind::Codec,
         ) => {
             if check_hay(ctx.rel_path.as_bytes()) {
                 return true;
@@ -1487,19 +1417,9 @@ fn eval_regex_leaf(
         }
         None
         | Some(
-            FieldKind::Dir
-            | FieldKind::Ext
-            | FieldKind::Lang
-            | FieldKind::Kind
-            | FieldKind::Sym
-            | FieldKind::Fn
-            | FieldKind::Struct
-            | FieldKind::Enum
-            | FieldKind::Trait
-            | FieldKind::Impl
-            | FieldKind::Import
-            | FieldKind::Def
-            | FieldKind::Codec,
+            FieldKind::Dir | FieldKind::Ext | FieldKind::Lang | FieldKind::Kind | FieldKind::Sym | FieldKind::Fn
+            | FieldKind::Struct | FieldKind::Enum | FieldKind::Trait | FieldKind::Impl | FieldKind::Import
+            | FieldKind::Def | FieldKind::Codec,
         ) => {
             check(ctx.rel_path.as_bytes())
                 || ctx.content_bytes.is_some_and(check)
@@ -1514,12 +1434,9 @@ fn eval_range_leaf(rf: RangeFilter, ctx: &DocEvalContext<'_, '_>) -> bool {
         RangeFilter::Size(r) => !ctx.is_dir && r.matches(ctx.file_size),
         RangeFilter::Mtime(t) => ctx.mtime_secs > 0 && t.matches_timestamp(ctx.mtime_secs, ctx.now_secs),
         RangeFilter::Depth(r) => r.matches(ctx.depth),
-        RangeFilter::Duration(r) => {
-            ctx.video
-                .and_then(|v| v.duration_secs)
-                .is_some_and(|secs| (0.0..18_446_744_073_709_551_616.0).contains(&secs)
-                    && r.matches(crate::whole_units(secs)))
-        }
+        RangeFilter::Duration(r) => ctx.video.and_then(|v| v.duration_secs).is_some_and(|secs| {
+            (0.0..18_446_744_073_709_551_616.0).contains(&secs) && r.matches(crate::whole_units(secs))
+        }),
         RangeFilter::Resolution(r) => {
             let h = ctx.video.and_then(|v| v.height).or_else(|| ctx.image.map(|i| i.height));
             h.is_some_and(|v| r.matches(v))
@@ -1548,16 +1465,8 @@ pub const fn symbol_matches_field(sym_kind: SymbolKind, field: FieldKind) -> boo
         FieldKind::Import => matches!(sym_kind, SymbolKind::Import),
         FieldKind::Def => !matches!(sym_kind, SymbolKind::Import),
         FieldKind::Sym => true,
-        FieldKind::Name
-        | FieldKind::Dir
-        | FieldKind::Path
-        | FieldKind::Ext
-        | FieldKind::Lang
-        | FieldKind::Kind
-        | FieldKind::Title
-        | FieldKind::Author
-        | FieldKind::Codec
-        | FieldKind::Transcript => false,
+        FieldKind::Name | FieldKind::Dir | FieldKind::Path | FieldKind::Ext | FieldKind::Lang | FieldKind::Kind
+        | FieldKind::Title | FieldKind::Author | FieldKind::Codec | FieldKind::Transcript => false,
     }
 }
 
@@ -1683,13 +1592,7 @@ pub fn extract_source_line<'a>(
 // Text, Fuzzy (Levenshtein <= 2), Proximity Phrase, and Bounded Regex Matchers
 // ============================================================================
 
-fn match_text_bytes(
-    haystack: &[u8],
-    raw: &str,
-    lower: &str,
-    fuzzy_max_dist: u8,
-    case_sensitive: bool,
-) -> bool {
+fn match_text_bytes(haystack: &[u8], raw: &str, lower: &str, fuzzy_max_dist: u8, case_sensitive: bool) -> bool {
     if lower.is_empty() {
         return true;
     }
@@ -1700,9 +1603,7 @@ fn match_text_bytes(
         if contains_ignore_ascii_case(haystack, lower.as_bytes()) {
             return true;
         }
-        if is_compound_identifier(raw.as_bytes())
-            && find_token_sequence_span(haystack, raw.as_bytes()).is_some()
-        {
+        if is_compound_identifier(raw.as_bytes()) && find_token_sequence_span(haystack, raw.as_bytes()).is_some() {
             return true;
         }
         return false;
@@ -1754,12 +1655,7 @@ fn levenshtein_ascii_ci(a: &[u8], b: &[u8], max_dist: usize) -> usize {
 }
 
 /// Checks if all words in `text` appear in `haystack` within `max_slop` intervening words (in order).
-fn phrase_words_within_slop(
-    haystack: &[u8],
-    text: &str,
-    max_slop: usize,
-    case_sensitive: bool,
-) -> bool {
+fn phrase_words_within_slop(haystack: &[u8], text: &str, max_slop: usize, case_sensitive: bool) -> bool {
     let mut flat: [&[u8]; 16] = [&[]; 16];
     let mut count = 0;
     for word in text.split_ascii_whitespace() {
@@ -1788,14 +1684,13 @@ fn phrase_words_within_slop(
         let token = span.slice(haystack);
         let mut preceding = None;
         for (i, (&wanted, slot)) in phrase.iter().zip(&mut positions).enumerate() {
-            let adjacent = i == 0 || preceding.is_some_and(|prev: usize| {
-                index.checked_sub(prev).is_some_and(|distance| distance > 0 && distance - 1 <= max_slop)
-            });
+            let adjacent = i == 0
+                || preceding.is_some_and(|prev: usize| {
+                    index.checked_sub(prev).is_some_and(|distance| distance > 0 && distance - 1 <= max_slop)
+                });
             preceding = *slot;
             let equal = if case_sensitive { token == wanted } else { eq_ignore_ascii_case(token, wanted) };
-            if adjacent && (equal
-                || (wanted.len() >= 3 && find_literal(token, wanted, case_sensitive).is_some()))
-            {
+            if adjacent && (equal || (wanted.len() >= 3 && find_literal(token, wanted, case_sensitive).is_some())) {
                 if i + 1 == count {
                     return true;
                 }
@@ -1813,12 +1708,8 @@ pub fn regex_matches_any_line(pattern: &str, haystack: &[u8], case_insensitive: 
     if pattern.len() > MAX_REGEX_BYTES {
         return false;
     }
-    let mut states = [RegexState {
-        atom: AtomKind::Any,
-        optional: false,
-        repeat: false,
-        active: false,
-    }; MAX_REGEX_BYTES];
+    let mut states =
+        [RegexState { atom: AtomKind::Any, optional: false, repeat: false, active: false }; MAX_REGEX_BYTES];
     let mut pat = pattern.as_bytes();
     let mut classes_exhausted = false;
     loop {
@@ -1861,8 +1752,8 @@ pub fn regex_matches_any_line(pattern: &str, haystack: &[u8], case_insensitive: 
                 for state in branch.iter_mut() {
                     let consume = prev || (state.repeat && state.active);
                     prev = state.active;
-                    matched = (matched && state.optional)
-                        || (consume && atom_matches(state.atom, byte, case_insensitive));
+                    matched =
+                        (matched && state.optional) || (consume && atom_matches(state.atom, byte, case_insensitive));
                     state.active = matched;
                 }
                 if matched && !end_anchor {
@@ -1935,10 +1826,7 @@ enum AtomKind<'a> {
     Class(&'a [u8]),
 }
 
-fn parse_regex_atom<'a>(
-    pat: &'a [u8],
-    classes_exhausted: &mut bool,
-) -> Option<(AtomKind<'a>, &'a [u8])> {
+fn parse_regex_atom<'a>(pat: &'a [u8], classes_exhausted: &mut bool) -> Option<(AtomKind<'a>, &'a [u8])> {
     let (&byte, tail) = pat.split_first()?;
     match (byte, tail) {
         (b'.', _) => Some((AtomKind::Any, tail)),

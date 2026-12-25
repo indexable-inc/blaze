@@ -74,11 +74,7 @@ impl<'a> ParserBuilder<'a> {
 
 /// rustc's `new_parser_from_file`: a file that cannot be read is an error at `sp`, the `mod`
 /// item that named it.
-fn load_file(
-    psess: &ParseSess,
-    path: &Path,
-    sp: Option<Span>,
-) -> Result<Arc<SourceFile>, ParserError> {
+fn load_file(psess: &ParseSess, path: &Path, sp: Option<Span>) -> Result<Arc<SourceFile>, ParserError> {
     match psess.source_map().load_file(path) {
         Ok(file) => Ok(file),
         Err(e) => {
@@ -103,21 +99,18 @@ fn parse_mod(psess: &ParseSess, file: &SourceFile) -> Option<ast::Crate> {
     let src = file.src.as_ref()?;
     let base = file.start_pos;
     let edition = psess.edition();
-    let stream =
-        match lexer::lex_token_trees(src, base, edition, StripTokens::ShebangAndFrontmatter) {
-            Ok(stream) => stream,
-            Err(err) => {
-                psess.emit_error(err.span, err.message);
-                return None;
-            }
-        };
+    let stream = match lexer::lex_token_trees(src, base, edition, StripTokens::ShebangAndFrontmatter) {
+        Ok(stream) => stream,
+        Err(err) => {
+            psess.emit_error(err.span, err.message);
+            return None;
+        }
+    };
     let delims = DelimIndex::new(&stream);
     let parse = match parse_ra(src, edition.to_ra(), parser::TopEntryPoint::SourceFile) {
         Ok(parse) => parse,
         Err((offset, message)) => {
-            let at = base
-                .checked_add(offset.min(src.len()))
-                .unwrap_or_else(|| file.end_position());
+            let at = base.checked_add(offset.min(src.len())).unwrap_or_else(|| file.end_position());
             psess.emit_error(Span::with_root_ctxt(at, at), message);
             return None;
         }
@@ -137,10 +130,7 @@ fn parse_mod(psess: &ParseSess, file: &SourceFile) -> Option<ast::Crate> {
         Err(unsupported) => {
             psess.emit_error(
                 unsupported.span,
-                format!(
-                    "blaze fmt cannot format this file yet: {}",
-                    unsupported.message
-                ),
+                format!("blaze fmt cannot format this file yet: {}", unsupported.message),
             );
             None
         }
@@ -187,10 +177,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(crate) fn parse_crate(
-        input: Input,
-        psess: &'a ParseSess,
-    ) -> Result<ast::Crate, ParserError> {
+    pub(crate) fn parse_crate(input: Input, psess: &'a ParseSess) -> Result<ast::Crate, ParserError> {
         let parser = ParserBuilder::default().input(input).psess(psess).build()?;
         match catch_unwind(AssertUnwindSafe(|| parse_mod(parser.psess, &parser.file))) {
             Ok(Some(krate)) => Self::finish_parse(psess, krate),

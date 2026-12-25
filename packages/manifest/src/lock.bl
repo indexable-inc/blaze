@@ -221,7 +221,9 @@ impl<'a> Lock<'a> {
                 None => LockFormat(None),
                 Some(item) => match item.as_integer().map(u32::try_from) {
                     Some(Ok(v @ 1..=4)) => LockFormat(Some(v)),
-                    Some(Ok(_)) | Some(Err(_)) | None => return Err(bad(item.line_col().0, "", "expected lock version 1 through 4", "", alloc)),
+                    Some(Ok(_)) | Some(Err(_)) | None => {
+                        return Err(bad(item.line_col().0, "", "expected lock version 1 through 4", "", alloc))
+                    }
                 },
             };
             let listed = root.get("package");
@@ -275,20 +277,27 @@ impl<'a> Lock<'a> {
                     if crate::names::package_name(name).is_err() {
                         return Err(bad(line, name, "has an invalid package name", "", alloc));
                     }
-                    let Some(spelling) = field("version") else { return Err(bad(line, name, "has no `version`", "", alloc)) };
+                    let Some(spelling) = field("version") else {
+                        return Err(bad(line, name, "has no `version`", "", alloc))
+                    };
                     let version = match Version::parse_in(spelling, blaze_semver::Limits::CARGO, alloc) {
                         Ok(version) => version,
                         Err(_) => return Err(bad(line, name, "has a version that is not semver", spelling, alloc)),
                     };
                     let source_text = match table.get("source") {
                         None => "",
-                        Some(item) => item.as_str().filter(|s| !s.is_empty())
+                        Some(item) => item
+                            .as_str()
+                            .filter(|s| !s.is_empty())
                             .ok_or_else(|| bad(line, name, "expected a nonempty source string", "", alloc))?,
                     };
-                    let source = source_of(source_text, format, alloc).ok_or_else(|| bad(line, name, "has a source that is no registry, sparse or git source", source_text, alloc))?;
+                    let source = source_of(source_text, format, alloc).ok_or_else(|| {
+                        bad(line, name, "has a source that is no registry, sparse or git source", source_text, alloc)
+                    })?;
                     let checksum = match table.get("checksum") {
                         Some(item) => {
-                            let sum = item.as_str().ok_or_else(|| bad(line, name, "expected a checksum string", "", alloc))?;
+                            let sum =
+                                item.as_str().ok_or_else(|| bad(line, name, "expected a checksum string", "", alloc))?;
                             checksum_for(&source, sum, line, name)?
                         }
                         None => Checksum::Absent,
@@ -327,22 +336,28 @@ impl<'a> Lock<'a> {
             }
             // Detect duplicate identities even when no dependency names them. Restore file
             // order within each name before exposing the index through named().
-            let identity = |id: LockId| {
-                packages.get(id.index()).map(|p| (p.name.as_str(), &p.version, p.source_text.as_str()))
-            };
+            let identity =
+                |id: LockId| packages.get(id.index()).map(|p| (p.name.as_str(), &p.version, p.source_text.as_str()));
             let by_name = by_name.as_mut_slice();
             by_name.sort_unstable_by(|a, b| identity(*a).cmp(&identity(*b)).then(a.cmp(b)));
             for (&left, &right) in by_name.iter().zip(by_name.iter().skip(1)) {
                 if identity(left) == identity(right) {
                     let p = packages.get(right.index()).ok_or_else(|| bad(1, "", "invalid package index", "", alloc))?;
                     let line = usize::try_from(p.line).unwrap_or(usize::MAX);
-                    return Err(bad(line, p.name.as_str(), "repeats a package with the same version and source", p.source_text.as_str(), alloc));
+                    return Err(bad(
+                        line,
+                        p.name.as_str(),
+                        "repeats a package with the same version and source",
+                        p.source_text.as_str(),
+                        alloc,
+                    ));
                 }
             }
             let name = |id: LockId| packages.get(id.index()).map(|p| p.name.as_str());
             by_name.sort_unstable_by(|a, b| name(*a).cmp(&name(*b)).then(a.cmp(b)));
             by_entry.as_mut_slice().sort_unstable_by(|a, b| {
-                name(a.id).cmp(&name(b.id))
+                name(a.id)
+                    .cmp(&name(b.id))
                     .then_with(|| a.spelling.as_str().cmp(b.spelling.as_str()))
                     .then_with(|| a.source(packages.as_slice()).cmp(&b.source(packages.as_slice())))
             });
@@ -356,26 +371,41 @@ impl<'a> Lock<'a> {
                     let Some(rest) = entry.key().strip_prefix("checksum ") else { continue };
                     let line = lines.at(text, entry.span().start);
                     match format.0 {
-                        Some(v) if v >= 3 => return Err(bad(line, rest, "has a `[metadata]` checksum entry in a v3+ lock", rest, alloc)),
+                        Some(v) if v >= 3 => {
+                            return Err(bad(line, rest, "has a `[metadata]` checksum entry in a v3+ lock", rest, alloc))
+                        }
                         Some(_) | None => {}
                     }
-                    let Some(sum) = entry.as_str() else { return Err(bad(line, rest, "expected a checksum string", "", alloc)) };
+                    let Some(sum) = entry.as_str() else {
+                        return Err(bad(line, rest, "expected a checksum string", "", alloc))
+                    };
                     if sum == "<none>" {
                         continue;
                     }
                     match lock.select_entry(rest) {
                         EntryMatch::None => {}
                         EntryMatch::Ambiguous => {
-                            return Err(bad(line, rest, "matches more than one package in `[metadata]` checksum", rest, alloc));
+                            return Err(bad(
+                                line,
+                                rest,
+                                "matches more than one package in `[metadata]` checksum",
+                                rest,
+                                alloc,
+                            ));
                         }
                         EntryMatch::One(id) => {
-                            let package = lock.packages.get_mut(id.index()).ok_or_else(|| bad(line, rest, "invalid checksum package index", rest, alloc))?;
+                            let package = lock
+                                .packages
+                                .get_mut(id.index())
+                                .ok_or_else(|| bad(line, rest, "invalid checksum package index", rest, alloc))?;
                             match package.checksum {
                                 Checksum::Sha256(_) => {
                                     let why = "has a `[metadata]` checksum that overrides an existing checksum";
                                     return Err(bad(line, package.name.as_str(), why, rest, alloc));
                                 }
-                                Checksum::Absent => package.checksum = checksum_for(&package.source, sum, line, package.name.as_str())?,
+                                Checksum::Absent => {
+                                    package.checksum = checksum_for(&package.source, sum, line, package.name.as_str())?
+                                }
                             }
                         }
                     }
@@ -388,20 +418,35 @@ impl<'a> Lock<'a> {
                 let mut found = Vec::with_capacity_in(entries.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
                 for dep in entries.children() {
                     let Some(entry) = dep.as_str() else {
-                        let package = lock.packages.get(at).ok_or_else(|| bad(1, "", "invalid dependency owner", "", alloc))?;
-                        return Err(bad(table.line_col().0, package.name.as_str(), "has a dependency that is not a string", "", alloc));
+                        let package =
+                            lock.packages.get(at).ok_or_else(|| bad(1, "", "invalid dependency owner", "", alloc))?;
+                        return Err(bad(
+                            table.line_col().0,
+                            package.name.as_str(),
+                            "has a dependency that is not a string",
+                            "",
+                            alloc,
+                        ));
                     };
                     match lock.entry(entry) {
                         Some(id) => found.push(id),
                         None => {
-                            let package = lock.packages.get(at).ok_or_else(|| bad(1, "", "invalid dependency owner", entry, alloc))?;
-                            return Err(LockRefused::Dangling { line: package.line, package: package.name.clone_in(alloc), dep: text_in(entry) });
+                            let package = lock
+                                .packages
+                                .get(at)
+                                .ok_or_else(|| bad(1, "", "invalid dependency owner", entry, alloc))?;
+                            return Err(LockRefused::Dangling {
+                                line: package.line,
+                                package: package.name.clone_in(alloc),
+                                dep: text_in(entry),
+                            });
                         }
                     }
                 }
                 found.sort_unstable();
                 found.dedup();
-                lock.packages.get_mut(at).ok_or_else(|| bad(1, "", "invalid dependency owner", "", alloc))?.deps = found;
+                lock.packages.get_mut(at).ok_or_else(|| bad(1, "", "invalid dependency owner", "", alloc))?.deps =
+                    found;
             }
             Ok(lock)
         })
@@ -410,8 +455,14 @@ impl<'a> Lock<'a> {
 
     /// Every package named `name`, in the file's order.
     pub fn named<'s>(&'s self, name: &'s str) -> impl Iterator<Item = LockId> + 's {
-        let start = self.index.by_name.partition_point(|id| self.get_package(*id).is_some_and(|p| p.name.as_str() < name));
-        self.index.by_name.iter().skip(start).copied().take_while(move |id| self.get_package(*id).is_some_and(|p| p.name.as_str() == name))
+        let start =
+            self.index.by_name.partition_point(|id| self.get_package(*id).is_some_and(|p| p.name.as_str() < name));
+        self.index
+            .by_name
+            .iter()
+            .skip(start)
+            .copied()
+            .take_while(move |id| self.get_package(*id).is_some_and(|p| p.name.as_str() == name))
     }
 
     /// Look up an id supplied by a caller or decoded from a record.
@@ -452,7 +503,9 @@ impl<'a> Lock<'a> {
             let order = order.then_with(|| row.spelling.as_str().cmp(version));
             let Some((base, full)) = wanted else { return order };
             order.then_with(|| {
-                let Some((candidate, written)) = row.source(self.packages.as_slice()) else { return core::cmp::Ordering::Less };
+                let Some((candidate, written)) = row.source(self.packages.as_slice()) else {
+                    return core::cmp::Ordering::Less
+                };
                 let order = candidate.cmp(base);
                 if base == full { order } else { order.then_with(|| written.cmp(full)) }
             })
@@ -488,14 +541,20 @@ impl Lines {
             self.line = 1;
         }
         // The cursor never exceeds offset, and a lock has at most MOST_LOCK_BYTES newlines.
-        self.line += text.as_bytes().iter().skip(self.at).take(offset.saturating_sub(self.at)).filter(|&&b| b == b'\n').count();
+        self.line +=
+            text.as_bytes().iter().skip(self.at).take(offset.saturating_sub(self.at)).filter(|&&b| b == b'\n').count();
         self.at = offset;
         self.line
     }
 }
 
 fn bad<'a>(line: usize, package: &str, why: &'static str, value: &str, alloc: Alloc<'a>) -> LockRefused<'a> {
-    LockRefused::Bad { line: narrow(line), package: String::from_str_in(package, alloc), why, value: String::from_str_in(value, alloc) }
+    LockRefused::Bad {
+        line: narrow(line),
+        package: String::from_str_in(package, alloc),
+        why,
+        value: String::from_str_in(value, alloc),
+    }
 }
 
 fn narrow(n: usize) -> u32 {
@@ -554,7 +613,11 @@ pub fn is_git_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once(":/") else { return false };
     if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
         || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        || rest.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`'))
+        || rest.contains(|c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '?' | '#' | '\\' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`')
+        })
     {
         return false;
     }
@@ -634,7 +697,10 @@ fn source_of<'a>(source: &str, format: LockFormat, alloc: Alloc<'a>) -> Option<L
         if !is_git_url(base) || url.contains(|ch: char| ch.is_control() || ch.is_whitespace()) {
             return None;
         }
-        return Some(LockSource::Registry { url: String::from_str_in(url, alloc), sparse: source.starts_with("sparse+") });
+        return Some(LockSource::Registry {
+            url: String::from_str_in(url, alloc),
+            sparse: source.starts_with("sparse+"),
+        });
     }
     let rest = source.strip_prefix("git+")?;
     let (rest, commit) = rest.split_once('#')?;
@@ -711,8 +777,10 @@ mod tests {
             let oid = "af".repeat(n / 2);
             let upper = oid.to_ascii_uppercase();
             let lock = read_git(&format!("https://host/repo?rev={upper}#{oid}"))?;
-            assert!(matches!(&lock.packages[0].source, LockSource::Git { reference: GitReference::Rev(rev), commit, .. }
-                if rev.as_str() == oid.as_str() && commit.as_str() == oid.as_str()));
+            assert!(
+                matches!(&lock.packages[0].source, LockSource::Git { reference: GitReference::Rev(rev), commit, .. }
+                if rev.as_str() == oid.as_str() && commit.as_str() == oid.as_str())
+            );
             for bad in [upper, format!("{}g", &oid[1..]), format!("{}é", &oid[2..])] {
                 assert!(read_git(&format!("https://host/repo#{bad}")).is_err());
             }
@@ -727,17 +795,49 @@ mod tests {
     #[test]
     fn git_urls_check_hosts_and_preserve_the_original_lock_source() -> Result<(), LockRefused<'static>> {
         for bad in [
-            "", "repo", "://host", "https://", "https:///repo", "https://host:bad/repo", "https://ho st/repo",
-            "https://host/%x", "https://host/repo#extra", "https://host/repo?", "https://host/repo?rev=",
-            "https://host/repo?branch=main&", "https://host/repo?tag=x&rev=y", "https://host/repo?tag=%00",
-            "file:", "file:/", "file://", "file:///", "file:////", "file://host", "file://host/", "file://host//",
-            "file:/tmp/ repo", "file:/tmp/%x", "https:/repo", "https://ho%2Fst/repo", "ssh://git@ho%00st/repo",
-            "file://ho%20st/repo", "https://ho%73t/repo",
-            "https://%2F/repo", "https://%00/repo", "https://%20/repo", "https://[u]@host/repo",
+            "",
+            "repo",
+            "://host",
+            "https://",
+            "https:///repo",
+            "https://host:bad/repo",
+            "https://ho st/repo",
+            "https://host/%x",
+            "https://host/repo#extra",
+            "https://host/repo?",
+            "https://host/repo?rev=",
+            "https://host/repo?branch=main&",
+            "https://host/repo?tag=x&rev=y",
+            "https://host/repo?tag=%00",
+            "file:",
+            "file:/",
+            "file://",
+            "file:///",
+            "file:////",
+            "file://host",
+            "file://host/",
+            "file://host//",
+            "file:/tmp/ repo",
+            "file:/tmp/%x",
+            "https:/repo",
+            "https://ho%2Fst/repo",
+            "ssh://git@ho%00st/repo",
+            "file://ho%20st/repo",
+            "https://ho%73t/repo",
+            "https://%2F/repo",
+            "https://%00/repo",
+            "https://%20/repo",
+            "https://[u]@host/repo",
         ] {
             assert!(read_git(&format!("{bad}#{OID}")).is_err(), "{bad}");
         }
-        for url in ["file:///repo", "file://host/repo", "ssh://git@host:22/repo", "https://[::1]/repo", "ssh://a%40b@host/a%20b"] {
+        for url in [
+            "file:///repo",
+            "file://host/repo",
+            "ssh://git@host:22/repo",
+            "https://[::1]/repo",
+            "ssh://a%40b@host/a%20b",
+        ] {
             assert!(read_git(&format!("{url}#{OID}")).is_ok());
         }
         for spelling in ["file:/tmp/repo", "file:///tmp/repo", "FILE:/tmp/repo", "File:///tmp/repo"] {
@@ -770,11 +870,14 @@ mod tests {
         let raw = "topic%2Fone%2Btwo%26three+%C3%A9";
         for (format, expected) in [(3, raw), (4, "topic/one+two&three é")] {
             let base = format!("git+https://host/repo?branch={raw}");
-            let text = format!("version = {format}\n[[package]]\nname = 'lib'\nversion = '1.0.0'\nsource = '{base}#{OID}'");
+            let text =
+                format!("version = {format}\n[[package]]\nname = 'lib'\nversion = '1.0.0'\nsource = '{base}#{OID}'");
             let lock = Lock::read(text.as_bytes(), alloc)?;
             assert_eq!(lock.entry(&format!("lib 1.0.0 ({base})")), Some(super::LockId(0)));
-            assert!(matches!(&lock.package(super::LockId(0)).source, LockSource::Git { reference: GitReference::Branch(branch), .. }
-                if branch.as_str() == expected));
+            assert!(
+                matches!(&lock.package(super::LockId(0)).source, LockSource::Git { reference: GitReference::Branch(branch), .. }
+                if branch.as_str() == expected)
+            );
         }
         for invalid in ["%", "%fg", "%ff"] {
             let source = format!("git+https://host/repo?tag={invalid}#{OID}");
@@ -838,7 +941,9 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
         let app = &lock.packages[0];
         assert_eq!(app.source, LockSource::Path);
         let names = app.deps.iter().map(|id| lock.get_package(*id).map(|p| format!("{} {}", p.name, p.version)));
-        assert!(names.eq(["rand 0.7.3", "rand 0.8.5", "serde 1.0.200", "tool 0.3.0"].map(|name| Some(name.to_owned()))));
+        assert!(
+            names.eq(["rand 0.7.3", "rand 0.8.5", "serde 1.0.200", "tool 0.3.0"].map(|name| Some(name.to_owned())))
+        );
         assert!(lock.packages[1].source.is_crates_io());
         assert!(matches!(&lock.packages[1].checksum, Checksum::Sha256(sum) if sum.len() == 64));
         assert!(matches!(&lock.packages[3].source, LockSource::Registry { sparse: true, .. }));
@@ -888,12 +993,19 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
         use core::fmt::Write;
 
         let mut text = String::new();
-        for source in ["git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "registry+https://host/index#c", "git+https://host/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        for source in [
+            "git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "registry+https://host/index#c",
+            "git+https://host/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
             writeln!(text, "[[package]]\nname = 'lib'\nversion = '1.0.0-rc+01'\nsource = '{source}'")?;
         }
         let lock = Lock::read(text.as_bytes(), blaze_own::testing::heap().alloc())?;
         assert!(matches!(lock.select_entry("lib 1.0.0-rc+01 (git+https://host/repo)"), super::EntryMatch::Ambiguous));
-        assert_eq!(lock.entry("lib 1.0.0-rc+01 (git+https://host/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)"), Some(super::LockId(2)));
+        assert_eq!(
+            lock.entry("lib 1.0.0-rc+01 (git+https://host/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)"),
+            Some(super::LockId(2))
+        );
         assert_eq!(lock.entry("lib 1.0.0-rc+01 (registry+https://host/index#c)"), Some(super::LockId(1)));
         assert_eq!(lock.entry("lib 1.0.0-rc+01 (registry+https://host/index)"), None);
         assert_eq!(lock.entry("lib 1.0.0-rc (git+https://host/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)"), None);
@@ -951,7 +1063,14 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
     fn registry_sources_need_a_url_and_preserve_selector_suffixes() -> Result<(), LockRefused<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         for prefix in ["registry+", "sparse+"] {
-            for url in ["", "relative", "https://", "https://host:70000", "https://host/i?x=bad value", "https://host/#\\u0000"] {
+            for url in [
+                "",
+                "relative",
+                "https://",
+                "https://host:70000",
+                "https://host/i?x=bad value",
+                "https://host/#\\u0000",
+            ] {
                 let text = format!("{RAND_085}\nsource = \"{prefix}{url}\"");
                 assert!(matches!(Lock::read(text.as_bytes(), alloc), Err(LockRefused::Bad { .. })), "{text}");
             }
@@ -966,14 +1085,16 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
     #[test]
     fn legacy_metadata_fills_only_the_selected_package() -> Result<(), LockRefused<'static>> {
         for header in LEGACY {
-            let text = format!(r#"{header}
+            let text = format!(
+                r#"{header}
 {RAND_073}
 {RAND_085}
 [metadata]
 "checksum stale" = "unused"
 "checksum rand" = "<none>"
 "checksum rand 0.7.3 (registry+https://example.org)" = "{SUM}"
-"#);
+"#
+            );
             let lock = Lock::read(text.as_bytes(), blaze_own::testing::heap().alloc())?;
             assert!(matches!(&lock.packages[0].checksum, Checksum::Sha256(sum) if sum.as_str() == SUM));
             assert_eq!(lock.packages[1].checksum, Checksum::Absent);
@@ -1012,9 +1133,14 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
             let valid = format!("checksum = '{SUM}'");
             for inline in ["", valid.as_str()] {
                 for sum in ["def", "<none>"] {
-                    let text = format!("version = {version}\n{RAND_073}\n{inline}\n[metadata]\nother = 'ok'\n\"checksum rand\" = '{sum}'");
+                    let text = format!(
+                        "version = {version}\n{RAND_073}\n{inline}\n[metadata]\nother = 'ok'\n\"checksum rand\" = '{sum}'"
+                    );
                     let why = "has a `[metadata]` checksum entry in a v3+ lock";
-                    assert_eq!(Lock::read(text.as_bytes(), alloc).err(), Some(super::bad(9, "rand", why, "rand", alloc)));
+                    assert_eq!(
+                        Lock::read(text.as_bytes(), alloc).err(),
+                        Some(super::bad(9, "rand", why, "rand", alloc))
+                    );
                 }
             }
         }

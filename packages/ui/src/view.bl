@@ -13,8 +13,7 @@ use blaze_own::{Alloc, Erased, String as OwnString, cap::Vec};
 use gpu::prelude::{UVec4, Vec4, uvec4, vec4};
 
 use crate::components::{
-    ChildOrder, ComputedRect, IntrinsicSize, LabelText, ShapedGlyph, ShapedText, TextStyle,
-    WidgetKind,
+    ChildOrder, ComputedRect, IntrinsicSize, LabelText, ShapedGlyph, ShapedText, TextStyle, WidgetKind,
 };
 use crate::error::UiError;
 use crate::slug::{FontInstanceMeta, SlugFontTable, SlugGlyphMeta};
@@ -56,8 +55,8 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
         self.alloc
     }
 
-    fn spawn_entity(&mut self, layout: LayoutStyle, kind: WidgetKind) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    fn spawn_entity(&mut self, layout: LayoutStyle, kind: WidgetKind) -> Result<Entity, UiError> using alloc: Alloc<'a>
+    {
         let ent = self.world.spawn()?;
         let ord = self.next_order;
         self.next_order = self.next_order.saturating_add(1);
@@ -116,8 +115,7 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
     }
 
     /// Flexible spacer (`SwiftUI.Spacer`): expands to absorb remaining main-axis space.
-    pub fn spacer(&mut self) -> Result<ViewNode<'_, 'a>, UiError>
-    using alloc: Alloc<'a> {
+    pub fn spacer(&mut self) -> Result<ViewNode<'_, 'a>, UiError> using alloc: Alloc<'a> {
         let layout = LayoutStyle::default().width(Sizing::FILL).height(Sizing::FILL);
         let ent = self.spawn_entity(layout, WidgetKind::Container)?;
         Ok(ViewNode { world: self.world, entity: ent })
@@ -135,8 +133,7 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
     }
 
     /// Pure SDF rounded rectangle (`SwiftUI.RoundedRectangle`).
-    pub fn rounded_rect(&mut self, radius: f32) -> Result<ViewNode<'_, 'a>, UiError>
-    using alloc: Alloc<'a> {
+    pub fn rounded_rect(&mut self, radius: f32) -> Result<ViewNode<'_, 'a>, UiError> using alloc: Alloc<'a> {
         let ent = self.spawn_entity(LayoutStyle::default(), WidgetKind::Container)?;
         if let Some(p) = self.world.get_mut::<PaintStyle>(ent)? {
             p.radius = radius;
@@ -145,11 +142,8 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
     }
 
     /// Pure SDF circle (`SwiftUI.Circle`) of given diameter and fill color.
-    pub fn circle(&mut self, diameter: f32, color: Rgba) -> Result<ViewNode<'_, 'a>, UiError>
-    using alloc: Alloc<'a> {
-        let layout = LayoutStyle::default()
-            .width(Sizing::Fixed(diameter))
-            .height(Sizing::Fixed(diameter));
+    pub fn circle(&mut self, diameter: f32, color: Rgba) -> Result<ViewNode<'_, 'a>, UiError> using alloc: Alloc<'a> {
+        let layout = LayoutStyle::default().width(Sizing::Fixed(diameter)).height(Sizing::Fixed(diameter));
         let ent = self.spawn_entity(layout, WidgetKind::Container)?;
         if let Some(p) = self.world.get_mut::<PaintStyle>(ent)? {
             p.bg = color;
@@ -168,8 +162,7 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
         opsz: f32,
         color: Rgba,
         table: &SlugFontTable<A>,
-    ) -> Result<ViewNode<'_, 'a>, UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<ViewNode<'_, 'a>, UiError> using alloc: Alloc<'a> {
         let measured_w = measure_ui_slug_text(table, content, size, family, weight, opsz)?;
         if !(size * 1.24).is_finite() || color.0.iter().any(|v| !v.is_finite()) {
             return Err(UiError::CapacityExceeded);
@@ -183,12 +176,7 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
     }
 
     /// HarfBuzz-shaped vector text entity (`ShapedText<A>`) measured accurately in em units.
-    pub fn shaped_text(
-        &mut self,
-        glyphs: &[ShapedGlyph],
-        size: f32,
-        adv_em: f32,
-    ) -> Result<ViewNode<'_, 'a>, UiError>
+    pub fn shaped_text(&mut self, glyphs: &[ShapedGlyph], size: f32, adv_em: f32) -> Result<ViewNode<'_, 'a>, UiError>
     using alloc: Alloc<'a> {
         let advance = adv_em * size;
         let h = size * 1.24;
@@ -329,8 +317,7 @@ impl<'w, 'a> ViewNode<'w, 'a> {
     }
 
     /// Attach an ECS marker tag `T` to this view entity.
-    pub fn tag<T: 'static>(self) -> Result<Self, UiError>
-    using alloc: Alloc<'a> {
+    pub fn tag<T: 'static>(self) -> Result<Self, UiError> using alloc: Alloc<'a> {
         self.world.add_tag_typed::<T>(self.entity)?;
         Ok(self)
     }
@@ -455,7 +442,8 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
                         band_tf: ZERO_V4,
                         gdata: ZERO_U4,
                     })
-                }.map_err(|e| UiError::Alloc(e.why))?;
+                }
+                .map_err(|e| UiError::Alloc(e.why))?;
             }
             if paint.border_width > 0.0 && !paint.border.is_transparent() {
                 with alloc = storage.handle() {
@@ -467,7 +455,8 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
                         band_tf: ZERO_V4,
                         gdata: ZERO_U4,
                     })
-                }.map_err(|e| UiError::Alloc(e.why))?;
+                }
+                .map_err(|e| UiError::Alloc(e.why))?;
             }
         }
 
@@ -498,7 +487,9 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
 
         // 3. Plain UTF-8 `Text` entity (`LabelText<A>` + `TextStyle`)
         if let (Some(label), Some(ts)) = (world.get::<LabelText<A>>(ent)?, world.get::<TextStyle>(ent)?.copied()) {
-            if !ts.size.is_finite() || ts.size < 0.0 || !ts.opsz.is_finite()
+            if !ts.size.is_finite()
+                || ts.size < 0.0
+                || !ts.opsz.is_finite()
                 || ts.color.0.iter().any(|v| !v.is_finite())
             {
                 return Err(UiError::InvalidEntity(ent));
@@ -514,8 +505,10 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
                 if let Some(glyph) = meta {
                     if glyph.drawable {
                         let x = cr.content_rect.x + offset;
-                        with alloc = storage.handle() { insts.try_push(slug_quad(glyph, x, baseline_y, size, ts.color)?) }
-                            .map_err(|e| UiError::Alloc(e.why))?;
+                        with alloc = storage.handle() {
+                            insts.try_push(slug_quad(glyph, x, baseline_y, size, ts.color)?)
+                        }
+                        .map_err(|e| UiError::Alloc(e.why))?;
                         glyph_count = glyph_count.saturating_add(1);
                     }
                 }

@@ -22,8 +22,7 @@
 use blaze_safety::Align;
 
 use crate::abi::{
-    BarrierCmd, FrameAllocError, GpuAddr, GpuFrameAlloc, PipelineKey, Pod, RootPtr, UnifiedCmd,
-    UnifiedCmdBuf,
+    BarrierCmd, FrameAllocError, GpuAddr, GpuFrameAlloc, PipelineKey, Pod, RootPtr, UnifiedCmd, UnifiedCmdBuf,
 };
 use crate::error::{ErrorMsg, SiliconError};
 use crate::metal::{MetalBuffer, MetalDevice, MetalDispatchTiming, MetalKernel};
@@ -38,8 +37,7 @@ pub const MTL_BARRIER_SCOPE_BUFFERS: usize = 1 << 0;
 pub const MTL_BARRIER_SCOPE_TEXTURES: usize = 1 << 1;
 
 /// Combined compute memory barrier scope (`MTLBarrierScopeBuffers | MTLBarrierScopeTextures`).
-pub const MTL_BARRIER_SCOPE_BUFFERS_AND_TEXTURES: usize =
-    MTL_BARRIER_SCOPE_BUFFERS | MTL_BARRIER_SCOPE_TEXTURES;
+pub const MTL_BARRIER_SCOPE_BUFFERS_AND_TEXTURES: usize = MTL_BARRIER_SCOPE_BUFFERS | MTL_BARRIER_SCOPE_TEXTURES;
 
 /// Maximum distinct timeline counter GPU addresses tracked in a single `#![no_std]` command buffer.
 pub const MAX_TIMELINE_COUNTERS: usize = 16;
@@ -73,9 +71,7 @@ fn map_frame_alloc_error(err: FrameAllocError) -> SiliconError {
             msg.push_str(" available");
             SiliconError::MetalBufferFailed(msg)
         }
-        FrameAllocError::AddressOverflow => {
-            SiliconError::MetalBufferFailed(ErrorMsg::from_str_trunc(err.describe()))
-        }
+        FrameAllocError::AddressOverflow => SiliconError::MetalBufferFailed(ErrorMsg::from_str_trunc(err.describe())),
     }
 }
 
@@ -190,21 +186,14 @@ impl<'frame> MetalFrameScope<'frame> {
 
     /// Bump-allocates a [`Pod`] root struct with an explicit power-of-two byte `align`.
     #[inline]
-    pub fn alloc_with_align<T: Pod>(
-        &mut self,
-        align: usize,
-        value: &T,
-    ) -> Result<RootPtr<'frame, T>, SiliconError> {
+    pub fn alloc_with_align<T: Pod>(&mut self, align: usize, value: &T) -> Result<RootPtr<'frame, T>, SiliconError> {
         self.alloc.alloc_with_align(align, value).map_err(map_frame_alloc_error)
     }
 
     /// Bump-allocates a [`Pod`] root struct at 16-byte GPU alignment and returns both its byte
     /// offset within the backing [`MetalBuffer`] and its frame-bound 64-bit [`RootPtr`].
     #[inline]
-    pub fn alloc_with_offset<T: Pod>(
-        &mut self,
-        value: &T,
-    ) -> Result<(usize, RootPtr<'frame, T>), SiliconError> {
+    pub fn alloc_with_offset<T: Pod>(&mut self, value: &T) -> Result<(usize, RootPtr<'frame, T>), SiliconError> {
         let ptr = self.alloc(value)?;
         let offset = self.offset_of(ptr.addr()).ok_or_else(|| {
             SiliconError::MetalBufferFailed(ErrorMsg::from_str_trunc(
@@ -288,11 +277,7 @@ impl<'a> UnifiedPipeline<'a> {
     /// Registers a compute kernel under `key` with explicit `threads_per_tg` and default
     /// `[1, 1, 1]` wave grid for [`UnifiedCmd::SpawnWave`].
     #[inline]
-    pub const fn compute(
-        key: PipelineKey,
-        kernel: &'a MetalKernel,
-        threads_per_tg: [usize; 3],
-    ) -> Self {
+    pub const fn compute(key: PipelineKey, kernel: &'a MetalKernel, threads_per_tg: [usize; 3]) -> Self {
         Self { key, kernel, threads_per_tg, wave_groups: [1, 1, 1] }
     }
 
@@ -327,11 +312,7 @@ pub struct UnifiedPipelineMeta {
 impl UnifiedPipelineMeta {
     /// Creates sans-IO compute pipeline metadata with default `[1, 1, 1]` wave grid.
     #[inline]
-    pub const fn compute(
-        key: PipelineKey,
-        threads_per_tg: [usize; 3],
-        max_threads_per_tg: usize,
-    ) -> Self {
+    pub const fn compute(key: PipelineKey, threads_per_tg: [usize; 3], max_threads_per_tg: usize) -> Self {
         Self { key, threads_per_tg, wave_groups: [1, 1, 1], max_threads_per_tg }
     }
 
@@ -397,27 +378,17 @@ pub struct UnifiedExecStats {
 ///
 /// Refuses null addresses, out-of-bounds addresses, and offsets not 4-byte aligned (Metal
 /// constant/device buffer offset requirement on Apple Silicon).
-pub fn resolve_root_offset(
-    root: GpuAddr,
-    frame_base: GpuAddr,
-    frame_len_bytes: usize,
-) -> Result<usize, SiliconError> {
+pub fn resolve_root_offset(root: GpuAddr, frame_base: GpuAddr, frame_len_bytes: usize) -> Result<usize, SiliconError> {
     if frame_base.is_null() || frame_len_bytes == 0 {
         return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
             "frame buffer requires non-null GPU base address and length > 0",
         )));
     }
-    if u64::try_from(frame_len_bytes - 1)
-        .map_or(true, |last| frame_base.checked_add(last).is_none())
-    {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-            "frame buffer exceeds GPU address space",
-        )));
+    if u64::try_from(frame_len_bytes - 1).map_or(true, |last| frame_base.checked_add(last).is_none()) {
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("frame buffer exceeds GPU address space")));
     }
     if root.is_null() {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-            "UnifiedCmd root GpuAddr is null",
-        )));
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("UnifiedCmd root GpuAddr is null")));
     }
     let Some(delta) = root.raw().checked_sub(frame_base.raw()) else {
         let mut msg = ErrorMsg::from_str_trunc("root GpuAddr ");
@@ -496,15 +467,8 @@ fn threadgroup_grid(groups: [u32; 3]) -> Result<[usize; 3], SiliconError> {
     Ok([x, y, z])
 }
 
-fn validate_pipeline_threads(
-    meta: &UnifiedPipelineMeta,
-    groups: [u32; 3],
-) -> Result<(), SiliconError> {
-    crate::metal::validate_dispatch(
-        threadgroup_grid(groups)?,
-        meta.threads_per_tg,
-        meta.max_threads_per_tg,
-    )
+fn validate_pipeline_threads(meta: &UnifiedPipelineMeta, groups: [u32; 3]) -> Result<(), SiliconError> {
+    crate::metal::validate_dispatch(threadgroup_grid(groups)?, meta.threads_per_tg, meta.max_threads_per_tg)
 }
 
 fn validate_unified_cmds_with<F>(
@@ -530,8 +494,7 @@ where
     }
 
     let mut summary = UnifiedPlanSummary::default();
-    let mut timeline_state: [Option<(GpuAddr, u64)>; MAX_TIMELINE_COUNTERS] =
-        [None; MAX_TIMELINE_COUNTERS];
+    let mut timeline_state: [Option<(GpuAddr, u64)>; MAX_TIMELINE_COUNTERS] = [None; MAX_TIMELINE_COUNTERS];
     let mut timeline_count = 0usize;
     let mut encoder_open = false;
 
@@ -553,8 +516,7 @@ where
             }
             UnifiedCmd::SpawnWave { kernel_id, root, budget_remaining: _ } => {
                 if config.max_spawn_waves == 0 || summary.waves >= config.max_spawn_waves {
-                    let mut msg =
-                        cmd_err_msg(idx, "SpawnWave refused: wave budget exhausted (max_spawn_waves=");
+                    let mut msg = cmd_err_msg(idx, "SpawnWave refused: wave budget exhausted (max_spawn_waves=");
                     msg.push_u64(u64::from(config.max_spawn_waves));
                     msg.push_str(")");
                     return Err(SiliconError::InvalidArgument(msg));
@@ -579,21 +541,15 @@ where
             }
             UnifiedCmd::SignalAfter(sig) => {
                 if sig.counter_addr.is_null() {
-                    return Err(SiliconError::InvalidArgument(cmd_err_msg(
-                        idx,
-                        "SignalAfter has null counter_addr",
-                    )));
+                    return Err(SiliconError::InvalidArgument(cmd_err_msg(idx, "SignalAfter has null counter_addr")));
                 }
                 if sig.stage.is_empty() {
-                    return Err(SiliconError::InvalidArgument(cmd_err_msg(
-                        idx,
-                        "SignalAfter has empty StageFlags",
-                    )));
+                    return Err(SiliconError::InvalidArgument(cmd_err_msg(idx, "SignalAfter has empty StageFlags")));
                 }
-                if let Some(slot) =
-                    timeline_state.iter_mut().take(timeline_count).find(|entry| {
-                        matches!(entry, Some((addr, _)) if *addr == sig.counter_addr)
-                    })
+                if let Some(slot) = timeline_state
+                    .iter_mut()
+                    .take(timeline_count)
+                    .find(|entry| matches!(entry, Some((addr, _)) if *addr == sig.counter_addr))
                 {
                     if let Some((_, prev_token)) = slot {
                         if sig.token < *prev_token {
@@ -626,16 +582,10 @@ where
             }
             UnifiedCmd::WaitBefore(sig) => {
                 if sig.counter_addr.is_null() {
-                    return Err(SiliconError::InvalidArgument(cmd_err_msg(
-                        idx,
-                        "WaitBefore has null counter_addr",
-                    )));
+                    return Err(SiliconError::InvalidArgument(cmd_err_msg(idx, "WaitBefore has null counter_addr")));
                 }
                 if sig.stage.is_empty() {
-                    return Err(SiliconError::InvalidArgument(cmd_err_msg(
-                        idx,
-                        "WaitBefore has empty StageFlags",
-                    )));
+                    return Err(SiliconError::InvalidArgument(cmd_err_msg(idx, "WaitBefore has empty StageFlags")));
                 }
                 let signaled = timeline_state
                     .iter()
@@ -731,13 +681,7 @@ impl<'a> MetalUnifiedRunner<'a> {
         pipelines: &[UnifiedPipeline<'_>],
         resident_buffers: &[&MetalBuffer],
     ) -> Result<UnifiedExecStats, SiliconError> {
-        self.device.execute_unified_cmds_with_config(
-            cmd_buf,
-            frame,
-            pipelines,
-            resident_buffers,
-            self.config,
-        )
+        self.device.execute_unified_cmds_with_config(cmd_buf, frame, pipelines, resident_buffers, self.config)
     }
 
     /// Executes a raw slice of [`UnifiedCmd`]s against a unified `frame_buffer` in ONE Metal
@@ -749,13 +693,7 @@ impl<'a> MetalUnifiedRunner<'a> {
         pipelines: &[UnifiedPipeline<'_>],
         resident_buffers: &[&MetalBuffer],
     ) -> Result<UnifiedExecStats, SiliconError> {
-        self.device.execute_unified_slice_with_config(
-            cmds,
-            frame_buffer,
-            pipelines,
-            resident_buffers,
-            self.config,
-        )
+        self.device.execute_unified_slice_with_config(cmds, frame_buffer, pipelines, resident_buffers, self.config)
     }
 }
 
@@ -769,13 +707,7 @@ impl MetalDevice {
         pipelines: &[UnifiedPipeline<'_>],
         resident_buffers: &[&MetalBuffer],
     ) -> Result<UnifiedExecStats, SiliconError> {
-        self.execute_unified_cmds_with_config(
-            cmd_buf,
-            frame,
-            pipelines,
-            resident_buffers,
-            UnifiedExecConfig::DEFAULT,
-        )
+        self.execute_unified_cmds_with_config(cmd_buf, frame, pipelines, resident_buffers, UnifiedExecConfig::DEFAULT)
     }
 
     /// Executes a frame-bound [`UnifiedCmdBuf`] on Apple Silicon Metal in ONE `MTLCommandBuffer`
@@ -797,14 +729,7 @@ impl MetalDevice {
             ))
         })?;
         // The unused tail may still contain roots from a prior frame.
-        self.execute_unified_range(
-            cmd_buf.commands(),
-            buffer,
-            frame.used(),
-            pipelines,
-            resident_buffers,
-            config,
-        )
+        self.execute_unified_range(cmd_buf.commands(), buffer, frame.used(), pipelines, resident_buffers, config)
     }
 
     /// Refuses cleanly on non-macOS hosts (Rule 3: zero silent fallbacks).
@@ -817,9 +742,7 @@ impl MetalDevice {
         _resident_buffers: &[&MetalBuffer],
         _config: UnifiedExecConfig,
     ) -> Result<UnifiedExecStats, SiliconError> {
-        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
-            "UnifiedCmdBuf Metal execution requires macOS",
-        )))
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc("UnifiedCmdBuf Metal execution requires macOS")))
     }
 
     /// Executes a raw slice of [`UnifiedCmd`]s against a unified `frame_buffer` in ONE
@@ -851,9 +774,7 @@ impl MetalDevice {
         resident_buffers: &[&MetalBuffer],
         config: UnifiedExecConfig,
     ) -> Result<UnifiedExecStats, SiliconError> {
-        self.execute_unified_range(
-            cmds, frame_buffer, frame_buffer.len_bytes(), pipelines, resident_buffers, config,
-        )
+        self.execute_unified_range(cmds, frame_buffer, frame_buffer.len_bytes(), pipelines, resident_buffers, config)
     }
 
     #[cfg(target_os = "macos")]
@@ -907,8 +828,7 @@ impl MetalDevice {
             )));
         }
 
-        let mut shared_events: [Option<(GpuAddr, OwnedId)>; MAX_TIMELINE_COUNTERS] =
-            core::array::from_fn(|_| None);
+        let mut shared_events: [Option<(GpuAddr, OwnedId)>; MAX_TIMELINE_COUNTERS] = core::array::from_fn(|_| None);
         let mut event_count = 0usize;
         let mut active_enc: Option<Encoder> = None;
 
@@ -931,12 +851,7 @@ impl MetalDevice {
             // SAFETY: `enc` and `frame_raw` are valid Metal objects; declares frame buffer
             // resident for any self-referential 64-bit pointers stored inside root structs.
             unsafe {
-                msg2::<Id, usize, ()>(
-                    enc,
-                    sel(c"useResource:usage:"),
-                    frame_raw,
-                    MTL_RESOURCE_USAGE_READ_WRITE,
-                );
+                msg2::<Id, usize, ()>(enc, sel(c"useResource:usage:"), frame_raw, MTL_RESOURCE_USAGE_READ_WRITE);
             }
             for buf in resident_buffers {
                 // SAFETY: `enc` and `buf.raw_buffer()` are valid Metal objects; declares GPU
@@ -974,18 +889,8 @@ impl MetalDevice {
             // is GPU-leased until completion, offset is aligned and in bounds, and
             // preflight checked both MTLSize arguments against the pipeline limits.
             unsafe {
-                msg1::<Id, ()>(
-                    enc,
-                    sel(c"setComputePipelineState:"),
-                    pipeline.kernel.raw_pipeline(),
-                );
-                msg3::<Id, usize, usize, ()>(
-                    enc,
-                    sel(c"setBuffer:offset:atIndex:"),
-                    frame_raw,
-                    offset,
-                    0usize,
-                );
+                msg1::<Id, ()>(enc, sel(c"setComputePipelineState:"), pipeline.kernel.raw_pipeline());
+                msg3::<Id, usize, usize, ()>(enc, sel(c"setBuffer:offset:atIndex:"), frame_raw, offset, 0usize);
                 msg2::<MtlSize, MtlSize, ()>(
                     enc,
                     sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
@@ -997,8 +902,7 @@ impl MetalDevice {
         };
 
         let get_or_create_event = |counter_addr: GpuAddr,
-                                   shared_events: &mut [Option<(GpuAddr, OwnedId)>;
-                                            MAX_TIMELINE_COUNTERS],
+                                   shared_events: &mut [Option<(GpuAddr, OwnedId)>; MAX_TIMELINE_COUNTERS],
                                    event_count: &mut usize|
          -> Result<Id, SiliconError> {
             for (addr, ev) in shared_events.iter().take(*event_count).flatten() {
@@ -1045,32 +949,20 @@ impl MetalDevice {
                 }
                 UnifiedCmd::SignalAfter(sig) => {
                     drop(active_enc.take());
-                    let ev =
-                        get_or_create_event(sig.counter_addr, &mut shared_events, &mut event_count)?;
+                    let ev = get_or_create_event(sig.counter_addr, &mut shared_events, &mut event_count)?;
                     // SAFETY: No command encoder is active on `cmd_buf`; `ev` is a live
                     // `id<MTLSharedEvent>` (inherits `id<MTLEvent>`) alive until after completion.
                     unsafe {
-                        msg2::<Id, u64, ()>(
-                            cmd_buf,
-                            sel(c"encodeSignalEvent:value:"),
-                            ev,
-                            sig.token,
-                        );
+                        msg2::<Id, u64, ()>(cmd_buf, sel(c"encodeSignalEvent:value:"), ev, sig.token);
                     }
                 }
                 UnifiedCmd::WaitBefore(sig) => {
                     drop(active_enc.take());
-                    let ev =
-                        get_or_create_event(sig.counter_addr, &mut shared_events, &mut event_count)?;
+                    let ev = get_or_create_event(sig.counter_addr, &mut shared_events, &mut event_count)?;
                     // SAFETY: No command encoder is active on `cmd_buf`; `ev` is a live
                     // `id<MTLSharedEvent>` already scheduled to be signaled to `>= sig.token`.
                     unsafe {
-                        msg2::<Id, u64, ()>(
-                            cmd_buf,
-                            sel(c"encodeWaitForEvent:value:"),
-                            ev,
-                            sig.token,
-                        );
+                        msg2::<Id, u64, ()>(cmd_buf, sel(c"encodeWaitForEvent:value:"), ev, sig.token);
                     }
                 }
                 UnifiedCmd::DrawIndirect { .. }
@@ -1089,9 +981,7 @@ impl MetalDevice {
 
         // SAFETY: All encoders have ended, cmd_buf is uncommitted, and the stack
         // leases above outlive both the command's wait and its unwind cleanup.
-        let command = unsafe {
-            crate::metal::commit_command(cmd_buf, host_start, crate::metal::AsyncLeases::new())
-        };
+        let command = unsafe { crate::metal::commit_command(cmd_buf, host_start, crate::metal::AsyncLeases::new()) };
         let timing = command.wait_and_finish_optional_timing()?;
 
         let mut last_signaled_token = 0u64;
@@ -1127,9 +1017,7 @@ impl MetalDevice {
         _resident_buffers: &[&MetalBuffer],
         _config: UnifiedExecConfig,
     ) -> Result<UnifiedExecStats, SiliconError> {
-        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
-            "UnifiedCmdBuf Metal execution requires macOS",
-        )))
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc("UnifiedCmdBuf Metal execution requires macOS")))
     }
 }
 
@@ -1147,11 +1035,7 @@ fn unified_plan_rejects_wrapped_frame_grid_and_untracked_wait() {
     let signal = UnifiedCmd::SignalAfter(TimelineSignal::signal_after(StageFlags::COMPUTE, base, 1));
     assert!(validate_unified_plan(&[signal], base, 16, &pipelines, config).is_ok());
     assert!(validate_unified_plan(&[signal], base, 17, &pipelines, config).is_err());
-    let dispatch = UnifiedCmd::Dispatch {
-        pipeline_id: key,
-        root: base,
-        groups: [u32::MAX, 1, 1],
-    };
+    let dispatch = UnifiedCmd::Dispatch { pipeline_id: key, root: base, groups: [u32::MAX, 1, 1] };
     assert!(validate_unified_plan(&[dispatch], base, 16, &pipelines, config).is_err());
 
     // Even a zero-valued wait would allocate a live event missing from the plan.

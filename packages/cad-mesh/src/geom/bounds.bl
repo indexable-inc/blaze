@@ -2,12 +2,8 @@ use super::{Aabb, Aabb3, Vec3};
 
 #[test]
 fn interleaved_bounds_follow_only_the_drawn_positions() {
-    let rows = [
-        [80.0, 90.0, 100.0, 0.0],
-        [2.5, -1.0, 4.0, f32::NAN],
-        [1.0, 0.5, 4.0, 1000.0],
-        [1.5, -2.0, 4.0, -1000.0],
-    ];
+    let rows =
+        [[80.0, 90.0, 100.0, 0.0], [2.5, -1.0, 4.0, f32::NAN], [1.0, 0.5, 4.0, 1000.0], [1.5, -2.0, 4.0, -1000.0]];
     let bounds = Aabb::vertices(&rows[1..]).unwrap();
     assert_eq!(bounds.lo, Vec3::new(1.0, -2.0, 4.0));
     assert_eq!(bounds.hi, Vec3::new(2.5, 0.5, 4.0));

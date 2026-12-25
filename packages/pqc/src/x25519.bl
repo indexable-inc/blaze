@@ -9,9 +9,8 @@ use crate::ct::{Choice, ct_eq_bytes, zeroize_bytes, zeroize_u64};
 use crate::limb::u128_lo;
 
 /// Canonical RFC 7748 X25519 basepoint (`u = 9`).
-pub const X25519_BASEPOINT: [u8; 32] = [
-    9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
+pub const X25519_BASEPOINT: [u8; 32] =
+    [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// Returned by [`x25519_checked`] when a peer public key yields the all-zero low-order shared
 /// secret (RFC 7748 §6.1).
@@ -50,8 +49,38 @@ impl Fe {
 
     pub(crate) const fn from_bytes(bytes: &[u8; 32]) -> Self {
         let [
-            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18,
-            b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+            b16,
+            b17,
+            b18,
+            b19,
+            b20,
+            b21,
+            b22,
+            b23,
+            b24,
+            b25,
+            b26,
+            b27,
+            b28,
+            b29,
+            b30,
+            b31,
         ] = *bytes;
         let l0 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
         let l1 = u64::from_le_bytes([b6, b7, b8, b9, b10, b11, b12, b13]);
@@ -59,13 +88,7 @@ impl Fe {
         let l3 = u64::from_le_bytes([b19, b20, b21, b22, b23, b24, b25, b26]);
         let l4 = u64::from_le_bytes([b24, b25, b26, b27, b28, b29, b30, b31]);
         // Mask bit 255 per RFC 7748 §5.
-        Self([
-            l0 & MASK51,
-            (l1 >> 3) & MASK51,
-            (l2 >> 6) & MASK51,
-            (l3 >> 1) & MASK51,
-            (l4 >> 12) & MASK51,
-        ])
+        Self([l0 & MASK51, (l1 >> 3) & MASK51, (l2 >> 6) & MASK51, (l3 >> 1) & MASK51, (l4 >> 12) & MASK51])
     }
 
     pub(crate) fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
@@ -90,13 +113,7 @@ impl Fe {
         let a2 = a2 + (a1 >> 51);
         let a3 = a3 + (a2 >> 51);
         let a4 = a4 + (a3 >> 51);
-        Self([
-            (a0 & MASK51) + (a4 >> 51) * 19,
-            a1 & MASK51,
-            a2 & MASK51,
-            a3 & MASK51,
-            a4 & MASK51,
-        ])
+        Self([(a0 & MASK51) + (a4 >> 51) * 19, a1 & MASK51, a2 & MASK51, a3 & MASK51, a4 & MASK51])
     }
 
     // Edwards formulas chain additions and need weak reduction between them.
@@ -231,8 +248,8 @@ impl Fe {
         let mut t12 = t11.pow2k(50).mul(t9);
         let inverse = t12.pow2k(5).mul(t3);
         for value in [
-            &mut t0, &mut t1, &mut t2, &mut t3, &mut t4, &mut t5, &mut t6, &mut t7, &mut t8,
-            &mut t9, &mut t10, &mut t11, &mut t12,
+            &mut t0, &mut t1, &mut t2, &mut t3, &mut t4, &mut t5, &mut t6, &mut t7, &mut t8, &mut t9, &mut t10,
+            &mut t11, &mut t12,
         ] {
             value.wipe();
         }
@@ -264,16 +281,12 @@ impl Fe {
         h4 &= MASK51;
 
         let [w0_0, w0_1, w0_2, w0_3, w0_4, w0_5, w0_6, w0_7] = (h0 | (h1 << 51)).to_le_bytes();
-        let [w1_0, w1_1, w1_2, w1_3, w1_4, w1_5, w1_6, w1_7] =
-            ((h1 >> 13) | (h2 << 38)).to_le_bytes();
-        let [w2_0, w2_1, w2_2, w2_3, w2_4, w2_5, w2_6, w2_7] =
-            ((h2 >> 26) | (h3 << 25)).to_le_bytes();
-        let [w3_0, w3_1, w3_2, w3_3, w3_4, w3_5, w3_6, w3_7] =
-            ((h3 >> 39) | (h4 << 12)).to_le_bytes();
+        let [w1_0, w1_1, w1_2, w1_3, w1_4, w1_5, w1_6, w1_7] = ((h1 >> 13) | (h2 << 38)).to_le_bytes();
+        let [w2_0, w2_1, w2_2, w2_3, w2_4, w2_5, w2_6, w2_7] = ((h2 >> 26) | (h3 << 25)).to_le_bytes();
+        let [w3_0, w3_1, w3_2, w3_3, w3_4, w3_5, w3_6, w3_7] = ((h3 >> 39) | (h4 << 12)).to_le_bytes();
         [
-            w0_0, w0_1, w0_2, w0_3, w0_4, w0_5, w0_6, w0_7, w1_0, w1_1, w1_2, w1_3, w1_4, w1_5,
-            w1_6, w1_7, w2_0, w2_1, w2_2, w2_3, w2_4, w2_5, w2_6, w2_7, w3_0, w3_1, w3_2, w3_3,
-            w3_4, w3_5, w3_6, w3_7,
+            w0_0, w0_1, w0_2, w0_3, w0_4, w0_5, w0_6, w0_7, w1_0, w1_1, w1_2, w1_3, w1_4, w1_5, w1_6, w1_7, w2_0, w2_1,
+            w2_2, w2_3, w2_4, w2_5, w2_6, w2_7, w3_0, w3_1, w3_2, w3_3, w3_4, w3_5, w3_6, w3_7,
         ]
     }
 }
@@ -381,10 +394,7 @@ pub fn x25519_public_key(mut secret: [u8; 32]) -> [u8; 32] {
 
 /// RFC 7748 X25519 Diffie-Hellman key agreement that refuses the all-zero low-order shared secret
 /// in constant time (RFC 7748 §6.1).
-pub fn x25519_checked(
-    mut scalar: [u8; 32],
-    peer_public: [u8; 32],
-) -> Result<[u8; 32], WeakSharedSecret> {
+pub fn x25519_checked(mut scalar: [u8; 32], peer_public: [u8; 32]) -> Result<[u8; 32], WeakSharedSecret> {
     let mut shared = ladder(&mut scalar, peer_public);
     if ct_eq_bytes(&shared, &[0u8; 32]).declassify_bool() {
         zeroize_bytes(&mut shared);
@@ -396,8 +406,7 @@ pub fn x25519_checked(
 #[cfg(test)]
 mod tests {
     use super::{
-        Fe, MASK51, RADIX, WeakSharedSecret, X25519_BASEPOINT, ladder, x25519, x25519_checked,
-        x25519_public_key,
+        Fe, MASK51, RADIX, WeakSharedSecret, X25519_BASEPOINT, ladder, x25519, x25519_checked, x25519_public_key,
     };
     use crate::decode_hex;
 
@@ -460,27 +469,15 @@ mod tests {
     #[test]
     fn rfc7748_test_vectors() {
         // RFC 7748 §5.2 Vector 1
-        let s1 = decode_hex::<32>(
-            b"a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
-        );
-        let u1 = decode_hex::<32>(
-            b"e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
-        );
-        let out1 = decode_hex::<32>(
-            b"c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
-        );
+        let s1 = decode_hex::<32>(b"a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+        let u1 = decode_hex::<32>(b"e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+        let out1 = decode_hex::<32>(b"c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
         assert_eq!(x25519(s1, u1), out1);
 
         // RFC 7748 §5.2 Vector 2
-        let s2 = decode_hex::<32>(
-            b"4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
-        );
-        let u2 = decode_hex::<32>(
-            b"e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
-        );
-        let out2 = decode_hex::<32>(
-            b"95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
-        );
+        let s2 = decode_hex::<32>(b"4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d");
+        let u2 = decode_hex::<32>(b"e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493");
+        let out2 = decode_hex::<32>(b"95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957");
         assert_eq!(x25519(s2, u2), out2);
 
         // RFC 7748 §5.2 1,000-iteration test
@@ -491,29 +488,14 @@ mod tests {
             u = k;
             k = next;
         }
-        assert_eq!(
-            k,
-            decode_hex::<32>(
-                b"684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"
-            )
-        );
+        assert_eq!(k, decode_hex::<32>(b"684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"));
 
         // RFC 7748 §6.1 Alice/Bob DH key agreement
-        let alice_priv = decode_hex::<32>(
-            b"77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
-        );
-        let alice_pub_expected = decode_hex::<32>(
-            b"8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        );
-        let bob_priv = decode_hex::<32>(
-            b"5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
-        );
-        let bob_pub_expected = decode_hex::<32>(
-            b"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
-        );
-        let shared_expected = decode_hex::<32>(
-            b"4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
-        );
+        let alice_priv = decode_hex::<32>(b"77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let alice_pub_expected = decode_hex::<32>(b"8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        let bob_priv = decode_hex::<32>(b"5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        let bob_pub_expected = decode_hex::<32>(b"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared_expected = decode_hex::<32>(b"4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
 
         let alice_pub = x25519_public_key(alice_priv);
         let bob_pub = x25519_public_key(bob_priv);

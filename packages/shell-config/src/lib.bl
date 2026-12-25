@@ -230,19 +230,13 @@ pub const EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT: u64 = 600;
 
 impl fmt::Debug for SymbolRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SymbolRule")
-            .field("symbol", &self.symbol_str())
-            .field("label", &self.label_str())
-            .finish()
+        f.debug_struct("SymbolRule").field("symbol", &self.symbol_str()).field("label", &self.label_str()).finish()
     }
 }
 
 impl fmt::Debug for NamedDesc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NamedDesc")
-            .field("name", &self.name.as_str())
-            .field("desc", &self.desc.as_str())
-            .finish()
+        f.debug_struct("NamedDesc").field("name", &self.name.as_str()).field("desc", &self.desc.as_str()).finish()
     }
 }
 
@@ -363,16 +357,11 @@ impl<'a> UserConfig<'a> {
         // Read typed nodes in place. Lowering the whole document to a data map
         // duplicates ignored subtrees and turns datetimes into command strings.
         // Match the shell's 4 MiB read budget and bound dense arrays independently.
-        let limits = blaze_toml::Limits {
-            most_bytes: 4 << 20,
-            most_nodes: 1 << 16,
-            ..blaze_toml::Limits::SHIPPED
-        };
-        blaze_toml::Document::with_parsed(toml_src, limits, alloc, |doc| {
-            with alloc = alloc {
-                Self::parse(doc.root())
-            }
-        })?.map_err(|cause| blaze_toml::Error { at: 0, what: ParseFailure::Memory(cause) })
+        let limits = blaze_toml::Limits { most_bytes: 4 << 20, most_nodes: 1 << 16, ..blaze_toml::Limits::SHIPPED };
+        blaze_toml::Document::with_parsed(toml_src, limits, alloc, |doc| with alloc = alloc {
+            Self::parse(doc.root())
+        })?
+        .map_err(|cause| blaze_toml::Error { at: 0, what: ParseFailure::Memory(cause) })
     }
 
     fn parse(root: Item<'_, '_, '_>) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
@@ -454,7 +443,9 @@ impl<'a> UserConfig<'a> {
                         if let Some(Ok(seconds @ 1..)) = seconds {
                             cfg.external_capture_deadline_secs = u64::from(seconds);
                         } else {
-                            let bad = value.as_str().filter(|s| single_line(s))
+                            let bad = value
+                                .as_str()
+                                .filter(|s| single_line(s))
                                 .unwrap_or("<expected whole seconds in 1..=4294967295>");
                             cfg.external_capture_deadline_rejected = Some(RejectedValue::new(bad)?);
                         }
@@ -530,9 +521,7 @@ impl<'a> UserConfig<'a> {
 
     /// Look up user completion overrides for `command`.
     pub fn completion_override(&self, command: &str) -> Option<&CompletionSpecOverride> {
-        self.completions
-            .iter()
-            .find(|c| c.command.as_str() == command)
+        self.completions.iter().find(|c| c.command.as_str() == command)
     }
 }
 
@@ -574,16 +563,13 @@ fn parse_symbol_rule(v: Item<'_, '_, '_>) -> Result<Option<SymbolRule>, AllocFai
     Ok(Some(LinearGuard::dismiss(rule)))
 }
 
-fn parse_completion_override(v: Item<'_, '_, '_>) -> Result<Option<CompletionSpecOverride>, AllocFailure> using alloc: Alloc<'_> {
+fn parse_completion_override(v: Item<'_, '_, '_>) -> Result<Option<CompletionSpecOverride>, AllocFailure>
+using alloc: Alloc<'_> {
     if !v.is_table() || !rule_key(v.key()) {
         return Ok(None);
     }
     let mut spec = LinearGuard::new(
-        CompletionSpecOverride {
-            command: String::new(),
-            flags: Vec::new(),
-            subcommands: Vec::new(),
-        },
+        CompletionSpecOverride { command: String::new(), flags: Vec::new(), subcommands: Vec::new() },
         |s| s.drop_with(alloc),
     );
     for entries in v.children() {
@@ -601,9 +587,11 @@ fn parse_completion_override(v: Item<'_, '_, '_>) -> Result<Option<CompletionSpe
             if let Some(text) = entry.as_str().filter(|s| single_line(s)) {
                 // The editor inserts these names verbatim as a single shell word.
                 let name = entry.key().trim();
-                if !rule_key(entry.key()) || !name.chars().all(|c| {
-                    c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '+' | '=' | '/' | '@' | '%')
-                }) {
+                if !rule_key(entry.key())
+                    || !name.chars().all(|c| {
+                        c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '+' | '=' | '/' | '@' | '%')
+                    })
+                {
                     continue;
                 }
                 target.try_reserve(1)?;
@@ -620,11 +608,7 @@ fn parse_completion_override(v: Item<'_, '_, '_>) -> Result<Option<CompletionSpe
 
 fn trim_trailing_slash(p: &str) -> &str {
     let trimmed = p.trim_end_matches('/');
-    if !p.is_empty() && trimmed.is_empty() {
-        "/"
-    } else {
-        trimmed
-    }
+    if !p.is_empty() && trimmed.is_empty() { "/" } else { trimmed }
 }
 
 fn path_basename(p: &str) -> &str {
@@ -663,10 +647,7 @@ fn check_boundary_prefix(cwd: &str, key: &str) -> Option<usize> {
     if key == "/" {
         return cwd.starts_with('/').then_some(1);
     }
-    if cwd.len() > key.len()
-        && cwd.starts_with(key)
-        && cwd.as_bytes().get(key.len()) == Some(&b'/')
-    {
+    if cwd.len() > key.len() && cwd.starts_with(key) && cwd.as_bytes().get(key.len()) == Some(&b'/') {
         Some(key.len())
     } else {
         None
@@ -789,7 +770,10 @@ mod tests {
             Err(blaze_toml::Error { what: ParseFailure::Duplicate { .. }, .. })
         ));
         assert!(matches!(
-            UserConfig::parse_in("a=[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[", erased.handle()),
+            UserConfig::parse_in(
+                "a=[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+                erased.handle()
+            ),
             Err(blaze_toml::Error { what: ParseFailure::TooDeep { .. }, .. })
         ));
         counting.assert_empty();
@@ -855,7 +839,10 @@ mod tests {
         let mut dst = UserConfig::empty_in(b.handle());
         blaze_own::swap_linear(&mut src.abbreviations, &mut dst.abbreviations);
         blaze_own::swap_linear(&mut src.alt_screen_rejected, &mut dst.alt_screen_rejected);
-        blaze_own::swap_linear(&mut src.external_capture_deadline_rejected, &mut dst.external_capture_deadline_rejected);
+        blaze_own::swap_linear(
+            &mut src.external_capture_deadline_rejected,
+            &mut dst.external_capture_deadline_rejected,
+        );
         assert_eq!(src, UserConfig::empty_in(b.handle()));
         drop(src);
         assert_eq!(dst.abbreviations.iter().count(), 1);
@@ -896,10 +883,7 @@ good = "echo ok"
 
     #[test]
     fn project_rules_preserve_spaces_and_distinguish_missing_home_from_root() -> Result<(), blaze_toml::Error> {
-        let cfg = UserConfig::parse_in(
-            "[projects]\n\"~/work\" = \"repo\"\n\"/other \" = \"space\"\n",
-            test_alloc(),
-        )?;
+        let cfg = UserConfig::parse_in("[projects]\n\"~/work\" = \"repo\"\n\"/other \" = \"space\"\n", test_alloc())?;
         assert!(cfg.resolve_project("/work", "").is_none());
         assert!(cfg.resolve_project("/work", "/").is_some());
         assert!(cfg.resolve_project("/other", "/").is_none());
@@ -973,15 +957,10 @@ ignored = false
         assert_eq!(h.symbol_str(), Some("🦑"));
         assert_eq!(h.label_str(), Some(""));
         assert_eq!(
-            cfg.resolve_project("/Volumes/Projects/tmp/hello-world/src", "/Users/a")
-                .and_then(SymbolRule::symbol_str),
+            cfg.resolve_project("/Volumes/Projects/tmp/hello-world/src", "/Users/a").and_then(SymbolRule::symbol_str),
             Some("👋🌎")
         );
-        assert_eq!(
-            cfg.resolve_project("/Users/a/work/sub", "/Users/a")
-                .and_then(SymbolRule::symbol_str),
-            Some("🔥")
-        );
+        assert_eq!(cfg.resolve_project("/Users/a/work/sub", "/Users/a").and_then(SymbolRule::symbol_str), Some("🔥"));
         let mut entries = cfg.abbreviations.iter();
         let entry = entries.next().expect("abbreviation");
         assert_eq!(entry.name.as_str(), "cl");
@@ -1049,10 +1028,7 @@ ignored = false
         }
 
         let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = \"5m\"\n", alloc)?;
-        assert_eq!(
-            cfg.external_capture_deadline_rejected.as_ref().map(RejectedValue::as_str),
-            Some("5m")
-        );
+        assert_eq!(cfg.external_capture_deadline_rejected.as_ref().map(RejectedValue::as_str), Some("5m"));
         Ok(())
     }
 }

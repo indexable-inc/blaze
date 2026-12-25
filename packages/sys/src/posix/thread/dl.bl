@@ -198,7 +198,11 @@ unsafe extern "C" {
     #[blaze::limit(panic, alloc, trusted = "POSIX dl_iterate_phdr C loader walk")]
     pub fn dl_iterate_phdr(
         callback: Option<
-            unsafe extern "C" fn(info: *mut dl_phdr_info, size: crate::posix::types::size_t, data: *mut c_void) -> c_int,
+            unsafe extern "C" fn(
+                info: *mut dl_phdr_info,
+                size: crate::posix::types::size_t,
+                data: *mut c_void,
+            ) -> c_int,
         >,
         data: *mut c_void,
     ) -> c_int;
@@ -358,7 +362,6 @@ mod macos_dl {
 
 #[cfg(target_os = "macos")]
 pub use macos_dl::{
-    RtldFlags, RtldFlagsDomain, _dyld_get_image_header, _dyld_get_image_name,
-    _dyld_get_image_vmaddr_slide, _dyld_image_count, address_info, dladdr, dlclose, dlerror,
-    dlopen, dlsym, symbol,
+    _dyld_get_image_header, _dyld_get_image_name, _dyld_get_image_vmaddr_slide, _dyld_image_count, RtldFlags,
+    RtldFlagsDomain, address_info, dladdr, dlclose, dlerror, dlopen, dlsym, symbol,
 };

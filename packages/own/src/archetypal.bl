@@ -60,10 +60,7 @@ impl ArchetypeHandle {
 
 impl fmt::Debug for ArchetypeHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ArchetypeHandle")
-            .field("tag", &self.tag())
-            .field("row", &self.row())
-            .finish()
+        f.debug_struct("ArchetypeHandle").field("tag", &self.tag()).field("row", &self.row()).finish()
     }
 }
 

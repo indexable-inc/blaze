@@ -120,27 +120,19 @@ pub(crate) fn token_kind_to_string(tok: &TokenKind) -> Cow<'static, str> {
         tk::Literal(lit) => lit.to_string().into(),
 
         /* Name components */
-        tk::Ident(name, kind) | tk::NtIdent(Ident { name, .. }, kind) => {
-            ident_kind_to_string(name, kind).into()
-        }
+        tk::Ident(name, kind) | tk::NtIdent(Ident { name, .. }, kind) => ident_kind_to_string(name, kind).into(),
 
         tk::Lifetime(name, kind) | tk::NtLifetime(Ident { name, .. }, kind) => {
             lifetime_kind_to_string(name, kind).into()
         }
 
         /* Other */
-        tk::DocComment(comment_kind, attr_style, data) => {
-            doc_comment_to_string(comment_kind, attr_style, data).into()
-        }
+        tk::DocComment(comment_kind, attr_style, data) => doc_comment_to_string(comment_kind, attr_style, data).into(),
         tk::Eof => "<eof>".into(),
     }
 }
 
-fn doc_comment_to_string(
-    comment_kind: tk::CommentKind,
-    attr_style: ast::AttrStyle,
-    data: Symbol,
-) -> String {
+fn doc_comment_to_string(comment_kind: tk::CommentKind, attr_style: ast::AttrStyle, data: Symbol) -> String {
     match (comment_kind, attr_style) {
         (tk::CommentKind::Line, ast::AttrStyle::Outer) => format!("///{data}"),
         (tk::CommentKind::Line, ast::AttrStyle::Inner) => format!("//!{data}"),

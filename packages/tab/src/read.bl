@@ -11,8 +11,8 @@ use blaze_data::{Build, Int, Step, Value};
 use blaze_own::{Alloc, DropWith, Int as _, LinearGuard, String, cap, replace_linear};
 
 use crate::{
-    Duplicates, Expected, Limits, ReadError, What, append_path_step, is_bare_key_cont, is_bare_start, is_bare_value_cont,
-    is_reserved_word, line_col,
+    Duplicates, Expected, Limits, ReadError, What, append_path_step, is_bare_key_cont, is_bare_start,
+    is_bare_value_cont, is_reserved_word, line_col,
 };
 
 /// Open container frame on the parser's explicit stack.
@@ -22,10 +22,7 @@ enum Frame {
     MapValue { key: Range<usize> },
     // The innermost table owns the tail of headers. Its first column also
     // records the offset to restore in names, even for an empty column name.
-    Table {
-        first_col: usize,
-        row_index: u32,
-    },
+    Table { first_col: usize, row_index: u32 },
     TableRow { col_index: u16 },
 }
 
@@ -201,7 +198,12 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 
     /// Consumes whitespace/comments, an optional comma if `need_sep`, and detects closing byte `close`.
-    fn container_sep(&mut self, close: u8, need_sep: bool, sep_expected: Expected) -> Result<SepResult, ReadError<Alloc<'a>>> {
+    fn container_sep(
+        &mut self,
+        close: u8,
+        need_sep: bool,
+        sep_expected: Expected,
+    ) -> Result<SepResult, ReadError<Alloc<'a>>> {
         let before = self.at;
         self.skip_ws_and_comments();
         if self.peek() == Some(close) {
@@ -346,8 +348,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                             let rows = row.checked_add(1).ok_or_else(|| {
                                 self.err(self.at, What::TooMany { kind: "table rows", most: Limits::MOST_ROWS })
                             })?;
-                            let _ = Limits::table_cells(rows, columns.len())
-                                .map_err(|what| self.err(self.at, what))?;
+                            let _ = Limits::table_cells(rows, columns.len()).map_err(|what| self.err(self.at, what))?;
                             self.charge_value()?;
                             self.at = self.after(self.at, 1, Expected::RowOrEndTable)?;
                             self.build.start_map(0);
@@ -371,7 +372,8 @@ impl<'t, 'a> Parser<'t, 'a> {
                             drop(self.frames.pop());
                             if let Some(Frame::Table { row_index, .. }) = self.frames.as_mut_slice().last_mut() {
                                 let Some(next) = row_index.checked_add(1) else {
-                                    return Err(self.err(self.at, What::TooMany { kind: "table rows", most: Limits::MOST_ROWS }));
+                                    return Err(self
+                                        .err(self.at, What::TooMany { kind: "table rows", most: Limits::MOST_ROWS }));
                                 };
                                 *row_index = next;
                             }
@@ -379,9 +381,14 @@ impl<'t, 'a> Parser<'t, 'a> {
                         SepResult::Continue => {
                             if col_index >= col_count {
                                 let found = col_index.checked_add(1).ok_or_else(|| {
-                                    self.err(self.at, What::TooMany { kind: "table columns", most: Limits::MOST_COLUMNS })
+                                    self.err(
+                                        self.at,
+                                        What::TooMany { kind: "table columns", most: Limits::MOST_COLUMNS },
+                                    )
                                 })?;
-                                return Err(self.err(self.at, What::RowArity { row: row_index, expected: col_count, found }));
+                                return Err(
+                                    self.err(self.at, What::RowArity { row: row_index, expected: col_count, found })
+                                );
                             }
                             if self.try_consume_absent()? {
                                 self.finish_value()?;
@@ -408,7 +415,13 @@ impl<'t, 'a> Parser<'t, 'a> {
             Some(value) => Ok(value),
             None => {
                 let (line, col) = line_col(bytes, at);
-                Err(ReadError { at, line, col, path: String::new_in(alloc), what: What::End { expected: Expected::Value } })
+                Err(ReadError {
+                    at,
+                    line,
+                    col,
+                    path: String::new_in(alloc),
+                    what: What::End { expected: Expected::Value },
+                })
             }
         }
     }
@@ -418,7 +431,8 @@ impl<'t, 'a> Parser<'t, 'a> {
         let Some(Frame::Table { first_col, row_index }) = self.frames.as_slice().get(idx) else {
             return Err(self.unexpected(self.at, Expected::RowOrEndTable));
         };
-        let columns = self.headers.as_slice().get(*first_col..).ok_or_else(|| self.err(self.at, What::EmptyTableHeader))?;
+        let columns =
+            self.headers.as_slice().get(*first_col..).ok_or_else(|| self.err(self.at, What::EmptyTableHeader))?;
         Ok((row_index.widen_to::<usize>(), columns.len()))
     }
 
@@ -463,9 +477,10 @@ impl<'t, 'a> Parser<'t, 'a> {
     // Each ordinary value and each implicit table-row map consumes a slot.
     // Never reserve rows or fields from a claimed dimension.
     fn charge_value(&mut self) -> Result<(), ReadError<Alloc<'a>>> {
-        self.values_left = self.values_left.checked_sub(1).ok_or_else(|| {
-            self.err(self.at, What::TooMany { kind: "values", most: Limits::MOST_VALUES })
-        })?;
+        self.values_left = self
+            .values_left
+            .checked_sub(1)
+            .ok_or_else(|| self.err(self.at, What::TooMany { kind: "values", most: Limits::MOST_VALUES }))?;
         Ok(())
     }
 
@@ -646,7 +661,9 @@ impl<'t, 'a> Parser<'t, 'a> {
                 SepResult::Continue => {
                     let col_at = self.at;
                     if seen.len() >= Limits::MOST_COLUMNS {
-                        return Err(self.err(col_at, What::TooMany { kind: "table columns", most: Limits::MOST_COLUMNS }));
+                        return Err(
+                            self.err(col_at, What::TooMany { kind: "table columns", most: Limits::MOST_COLUMNS })
+                        );
                     }
                     let col = self.parse_key(Expected::ColumnName)?;
                     let offset = self.names.len();
@@ -713,17 +730,19 @@ impl<'t, 'a> Parser<'t, 'a> {
         let alloc = *self.build.alloc();
         let mut high: Option<u8> = None;
         // Leave the first non-hex byte in place for the delimiter check.
-        let bytes = core::iter::from_fn(|| loop {
-            let b = self.peek()?;
-            if b == b'_' || is_layout(self.bytes(), self.at) {
+        let bytes = core::iter::from_fn(|| {
+            loop {
+                let b = self.peek()?;
+                if b == b'_' || is_layout(self.bytes(), self.at) {
+                    self.at = self.at.checked_add(1)?;
+                    continue;
+                }
+                let nibble = blaze_hex::nibble(b)?;
                 self.at = self.at.checked_add(1)?;
-                continue;
-            }
-            let nibble = blaze_hex::nibble(b)?;
-            self.at = self.at.checked_add(1)?;
-            match high.take() {
-                None => high = Some(nibble),
-                Some(hi) => return Some((hi << 4) | nibble),
+                match high.take() {
+                    None => high = Some(nibble),
+                    Some(hi) => return Some((hi << 4) | nibble),
+                }
             }
         });
         let value = Value::bytes_from(bytes, alloc);
@@ -860,7 +879,11 @@ impl<'t, 'a> Parser<'t, 'a> {
                 }
             }
             Some(_) => {
-                let found = self.text.get(escaped..).and_then(|s| s.chars().next()).ok_or_else(|| self.err(escaped, What::Utf8))?;
+                let found = self
+                    .text
+                    .get(escaped..)
+                    .and_then(|s| s.chars().next())
+                    .ok_or_else(|| self.err(escaped, What::Utf8))?;
                 return Err(self.err(escaped, What::BadEscape { found }));
             }
         };

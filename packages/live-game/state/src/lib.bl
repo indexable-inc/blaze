@@ -3,15 +3,10 @@ pub const HEIGHT: usize = 16;
 pub const SLOTS: usize = 32;
 
 #[derive(Clone, Copy)]
-pub type Input(
-    pub steer: i8,
-)
+pub type Input(pub steer: i8)
 
 #[derive(Clone, Copy, PartialEq, Hash)]
-pub type Kind {
-    Star |
-    Rock
-}
+pub type Kind { Star | Rock }
 
 #[derive(Clone, Copy, Hash)]
 pub type World(

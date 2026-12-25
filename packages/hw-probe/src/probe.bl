@@ -113,10 +113,7 @@ impl fmt::Display for ProbeError {
                 write!(f, "probe calibration failed: exceeded max {max} samples per probe kind")
             }
             Self::TooManyMemoryLevels { detected, max } => {
-                write!(
-                    f,
-                    "probe calibration failed: detected {detected} memory levels (max {max})"
-                )
+                write!(f, "probe calibration failed: detected {detected} memory levels (max {max})")
             }
         }
     }
@@ -169,18 +166,12 @@ pub const fn standard_probe_plan() -> [ProbeKind; STANDARD_PROBE_COUNT] {
 
 /// Returns the default [`ProbeSpec`] bundling [`standard_probe_plan`] and the default cliff ratio.
 pub const fn standard_probe_spec() -> ProbeSpec {
-    ProbeSpec {
-        probes: standard_probe_plan(),
-        latency_jump_ratio_pct: DEFAULT_LATENCY_JUMP_RATIO_PCT,
-    }
+    ProbeSpec { probes: standard_probe_plan(), latency_jump_ratio_pct: DEFAULT_LATENCY_JUMP_RATIO_PCT }
 }
 
 /// Calibrates a general N-level [`HardwareProfile`] from measured microbenchmark results using
 /// [`DEFAULT_LATENCY_JUMP_RATIO_PCT`].
-pub fn calibrate_profile(
-    measurements: &[ProbeMeasurement],
-    meta: DeviceMeta,
-) -> Result<HardwareProfile, ProbeError> {
+pub fn calibrate_profile(measurements: &[ProbeMeasurement], meta: DeviceMeta) -> Result<HardwareProfile, ProbeError> {
     calibrate_profile_with_threshold(measurements, meta, DEFAULT_LATENCY_JUMP_RATIO_PCT)
 }
 
@@ -291,10 +282,7 @@ pub fn calibrate_profile_with_threshold(
 
     // Assign bandwidth measurements to detected tiers.
     let mut tier_bw = [0u32; MAX_MEM_LEVELS];
-    let excess_levels = ProbeError::TooManyMemoryLevels {
-        detected: tier_count,
-        max: MAX_MEM_LEVELS,
-    };
+    let excess_levels = ProbeError::TooManyMemoryLevels { detected: tier_count, max: MAX_MEM_LEVELS };
     let tiers = tiers.get(..tier_count).ok_or(excess_levels)?;
     let bandwidths = bw_raw.get(..bw_len).ok_or(too_many)?;
     for &(ws, gb_s) in bandwidths {
@@ -359,17 +347,9 @@ pub fn calibrate_profile_with_threshold(
     for (t, (tier, &bandwidth_gb_s)) in tiers.iter().zip(tier_bw.iter()).enumerate() {
         let kind = tier_kind(t, tier_count, meta.has_explicit_sram, meta.unified_memory);
         let is_last = t + 1 == tier_count;
-        let capacity_bytes = if is_last {
-            meta.main_mem_bytes.unwrap_or(tier.max_ws)
-        } else {
-            tier.max_ws
-        };
+        let capacity_bytes = if is_last { meta.main_mem_bytes.unwrap_or(tier.max_ws) } else { tier.max_ws };
         let latency_ns = ps_to_ns_u32(tier.median_ps);
-        let level_banks = if kind == MemKind::SharedSram || kind == MemKind::TensorMem {
-            bank_count
-        } else {
-            1
-        };
+        let level_banks = if kind == MemKind::SharedSram || kind == MemKind::TensorMem { bank_count } else { 1 };
         let level = MemLevel {
             kind,
             capacity_bytes,
@@ -380,10 +360,7 @@ pub fn calibrate_profile_with_threshold(
             coalescing_bytes: meta.coalescing_bytes,
         };
         if profile.push_level(level).is_err() {
-            return Err(ProbeError::TooManyMemoryLevels {
-                detected: tier_count,
-                max: MAX_MEM_LEVELS,
-            });
+            return Err(ProbeError::TooManyMemoryLevels { detected: tier_count, max: MAX_MEM_LEVELS });
         }
     }
 
@@ -410,8 +387,8 @@ fn detect_latency_tiers(
     for (i, &(ws, ps)) in points.iter().enumerate().skip(1) {
         let current = points.get(cur_start..i).ok_or(missing)?;
         let baseline_ps = median_ps(current);
-        let is_jump = u128::from(ps).saturating_mul(100)
-            >= u128::from(baseline_ps).saturating_mul(u128::from(jump_ratio_pct));
+        let is_jump =
+            u128::from(ps).saturating_mul(100) >= u128::from(baseline_ps).saturating_mul(u128::from(jump_ratio_pct));
 
         if is_jump {
             // Filter single-point partial-hit transition between adjacent 2x working sets:
@@ -431,10 +408,9 @@ fn detect_latency_tiers(
                 cur_start = i;
                 cur_max_ws = ws;
             } else {
-                let slot = tiers.get_mut(tier_count).ok_or(ProbeError::TooManyMemoryLevels {
-                    detected: tier_count + 1,
-                    max: MAX_MEM_LEVELS,
-                })?;
+                let slot = tiers
+                    .get_mut(tier_count)
+                    .ok_or(ProbeError::TooManyMemoryLevels { detected: tier_count + 1, max: MAX_MEM_LEVELS })?;
                 *slot = DetectedTier { max_ws: cur_max_ws, median_ps: baseline_ps };
                 tier_count += 1;
                 cur_start = i;
@@ -445,25 +421,16 @@ fn detect_latency_tiers(
         }
     }
 
-    let slot = tiers.get_mut(tier_count).ok_or(ProbeError::TooManyMemoryLevels {
-        detected: tier_count + 1,
-        max: MAX_MEM_LEVELS,
-    })?;
-    *slot = DetectedTier {
-        max_ws: cur_max_ws,
-        median_ps: median_ps(points.get(cur_start..).ok_or(missing)?),
-    };
+    let slot = tiers
+        .get_mut(tier_count)
+        .ok_or(ProbeError::TooManyMemoryLevels { detected: tier_count + 1, max: MAX_MEM_LEVELS })?;
+    *slot = DetectedTier { max_ws: cur_max_ws, median_ps: median_ps(points.get(cur_start..).ok_or(missing)?) };
     tier_count += 1;
 
     Ok((tiers, tier_count))
 }
 
-fn tier_kind(
-    idx: usize,
-    total: usize,
-    has_explicit_sram: bool,
-    unified_memory: bool,
-) -> MemKind {
+fn tier_kind(idx: usize, total: usize, has_explicit_sram: bool, unified_memory: bool) -> MemKind {
     let backing = if unified_memory { MemKind::UnifiedDram } else { MemKind::Hbm };
     let fast = if has_explicit_sram { MemKind::SharedSram } else { MemKind::L1Cache };
 
@@ -529,9 +496,7 @@ fn access_latency_ps(m: &ProbeMeasurement, access_bytes: u64) -> u64 {
     if m.bytes_moved == 0 {
         return m.elapsed_ns.saturating_mul(1_000);
     }
-    let num = u128::from(m.elapsed_ns)
-        .saturating_mul(u128::from(access_bytes.max(1)))
-        .saturating_mul(1_000);
+    let num = u128::from(m.elapsed_ns).saturating_mul(u128::from(access_bytes.max(1))).saturating_mul(1_000);
     let ps = num / u128::from(m.bytes_moved);
     u64::try_from(ps.max(1)).unwrap_or(u64::MAX)
 }

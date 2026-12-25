@@ -29,8 +29,10 @@
 //! `Layout::wrap`); `ViewThatFits` shows the first variant that fits; `SafeAreaPadding` pads a node out of the root's
 //! `SafeAreaInset` (a second pass, once the first has said where the node is); a `GrowLimit` caps a growing height at a
 //! share of its pane's (`grow_limits`, a second height pass once the first has said how tall the pane is).
-use harness_native_ui_layout_api::{count_f32, floor_u32, Align, Flex, FlexAxis, Justify, Opens, Side, SizeKind, Sizing};
-use harness_native_ui_node_api::{narrow_f32, trunc_i64, Laid};
+use harness_native_ui_layout_api::{
+    Align, Flex, FlexAxis, Justify, Opens, Side, SizeKind, Sizing, count_f32, floor_u32,
+};
+use harness_native_ui_node_api::{Laid, narrow_f32, trunc_i64};
 
 /// Whether a child is in its parent's flow or laid over the parent's whole frame, behind or in front.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -182,14 +184,22 @@ impl Item {
 
 /// The children of `i` in its flow (not its background or overlay).
 fn flow(items: &[Item], i: usize) -> Vec<usize> {
-    items.get(i).into_iter().flat_map(|it| it.children.iter().copied())
-        .filter(|&c| matches!(items.get(c), Some(ch) if ch.role == Role::Flow)).collect()
+    items
+        .get(i)
+        .into_iter()
+        .flat_map(|it| it.children.iter().copied())
+        .filter(|&c| matches!(items.get(c), Some(ch) if ch.role == Role::Flow))
+        .collect()
 }
 
 /// The children of `i` laid over its frame.
 fn layered(items: &[Item], i: usize) -> Vec<usize> {
-    items.get(i).into_iter().flat_map(|it| it.children.iter().copied())
-        .filter(|&c| matches!(items.get(c), Some(ch) if ch.role != Role::Flow)).collect()
+    items
+        .get(i)
+        .into_iter()
+        .flat_map(|it| it.children.iter().copied())
+        .filter(|&c| matches!(items.get(c), Some(ch) if ch.role != Role::Flow))
+        .collect()
 }
 
 fn children<'a>(items: &'a [Item], kids: &'a [usize]) -> impl DoubleEndedIterator<Item = &'a Item> {
@@ -264,7 +274,8 @@ fn grow_limits(items: &mut [Item]) -> bool {
         let Some(l) = it.limit else { continue };
         let [_, height] = it.size;
         let ancestor = core::iter::successors(p, |&j| parent.get(j).copied().flatten())
-            .take(items.len()).filter_map(|j| items.get(j))
+            .take(items.len())
+            .filter_map(|j| items.get(j))
             .find(|ancestor| axis(ancestor.size, 1).kind != SizeKind::Fit);
         let cap = ancestor.map_or(l.max, |ancestor| {
             let c = (l.share * ancestor.out.h - l.keep).max(height.min).max(1.0);
@@ -358,7 +369,8 @@ fn adaptive_cols(it: &Item) -> (usize, f32) {
     let gap = it.flex.gap;
     let stride = min.max(1.0) + gap;
     // A nonpositive stride admits no meaningful column count. Lazy indices are u32.
-    let n = if stride > 0.0 { usize::try_from(floor_u32((inner + gap) / stride)).unwrap_or(usize::MAX).max(1) } else { 1 };
+    let n =
+        if stride > 0.0 { usize::try_from(floor_u32((inner + gap) / stride)).unwrap_or(usize::MAX).max(1) } else { 1 };
     let w = ((inner - gap * count_f32(n - 1)) / count_f32(n)).max(0.0);
     (n, if max > 0.0 { w.min(max) } else { w })
 }
@@ -391,7 +403,8 @@ fn natural(items: &mut [Item], i: usize, a: usize) {
             let n = adaptive_cols(it).0;
             let rows = flow.chunks(n);
             let gaps = count_f32(rows.len().saturating_sub(1));
-            rows.map(|r| children(items, r).map(|ch| axis(ch.nat, 1)).fold(0.0, f32::max)).sum::<f32>() + it.flex.gap * gaps
+            rows.map(|r| children(items, r).map(|ch| axis(ch.nat, 1)).fold(0.0, f32::max)).sum::<f32>()
+                + it.flex.gap * gaps
         }
     } else if it.flex.axis == FlexAxis::Z {
         children(items, &flow).map(|ch| contribution(ch, a)).fold(0.0, f32::max)
@@ -448,7 +461,8 @@ fn baselines(items: &[Item], i: usize, flow: &[usize]) -> [Option<f32>; 2] {
     if flow.is_empty() {
         return it.baseline.map(|b| (b > 0.0).then(|| pad_top + b));
     }
-    let column = it.flex.axis == FlexAxis::Column && it.grid.is_none() && it.adaptive.is_none() && it.lazy.is_none() && !it.fits;
+    let column =
+        it.flex.axis == FlexAxis::Column && it.grid.is_none() && it.adaptive.is_none() && it.lazy.is_none() && !it.fits;
     if column {
         // Down a column: the first child's first baseline, the last child's last, with what lies before and after them.
         let first = children(items, flow).scan(pad_top, |top, ch| {
@@ -500,8 +514,12 @@ fn grid_natural(items: &[Item], i: usize, g: &GridSpec, a: usize) -> f32 {
     let rows = grid_rows(items, i);
     if a == 0 {
         let cols = grid_cols(items, g, &rows);
-        let spans = rows.iter().filter(|(_, c)| c.is_none()).filter_map(|(r, _)| items.get(*r))
-            .map(|ch| contribution(ch, 0)).fold(0.0, f32::max);
+        let spans = rows
+            .iter()
+            .filter(|(_, c)| c.is_none())
+            .filter_map(|(r, _)| items.get(*r))
+            .map(|ch| contribution(ch, 0))
+            .fold(0.0, f32::max);
         (cols.iter().sum::<f32>() + g.hgap * count_f32(cols.len().saturating_sub(1))).max(spans)
     } else {
         let hs: f32 = rows.iter().map(|(r, c)| grid_row_height(items, *r, c.as_deref())).sum();
@@ -554,7 +572,11 @@ fn across_size(ch: &Item, a: usize, inner: f32, align: Align, stretch_fit: bool,
         SizeKind::Fixed => s.value,
         SizeKind::Percent => s.clamp(s.value * inner),
         SizeKind::Grow if grow && !fixed => s.clamp(inner),
-        SizeKind::Fit if align == Align::Stretch && (stretch_fit || ch.align_self == Some(Align::Stretch)) && !fixed => s.clamp(inner),
+        SizeKind::Fit
+            if align == Align::Stretch && (stretch_fit || ch.align_self == Some(Align::Stretch)) && !fixed =>
+        {
+            s.clamp(inner)
+        }
         SizeKind::Fit if a == 0 && !fixed => natural.min(inner.max(axis(ch.floor, 0))),
         SizeKind::Fit | SizeKind::Grow => natural,
     }
@@ -738,7 +760,15 @@ fn grid_assign(items: &mut [Item], i: usize, g: &GridSpec, a: usize, inner: f32)
 /// `inner`, the container's room at rest (`moved`: it differs from its room now), with each of `kids` whose `RestSize`
 /// is along this main axis held at it ([`distribute`] with those as fixed lengths). None when nothing moves here or above,
 /// so the sizes they have now are their sizes at rest.
-fn rest_sizes(items: &[Item], i: usize, kids: &[usize], a: usize, main: bool, inner: f32, moved: bool) -> Option<Vec<f32>> {
+fn rest_sizes(
+    items: &[Item],
+    i: usize,
+    kids: &[usize],
+    a: usize,
+    main: bool,
+    inner: f32,
+    moved: bool,
+) -> Option<Vec<f32>> {
     let it = items.get(i)?;
     if !moved && !(main && children(items, kids).any(|ch| moving_size(ch, a).is_some())) {
         return None;
@@ -778,7 +808,8 @@ fn distribute(items: &[Item], it: &Item, kids: &[usize], a: usize, inner: f32, a
         .collect();
     let mut free = inner - gaps - sizes.iter().sum::<f32>();
     if free > 0.0 {
-        let mut open: Vec<_> = children(items, kids).zip(&mut sizes)
+        let mut open: Vec<_> = children(items, kids)
+            .zip(&mut sizes)
             .filter_map(|(ch, size)| {
                 let s = sizing(ch);
                 (s.kind == SizeKind::Grow && !axis(ch.fixed, a)).then_some((s, size))
@@ -801,7 +832,8 @@ fn distribute(items: &[Item], it: &Item, kids: &[usize], a: usize, inner: f32, a
             }
         }
     } else if free < -0.01 && !it.scrolls {
-        let mut order: Vec<_> = children(items, kids).zip(&mut sizes)
+        let mut order: Vec<_> = children(items, kids)
+            .zip(&mut sizes)
             .filter(|(ch, _)| matches!(sizing(ch).kind, SizeKind::Fit | SizeKind::Grow) && !axis(ch.fixed, a))
             .collect();
         order.sort_by(|(a, _), (b, _)| a.priority.total_cmp(&b.priority));
@@ -860,7 +892,11 @@ fn placed_baseline(items: &[Item], i: usize, k: usize) -> Option<f32> {
         let baseline = axis(it.baseline, k);
         return (baseline > 0.0).then(|| it.out.y + top + baseline);
     }
-    if k == 0 { kids.iter().find_map(|&c| placed_baseline(items, c, 0)) } else { kids.iter().rev().find_map(|&c| placed_baseline(items, c, 1)) }
+    if k == 0 {
+        kids.iter().find_map(|&c| placed_baseline(items, c, 0))
+    } else {
+        kids.iter().rev().find_map(|&c| placed_baseline(items, c, 1))
+    }
 }
 
 fn place(items: &mut [Item], i: usize, view: [f32; 4]) {
@@ -1066,7 +1102,13 @@ fn lazy_place(items: &mut [Item], i: usize, kids: &[usize], [ox, oy, iw, ih]: [f
         let (lo, hi) = if a == 0 { (x1 - ox, x2 - ox) } else { (y1 - oy, y2 - oy) };
         let cols = u32::try_from(n).unwrap_or(u32::MAX);
         it.range = Some(lazy_range(lo, hi, l.row, flex.gap, l.count, cols, l.overscan));
-        let room = if adaptive { cw } else if a == 1 { iw } else { ih };
+        let room = if adaptive {
+            cw
+        } else if a == 1 {
+            iw
+        } else {
+            ih
+        };
         for (k, &c) in kids.iter().enumerate() {
             let Some(child) = items.get_mut(c) else { return };
             let idx = child.lazy_index.map_or(k, |idx| usize::try_from(idx).unwrap_or(usize::MAX));
@@ -1156,7 +1198,10 @@ mod tests {
     }
 
     fn row(gap: f32, align: Align, children: Vec<usize>) -> Item {
-        Item { flex: Flex { axis: FlexAxis::Row, gap, align, ..Flex::default() }, ..item([Sizing::GROW, Sizing::FIT], children) }
+        Item {
+            flex: Flex { axis: FlexAxis::Row, gap, align, ..Flex::default() },
+            ..item([Sizing::GROW, Sizing::FIT], children)
+        }
     }
 
     /// A text leaf `w` wide and `h` tall whose first and last baselines are `b0` and `b1` from its top.
@@ -1293,7 +1338,11 @@ mod tests {
     /// meet, and a baseline inside a padded column counts its padding and the rows above it.
     #[test]
     fn last_baselines_line_up_and_nested_columns_count_their_padding() {
-        let col = Item { flex: Flex { axis: FlexAxis::Column, gap: 4.0, ..Flex::default() }, pad: [0.0, 0.0, 6.0, 0.0], ..item([Sizing::FIT, Sizing::FIT], vec![3, 4]) };
+        let col = Item {
+            flex: Flex { axis: FlexAxis::Column, gap: 4.0, ..Flex::default() },
+            pad: [0.0, 0.0, 6.0, 0.0],
+            ..item([Sizing::FIT, Sizing::FIT], vec![3, 4])
+        };
         let mut items = vec![
             row(8.0, Align::LastBaseline, vec![1, 2]),
             text(100.0, 34.0, 26.0, 26.0),
@@ -1349,7 +1398,10 @@ mod tests {
                 pad: [14.0, 14.0, 8.0, 8.0],
                 ..item([Sizing { max: 240.0, ..Sizing::FIT }, Sizing::FIT], vec![2])
             };
-            let row = Item { flex: Flex { axis: FlexAxis::Row, justify: Justify::End, ..Flex::default() }, ..item([Sizing::fixed(300.0), Sizing::FIT], vec![1]) };
+            let row = Item {
+                flex: Flex { axis: FlexAxis::Row, justify: Justify::End, ..Flex::default() },
+                ..item([Sizing::fixed(300.0), Sizing::FIT], vec![1])
+            };
             vec![row, col, text(words, 20.0, 15.0, 15.0)]
         };
         let mut items = bubble(500.0);
@@ -1393,8 +1445,17 @@ mod tests {
     /// of them, says rows 100..105 (with overscan 0) are in view, and puts the row with LazyIndex 101 at its place.
     #[test]
     fn a_lazy_column_inside_a_scroll_reports_its_range() {
-        let scroll = Item { clip: true, scrolls: true, scroll: [0.0, 2400.0], ..item([Sizing::fixed(200.0), Sizing::fixed(100.0)], vec![1]) };
-        let list = Item { lazy: Some(LazySpec { count: 10_000, row: 20.0, overscan: 0 }), flex: Flex { axis: FlexAxis::Column, gap: 4.0, align: Align::Stretch, ..Flex::default() }, ..item([Sizing::GROW, Sizing::FIT], vec![2]) };
+        let scroll = Item {
+            clip: true,
+            scrolls: true,
+            scroll: [0.0, 2400.0],
+            ..item([Sizing::fixed(200.0), Sizing::fixed(100.0)], vec![1])
+        };
+        let list = Item {
+            lazy: Some(LazySpec { count: 10_000, row: 20.0, overscan: 0 }),
+            flex: Flex { axis: FlexAxis::Column, gap: 4.0, align: Align::Stretch, ..Flex::default() },
+            ..item([Sizing::GROW, Sizing::FIT], vec![2])
+        };
         let r = Item { lazy_index: Some(101), ..text(50.0, 16.0, 12.0, 12.0) };
         let mut items = vec![scroll, list, r];
         solve(&mut items, 0, [800.0, 600.0]);
@@ -1411,7 +1472,11 @@ mod tests {
     #[test]
     fn a_lazy_column_with_no_rows_made_still_asks_for_them() {
         let scroll = Item { clip: true, scrolls: true, ..item([Sizing::fixed(200.0), Sizing::fixed(400.0)], vec![1]) };
-        let list = Item { lazy: Some(LazySpec { count: 6, row: 24.0, overscan: 8 }), flex: Flex { axis: FlexAxis::Column, align: Align::Stretch, ..Flex::default() }, ..item([Sizing::GROW, Sizing::FIT], vec![]) };
+        let list = Item {
+            lazy: Some(LazySpec { count: 6, row: 24.0, overscan: 8 }),
+            flex: Flex { axis: FlexAxis::Column, align: Align::Stretch, ..Flex::default() },
+            ..item([Sizing::GROW, Sizing::FIT], vec![])
+        };
         let mut items = vec![scroll, list];
         solve(&mut items, 0, [800.0, 600.0]);
         assert_eq!(items[1].out.h, 6.0 * 24.0);
@@ -1421,12 +1486,27 @@ mod tests {
     /// A 2x2 grid: each column as wide as its widest cell, the second column end-aligned, a spanning row as wide as the grid.
     #[test]
     fn grid_columns_take_their_widest_cell() {
-        let g = GridSpec { hgap: 10.0, vgap: 5.0, align: Align::Start, valign: Align::Start, cols: vec![(Align::Start, Sizing::FIT), (Align::End, Sizing::FIT)] };
+        let g = GridSpec {
+            hgap: 10.0,
+            vgap: 5.0,
+            align: Align::Start,
+            valign: Align::Start,
+            cols: vec![(Align::Start, Sizing::FIT), (Align::End, Sizing::FIT)],
+        };
         let grid = Item { grid: Some(g), ..item([Sizing::FIT, Sizing::FIT], vec![1, 4, 5]) };
         let r1 = Item { grid_row: true, ..item([Sizing::FIT, Sizing::FIT], vec![2, 3]) };
         let r2 = Item { grid_row: true, ..item([Sizing::FIT, Sizing::FIT], vec![6, 7]) };
         let span = item([Sizing::GROW, Sizing::fixed(1.0)], vec![]);
-        let mut items = vec![grid, r1, text(30.0, 16.0, 12.0, 12.0), text(80.0, 16.0, 12.0, 12.0), span, r2, text(60.0, 16.0, 12.0, 12.0), text(20.0, 16.0, 12.0, 12.0)];
+        let mut items = vec![
+            grid,
+            r1,
+            text(30.0, 16.0, 12.0, 12.0),
+            text(80.0, 16.0, 12.0, 12.0),
+            span,
+            r2,
+            text(60.0, 16.0, 12.0, 12.0),
+            text(20.0, 16.0, 12.0, 12.0),
+        ];
         solve(&mut items, 0, [800.0, 600.0]);
         assert_eq!(items[0].out.w, 60.0 + 10.0 + 80.0);
         assert_eq!(items[3].out.x, 70.0);
@@ -1453,11 +1533,19 @@ mod tests {
     /// their own height; the area's own `Size.h.max` still caps it.
     #[test]
     fn a_grow_limit_caps_a_fit_height_at_a_share_of_its_pane() {
-        let col = |children| Item { flex: Flex { axis: FlexAxis::Column, align: Align::Stretch, ..Flex::default() }, ..item([Sizing::GROW, Sizing::FIT], children) };
+        let col = |children| Item {
+            flex: Flex { axis: FlexAxis::Column, align: Align::Stretch, ..Flex::default() },
+            ..item([Sizing::GROW, Sizing::FIT], children)
+        };
         let pane = Item { size: [Sizing::GROW, Sizing::GROW], ..col(vec![1, 2]) };
         let list = Item { size: [Sizing::GROW, Sizing::GROW], ..col(vec![]) };
         let foot = Item { pad: [0.0, 0.0, 10.0, 10.0], ..col(vec![3]) };
-        let area = Item { scrolls: true, clip: true, limit: Some(LimitSpec { share: 0.85, keep: 40.0, max: 0.0 }), ..col(vec![4]) };
+        let area = Item {
+            scrolls: true,
+            clip: true,
+            limit: Some(LimitSpec { share: 0.85, keep: 40.0, max: 0.0 }),
+            ..col(vec![4])
+        };
         let mut items = vec![pane, list, foot, area, text(100.0, 1000.0, 15.0, 15.0)];
         solve(&mut items, 0, [300.0, 400.0]);
         let cap = 0.85f32 * 400.0 - 40.0;
@@ -1476,7 +1564,11 @@ mod tests {
     /// The root's 32-point top inset pads a child at the top by 32 and one already below it by nothing.
     #[test]
     fn safe_area_padding_pads_only_what_reaches_into_the_inset() {
-        let root = Item { safe: [0.0, 0.0, 32.0, 0.0], flex: Flex { axis: FlexAxis::Column, ..Flex::default() }, ..item([Sizing::GROW, Sizing::GROW], vec![1, 3]) };
+        let root = Item {
+            safe: [0.0, 0.0, 32.0, 0.0],
+            flex: Flex { axis: FlexAxis::Column, ..Flex::default() },
+            ..item([Sizing::GROW, Sizing::GROW], vec![1, 3])
+        };
         let top = Item { safe_pad: [false, false, true, false], ..item([Sizing::GROW, Sizing::FIT], vec![2]) };
         let below = Item { safe_pad: [false, false, true, false], ..item([Sizing::GROW, Sizing::FIT], vec![4]) };
         let mut items = vec![root, top, text(50.0, 16.0, 12.0, 12.0), below, text(50.0, 16.0, 12.0, 12.0)];

@@ -197,7 +197,9 @@ mod tests {
 
     /// Texts around the border, of characters of one and of three bytes.
     fn texts() -> Vec<String> {
-        (0..=INLINE + 10).flat_map(|n| [format!("{:x<n$}", ""), format!("{:x<n$}€", ""), format!("€{:x<n$}\0", "")]).collect()
+        (0..=INLINE + 10)
+            .flat_map(|n| [format!("{:x<n$}", ""), format!("{:x<n$}€", ""), format!("€{:x<n$}\0", "")])
+            .collect()
     }
 
     #[test]

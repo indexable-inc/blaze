@@ -6,7 +6,7 @@
 //! the value's end are each an error at their offset, and every length is checked before
 //! anything is sized by it. It allocates nothing: strings are borrowed from the input.
 
-use crate::{Error, wide, why, write};
+use crate::{Error, why, wide, write};
 
 /// A reader over one value's bytes.
 pub struct Reader<'a> {
@@ -103,7 +103,14 @@ impl<'a> Reader<'a> {
     }
 
     /// A length of `major` at most `most` and at most what is left.
-    fn length(&mut self, major: u8, not: &'static str, most: usize, what: &'static str, past: &'static str) -> Result<usize, Error> {
+    fn length(
+        &mut self,
+        major: u8,
+        not: &'static str,
+        most: usize,
+        what: &'static str,
+        past: &'static str,
+    ) -> Result<usize, Error> {
         let start = self.at;
         let len = self.number(major, not)?;
         if len > wide(most) {

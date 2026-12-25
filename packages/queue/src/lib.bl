@@ -63,8 +63,8 @@ mod tests;
 
 pub use self::{array::ArrayQueue, seg::SegQueue};
 
-use sync::atomic::{AtomicUsize, Ordering};
 use blaze_spin::SpinWait;
+use sync::atomic::{AtomicUsize, Ordering};
 
 /// A delayed CAS must never see its index recycled with a different slot stamp
 /// or block pointer. Count snapshots on each end separately. Before recycling
@@ -88,12 +88,8 @@ impl Snapshots {
         loop {
             let count = self.0.load(Ordering::Relaxed);
             if count >= CLOSED - 1 {
-                SpinWait::until("queue snapshots to reopen", || {
-                    self.0.load(Ordering::Relaxed) < CLOSED - 1
-                });
-            } else if self.0.compare_exchange_weak(
-                count, count + 1, Ordering::Acquire, Ordering::Relaxed,
-            ).is_ok() {
+                SpinWait::until("queue snapshots to reopen", || self.0.load(Ordering::Relaxed) < CLOSED - 1);
+            } else if self.0.compare_exchange_weak(count, count + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
                 return Snapshot { state: &self.0, release: 1 };
             }
         }
@@ -107,9 +103,7 @@ impl Snapshot<'_> {
             return false;
         }
         self.release = CLOSED + 1;
-        SpinWait::until("older queue snapshots", || {
-            self.state.load(Ordering::Acquire) == CLOSED + 1
-        });
+        SpinWait::until("older queue snapshots", || self.state.load(Ordering::Acquire) == CLOSED + 1);
         true
     }
 }

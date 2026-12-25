@@ -1,28 +1,10 @@
 const fn string(mark: &'static str) -> crate::Region {
-    crate::Region {
-        open: mark,
-        close: mark,
-        kind: "string",
-        multiline: true,
-        nested: false,
-        escape: Some('\\'),
-    }
+    crate::Region { open: mark, close: mark, kind: "string", multiline: true, nested: false, escape: Some('\\') }
 }
 const fn comment(mark: &'static str) -> crate::Region {
-    crate::Region {
-        open: mark,
-        close: "",
-        kind: "comment",
-        multiline: false,
-        nested: false,
-        escape: None,
-    }
+    crate::Region { open: mark, close: "", kind: "comment", multiline: false, nested: false, escape: None }
 }
-const BLOCK: crate::Region = crate::Region {
-    close: "*/",
-    multiline: true,
-    ..comment("/*")
-};
+const BLOCK: crate::Region = crate::Region { close: "*/", multiline: true, ..comment("/*") };
 const DOUBLE: crate::Region = string("\"");
 const SINGLE: crate::Region = string("'");
 const OPS: &str = "+-*/%=!<>&|^~?";
@@ -33,37 +15,18 @@ const RUST_WORDS: (&str, &str) = (
     "as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return static struct super trait type union unsafe use where while yield",
     "keyword",
 );
-const PRIMITIVES: (&str, &str) = (
-    "bool char str f32 f64 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize",
-    "type",
-);
+const PRIMITIVES: (&str, &str) = ("bool char str f32 f64 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize", "type");
 const SELF: (&str, &str) = ("self", "variable.builtin");
 
 pub const RUST: crate::Language = crate::Language {
     regions: &[
         comment("//"),
-        crate::Region {
-            nested: true,
-            ..BLOCK
-        },
-        crate::Region {
-            close: "]",
-            kind: "attribute",
-            ..comment("#[")
-        },
+        crate::Region { nested: true, ..BLOCK },
+        crate::Region { close: "]", kind: "attribute", ..comment("#[") },
         DOUBLE,
-        crate::Region {
-            multiline: false,
-            ..SINGLE
-        },
+        crate::Region { multiline: false, ..SINGLE },
     ],
-    words: &[
-        RUST_WORDS,
-        PRIMITIVES,
-        BOOL,
-        SELF,
-        ("Some None Ok Err", "constructor"),
-    ],
+    words: &[RUST_WORDS, PRIMITIVES, BOOL, SELF, ("Some None Ok Err", "constructor")],
     following: &[("fn", "function"), ("struct enum trait type union", "type")],
     label: Some('\''),
     suffixes: &[CALL, ("!", "function")],
@@ -86,20 +49,9 @@ pub const BLAZE: crate::Language = crate::Language {
 };
 
 pub const BASH: crate::Language = crate::Language {
-    regions: &[
-        comment("#"),
-        DOUBLE,
-        crate::Region {
-            escape: None,
-            ..SINGLE
-        },
-        string("`"),
-    ],
+    regions: &[comment("#"), DOUBLE, crate::Region { escape: None, ..SINGLE }, string("`")],
     words: &[
-        (
-            "if then elif else fi case esac while until for do done in function select time coproc",
-            "keyword",
-        ),
+        ("if then elif else fi case esac while until for do done in function select time coproc", "keyword"),
         BOOL,
     ],
     prefixes: &[("$", "variable.builtin")],
@@ -118,17 +70,8 @@ const THIS: (&str, &str) = ("this super", "variable.builtin");
 pub const JAVASCRIPT: crate::Language = crate::Language {
     regions: &[comment("//"), BLOCK, DOUBLE, SINGLE, string("`")],
     words: &[JS, SPECIAL, THIS],
-    following: &[
-        ("function", "function"),
-        ("class", "type"),
-        ("new", "constructor"),
-    ],
-    prefixes: &[
-        MEMBER,
-        ("@", "attribute"),
-        ("</", "constructor"),
-        ("<", "constructor"),
-    ],
+    following: &[("function", "function"), ("class", "type"), ("new", "constructor")],
+    prefixes: &[MEMBER, ("@", "attribute"), ("</", "constructor"), ("<", "constructor")],
     suffixes: &[CALL, (":", "property")],
     operators: OPS,
     uppercase: "type",
@@ -144,17 +87,10 @@ pub const TYPESCRIPT: crate::Language = crate::Language {
             "abstract declare enum implements interface keyof namespace private protected public readonly satisfies type infer asserts override",
             "keyword",
         ),
-        (
-            "any unknown never string number boolean bigint symbol object",
-            "type",
-        ),
+        ("any unknown never string number boolean bigint symbol object", "type"),
     ],
     suffixes: &[CALL],
-    following: &[
-        ("function", "function"),
-        ("class interface type enum", "type"),
-        ("new", "constructor"),
-    ],
+    following: &[("function", "function"), ("class interface type enum", "type"), ("new", "constructor")],
     ..JAVASCRIPT
 };
 

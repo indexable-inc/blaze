@@ -19,10 +19,7 @@ mod threads {
     const CONSUMERS: usize = 4;
     const EACH: usize = 20_000;
 
-    fn spawn<R: Send + 'static>(
-        name: &str,
-        work: impl FnOnce() -> R + Send + 'static,
-    ) -> thread::JoinHandle<R> {
+    fn spawn<R: Send + 'static>(name: &str, work: impl FnOnce() -> R + Send + 'static) -> thread::JoinHandle<R> {
         thread::Builder::new().name(name.into()).spawn(work).expect("a test thread")
     }
 
@@ -64,8 +61,7 @@ mod threads {
         for producer in producers {
             producer.join().expect("a producer ends");
         }
-        let mut all: Vec<usize> =
-            consumers.into_iter().flat_map(|it| it.join().expect("a consumer ends")).collect();
+        let mut all: Vec<usize> = consumers.into_iter().flat_map(|it| it.join().expect("a consumer ends")).collect();
         all.sort_unstable();
         assert!(all.iter().copied().eq(0..PRODUCERS * EACH), "a value lost or popped twice");
         assert!(pop().is_none());
@@ -105,9 +101,7 @@ mod threads {
     }
 
     #[test]
-    fn over_aligned_zsts_reuse_a_single_slot_and_cross_single_slot_blocks()
-        -> Result<(), blaze_own::AllocFailure>
-    {
+    fn over_aligned_zsts_reuse_a_single_slot_and_cross_single_slot_blocks() -> Result<(), blaze_own::AllocFailure> {
         #[repr(align(256))]
         struct Token;
 
@@ -195,9 +189,7 @@ mod threads {
 
     #[cfg(panic = "unwind")]
     #[test]
-    fn a_panicking_drop_leaves_no_values_in_a_wrapped_ring_or_later_blocks()
-        -> Result<(), blaze_own::AllocFailure>
-    {
+    fn a_panicking_drop_leaves_no_values_in_a_wrapped_ring_or_later_blocks() -> Result<(), blaze_own::AllocFailure> {
         use core::cell::Cell;
         use std::panic::{AssertUnwindSafe, catch_unwind};
 

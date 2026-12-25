@@ -23,11 +23,7 @@ struct SnippetStatus {
 
 impl SnippetStatus {
     fn new(cur_line: usize) -> Self {
-        SnippetStatus {
-            line_start: 0,
-            last_wspace: None,
-            cur_line,
-        }
+        SnippetStatus { line_start: 0, last_wspace: None, cur_line }
     }
 }
 
@@ -82,11 +78,7 @@ impl<'a> FmtVisitor<'a> {
         })
     }
 
-    fn format_missing_inner<F: Fn(&mut FmtVisitor<'_>, &str, &str)>(
-        &mut self,
-        end: BytePos,
-        process_last_snippet: F,
-    ) {
+    fn format_missing_inner<F: Fn(&mut FmtVisitor<'_>, &str, &str)>(&mut self, end: BytePos, process_last_snippet: F) {
         let start = self.last_pos;
 
         if start == end {
@@ -188,20 +180,19 @@ impl<'a> FmtVisitor<'a> {
 
         let snippet = &*transform_missing_snippet(self.config, old_snippet);
 
-        let slice_within_file_lines_range =
-            |file_lines: FileLines, cur_line, s| -> (usize, usize, bool) {
-                let (lf_count, crlf_count) = count_lf_crlf(s);
-                let newline_count = lf_count + crlf_count;
-                let within_file_lines_range = file_lines.contains_range(
-                    file_name,
-                    cur_line,
-                    // if a newline character is at the end of the slice, then the number of
-                    // newlines needs to be decreased by 1 so that the range checked against
-                    // the file_lines is the visual range one would expect.
-                    cur_line + newline_count - if s.ends_with('\n') { 1 } else { 0 },
-                );
-                (lf_count, crlf_count, within_file_lines_range)
-            };
+        let slice_within_file_lines_range = |file_lines: FileLines, cur_line, s| -> (usize, usize, bool) {
+            let (lf_count, crlf_count) = count_lf_crlf(s);
+            let newline_count = lf_count + crlf_count;
+            let within_file_lines_range = file_lines.contains_range(
+                file_name,
+                cur_line,
+                // if a newline character is at the end of the slice, then the number of
+                // newlines needs to be decreased by 1 so that the range checked against
+                // the file_lines is the visual range one would expect.
+                cur_line + newline_count - if s.ends_with('\n') { 1 } else { 0 },
+            );
+            (lf_count, crlf_count, within_file_lines_range)
+        };
         for (kind, offset, subslice) in CommentCodeSlices::new(snippet) {
             debug!("{:?}: {:?}", kind, subslice);
 
@@ -223,10 +214,7 @@ impl<'a> FmtVisitor<'a> {
                 status.line_start = offset + subslice.len()
             } else {
                 // 3: code which we failed to format or which is not within file-lines range.
-                if self
-                    .process_missing_code(&mut status, snippet, subslice, offset, file_name)
-                    .is_none()
-                {
+                if self.process_missing_code(&mut status, snippet, subslice, offset, file_name).is_none() {
                     self.report.add_parsing_error();
                     return;
                 }
@@ -255,10 +243,7 @@ impl<'a> FmtVisitor<'a> {
         offset: usize,
         subslice: &str,
     ) {
-        let last_char = big_snippet
-            .chars()
-            .rev()
-            .find(|rev_c| ![' ', '\t'].contains(rev_c));
+        let last_char = big_snippet.chars().rev().find(|rev_c| ![' ', '\t'].contains(rev_c));
 
         let fix_indent = last_char.map_or(true, |rev_c| ['{', '\n'].contains(&rev_c));
         let mut on_same_line = false;
@@ -270,9 +255,7 @@ impl<'a> FmtVisitor<'a> {
             let indent_str = self.block_indent.to_string(self.config);
             self.push_str(&indent_str);
             self.block_indent
-        } else if self.config.style_edition() >= StyleEdition::Edition2024
-            && !snippet.starts_with('\n')
-        {
+        } else if self.config.style_edition() >= StyleEdition::Edition2024 && !snippet.starts_with('\n') {
             // The comment appears on the same line as the previous formatted code.
             // Assuming that comment is logically associated with that code, we want to keep it on
             // the same level and avoid mixing it with possible other comment.
@@ -281,10 +264,7 @@ impl<'a> FmtVisitor<'a> {
             self.block_indent
         } else {
             self.push_str(" ");
-            Indent::from_width(
-                self.config,
-                last_line_width(&self.buffer, self.config.tab_spaces()),
-            )
+            Indent::from_width(self.config, last_line_width(&self.buffer, self.config.tab_spaces()))
         };
 
         let comment_shape = Shape::indented(comment_indent, self.config).comment(self.config);
@@ -301,15 +281,14 @@ impl<'a> FmtVisitor<'a> {
                     self.push_str(first_line);
                     self.push_str(&comment_indent.to_string_with_newline(self.config));
 
-                    let comment_str =
-                        rewrite_comment(other_lines, false, comment_shape, self.config)
-                            .unwrap_or_else(|_| String::from(other_lines));
+                    let comment_str = rewrite_comment(other_lines, false, comment_shape, self.config)
+                        .unwrap_or_else(|_| String::from(other_lines));
                     self.push_str(&comment_str);
                 }
             }
         } else {
-            let comment_str = rewrite_comment(subslice, false, comment_shape, self.config)
-                .unwrap_or_else(|_| String::from(subslice));
+            let comment_str =
+                rewrite_comment(subslice, false, comment_shape, self.config).unwrap_or_else(|_| String::from(subslice));
             self.push_str(&comment_str);
         }
 
@@ -349,10 +328,7 @@ impl<'a> FmtVisitor<'a> {
             i += offset;
 
             if c == '\n' {
-                let skip_this_line = !self
-                    .config
-                    .file_lines()
-                    .contains_line(file_name, status.cur_line);
+                let skip_this_line = !self.config.file_lines().contains_line(file_name, status.cur_line);
                 if skip_this_line {
                     status.last_wspace = None;
                 }
@@ -379,10 +355,7 @@ impl<'a> FmtVisitor<'a> {
         status.line_start = end;
         status.last_wspace = None;
 
-        let skip_this_line = !self
-            .config
-            .file_lines()
-            .contains_line(file_name, status.cur_line);
+        let skip_this_line = !self.config.file_lines().contains_line(file_name, status.cur_line);
         if !skip_this_line {
             remaining = remaining.trim();
             if !remaining.is_empty() {

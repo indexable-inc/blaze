@@ -1,13 +1,12 @@
 use super::{ITEM_RECOVERY_SET, item_or_macro};
 use crate::SyntaxKind::{
-    ASSOC_ITEM_LIST, BANG, BY_KW, COLON, COLON2, COMMA, COMPTIME_KW, CONST_KW, DOT, EOF, EQ, EQ2,
-    FAT_ARROW, FOR_EXPR, FOR_KW, IDENT, IMPL, IMPL_DELEGATE, IMPL_KW, IN_KW, LIFETIME_IDENT,
-    L_ANGLE, L_CURLY, L_PAREN, POUND, PROOF_KW, R_ANGLE, R_CURLY, SEMICOLON, SPEC_CLAUSE, TRAIT,
-    TRAIT_KW, UNDERSCORE, UNSAFE_KW,
+    ASSOC_ITEM_LIST, BANG, BY_KW, COLON, COLON2, COMMA, COMPTIME_KW, CONST_KW, DOT, EOF, EQ, EQ2, FAT_ARROW, FOR_EXPR,
+    FOR_KW, IDENT, IMPL, IMPL_DELEGATE, IMPL_KW, IN_KW, L_ANGLE, L_CURLY, L_PAREN, LIFETIME_IDENT, POUND, PROOF_KW,
+    R_ANGLE, R_CURLY, SEMICOLON, SPEC_CLAUSE, TRAIT, TRAIT_KW, UNDERSCORE, UNSAFE_KW,
 };
 use crate::grammar::{
-    Marker, Parser, Sink, attributes, depth_limit_error, error_block, expressions, generic_params,
-    name, name_r, params, paths, types,
+    Marker, Parser, Sink, attributes, depth_limit_error, error_block, expressions, generic_params, name, name_r,
+    params, paths, types,
 };
 
 // test trait_item
@@ -150,11 +149,7 @@ fn assoc_items_with_mode<S: Sink>(p: &mut Parser<'_, S>, is_in_trait: bool, is_t
             trait_item(p, true);
             continue;
         }
-        if is_trait_impl
-            && !p.in_comptime_for()
-            && p.blaze_comptime_enabled()
-            && at_impl_proof_item(p)
-        {
+        if is_trait_impl && !p.in_comptime_for() && p.blaze_comptime_enabled() && at_impl_proof_item(p) {
             impl_proof_item(p);
             continue;
         }
@@ -319,9 +314,7 @@ fn not_a_qualified_path<S: Sink>(p: &Parser<'_, S>) -> bool {
     // because this is what almost always expected in practice, qualified paths in impls
     // (`impl <Type>::AssocTy { ... }`) aren't even allowed by type checker at the moment.
     // Both `<out T>` and `<u8 is 1 as Tr>` start with two identifiers.
-    let after_name = |n| {
-        matches!(p.nth(n), R_ANGLE | COMMA | EQ) || (p.nth(n) == COLON && !p.nth_at(n, COLON2))
-    };
+    let after_name = |n| matches!(p.nth(n), R_ANGLE | COMMA | EQ) || (p.nth(n) == COLON && !p.nth_at(n, COLON2));
     [POUND, R_ANGLE, CONST_KW].contains(&p.nth(1))
         || (generic_params::variance(p, 1) && after_name(3))
         || ([LIFETIME_IDENT, IDENT].contains(&p.nth(1)) && after_name(2))
@@ -344,11 +337,7 @@ pub(crate) fn impl_type<S: Sink>(p: &mut Parser<'_, S>) {
 mod tests {
     use crate::{BlazeEdition, Edition, Extensions, LexedStr, StrStep, Tokens, TopEntryPoint};
 
-    fn parse_with_extensions(
-        text: &str,
-        edition: Edition,
-        extensions: Extensions,
-    ) -> (Vec<String>, Vec<String>) {
+    fn parse_with_extensions(text: &str, edition: Edition, extensions: Extensions) -> (Vec<String>, Vec<String>) {
         let lexed = LexedStr::new(edition, text);
         let input = lexed.to_input(edition);
         let tokens = Tokens::from(&input).with_extensions(extensions);
@@ -427,21 +416,14 @@ mod tests {
             let input = lexed.to_input(Edition::Edition2024);
             let output = entry.parse(input.tokens().with_extensions(ext));
             assert!(!output.iter().any(|s| matches!(s, Step::Error { .. })), "{src}");
-            assert_eq!(
-                output.iter().filter(|s| matches!(s, Step::Enter { kind: SPEC_CLAUSE })).count(),
-                1,
-                "{src}"
-            );
+            assert_eq!(output.iter().filter(|s| matches!(s, Step::Enter { kind: SPEC_CLAUSE })).count(), 1, "{src}");
         }
     }
 
     #[test]
     fn misspelled_proof_is_not_a_spec_clause() {
-        let (tree, errors) = parse_with_extensions(
-            "impl T for S { prooff ok = auto; }",
-            Edition::CURRENT,
-            Extensions::ALL_BLAZE,
-        );
+        let (tree, errors) =
+            parse_with_extensions("impl T for S { prooff ok = auto; }", Edition::CURRENT, Extensions::ALL_BLAZE);
         assert!(!errors.is_empty(), "{tree:?}");
         assert!(!tree.iter().any(|node| node == "SPEC_CLAUSE"), "{tree:?}");
     }
@@ -465,8 +447,7 @@ mod tests {
         "#;
 
         for blaze_ed in BlazeEdition::ALL {
-            let (tree, errors) =
-                parse_with_extensions(src, blaze_ed.rust(), blaze_ed.default_extensions());
+            let (tree, errors) = parse_with_extensions(src, blaze_ed.rust(), blaze_ed.default_extensions());
             assert!(errors.is_empty(), "{blaze_ed:?}: {errors:#?}\n{tree:#?}");
             assert_eq!(
                 tree.iter().filter(|it| *it == "SPEC_CLAUSE").count(),
@@ -484,10 +465,7 @@ mod tests {
         // items while leaving ordinary `fn law` / `fn proof` methods 100% untouched.
         for edition in Edition::iter() {
             let (_, errors) = parse_with_extensions(src, edition, Extensions::NONE);
-            assert!(
-                !errors.is_empty(),
-                "plain Rust {edition:?} must reject `law`/`proof` syntax"
-            );
+            assert!(!errors.is_empty(), "plain Rust {edition:?} must reject `law`/`proof` syntax");
 
             let plain = r#"
                 trait Plain {

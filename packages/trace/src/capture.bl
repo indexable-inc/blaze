@@ -15,9 +15,7 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
-use blaze_own::{
-    Alloc, Box, DropWith, Erased, Int as _, LinearGuard, String, Vec, blaze_int::idx, cap::Vec as CapVec,
-};
+use blaze_own::{Alloc, Box, DropWith, Erased, Int as _, LinearGuard, String, Vec, blaze_int::idx, cap::Vec as CapVec};
 
 use crate::{
     Attributes, Event, Id, Level, Metadata, Parent, Record, Sink,
@@ -788,8 +786,14 @@ mod tests {
     use crate::{Attributes, Id, Level, Metadata, Parent, Record, Sink};
 
     static SPAN: Metadata<'static> = Metadata::new(
-        "span", "capture", Level::INFO, None, None, None,
-        crate::field::FieldSet::new(&["value"]), crate::Kind::SPAN,
+        "span",
+        "capture",
+        Level::INFO,
+        None,
+        None,
+        None,
+        crate::field::FieldSet::new(&["value"]),
+        crate::Kind::SPAN,
     );
 
     #[test]

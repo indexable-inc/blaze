@@ -49,7 +49,7 @@ fn the_scene_grows_only_during_setup() {
         angular: math::Vec3::new(0.0, 0.0, 0.4),
     };
     for _ in 0..120 {
-        advance(mut world, f, 1.0/120.0).unwrap();
+        advance(mut world, f, 1.0 / 120.0).unwrap();
     }
     let first = drawing(mut world);
     advance(mut world, f, 0.0).unwrap();
@@ -57,12 +57,15 @@ fn the_scene_grows_only_during_setup() {
     for (slot, t) in first.iter().enumerate() {
         assert_eq!(t.pivot.x, slot as f64);
         assert!(t.center.x < t.pivot.x);
-        if slot != 0 { assert!(t.center.y < 0.0); }
+        if slot != 0 {
+            assert!(t.center.y < 0.0);
+        }
         assert!(((t.center - t.pivot).length() - 0.7).abs() < 1e-9);
     }
     reset(mut world).unwrap();
     transforms(mut world, |_, _, t| {
         assert_eq!(t.center, t.pivot - math::Vec3::new(0.0, 0.0, 0.7));
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(pool.used(), used);
 }

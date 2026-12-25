@@ -34,11 +34,7 @@ pub struct PartialInitError {
 
 impl fmt::Display for PartialInitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "partial slice initialization: initialized {} of {} elements",
-            self.initialized, self.capacity
-        )
+        write!(f, "partial slice initialization: initialized {} of {} elements", self.initialized, self.capacity)
     }
 }
 
@@ -308,10 +304,7 @@ impl<'a, T> OutSlice<'a, T> {
     /// If `make` returns `Err(e)` or panics, the underlying [`InitGuard`] drops the
     /// already-initialized prefix `[0..i]`.
     #[inline]
-    pub fn try_fill_with<E>(
-        mut self,
-        mut make: impl FnMut(usize) -> Result<T, E>,
-    ) -> Result<&'a mut [T], E> {
+    pub fn try_fill_with<E>(mut self, mut make: impl FnMut(usize) -> Result<T, E>) -> Result<&'a mut [T], E> {
         while !self.guard.is_full() {
             let idx = self.guard.initialized();
             let val = make(idx)?;
@@ -382,8 +375,7 @@ mod tests {
         assert_eq!(size_of::<OutRef<'_, u64>>(), size_of::<&mut u64>());
         let drops = Cell::new(0);
         let mut slot: MaybeUninit<Counted<'_>> = MaybeUninit::uninit();
-        let written: &mut Counted<'_> =
-            OutRef::from_uninit(&mut slot).write(Counted { id: 42, drops: &drops });
+        let written: &mut Counted<'_> = OutRef::from_uninit(&mut slot).write(Counted { id: 42, drops: &drops });
         assert_eq!(written.id, 42);
         assert_eq!(drops.get(), 0);
         // SAFETY: `slot` was initialized by `OutRef::write` above and is not read after.
@@ -443,8 +435,7 @@ mod tests {
     #[test]
     fn init_guard_and_out_slice_drop_exact_prefix_on_panic_unwind() {
         let drops = AtomicUsize::new(0);
-        let mut storage: [MaybeUninit<AtomicCounted<'_>>; 8] =
-            [const { MaybeUninit::uninit() }; 8];
+        let mut storage: [MaybeUninit<AtomicCounted<'_>>; 8] = [const { MaybeUninit::uninit() }; 8];
 
         let panicked = catch_unwind(AssertUnwindSafe(|| {
             let out = OutSlice::from_uninit_slice(&mut storage);
@@ -461,8 +452,7 @@ mod tests {
 
         // Now verify `InitGuard` directly on panic unwind after partial pushes.
         let drops2 = AtomicUsize::new(0);
-        let mut storage2: [MaybeUninit<AtomicCounted<'_>>; 6] =
-            [const { MaybeUninit::uninit() }; 6];
+        let mut storage2: [MaybeUninit<AtomicCounted<'_>>; 6] = [const { MaybeUninit::uninit() }; 6];
         let panicked2 = catch_unwind(AssertUnwindSafe(|| {
             let mut guard = InitGuard::new(&mut storage2);
             let _ = guard.push(AtomicCounted { id: 10, drops: &drops2 });
@@ -512,21 +502,15 @@ mod tests {
     fn out_slice_try_fill_with_drops_prefix_on_err_and_keeps_all_on_ok() {
         let drops = Cell::new(0);
         let mut storage: [MaybeUninit<Counted<'_>>; 4] = [const { MaybeUninit::uninit() }; 4];
-        let err = OutSlice::from_uninit_slice(&mut storage).try_fill_with(|i| {
-            if i == 2 {
-                Err("stop at 2")
-            } else {
-                Ok(Counted { id: i, drops: &drops })
-            }
-        });
+        let err = OutSlice::from_uninit_slice(&mut storage)
+            .try_fill_with(|i| if i == 2 { Err("stop at 2") } else { Ok(Counted { id: i, drops: &drops }) });
         assert_eq!(err.err(), Some("stop at 2"));
         assert_eq!(drops.get(), 2);
 
         let drops_ok = Cell::new(0);
         let mut storage_ok: [MaybeUninit<Counted<'_>>; 3] = [const { MaybeUninit::uninit() }; 3];
-        let ok = OutSlice::from_uninit_slice(&mut storage_ok).try_fill_with::<()>(|i| {
-            Ok(Counted { id: i + 100, drops: &drops_ok })
-        });
+        let ok = OutSlice::from_uninit_slice(&mut storage_ok)
+            .try_fill_with::<()>(|i| Ok(Counted { id: i + 100, drops: &drops_ok }));
         let Ok(slice) = ok else {
             panic!("expected Ok slice");
         };

@@ -18,8 +18,9 @@ use blaze_own::{
 };
 
 use super::{
-    Brief, Cell, ChainReport, DEPTH_SAMPLES, DepthSample, Dist, EffectRow, Field, Level, Partial, Pool, SiteRow, SpanPath, SpanRow,
-    TaskRec, TelemetryError, TelemetryPlant, Then, WaitDistRow, WaitRec, brief::Unit, chain::longest, sampler::Profile,
+    Brief, Cell, ChainReport, DEPTH_SAMPLES, DepthSample, Dist, EffectRow, Field, Level, Partial, Pool, SiteRow,
+    SpanPath, SpanRow, TaskRec, TelemetryError, TelemetryPlant, Then, WaitDistRow, WaitRec, brief::Unit,
+    chain::longest, sampler::Profile,
 };
 
 /// What the text says in the sampler's place when a report from `Spans` up has no profile.
@@ -229,7 +230,10 @@ impl<A: Allocator + Copy> Report<A> {
         for row in waits_of.rows.iter().flatten() {
             self.wait_rows.push(*row);
         }
-        self.wait_other = (self.wait_other.0.saturating_add(waits_of.other_count), self.wait_other.1.saturating_add(waits_of.other_ns));
+        self.wait_other = (
+            self.wait_other.0.saturating_add(waits_of.other_count),
+            self.wait_other.1.saturating_add(waits_of.other_ns),
+        );
         let (spans, waits, effects, pool, chain, sites) = cell.parts();
         self.open_spans = self.open_spans.saturating_add(cell.open_spans());
         let rows: usize = spans.rows().count();
@@ -305,8 +309,14 @@ impl<A: Allocator + Copy> Report<A> {
         }
         // The chain's records in an order of keys, so the walk's ties fall the same way.
         self.tasks.sort_unstable_by(|a, b| a.task.cmp(&b.task).then(a.start.cmp(&b.start)));
-        self.wait_recs.sort_unstable_by(|a, b| a.task.cmp(&b.task).then(a.start.cmp(&b.start)).then(a.end.cmp(&b.end)).then(a.on.cmp(b.on)));
-        self.chain = if self.level.keeps(Level::Spans) { longest(&self.tasks, &self.wait_recs, self.partial, self.alloc)? } else { None };
+        self.wait_recs.sort_unstable_by(|a, b| {
+            a.task.cmp(&b.task).then(a.start.cmp(&b.start)).then(a.end.cmp(&b.end)).then(a.on.cmp(b.on))
+        });
+        self.chain = if self.level.keeps(Level::Spans) {
+            longest(&self.tasks, &self.wait_recs, self.partial, self.alloc)?
+        } else {
+            None
+        };
         self.finished = true;
         Ok(())
     }
@@ -433,7 +443,8 @@ impl<A: Allocator + Copy> Report<A> {
     pub fn depth_samples(&self, into: &mut cap::Vec<DepthSample>) -> Result<(), TelemetryError> using alloc: Alloc<'_> {
         into.clear();
         let all: usize = self.workers.iter().fold(0usize, |sum, row| sum.saturating_add(row.pool.samples().count()));
-        into.try_reserve(all).map_err(|cause| TelemetryError::reservation::<DepthSample>("the report's depth samples", cause))?;
+        into.try_reserve(all)
+            .map_err(|cause| TelemetryError::reservation::<DepthSample>("the report's depth samples", cause))?;
         for row in self.workers.iter() {
             for sample in row.pool.samples() {
                 into.push(*sample);
@@ -589,7 +600,15 @@ impl<A: Allocator + Copy> fmt::Display for Report<A> {
             if p.tasks == 0 && p.working_ns == 0 {
                 continue;
             }
-            write!(f, "worker {}: working {}, parked {}, idle {}, {} tasks", row.worker, Ns(p.working_ns), Ns(p.parked_ns), Ns(p.idle_ns), Grouped(p.tasks))?;
+            write!(
+                f,
+                "worker {}: working {}, parked {}, idle {}, {} tasks",
+                row.worker,
+                Ns(p.working_ns),
+                Ns(p.parked_ns),
+                Ns(p.idle_ns),
+                Grouped(p.tasks)
+            )?;
             if p.failed > 0 {
                 write!(f, " ({} FAILED)", Grouped(p.failed))?;
             }
@@ -629,7 +648,15 @@ impl<A: Allocator + Copy> fmt::Display for Report<A> {
             if row.count == 0 {
                 continue;
             }
-            writeln!(f, "span {}: {}× {} (most {}), {}", Path(&row.path), Grouped(row.count), Ns(row.wall_ns), Ns(row.wall_most), Fields(&row.sum))?;
+            writeln!(
+                f,
+                "span {}: {}× {} (most {}), {}",
+                Path(&row.path),
+                Grouped(row.count),
+                Ns(row.wall_ns),
+                Ns(row.wall_most),
+                Fields(&row.sum)
+            )?;
         }
         if let Some(chain) = &self.chain {
             write!(f, "chain {}:", Ns(chain.total_ns))?;
@@ -645,7 +672,12 @@ impl<A: Allocator + Copy> fmt::Display for Report<A> {
                 write!(f, " … ({} links)", chain.len)?;
             }
             if chain.partial.tasks_past > 0 || chain.partial.waits_past > 0 {
-                write!(f, " (partial: {} tasks and {} waits past the caps)", Grouped(chain.partial.tasks_past), Grouped(chain.partial.waits_past))?;
+                write!(
+                    f,
+                    " (partial: {} tasks and {} waits past the caps)",
+                    Grouped(chain.partial.tasks_past),
+                    Grouped(chain.partial.waits_past)
+                )?;
             }
             writeln!(f)?;
         }

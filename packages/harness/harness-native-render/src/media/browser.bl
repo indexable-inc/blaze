@@ -99,13 +99,23 @@ impl Browsers {
 
     /// `view`'s frames now go to `surfaces` (slot order), `w` by `h` pixels, generation `generation`: wrap each once.
     /// Replaying a ring must not reset the GPU serials that protect its slots.
-    pub(crate) fn ring(&mut self, view: u64, generation: u32, w: u32, h: u32, surfaces: Vec<Surface>) -> Result<(), String> {
+    pub(crate) fn ring(
+        &mut self,
+        view: u64,
+        generation: u32,
+        w: u32,
+        h: u32,
+        surfaces: Vec<Surface>,
+    ) -> Result<(), String> {
         // Host generations use wrapping_add. Compare within the forward half of the sequence space.
         if self.views.get(&view).is_some_and(|v| !(1..=u32::MAX / 2).contains(&generation.wrapping_sub(v.generation))) {
             return Ok(());
         }
         if surfaces.is_empty() || surfaces.len() > usize::from(u8::MAX) {
-            return Err(format!("browser view {view}: ring generation {generation} carried {} surfaces", surfaces.len()));
+            return Err(format!(
+                "browser view {view}: ring generation {generation} carried {} surfaces",
+                surfaces.len()
+            ));
         }
         let mut slots: Vec<Slot> = Vec::with_capacity(surfaces.len()); // alloc: one ring's slots, kept until its next generation
         for (i, s) in surfaces.into_iter().enumerate() {
@@ -122,12 +132,15 @@ impl Browsers {
             if slots.iter().any(|other| other.id == slot.id)
                 || self.views.values().any(|old| old.slots.iter().any(|other| other.id == slot.id))
             {
-                return Err(format!("browser view {view}: ring generation {generation} slot {i} reuses a live IOSurface"));
+                return Err(format!(
+                    "browser view {view}: ring generation {generation} slot {i} reuses a live IOSurface"
+                ));
             }
             slots.push(slot);
         }
         // The previous generation's textures may still be bound by a pass in flight: its command buffer retains them.
-        self.views.insert(view, View { generation, slots, shown: None, pending: None, seq: None, seen: Instant::now() });
+        self.views
+            .insert(view, View { generation, slots, shown: None, pending: None, seq: None, seen: Instant::now() });
         Ok(())
     }
 
@@ -164,7 +177,8 @@ impl Browsers {
         }
         for (&view, v) in &mut self.views {
             let Some(slot) = v.pending else { continue };
-            let free = v.shown.map_or(true, |s| v.slots.get(usize::from(s)).is_some_and(|slot| slot.sampled.get() <= done));
+            let free =
+                v.shown.map_or(true, |s| v.slots.get(usize::from(s)).is_some_and(|slot| slot.sampled.get() <= done));
             if !free {
                 continue;
             }

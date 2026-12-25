@@ -21,9 +21,9 @@ use core::fmt;
 pub use blaze_glob::{Pattern, PatternError, Refusal};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 
+use blaze_file_system::{Dir, EntryKind, FsError, Rights};
 use blaze_path::{Path, PathError};
 use blaze_runtime::cx::Cx;
-use blaze_file_system::{Dir, EntryKind, FsError, Rights};
 
 /// A set of include/exclude glob rules evaluated in order (last matching rule wins, or any
 /// include matches if no exclude overrides it).
@@ -67,8 +67,7 @@ impl<'a, A: Allocator + Copy> GlobSet<'a, A> {
                 Some(rest) => (true, rest),
                 None => (false, raw),
             };
-            let pattern =
-                Pattern::new_in(body, alloc).map_err(|error| GlobSetError::Pattern { index, error })?;
+            let pattern = Pattern::new_in(body, alloc).map_err(|error| GlobSetError::Pattern { index, error })?;
             rules.try_push(GlobRule { pattern, exclude }).map_err(|r| GlobSetError::Alloc(r.why))?;
         }
         Ok(Self { rules })
@@ -169,7 +168,10 @@ mod tests {
 
     use super::*;
     use blaze_file_system::{Content, Durable};
-    use blaze_runtime::{io::{Io, Limits, SimWorld}, mem::TASK_FRAME};
+    use blaze_runtime::{
+        io::{Io, Limits, SimWorld},
+        mem::TASK_FRAME,
+    };
 
     #[test]
     fn glob_set_include_and_exclude() {
@@ -184,16 +186,11 @@ mod tests {
     fn glob_dir_walks_simulated_dir_confined() {
         let h = heap();
         let io = Io::simulated(SimWorld::new(7, Limits::USUAL));
-        let cx = io
-            .cx(core::time::Duration::from_secs(60), TASK_FRAME)
-            .expect("cx");
+        let cx = io.cx(core::time::Duration::from_secs(60), TASK_FRAME).expect("cx");
         let root = blaze_file_system::Fs::need(&io).expect("fs").root();
-        root.publish(&cx, &Path::new("src/lib.rs").expect("p"), Content::bytes(b""), Durable::No)
-            .expect("write");
-        root.publish(&cx, &Path::new("src/sub/mod.rs").expect("p"), Content::bytes(b""), Durable::No)
-            .expect("write");
-        root.publish(&cx, &Path::new("README.md").expect("p"), Content::bytes(b""), Durable::No)
-            .expect("write");
+        root.publish(&cx, &Path::new("src/lib.rs").expect("p"), Content::bytes(b""), Durable::No).expect("write");
+        root.publish(&cx, &Path::new("src/sub/mod.rs").expect("p"), Content::bytes(b""), Durable::No).expect("write");
+        root.publish(&cx, &Path::new("README.md").expect("p"), Content::bytes(b""), Durable::No).expect("write");
 
         let pat = Pattern::new_in("**/*.rs", h.alloc()).expect("pat");
         let alloc = h.alloc();

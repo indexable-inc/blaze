@@ -256,15 +256,7 @@ impl FieldDesc {
         ty_name: &'static str,
         type_tag_str: &'static str,
     ) -> Self {
-        Self {
-            name,
-            index,
-            offset,
-            size,
-            align,
-            ty_name,
-            type_tag: TypeTag::from_tag_str(type_tag_str),
-        }
+        Self { name, index, offset, size, align, ty_name, type_tag: TypeTag::from_tag_str(type_tag_str) }
     }
 
     /// Constructs a [`FieldDesc`] for a concrete field type `F` using `size_of::<F>()` and
@@ -311,18 +303,8 @@ pub struct TypeReflect {
 impl TypeReflect {
     /// Constructs a [`TypeReflect`] for concrete type `T` with its declared `fields`.
     #[inline]
-    pub const fn of<T>(
-        name: &'static str,
-        schema_hash: u128,
-        fields: &'static [FieldDesc],
-    ) -> Self {
-        Self {
-            name,
-            size: core::mem::size_of::<T>(),
-            align: core::mem::align_of::<T>(),
-            schema_hash,
-            fields,
-        }
+    pub const fn of<T>(name: &'static str, schema_hash: u128, fields: &'static [FieldDesc]) -> Self {
+        Self { name, size: core::mem::size_of::<T>(), align: core::mem::align_of::<T>(), schema_hash, fields }
     }
 
     /// Number of reflected fields.
@@ -442,20 +424,8 @@ mod tests {
             &[
                 FieldDesc::of::<f32>("x", 0, core::mem::offset_of!(Self, x), "f32", TypeTag::F32),
                 FieldDesc::of::<f32>("y", 1, core::mem::offset_of!(Self, y), "f32", TypeTag::F32),
-                FieldDesc::of::<bool>(
-                    "active",
-                    2,
-                    core::mem::offset_of!(Self, active),
-                    "bool",
-                    TypeTag::Bool,
-                ),
-                FieldDesc::of::<u64>(
-                    "id",
-                    3,
-                    core::mem::offset_of!(Self, id),
-                    "u64",
-                    TypeTag::U64,
-                ),
+                FieldDesc::of::<bool>("active", 2, core::mem::offset_of!(Self, active), "bool", TypeTag::Bool),
+                FieldDesc::of::<u64>("id", 3, core::mem::offset_of!(Self, id), "u64", TypeTag::U64),
             ],
         );
     }
@@ -502,9 +472,6 @@ mod tests {
             fields.get(3).and_then(|f| f.get("offset")).and_then(|v| v.as_int()).and_then(|n| n.as_u64()),
             Some(ok(u64::try_from(core::mem::offset_of!(Particle, id)))),
         );
-        assert_eq!(
-            fields.get(2).and_then(|f| f.get("tag")).and_then(|v| v.as_str()),
-            Some("bool"),
-        );
+        assert_eq!(fields.get(2).and_then(|f| f.get("tag")).and_then(|v| v.as_str()), Some("bool"),);
     }
 }

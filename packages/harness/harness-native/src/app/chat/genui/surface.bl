@@ -23,15 +23,15 @@
 //! time it ends, onTimeUpdate every [`TU_EVERY`] while it plays and once after a seek.
 use super::*;
 use control::arm;
+use core::cell::RefCell;
 use harness_native_api::{APP, HoverAmt};
 use harness_native_render::draw::Draw;
 use harness_native_render::media::{Input, Media, ShaderSpec, Spec as MediaSpec, Status, VideoSpec, VideoState};
 use harness_native_ui_input_api::Hovered;
 use harness_native_ui_layout_api::Aspect;
-use harness_native_ui_node_api::Laid;
 use harness_native_ui_motion_api::Pose;
+use harness_native_ui_node_api::Laid;
 use harness_native_ui_text_api::{Picture, Surface};
-use core::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -150,8 +150,15 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
     for (i, u) in us.iter().enumerate() {
         let name = name_of("uniforms", i, u)?;
         let lanes = match at(u, "lanes").as_u64() {
-            Some(n @ 1..=4) => usize::try_from(n).map_err(|error| format!("<Shader> uniform {name} lanes exceed usize: {error}"))?,
-            Some(_) | None => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} lanes is {}, not 1 to 4", control::describe(at(u, "lanes")))),
+            Some(n @ 1..=4) => {
+                usize::try_from(n).map_err(|error| format!("<Shader> uniform {name} lanes exceed usize: {error}"))?
+            }
+            Some(_) | None => {
+                return Err(format!(
+                    "<Shader> uniform \u{201C}{name}\u{201D} lanes is {}, not 1 to 4",
+                    control::describe(at(u, "lanes"))
+                ))
+            }
         };
         let mut value = [0.0f32; 4];
         match at(u, "value") {
@@ -160,12 +167,22 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
                     *lane = crate::app::scalar(x.as_f64().unwrap_or(0.0));
                 }
             }
-            v => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} value is {}, not 4 numbers", control::describe(v))),
+            v => {
+                return Err(format!(
+                    "<Shader> uniform \u{201C}{name}\u{201D} value is {}, not 4 numbers",
+                    control::describe(v)
+                ))
+            }
         }
         let from = match at(u, "from") {
             Value::Null => None,
             Value::Text(id) if !id.is_empty() => Some(id.as_str().to_owned()),
-            v => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} from is {}, not an id", control::describe(v))),
+            v => {
+                return Err(format!(
+                    "<Shader> uniform \u{201C}{name}\u{201D} from is {}, not an id",
+                    control::describe(v)
+                ))
+            }
         };
         uniforms.push(Uniform { name, value, from });
     }
@@ -175,7 +192,11 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
         let text = |k: &str| at(t, k).as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         let tex = match (at(t, "kind").as_str(), text("src"), text("ref")) {
             (Some("image"), Some(src), _) if src.starts_with('/') => Tex::Image(src),
-            (Some("video"), Some(src), _) if src.starts_with('/') || src.starts_with("http://") || src.starts_with("https://") => Tex::Video(src),
+            (Some("video"), Some(src), _)
+                if src.starts_with('/') || src.starts_with("http://") || src.starts_with("https://") =>
+            {
+                Tex::Video(src)
+            }
             (Some("ref"), _, Some(id)) => Tex::Ref(id),
             (Some(k @ ("image" | "video")), src, _) => {
                 return Err(format!(
@@ -185,7 +206,12 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
                 ));
             }
             (Some("ref"), ..) => return Err(format!("<Shader> texture \u{201C}{name}\u{201D} is a ref with no id")),
-            (k, ..) => return Err(format!("<Shader> texture \u{201C}{name}\u{201D} kind is {}, not image, video or ref", k.map_or("missing", |_| "unknown"))),
+            (k, ..) => {
+                return Err(format!(
+                    "<Shader> texture \u{201C}{name}\u{201D} kind is {}, not image, video or ref",
+                    k.map_or("missing", |_| "unknown")
+                ))
+            }
         };
         textures.push((name, tex));
     }
@@ -482,7 +508,9 @@ fn shader(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         (Some(p), _) => Some(("hn.GenShaderStatus", p, "error")),
         (None, Some(Status::Ready)) => None,
         (None, Some(Status::Paused(why))) => Some(("hn.GenShaderPaused", why, "muted")),
-        (None, Some(Status::Failed(why))) => Some(("hn.GenShaderStatus", format!("This shader could not be drawn: {why}"), "error")),
+        (None, Some(Status::Failed(why))) => {
+            Some(("hn.GenShaderStatus", format!("This shader could not be drawn: {why}"), "error"))
+        }
         (None, None | Some(Status::Building)) => Some(("hn.GenShaderStatus", "Building shader".to_owned(), "muted")),
     };
     let mut parts = vec![("pic", "hn.GenShaderPic")];
@@ -521,7 +549,10 @@ fn video(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let cell = b.cell;
     let media = b.live.as_deref().and_then(|l| l.surf.media.clone());
     let st: VideoState = media.as_ref().and_then(|m| m.borrow().video(e)).unwrap_or_default();
-    let natural = st.size.filter(|(w, h)| *w > 0 && *h > 0).map_or(VIDEO_SHAPE, |(w, h)| crate::app::scalar(f64::from(w) / f64::from(h)));
+    let natural = st
+        .size
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .map_or(VIDEO_SHAPE, |(w, h)| crate::app::scalar(f64::from(w) / f64::from(h)));
     let cover = prop(node, "fit").as_str() == Some("cover");
     let a = aspect(node);
     let shape = a.unwrap_or(natural);
@@ -559,7 +590,12 @@ fn video(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
             };
             (el.paused, el.muted, el.played || st.playing, scrub)
         }
-        None => (prop(node, "paused").as_bool().unwrap_or(prop(node, "autoplay") != &Value::Bool(true)), prop(node, "muted") != &Value::Bool(false), false, None),
+        None => (
+            prop(node, "paused").as_bool().unwrap_or(prop(node, "autoplay") != &Value::Bool(true)),
+            prop(node, "muted") != &Value::Bool(false),
+            false,
+            None,
+        ),
     };
     let poster = words(node, "poster");
     let controls = prop(node, "controls") != &Value::Bool(false);
@@ -629,7 +665,8 @@ fn video(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
                 arm(rail, scrubs.as_deref());
             }
             if let Some(t) = plate.part("elapsed") {
-                let said = if st.duration > 0.0 { format!("{} / {}", clock(at), clock(st.duration)) } else { clock(at) };
+                let said =
+                    if st.duration > 0.0 { format!("{} / {}", clock(at), clock(st.duration)) } else { clock(at) };
                 t.text(&said);
             }
         }
@@ -660,7 +697,9 @@ pub(super) fn resolve(b: &mut Budget<'_, '_>) {
             };
             let x = match b.ids.get(id) {
                 Some(Ref::Value(x)) => Some(crate::app::scalar(*x)),
-                Some(Ref::Video(k)) => Some(m.as_ref().and_then(|m| m.video(*k)).map_or(0.0, |st| crate::app::scalar(st.time))),
+                Some(Ref::Video(k)) => {
+                    Some(m.as_ref().and_then(|m| m.video(*k)).map_or(0.0, |st| crate::app::scalar(st.time)))
+                }
                 Some(r @ (Ref::Image(_) | Ref::Shader(_))) => {
                     problem.get_or_insert_with(|| {
                         format!(
@@ -685,7 +724,15 @@ pub(super) fn resolve(b: &mut Budget<'_, '_>) {
                 Tex::Image(src) => Input::Photo(src.clone()),
                 Tex::Video(src) => {
                     let key = player_key(e, slot);
-                    players.push(VideoSpec { key, src: src.clone(), looped: true, muted: true, play: true, seek: None, visible: false });
+                    players.push(VideoSpec {
+                        key,
+                        src: src.clone(),
+                        looped: true,
+                        muted: true,
+                        play: true,
+                        seek: None,
+                        visible: false,
+                    });
                     Input::Surface(key)
                 }
                 Tex::Ref(id) => match b.ids.get(id) {
@@ -763,7 +810,10 @@ impl App {
             ("mute", Some(El::Video(v))) => v.muted = !v.muted,
             ("resume", Some(El::Shader(s))) => s.resume = true,
             (_, None | Some(El::Shader(_) | El::Video(_))) => {
-                eprintln!("harness-native: genui: media action {a:?}: entity {e} is no {} in the cells drawn", if what == "resume" { "Shader" } else { "Video" });
+                eprintln!(
+                    "harness-native: genui: media action {a:?}: entity {e} is no {} in the cells drawn",
+                    if what == "resume" { "Shader" } else { "Video" }
+                );
                 return;
             }
         }
@@ -803,7 +853,9 @@ impl App {
             let visible = d.surface_keys.contains(&e);
             match el {
                 El::Shader(s) => {
-                    let pic = View::of(w.entity_from_id(e)).part("pic").and_then(|p| Some((p.id(), p.entity().try_cloned::<&Laid>()?)));
+                    let pic = View::of(w.entity_from_id(e))
+                        .part("pic")
+                        .and_then(|p| Some((p.id(), p.entity().try_cloned::<&Laid>()?)));
                     let Some((pic_id, l)) = pic.filter(|(_, l)| l.w > 0.0 && l.h > 0.0) else { continue };
                     if visible && s.animate {
                         s.time += dt;
@@ -851,7 +903,11 @@ impl App {
                     let st = m.video(e).unwrap_or_default();
                     let tell = |v: &VideoEl, t: f64, out: &mut Vec<(String, String, Value)>| {
                         if let Some(h) = &v.on_time {
-                            out.push((v.cell.clone(), h.clone(), if t.is_finite() { Value::Float(t) } else { Value::Null }));
+                            out.push((
+                                v.cell.clone(),
+                                h.clone(),
+                                if t.is_finite() { Value::Float(t) } else { Value::Null },
+                            ));
                         }
                     };
                     // Scrubbed: it seeks as the rail is dragged (telling at most every TU_EVERY), and says where it

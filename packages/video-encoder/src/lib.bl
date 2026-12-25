@@ -32,10 +32,7 @@ extern crate alloc;
 pub use blaze_video::*;
 
 #[cfg(target_os = "macos")]
-#[expect(
-    unsafe_code,
-    reason = "VideoToolbox, CoreVideo and CoreMedia are C APIs: every call, each with its SAFETY"
-)]
+#[expect(unsafe_code, reason = "VideoToolbox, CoreVideo and CoreMedia are C APIs: every call, each with its SAFETY")]
 mod videotoolbox;
 
 use core::alloc::Allocator;

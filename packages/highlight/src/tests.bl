@@ -9,59 +9,25 @@ fn sample(language: &crate::Language, text: &str, expected: &[(usize, usize, &st
 
 #[test]
 fn languages() {
-    sample(
-        &crate::BASH,
-        "echo \"x\" # y",
-        &[(0, 4, "function"), (5, 8, "string"), (9, 12, "comment")],
-    );
-    sample(
-        &crate::RUST,
-        "fn f() {}",
-        &[(0, 2, "keyword"), (3, 4, "function")],
-    );
+    sample(&crate::BASH, "echo \"x\" # y", &[(0, 4, "function"), (5, 8, "string"), (9, 12, "comment")]);
+    sample(&crate::RUST, "fn f() {}", &[(0, 2, "keyword"), (3, 4, "function")]);
     sample(&crate::RUST, "'a: 'x'", &[(0, 2, "label"), (4, 7, "string")]);
-    sample(
-        &crate::BLAZE,
-        "inline for",
-        &[(0, 6, "keyword"), (7, 10, "keyword")],
-    );
-    sample(
-        &crate::TYPESCRIPT,
-        "let n: number",
-        &[(0, 3, "keyword"), (7, 13, "type")],
-    );
+    sample(&crate::BLAZE, "inline for", &[(0, 6, "keyword"), (7, 10, "keyword")]);
+    sample(&crate::TYPESCRIPT, "let n: number", &[(0, 3, "keyword"), (7, 13, "type")]);
     sample(
         &crate::JAVASCRIPT,
         "this.x = 3",
-        &[
-            (0, 4, "variable.builtin"),
-            (5, 6, "property"),
-            (7, 8, "operator"),
-            (9, 10, "number"),
-        ],
+        &[(0, 4, "variable.builtin"), (5, 6, "property"), (7, 8, "operator"), (9, 10, "number")],
     );
-    sample(
-        &crate::PYTHON,
-        "def f():",
-        &[(0, 3, "keyword"), (4, 5, "function")],
-    );
-    sample(
-        &crate::JSON,
-        "{\"a\":true}",
-        &[(1, 4, "property"), (5, 9, "constant")],
-    );
+    sample(&crate::PYTHON, "def f():", &[(0, 3, "keyword"), (4, 5, "function")]);
+    sample(&crate::JSON, "{\"a\":true}", &[(1, 4, "property"), (5, 9, "constant")]);
 }
 
 #[test]
 fn user_delimiters() {
     let lang = crate::Language {
         regions: &[crate::Region {
-            open: "«",
-            close: "»",
-            kind: "aside",
-            multiline: true,
-            nested: true,
-            escape: None,
+            open: "«", close: "»", kind: "aside", multiline: true, nested: true, escape: None
         }],
         words: &[("then", "action")],
         ..crate::EMPTY
@@ -70,10 +36,7 @@ fn user_delimiters() {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-type Row(
-    after: crate::State,
-    spans: [(usize, usize, &'static str); 32],
-)
+type Row(after: crate::State, spans: [(usize, usize, &'static str); 32])
 
 fn row(lang: &crate::Language, source: &str, incoming: crate::State) -> Row {
     let mut spans = [(0, 0, ""); 32];
@@ -153,11 +116,7 @@ fn random_edits() {
             let old = bytes;
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             bytes[seed % old.len()] = alphabet[(seed >> 12) % alphabet.len()];
-            edit(
-                lang,
-                core::str::from_utf8(&old).unwrap(),
-                core::str::from_utf8(&bytes).unwrap(),
-            );
+            edit(lang, core::str::from_utf8(&old).unwrap(), core::str::from_utf8(&bytes).unwrap());
         }
     }
 }

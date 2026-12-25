@@ -18,23 +18,24 @@ use core::convert::Infallible;
 use core::fmt;
 use core::{hash::BuildHasher, hash::Hash, hash::Hasher};
 
+use crate::{GuardedVec, guard_filled, guard_vec, index, scratch_vec};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, Erased, cap};
-use crate::{GuardedVec, guard_filled, guard_vec, index, scratch_vec};
 
 use crate::{
+    VerifyError,
     body::{Bodies, BodyId, Datum, DatumId, Target},
     builder::BuildError,
     func::{
-        Block, BlockKind, CompoundRec, DataId, DataRec, DataRelocRec, Func, Inline,
-        InlinedRec, IntrinsicId, IntrinsicRec, NONE, ParamFactsRec, ParamKind, RefId,
-        RefKind, RefRec, SCOPE_IN, SCOPE_OUTSIDE, SigId, SigRec, View,
+        Block, BlockKind, CompoundRec, DataId, DataRec, DataRelocRec, Func, Inline, InlinedRec, IntrinsicId,
+        IntrinsicRec, NONE, ParamFactsRec, ParamKind, RefId, RefKind, RefRec, SCOPE_IN, SCOPE_OUTSIDE, SigId, SigRec,
+        View,
     },
     op::{Field, Layout, Op, Word, walk},
     simplify::dce::{EmptyReturn, empty_return},
     summary::{FnSummary, carried, forbids_splice},
     ty::Ty,
-    VerifyError, verify,
+    verify,
 };
 
 /// How much the trivial inliner may splice.
@@ -186,10 +187,7 @@ pub struct WithImported<'a, B: ?Sized> {
 impl<'a, B: Bodies + ?Sized> WithImported<'a, B> {
     #[inline]
     fn find(&self, reference: RefId) -> Option<&'a ImportedRef> {
-        let idx = self
-            .imported
-            .binary_search_by_key(&reference, |imp| imp.caller_ref)
-            .ok()?;
+        let idx = self.imported.binary_search_by_key(&reference, |imp| imp.caller_ref).ok()?;
         self.imported.get(idx)
     }
 }
@@ -304,9 +302,8 @@ fn inline_as<A: Allocator + Copy>(
     let (func, _imported) = emit(&nodes, &children, bodies, false, swap, &alloc)?;
     let mut read = guard_vec(cap::Vec::new(), scratch.handle());
     let count = nodes.len().saturating_sub(1);
-    read.try_reserve_exact(count).map_err(|cause| InlineError::Build(BuildError::Allocation {
-        inst: 0, table: "inlined body IDs", cause,
-    }))?;
+    read.try_reserve_exact(count)
+        .map_err(|cause| InlineError::Build(BuildError::Allocation { inst: 0, table: "inlined body IDs", cause }))?;
     read.extend_from_iter(nodes.iter().skip(1).map(|node| node.id));
     read.sort_unstable();
     read.dedup();
@@ -357,7 +354,10 @@ impl<B: Allocator> SummaryLookup for Map<BodyId, FnSummary, FixedState, B> {
 /// Parallel-friendly entry point used by [`crate::lto::lto_optimize_module_par`]: looks up
 /// immutable precomputed module summaries in `base` first and stores any newly computed external
 /// summaries in the worker-local `local` map without mutating `base`.
-#[expect(clippy::too_many_arguments, reason = "internal LTO inliner entry over view, root, bodies, weights, policy, base cache, local cache, and scratch allocator")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal LTO inliner entry over view, root, bodies, weights, policy, base cache, local cache, and scratch allocator"
+)]
 pub(crate) fn inline_guided_with_base_cache<A: Allocator + Copy>(
     view: View<'_>,
     root: BodyId,
@@ -369,10 +369,8 @@ pub(crate) fn inline_guided_with_base_cache<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<GuidedInlined<A>, InlineError> {
     let scratch = Erased::new(alloc);
-    let (nodes, children) =
-        plan_guided(view, root, bodies, weights, policy, base, local, &alloc, scratch.handle())?;
-    let (func, imported_refs) =
-        emit(&nodes, &children, bodies, policy.allow_external_refs, false, &alloc)?;
+    let (nodes, children) = plan_guided(view, root, bodies, weights, policy, base, local, &alloc, scratch.handle())?;
+    let (func, imported_refs) = emit(&nodes, &children, bodies, policy.allow_external_refs, false, &alloc)?;
     let mut read = Vec::with_capacity_in(nodes.len().saturating_sub(1), alloc);
     read.extend(nodes.iter().skip(1).map(|node| node.id));
     read.sort_unstable();
@@ -409,11 +407,8 @@ impl InlinePolicy {
             // return-only bodies available for call elimination even under noinline.
             Inline::Never => empty_return(body).is_some(),
             Inline::Always => true,
-            Inline::None | Inline::Hint => {
-                u32::try_from(body.len()).is_ok_and(|len| {
-                    len <= self.max_callee_insts.saturating_mul(self.hot_multiplier.max(1))
-                })
-            }
+            Inline::None | Inline::Hint => u32::try_from(body.len())
+                .is_ok_and(|len| len <= self.max_callee_insts.saturating_mul(self.hot_multiplier.max(1))),
         }
     }
 }
@@ -509,8 +504,8 @@ fn summary_of_with_base<A: Allocator + Copy>(
         // summary can price this site but cannot authorize the splice.
         summary.inline_attr = crate::func::FnAttrs(view.head.attrs).inline();
         summary.has_return = view.ops.contains(&Op::Return.to_byte());
-        summary.has_forbidden_ops = view.head.attrs & crate::func::FnAttrs::NAKED != 0
-            || (0..view.len()).any(|at| forbids_splice(view.op(at)));
+        summary.has_forbidden_ops =
+            view.head.attrs & crate::func::FnAttrs::NAKED != 0 || (0..view.len()).any(|at| forbids_splice(view.op(at)));
         // With references, closed_with must inspect the current operands
         // after pruning children, even if the previous body was closed.
         summary.is_closed = view.refs.is_empty();
@@ -604,10 +599,7 @@ fn closed_with<A: Allocator + Copy>(
 /// `blaze-emit`'s cleanup-call rule (a plain `Op::Call` inside cleanup aborts on panic rather
 /// than unwinding to an outer handler). Returns an empty vector when `view` has no cleanup or
 /// terminate blocks (fast path: zero allocation).
-fn cleanup_blocks<'a>(
-    view: View<'_>,
-    grant: Alloc<'a>,
-) -> Result<GuardedVec<'a, bool>, InlineError> {
+fn cleanup_blocks<'a>(view: View<'_>, grant: Alloc<'a>) -> Result<GuardedVec<'a, bool>, InlineError> {
     let blocks = view.blocks();
     let mut any = false;
     for b in 0..blocks {
@@ -647,7 +639,9 @@ fn cleanup_blocks<'a>(
             }
         };
         if matches!(op, Op::Invoke | Op::InvokeIndirect) {
-            let &normal = view.data.get(term)
+            let &normal = view
+                .data
+                .get(term)
                 .and_then(|&d| usize::try_from(d).ok())
                 .and_then(|start| start.checked_add(2))
                 .and_then(|idx| view.extra.get(idx))
@@ -728,10 +722,11 @@ fn residual_eh_with<A: Allocator + Copy>(
                 continue;
             }
             if let Some(&child) = children.get(&(n, at)) {
-                let c_eh = usize::try_from(child)
-                    .ok()
-                    .and_then(|ci| child_eh.get(ci).copied())
-                    .unwrap_or(ResidualEh { may_unwind: true, has_inner_eh: true, has_resume: true });
+                let c_eh = usize::try_from(child).ok().and_then(|ci| child_eh.get(ci).copied()).unwrap_or(ResidualEh {
+                    may_unwind: true,
+                    has_inner_eh: true,
+                    has_resume: true,
+                });
                 out.may_unwind |= c_eh.may_unwind;
                 out.has_inner_eh |= c_eh.has_inner_eh;
                 out.has_resume |= c_eh.has_resume;
@@ -740,10 +735,11 @@ fn residual_eh_with<A: Allocator + Copy>(
             }
         } else if matches!(op, Op::Invoke | Op::InvokeIndirect) {
             if let Some(&child) = children.get(&(n, at)) {
-                let c_eh = usize::try_from(child)
-                    .ok()
-                    .and_then(|ci| child_eh.get(ci).copied())
-                    .unwrap_or(ResidualEh { may_unwind: true, has_inner_eh: true, has_resume: true });
+                let c_eh = usize::try_from(child).ok().and_then(|ci| child_eh.get(ci).copied()).unwrap_or(ResidualEh {
+                    may_unwind: true,
+                    has_inner_eh: true,
+                    has_resume: true,
+                });
                 out.may_unwind |= c_eh.may_unwind;
                 out.has_inner_eh |= c_eh.may_unwind || c_eh.has_inner_eh;
             } else {
@@ -792,8 +788,9 @@ fn features_fit(required: &[u8], available: &[u8]) -> bool {
     }
     let positive = |token: &[u8]| token.len() > 1 && token.first() == Some(&b'+');
     let have = available.split(|&b| b == b',');
-    have.clone().all(positive) && (required.is_empty()
-        || required.split(|&b| b == b',').all(|req| positive(req) && have.clone().any(|f| f == req)))
+    have.clone().all(positive)
+        && (required.is_empty()
+            || required.split(|&b| b == b',').all(|req| positive(req) && have.clone().any(|f| f == req)))
 }
 
 /// Cloning a local allocation changes its address relative to residual
@@ -814,8 +811,7 @@ pub(crate) fn local_data_stays_private(view: View<'_>) -> bool {
         let mut exposed = false;
         let complete = view.try_each_value(at, |v| {
             let source = index(v);
-            exposed |= view.op(source) == Op::DataAddr
-                && view.data.get(source).is_none_or(|&r| local(r));
+            exposed |= view.op(source) == Op::DataAddr && view.data.get(source).is_none_or(|&r| local(r));
         });
         if exposed || complete.is_none() {
             return false;
@@ -855,10 +851,7 @@ fn check_legal(
         return Ok(false);
     }
     if callee.head.ptr_bits != root.head.ptr_bits {
-        return Err(InlineError::Refused {
-            inst: at,
-            what: "a callee of another pointer width than its caller",
-        });
+        return Err(InlineError::Refused { inst: at, what: "a callee of another pointer width than its caller" });
     }
     // Never a body already on the inlining stack.
     let mut up = n;
@@ -906,8 +899,12 @@ fn check_legal(
             let Some(facts) = callee.facts(param) else { return Ok(false) };
             let Some(source) = view.facts(actual) else { return Ok(false) };
             // Limit private stack copies to small, naturally supported slots.
-            if Ty(param.ty) != Ty::PTR || facts.size == 0 || facts.size > 256 || facts.align > 4
-                || facts.size != source.size || facts.align != source.align
+            if Ty(param.ty) != Ty::PTR
+                || facts.size == 0
+                || facts.size > 256
+                || facts.align > 4
+                || facts.size != source.size
+                || facts.align != source.align
             {
                 return Ok(false);
             }
@@ -931,10 +928,7 @@ fn check_legal(
             }
             let members = view.members(has);
             if members.len() != many.len()
-                || !members
-                    .iter()
-                    .zip(many.iter())
-                    .all(|(&m, ret)| m == ret.ty && Ty(m).compound_row().is_none())
+                || !members.iter().zip(many.iter()).all(|(&m, ret)| m == ret.ty && Ty(m).compound_row().is_none())
             {
                 return Ok(false);
             }
@@ -1009,10 +1003,7 @@ fn candidate_trivial<'a, 'v, A: Allocator + Copy>(
     };
     let root = root_node.view;
     if callee.head.ptr_bits != root.head.ptr_bits {
-        return Err(InlineError::Refused {
-            inst: at,
-            what: "a callee of another pointer width than its caller",
-        });
+        return Err(InlineError::Refused { inst: at, what: "a callee of another pointer width than its caller" });
     }
     if caller.depth >= bound.depth {
         return Ok(None);
@@ -1070,10 +1061,9 @@ fn plan_trivial<'a, 'v, A: Allocator + Copy>(
     while let Some(top) = stack.last_mut() {
         let (n, at) = (top.0, top.1);
         let Ok(node_idx) = usize::try_from(n) else { return Err(too_large("inlined bodies")) };
-        let caller = nodes.get(node_idx).ok_or(InlineError::Refused {
-            inst: at,
-            what: "caller missing from the trivial inline plan",
-        })?;
+        let caller = nodes
+            .get(node_idx)
+            .ok_or(InlineError::Refused { inst: at, what: "caller missing from the trivial inline plan" })?;
         let body = caller.view;
         if at == body.len() {
             let callee_summary = top.4;
@@ -1081,9 +1071,9 @@ fn plan_trivial<'a, 'v, A: Allocator + Copy>(
             if let Some(summary) = callee_summary {
                 if !closed_with(body, summary, n, &children)? {
                     for node in nodes.iter().skip(node_idx) {
-                        used = used.checked_sub(trivial_growth(node.view)).ok_or(InlineError::Refused {
-                            inst: at, what: "inconsistent trivial inline growth",
-                        })?;
+                        used = used
+                            .checked_sub(trivial_growth(node.view))
+                            .ok_or(InlineError::Refused { inst: at, what: "inconsistent trivial inline growth" })?;
                         let _removed = children.remove(&(node.parent, node.site));
                     }
                     nodes.truncate(node_idx);
@@ -1141,11 +1131,7 @@ struct BlockLoop {
 
 /// Compute natural loop depth and co-execution runs on the original CFG. Planning
 /// precedes emission, so splitting a block for a splice cannot split its run.
-fn block_loops<'a>(
-    view: View<'_>,
-    inherited: u8,
-    grant: Alloc<'a>,
-) -> Result<GuardedVec<'a, BlockLoop>, InlineError> {
+fn block_loops<'a>(view: View<'_>, inherited: u8, grant: Alloc<'a>) -> Result<GuardedVec<'a, BlockLoop>, InlineError> {
     let blocks = view.blocks();
     let mut loops = guard_filled(blocks, BlockLoop { depth: inherited, run: 0 }, grant);
     if blocks <= 1 {
@@ -1398,7 +1384,8 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
     let Some(&root_node) = nodes.first() else {
         return Ok(());
     };
-    if caller.depth >= policy.max_depth || root_node.view.len() >= MAX_CALLER_INSTS
+    if caller.depth >= policy.max_depth
+        || root_node.view.len() >= MAX_CALLER_INSTS
         || root_node.view.blocks() >= MAX_CALLER_BLOCKS
     {
         return Ok(());
@@ -1411,9 +1398,11 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
     for b in 0..blocks {
         let block = Block(row(b, "inline loop blocks")?);
         let block_kind = view.block_kind(block);
-        let in_cleanup = (caller.invoke_unwind_kind.is_none() && caller.in_cleanup) || cleanup.get(b).copied().unwrap_or(false);
+        let in_cleanup =
+            (caller.invoke_unwind_kind.is_none() && caller.in_cleanup) || cleanup.get(b).copied().unwrap_or(false);
         let BlockLoop { depth: loop_depth, run } = *loops.get(b).ok_or_else(|| InlineError::Refused {
-            inst: view.terminator(block), what: "missing inline loop metadata",
+            inst: view.terminator(block),
+            what: "missing inline loop metadata",
         })?;
         for at in view.block(block) {
             let Some(cs) = call_site(view, at) else {
@@ -1437,9 +1426,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                 continue;
             }
             let summary = summary_of_with_base(id, callee, base, summaries, alloc)?;
-            if (summary.inline_attr == Inline::Never && !eliminate)
-                || summary.has_forbidden_ops
-                || !summary.has_return
+            if (summary.inline_attr == Inline::Never && !eliminate) || summary.has_forbidden_ops || !summary.has_return
             {
                 continue;
             }
@@ -1477,14 +1464,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                 if k < 64 {
                     let bit = 1u64 << k;
                     if (summary.const_param_mask & bit) != 0
-                        && matches!(
-                            arg_op,
-                            Op::Iconst
-                                | Op::IconstWide
-                                | Op::Fconst
-                                | Op::FconstWide
-                                | Op::Null
-                        )
+                        && matches!(arg_op, Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Null)
                     {
                         const_hits += 1;
                     }
@@ -1496,9 +1476,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                                 .and_then(|&d| usize::try_from(d).ok())
                                 .and_then(|start| view.extra.get(start))
                                 .and_then(|&base| usize::try_from(base).ok())
-                                .is_some_and(|base_idx| {
-                                    base_idx < view.len() && view.op(base_idx) == Op::SlotAddr
-                                }));
+                                .is_some_and(|base_idx| base_idx < view.len() && view.op(base_idx) == Op::SlotAddr));
                     if (summary.sroa_ptr_param_mask & bit) != 0 && is_slot_ptr {
                         sroa_hits += 1;
                     }
@@ -1508,30 +1486,22 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                 }
             }
 
-            let base_cost = u64::from(summary.insts)
-                + if summary.has_loops && !always { 16 } else { 0 };
+            let base_cost = u64::from(summary.insts) + if summary.has_loops && !always { 16 } else { 0 };
             let at_u32 = row(at, "inline call sites")?;
             let own_weight = weights.weight(caller.id, at_u32);
-            let site_weight = if n == 0 {
-                own_weight
-            } else {
-                own_weight.max(caller.site_weight)
-            };
+            let site_weight = if n == 0 { own_weight } else { own_weight.max(caller.site_weight) };
             if !always {
                 let mut threshold = u64::from(policy.cost_threshold);
                 if summary.inline_attr == Inline::Hint {
                     threshold = threshold.saturating_mul(2);
                 }
-                let is_hot =
-                    site_weight >= policy.hot_weight_threshold || loop_depth > 0;
+                let is_hot = site_weight >= policy.hot_weight_threshold || loop_depth > 0;
                 if is_hot {
                     threshold = threshold.saturating_mul(u64::from(policy.hot_multiplier.max(1)));
                 }
                 if loop_depth > 1 {
-                    threshold = threshold.saturating_add(
-                        u64::from(policy.cost_threshold)
-                            .saturating_mul(u64::from(loop_depth - 1)),
-                    );
+                    threshold = threshold
+                        .saturating_add(u64::from(policy.cost_threshold).saturating_mul(u64::from(loop_depth - 1)));
                 }
                 threshold = threshold
                     .saturating_add(const_hits.saturating_mul(16))
@@ -1546,15 +1516,10 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
             let w = site_weight.saturating_add(1).min(1u64 << 36);
             let loop_mult = 1u64 << loop_depth.min(6);
             let hint_mult = if summary.inline_attr == Inline::Hint { 2u64 } else { 1u64 };
-            let spec_pct = 100u64
-                + const_hits.saturating_mul(40)
-                + sroa_hits.saturating_mul(60)
-                + devirt_hits.saturating_mul(50);
-            let score = w
-                .saturating_mul(loop_mult)
-                .saturating_mul(hint_mult)
-                .saturating_mul(spec_pct)
-                / base_cost.max(1);
+            let spec_pct =
+                100u64 + const_hits.saturating_mul(40) + sroa_hits.saturating_mul(60) + devirt_hits.saturating_mul(50);
+            let score =
+                w.saturating_mul(loop_mult).saturating_mul(hint_mult).saturating_mul(spec_pct) / base_cost.max(1);
 
             let root_site = if n == 0 { at_u32 } else { root_site_for_node };
             heap.push(SiteCandidate {
@@ -1652,7 +1617,8 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
             // A literal replaces the call in place, and void removes it entirely.
             0
         } else {
-            body.len().checked_sub(sig.params.len())
+            body.len()
+                .checked_sub(sig.params.len())
                 .and_then(|n| n.checked_add(sig.rets.len()))
                 .and_then(|n| n.checked_add(3 * (invoke + copies)))
                 .ok_or_else(invalid)?
@@ -1682,9 +1648,7 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
         let added_blocks = if cand.eliminate {
             0
         } else {
-            body.blocks().checked_add(1 + invoke)
-                .and_then(|n| n.checked_add(splits))
-                .ok_or_else(invalid)?
+            body.blocks().checked_add(1 + invoke).and_then(|n| n.checked_add(splits)).ok_or_else(invalid)?
         };
         if added_blocks > MAX_CALLER_BLOCKS.saturating_sub(blocks) {
             continue;
@@ -1726,17 +1690,7 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
             continue;
         }
         enqueue_sites(
-            &raw_nodes,
-            child,
-            cand.root_site,
-            bodies,
-            weights,
-            policy,
-            base,
-            summaries,
-            &mut heap,
-            alloc,
-            grant,
+            &raw_nodes, child, cand.root_site, bodies, weights, policy, base, summaries, &mut heap, alloc, grant,
         )?;
     }
 
@@ -1777,9 +1731,7 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
                 let cleanup = cleanup_blocks(node.view, grant)?;
                 let eh = residual_eh_with(node.view, i_u32, &raw_children, &node_eh, &cleanup);
                 *node_eh.get_mut(i).ok_or_else(invalid)? = eh;
-                if matches!(node.invoke_unwind_kind, Some(BlockKind::Catch | BlockKind::Terminate))
-                    && eh.has_inner_eh
-                {
+                if matches!(node.invoke_unwind_kind, Some(BlockKind::Catch | BlockKind::Terminate)) && eh.has_inner_eh {
                     keep = false;
                 }
                 if node.invoke_unwind_kind.is_none() && node.in_cleanup && (eh.has_resume || eh.has_inner_eh) {
@@ -1810,8 +1762,7 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
     for i in 1..raw_nodes.len() {
         if *alive.get(i).ok_or_else(invalid)? {
             let node = raw_nodes.get(i).ok_or_else(invalid)?;
-            adj.get_mut(index(node.parent)).ok_or_else(invalid)?
-                .push((node.site, row(i, "inlined bodies")?));
+            adj.get_mut(index(node.parent)).ok_or_else(invalid)?.push((node.site, row(i, "inlined bodies")?));
         }
     }
     for list in adj.iter_mut() {
@@ -1929,12 +1880,7 @@ fn intern<A: Allocator + Copy>(
 
 /// Resolves the semantic [`Target`] of a non-data reference in `body`, checking both
 /// [`Bodies::target`] and (for `RefKind::Func`) [`Bodies::callee`].
-fn resolve_semantic_target(
-    bodies: &dyn Bodies,
-    body: BodyId,
-    reference: RefId,
-    kind: RefKind,
-) -> Option<Target> {
+fn resolve_semantic_target(bodies: &dyn Bodies, body: BodyId, reference: RefId, kind: RefKind) -> Option<Target> {
     if let Some(target) = bodies.target(body, reference) {
         return Some(target);
     }
@@ -2009,7 +1955,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
     fn seed_interners(&mut self) -> Result<(), InlineError> {
         let out = &self.out;
         for (i, rec) in out.compounds.iter().enumerate() {
-            let members = segment(&out.compound_tys, rec.first, index(rec.len)).ok_or(missing(0, "invalid compound_tys range"))?;
+            let members =
+                segment(&out.compound_tys, rec.first, index(rec.len)).ok_or(missing(0, "invalid compound_tys range"))?;
             let _row = self.compound_rows.entry(hash_val(members)).or_insert(row(i, "compounds")?);
         }
         for (i, &rec) in out.param_facts.iter().enumerate() {
@@ -2022,7 +1969,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             let _row = self.sig_rows.entry(h).or_insert(row(i, "sigs")?);
         }
         for (i, rec) in out.intrinsics.iter().enumerate() {
-            let name = segment(&out.names, rec.name_first, index(rec.name_len)).ok_or(missing(0, "invalid names range"))?;
+            let name =
+                segment(&out.names, rec.name_first, index(rec.name_len)).ok_or(missing(0, "invalid names range"))?;
             let h = hash_val((rec.sig, name));
             let _row = self.intrinsic_rows.entry(h).or_insert(row(i, "intrinsics")?);
         }
@@ -2034,9 +1982,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
                 let slot = self.next_place.get_mut(k_idx).ok_or(missing(0, "unknown reference kind"))?;
                 *slot = (*slot).max(next);
                 if kind != RefKind::Data && self.allow_external_refs {
-                    if let Some(target) =
-                        resolve_semantic_target(self.bodies, root_id, RefId(row(i, "refs")?), kind)
-                    {
+                    if let Some(target) = resolve_semantic_target(self.bodies, root_id, RefId(row(i, "refs")?), kind) {
                         let _row = self.target_ref_rows.entry((rec.kind, target)).or_insert(row(i, "refs")?);
                     }
                 }
@@ -2103,7 +2049,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         }
         let view = self.nodes.get(index(frame)).ok_or(missing(0, "missing inline node"))?.view;
         let rec = *view.compounds.get(index(compound)).ok_or(missing(0, "missing compounds row"))?;
-        let members = segment(view.compound_tys, rec.first, index(rec.len)).ok_or(missing(0, "invalid compound_tys range"))?;
+        let members =
+            segment(view.compound_tys, rec.first, index(rec.len)).ok_or(missing(0, "invalid compound_tys range"))?;
         let rows = row(self.out.compounds.len(), "compounds")?;
         let hash = hash_val(members);
         let out = &mut self.out;
@@ -2130,7 +2077,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         }
         let view = self.nodes.get(index(frame)).ok_or(missing(0, "missing inline node"))?.view;
         let mut rec = *view.param_facts.get(index(facts) - 1).ok_or(missing(0, "missing param_facts row"))?;
-        rec.range = remap_range(rec.range, self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.range_off)?;
+        rec.range =
+            remap_range(rec.range, self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.range_off)?;
         let at = match self.fact_rows.get(&rec) {
             Some(&at) => at,
             None => {
@@ -2148,8 +2096,11 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         if self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(sig);
         }
-        let cached = *self.frames.get(index(frame))
-            .and_then(|f| f.sigs.get(index(sig))).ok_or(missing(0, "invalid frame sigs row"))?;
+        let cached = *self
+            .frames
+            .get(index(frame))
+            .and_then(|f| f.sigs.get(index(sig)))
+            .ok_or(missing(0, "invalid frame sigs row"))?;
         if cached != NONE {
             return Ok(cached);
         }
@@ -2184,8 +2135,11 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
                 at
             }
         };
-        *self.frames.get_mut(index(frame))
-            .and_then(|f| f.sigs.get_mut(index(sig))).ok_or(missing(0, "invalid frame sigs row"))? = at;
+        *self
+            .frames
+            .get_mut(index(frame))
+            .and_then(|f| f.sigs.get_mut(index(sig)))
+            .ok_or(missing(0, "invalid frame sigs row"))? = at;
         Ok(at)
     }
 
@@ -2194,8 +2148,11 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         if self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(intrinsic);
         }
-        let cached = *self.frames.get(index(frame))
-            .and_then(|f| f.intrinsics.get(index(intrinsic))).ok_or(missing(0, "invalid frame intrinsics row"))?;
+        let cached = *self
+            .frames
+            .get(index(frame))
+            .and_then(|f| f.intrinsics.get(index(intrinsic)))
+            .ok_or(missing(0, "invalid frame intrinsics row"))?;
         if cached != NONE {
             return Ok(cached);
         }
@@ -2219,8 +2176,11 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
                 at
             }
         };
-        *self.frames.get_mut(index(frame))
-            .and_then(|f| f.intrinsics.get_mut(index(intrinsic))).ok_or(missing(0, "invalid frame intrinsics row"))? = at;
+        *self
+            .frames
+            .get_mut(index(frame))
+            .and_then(|f| f.intrinsics.get_mut(index(intrinsic)))
+            .ok_or(missing(0, "invalid frame intrinsics row"))? = at;
         Ok(at)
     }
 
@@ -2237,8 +2197,11 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         if self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(reference);
         }
-        let cached = *self.frames.get(index(frame))
-            .and_then(|f| f.refs.get(index(reference))).ok_or(missing(0, "invalid frame refs row"))?;
+        let cached = *self
+            .frames
+            .get(index(frame))
+            .and_then(|f| f.refs.get(index(reference)))
+            .ok_or(missing(0, "invalid frame refs row"))?;
         if cached != NONE {
             return Ok(cached);
         }
@@ -2253,8 +2216,11 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             let place = rec.place;
             // Copy each source row once even across repeated splices.
             if let Some(&at) = self.data_ref_rows.get(&(node.id, place)) {
-                *self.frames.get_mut(index(frame))
-                    .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = at;
+                *self
+                    .frames
+                    .get_mut(index(frame))
+                    .and_then(|f| f.refs.get_mut(index(reference)))
+                    .ok_or(missing(0, "invalid frame refs row"))? = at;
                 return Ok(at);
             }
             let data = *view.datas.get(index(place)).ok_or(missing(0, "missing data row"))?;
@@ -2294,8 +2260,11 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             let at = append_offset(self.out.refs.len(), 1, "refs")?;
             self.out.refs.push(RefRec { place: new_place, kind: RefKind::Data.to_word() });
             let _previous = self.data_ref_rows.insert((node.id, place), at);
-            *self.frames.get_mut(index(frame))
-                .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = at;
+            *self
+                .frames
+                .get_mut(index(frame))
+                .and_then(|f| f.refs.get_mut(index(reference)))
+                .ok_or(missing(0, "invalid frame refs row"))? = at;
             return Ok(at);
         }
 
@@ -2310,13 +2279,19 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         let source_ref = RefId(reference);
         let semantic = resolve_semantic_target(self.bodies, node.id, source_ref, kind);
         if let Some(&existing) = semantic.and_then(|target| self.target_ref_rows.get(&(rec.kind, target))) {
-            *self.frames.get_mut(index(frame))
-                .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = existing;
+            *self
+                .frames
+                .get_mut(index(frame))
+                .and_then(|f| f.refs.get_mut(index(reference)))
+                .ok_or(missing(0, "invalid frame refs row"))? = existing;
             return Ok(existing);
         }
         if let Some(&existing) = self.source_ref_rows.get(&(node.id, source_ref)) {
-            *self.frames.get_mut(index(frame))
-                .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = existing;
+            *self
+                .frames
+                .get_mut(index(frame))
+                .and_then(|f| f.refs.get_mut(index(reference)))
+                .ok_or(missing(0, "invalid frame refs row"))? = existing;
             return Ok(existing);
         }
 
@@ -2324,24 +2299,20 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         let k_idx = index(rec.kind);
         let next = self.next_place.get_mut(k_idx).ok_or(missing(inst, "unknown reference kind"))?;
         let new_place = *next;
-        *next = new_place
-            .checked_add(1)
-            .ok_or(too_large("refs"))?;
+        *next = new_place.checked_add(1).ok_or(too_large("refs"))?;
         let new_rec = RefRec { place: new_place, kind: rec.kind };
         let at = append_offset(self.out.refs.len(), 1, "refs")?;
         self.out.refs.push(new_rec);
-        self.imported_refs.push(ImportedRef {
-            caller_ref: RefId(at),
-            source_body: node.id,
-            source_ref,
-            rec: new_rec,
-        });
+        self.imported_refs.push(ImportedRef { caller_ref: RefId(at), source_body: node.id, source_ref, rec: new_rec });
         if let Some(target) = semantic {
             let _previous = self.target_ref_rows.insert((rec.kind, target), at);
         }
         let _previous = self.source_ref_rows.insert((node.id, source_ref), at);
-        *self.frames.get_mut(index(frame))
-            .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = at;
+        *self
+            .frames
+            .get_mut(index(frame))
+            .and_then(|f| f.refs.get_mut(index(reference)))
+            .ok_or(missing(0, "invalid frame refs row"))? = at;
         Ok(at)
     }
 
@@ -2351,8 +2322,11 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         if self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(reference);
         }
-        let cached = *self.frames.get(index(frame))
-            .and_then(|f| f.refs.get(index(reference))).ok_or(missing(0, "invalid frame refs row"))?;
+        let cached = *self
+            .frames
+            .get(index(frame))
+            .and_then(|f| f.refs.get(index(reference)))
+            .ok_or(missing(0, "invalid frame refs row"))?;
         if cached != NONE {
             return Ok(cached);
         }
@@ -2473,9 +2447,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             Layout::Data(Field::Ref) => self.reference(frame, raw, at)?,
             Layout::Data(Field::Imm) => raw,
             Layout::Data(
-                Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
-                | Field::Sig | Field::Intrinsic | Field::Asm | Field::Block
-                | Field::Target | Field::Values | Field::Blocks | Field::Mask
+                Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw | Field::Sig | Field::Intrinsic
+                | Field::Asm | Field::Block | Field::Target | Field::Values | Field::Blocks | Field::Mask
                 | Field::Const | Field::Cases,
             ) => return Err(InlineError::Refused { inst: at, what: "an unsupported inline operand layout" }),
             Layout::Extra(fields) => {
@@ -2487,31 +2460,26 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         };
         let attrs = self.attrs(frame, *view.attrs.get(at).ok_or(missing(at, "missing instruction attrs"))?)?;
         let loc = self.loc(frame, *view.locs.get(at).ok_or(missing(at, "missing instruction locs"))?)?;
-        let made = self.raw(op, *view.flags.get(at).ok_or(missing(at, "missing instruction flags"))?, ty, data, attrs, loc)?;
-        *self.frames.get_mut(index(frame))
-            .and_then(|f| f.values.get_mut(at)).ok_or(missing(0, "invalid frame values row"))? = made;
+        let made =
+            self.raw(op, *view.flags.get(at).ok_or(missing(at, "missing instruction flags"))?, ty, data, attrs, loc)?;
+        *self
+            .frames
+            .get_mut(index(frame))
+            .and_then(|f| f.values.get_mut(at))
+            .ok_or(missing(0, "invalid frame values row"))? = made;
         Ok(())
     }
 
     fn is_cleanup(&self, frame: u32, block: u32) -> bool {
         let Ok(f_idx) = usize::try_from(frame) else { return false };
         let Ok(b_idx) = usize::try_from(block) else { return false };
-        self.frame_cleanup
-            .get(f_idx)
-            .and_then(|v| v.get(b_idx).copied())
-            .unwrap_or(false)
+        self.frame_cleanup.get(f_idx).and_then(|v| v.get(b_idx).copied()).unwrap_or(false)
     }
 
     /// Rewrites an un-spliced `Op::Call` or `Op::CallIndirect` at `at` in a non-cleanup block of
     /// `frame` into `Op::Invoke` / `Op::InvokeIndirect` targeting `ut` (enclosing caller unwind
     /// pad), splitting the current block immediately into a fresh normal/cold continuation block.
-    fn copy_as_invoke(
-        &mut self,
-        frame: u32,
-        block: u32,
-        at: usize,
-        ut: UnwindTarget,
-    ) -> Result<(), InlineError> {
+    fn copy_as_invoke(&mut self, frame: u32, block: u32, at: usize, ut: UnwindTarget) -> Result<(), InlineError> {
         let Ok(f_idx) = usize::try_from(frame) else {
             return Err(InlineError::Refused { inst: at, what: "a frame index past usize" });
         };
@@ -2571,8 +2539,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         let loc = self.loc(frame, *view.locs.get(at).ok_or(missing(at, "missing instruction locs"))?)?;
         let flags = *view.flags.get(at).ok_or(missing(at, "missing instruction flags"))?;
         let made = self.raw(invoke_op, flags, ty, start, attrs, loc)?;
-        *self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(at))
-            .ok_or(missing(at, "missing output slot"))? = made;
+        *self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(at)).ok_or(missing(at, "missing output slot"))? =
+            made;
         let cont_kind = match view.block_kind(Block(block)) {
             BlockKind::Normal => BlockKind::Normal,
             BlockKind::Cold | BlockKind::Cleanup | BlockKind::Catch | BlockKind::Terminate => BlockKind::Cold,
@@ -2586,12 +2554,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
 
     /// Rewrites an inlined frame's `Op::Resume(exc)` into `Op::Jump(resume_body(ut), [exc])`
     /// so unwinding transfers directly into the enclosing caller's split landing-pad body.
-    fn resume_to_unwind(
-        &mut self,
-        frame: u32,
-        at: usize,
-        ut: UnwindTarget,
-    ) -> Result<(), InlineError> {
+    fn resume_to_unwind(&mut self, frame: u32, at: usize, ut: UnwindTarget) -> Result<(), InlineError> {
         let Ok(f_idx) = usize::try_from(frame) else {
             return Err(InlineError::Refused { inst: at, what: "a frame index past usize" });
         };
@@ -2636,7 +2599,10 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             }
             let p0 = params.start;
             let landing_num = self.begin(kind)?;
-            *self.frames.get_mut(f_idx).and_then(|f| f.blocks.get_mut(b_idx))
+            *self
+                .frames
+                .get_mut(f_idx)
+                .and_then(|f| f.blocks.get_mut(b_idx))
                 .ok_or(missing(0, "missing output slot"))? = landing_num;
             let p_ty = self.ty(frame, Ty(*view.tys.get(p0).ok_or(missing(p0, "missing instruction tys"))?))?;
             let p_flags = *view.flags.get(p0).ok_or(missing(p0, "missing instruction flags"))?;
@@ -2654,24 +2620,27 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             if actual_body != body_num {
                 return Err(InlineError::Refused { inst: p0, what: "landing split block id mismatch" });
             }
-            *self.frames.get_mut(f_idx).and_then(|f| f.resume_bodies.get_mut(b_idx))
+            *self
+                .frames
+                .get_mut(f_idx)
+                .and_then(|f| f.resume_bodies.get_mut(b_idx))
                 .ok_or(missing(0, "missing output slot"))? = actual_body;
             let body_param = self.raw(Op::Param, p_flags, p_ty, 0, p_attrs, p_loc)?;
-            *self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(p0))
-                .ok_or(missing(p0, "missing output slot"))? = body_param;
+            *self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(p0)).ok_or(missing(p0, "missing output slot"))? =
+                body_param;
             return Ok(params.end);
         }
         let number = self.begin(kind)?;
-        *self.frames.get_mut(f_idx).and_then(|f| f.blocks.get_mut(b_idx))
-            .ok_or(missing(0, "missing output slot"))? = number;
+        *self.frames.get_mut(f_idx).and_then(|f| f.blocks.get_mut(b_idx)).ok_or(missing(0, "missing output slot"))? =
+            number;
         for at in params.start..params.end {
             let ty = self.ty(frame, Ty(*view.tys.get(at).ok_or(missing(at, "missing instruction tys"))?))?;
             let flags = *view.flags.get(at).ok_or(missing(at, "missing instruction flags"))?;
             let attrs = self.attrs(frame, *view.attrs.get(at).ok_or(missing(at, "missing instruction attrs"))?)?;
             let loc = self.loc(frame, *view.locs.get(at).ok_or(missing(at, "missing instruction locs"))?)?;
             let made = self.raw(Op::Param, flags, ty, 0, attrs, loc)?;
-            *self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(at))
-                .ok_or(missing(at, "missing output slot"))? = made;
+            *self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(at)).ok_or(missing(at, "missing output slot"))? =
+                made;
         }
         Ok(params.end)
     }
@@ -2696,7 +2665,11 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         }
         let scope_off = append_offset(out.scope_parents.len(), view.scope_parents.len(), "scope_parents")?;
         for &up in view.scope_parents {
-            out.scope_parents.push(if up == NONE { NONE } else { up.checked_add(scope_off).ok_or(too_large("scope"))? });
+            out.scope_parents.push(if up == NONE {
+                NONE
+            } else {
+                up.checked_add(scope_off).ok_or(too_large("scope"))?
+            });
         }
         for var in view.variables {
             let mut var = *var;
@@ -2709,7 +2682,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         let mut span_off = 0;
         let mut drop_locs = false;
         if !view.spans.is_empty() {
-            if let Some((call_row, call_site)) = usize::try_from(call_loc).ok()
+            if let Some((call_row, call_site)) = usize::try_from(call_loc)
+                .ok()
                 .and_then(|v| v.checked_sub(1))
                 .and_then(|r| out.spans.get(r).map(|&span| (r, span)))
             {
@@ -2722,7 +2696,11 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
                 let inlined_off = instance.checked_add(1).ok_or(too_large("inlined"))?;
                 out.inlined.push(InlinedRec { parent: up, call_site });
                 for rec in view.inlined {
-                    let parent = if rec.parent == NONE { instance } else { rec.parent.checked_add(inlined_off).ok_or(too_large("inlined"))? };
+                    let parent = if rec.parent == NONE {
+                        instance
+                    } else {
+                        rec.parent.checked_add(inlined_off).ok_or(too_large("inlined"))?
+                    };
                     out.inlined.push(InlinedRec { parent, call_site: rec.call_site });
                 }
                 span_off = append_offset(out.spans.len(), view.spans.len(), "spans")?;
@@ -2753,15 +2731,10 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             });
         }
         let grant = self.grant;
-        let needs_rb = usize::try_from(child)
-            .ok()
-            .and_then(|ci| self.frame_needs_resume_body.get(ci).copied())
-            .unwrap_or(false);
-        let resume_bodies = if needs_rb {
-            guard_filled(view.blocks(), NONE, grant)
-        } else {
-            guard_vec(cap::Vec::new(), grant)
-        };
+        let needs_rb =
+            usize::try_from(child).ok().and_then(|ci| self.frame_needs_resume_body.get(ci).copied()).unwrap_or(false);
+        let resume_bodies =
+            if needs_rb { guard_filled(view.blocks(), NONE, grant) } else { guard_vec(cap::Vec::new(), grant) };
         self.frames.push(Frame {
             root: false,
             values: guard_filled(view.len(), NONE, grant),
@@ -2826,7 +2799,10 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             let facts = body.facts(param).ok_or(InlineError::Refused { inst: at, what: "missing byval layout" })?;
             let slot = append_offset(self.out.slots.len(), 1, "slots")?;
             self.out.slots.push(crate::func::SlotRec {
-                size: facts.size, align: facts.align, kind: crate::func::SlotKind::Temp.to_byte(), pad: [0; 2],
+                size: facts.size,
+                align: facts.align,
+                kind: crate::func::SlotKind::Temp.to_byte(),
+                pad: [0; 2],
             });
             let ptr = self.raw(Op::SlotAddr, 0, Ty::PTR, slot, 0, loc)?;
             let len_ty = if body.head.ptr_bits == 64 { Ty::I64 } else { Ty::I32 };
@@ -2836,16 +2812,22 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             self.fix_extra(frame, Fix::Value, *cs.args.get(k).ok_or(missing(at, "missing byval argument"))?)?;
             self.out.extra.push(len);
             self.raw(Op::Memcpy, 0, Ty::NONE, copy, 0, loc)?;
-            *self.frames.get_mut(index(child))
-                .and_then(|f| f.values.get_mut(k)).ok_or(missing(0, "invalid frame values row"))? = ptr;
+            *self
+                .frames
+                .get_mut(index(child))
+                .and_then(|f| f.values.get_mut(k))
+                .ok_or(missing(0, "invalid frame values row"))? = ptr;
         }
         let start = row(self.out.extra.len(), "extra")?;
         self.fix_extra(child, Fix::Block, 0)?;
         self.out.extra.push(0);
         self.raw(Op::Jump, 0, Ty::NONE, start, 0, loc)?;
         let entry = self.begin(body.block_kind(Block(0)))?;
-        *self.frames.get_mut(index(child))
-            .and_then(|f| f.blocks.get_mut(0)).ok_or(missing(0, "invalid frame blocks row"))? = entry;
+        *self
+            .frames
+            .get_mut(index(child))
+            .and_then(|f| f.blocks.get_mut(0))
+            .ok_or(missing(0, "invalid frame blocks row"))? = entry;
         // A loop can execute this splice again after SlotDead. Restore the
         // fresh frame's implicit entry lifetime before any callee access.
         if !body.slots.is_empty() && body.ops.contains(&Op::SlotDead.to_byte()) {
@@ -2915,7 +2897,10 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
                 let ty = self.ty(parent, site_ty)?;
                 if !ty.is_none() {
                     let made = self.raw(Op::Param, 0, ty, 0, 0, loc)?;
-                    *self.frames.get_mut(parent_idx).and_then(|pf| pf.values.get_mut(node.site))
+                    *self
+                        .frames
+                        .get_mut(parent_idx)
+                        .and_then(|pf| pf.values.get_mut(node.site))
                         .ok_or(missing(node.site, "missing output slot"))? = made;
                 }
             }
@@ -2924,10 +2909,10 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
                 for (k, ret_rec) in many.iter().enumerate() {
                     let ret_ty = self.ty(child, Ty(ret_rec.ty))?;
                     let made = self.raw(Op::Param, 0, ret_ty, 0, 0, loc)?;
-                    *cont_params.get_mut(k)
-                        .ok_or(missing(node.site, "missing output slot"))? = made;
+                    *cont_params.get_mut(k).ok_or(missing(node.site, "missing output slot"))? = made;
                 }
-                self.frames.get_mut(child_idx).ok_or(missing(node.site, "missing child frame"))?.cont_params = cont_params;
+                self.frames.get_mut(child_idx).ok_or(missing(node.site, "missing child frame"))?.cont_params =
+                    cont_params;
             }
         }
         if node.invoke_unwind_kind.is_some() {
@@ -2999,9 +2984,7 @@ fn emit<A: Allocator + Copy>(
         let Some(Some(ut)) = frame_unwind.get(f_idx).copied() else { continue };
         if (0..node.view.len()).any(|i| node.view.op(i) == Op::Resume) {
             let _previous = needs_resume_body.insert((ut.frame, ut.block), ());
-            if let Some(slot) = usize::try_from(ut.frame).ok()
-                .and_then(|idx| frame_needs_resume_body.get_mut(idx))
-            {
+            if let Some(slot) = usize::try_from(ut.frame).ok().and_then(|idx| frame_needs_resume_body.get_mut(idx)) {
                 *slot = true;
             }
         }
@@ -3084,14 +3067,21 @@ fn emit<A: Allocator + Copy>(
                 // both jumps and the continuation phi. Copy wide literals through
                 // the regular operand remapper so their extra words move with them.
                 if op == Op::Call {
-                    if let Some(result) = empty_return(nodes.get(index(child)).ok_or(missing(0, "missing inline node"))?.view) {
+                    if let Some(result) =
+                        empty_return(nodes.get(index(child)).ok_or(missing(0, "missing inline node"))?.view)
+                    {
                         e.make_frame(child)?;
                         if let EmptyReturn::Constant(value) = result {
                             e.copy(child, value)?;
-                            let made = *e.frames.get(index(child))
-                                .and_then(|f| f.values.get(value)).ok_or(missing(0, "invalid frame values row"))?;
-                            *e.frames.get_mut(index(cursor.frame))
-                                .and_then(|f| f.values.get_mut(at)).ok_or(missing(0, "invalid frame values row"))? = made;
+                            let made = *e
+                                .frames
+                                .get(index(child))
+                                .and_then(|f| f.values.get(value))
+                                .ok_or(missing(0, "invalid frame values row"))?;
+                            *e.frames
+                                .get_mut(index(cursor.frame))
+                                .and_then(|f| f.values.get_mut(at))
+                                .ok_or(missing(0, "invalid frame values row"))? = made;
                         }
                         continue;
                     }
@@ -3112,9 +3102,8 @@ fn emit<A: Allocator + Copy>(
             continue;
         }
         if matches!(op, Op::Resume | Op::Call | Op::CallIndirect) {
-            if let Some(ut) = usize::try_from(cursor.frame)
-                .ok()
-                .and_then(|fi| e.frame_unwind.get(fi).copied().flatten())
+            if let Some(ut) =
+                usize::try_from(cursor.frame).ok().and_then(|fi| e.frame_unwind.get(fi).copied().flatten())
             {
                 if op == Op::Resume {
                     e.resume_to_unwind(cursor.frame, at, ut)?;
@@ -3153,7 +3142,9 @@ fn emit<A: Allocator + Copy>(
                 what: "a multi-return projection whose frame index overflows usize",
             });
         };
-        *frames.get_mut(frame_idx).and_then(|f| f.values.get_mut(proj_inst))
+        *frames
+            .get_mut(frame_idx)
+            .and_then(|f| f.values.get_mut(proj_inst))
             .ok_or(missing(proj_inst, "missing output slot"))? = param;
     }
     // Verified entries have no incoming edges in the original body. The
@@ -3163,9 +3154,8 @@ fn emit<A: Allocator + Copy>(
     for (child, node) in nodes.iter().enumerate().skip(1) {
         let parent = index(node.parent);
         let caller = nodes.get(parent).ok_or(missing(node.site, "missing parent node"))?;
-        let site = call_site(caller.view, node.site).ok_or(InlineError::Refused {
-            inst: node.site, what: "missing spliced call arguments",
-        })?;
+        let site = call_site(caller.view, node.site)
+            .ok_or(InlineError::Refused { inst: node.site, what: "missing spliced call arguments" })?;
         if child >= frames.len() {
             return Err(missing(node.site, "missing child frame"));
         }
@@ -3180,7 +3170,9 @@ fn emit<A: Allocator + Copy>(
                 } else {
                     arg
                 };
-                *value = *parents.get(parent).and_then(|p| p.values.get(index(source)))
+                *value = *parents
+                    .get(parent)
+                    .and_then(|p| p.values.get(index(source)))
                     .ok_or(missing(node.site, "invalid argument source"))?;
             }
         }
@@ -3190,9 +3182,9 @@ fn emit<A: Allocator + Copy>(
         let word = match fixup.in_data {
             true => out.data.get_mut(index(fixup.place)),
             false => out.extra.get_mut(index(fixup.place)),
-        }.ok_or(missing(index(fixup.place), "missing fixup destination"))?;
-        let frame = frames.get(index(fixup.frame))
-            .ok_or(missing(index(fixup.place), "missing fixup frame"))?;
+        }
+        .ok_or(missing(index(fixup.place), "missing fixup destination"))?;
+        let frame = frames.get(index(fixup.frame)).ok_or(missing(index(fixup.place), "missing fixup frame"))?;
         let to = match fixup.fix {
             Fix::Value => frame.values.get(index(*word)).copied(),
             Fix::Block => frame.blocks.get(index(*word)).copied(),
@@ -3217,10 +3209,10 @@ fn emit<A: Allocator + Copy>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Alloc, Allocator, Block, BlockKind, Bodies, BodyId, FnSummary, Func, GuardedVec, Inline,
-        InlinePolicy, MAX_CALLER_BLOCKS, MAX_CALLER_INSTS, NoWeights, Op, ParamFactsRec, ParamKind,
-        RefId, RefKind, SiteWeights, TINY_INSTS, TRIVIAL, Ty, Vec, View, block_of_inst, cap,
-        guard_vec, inline_guided, inline_guided_with_cache, inline_trivial, new_map, verify,
+        Alloc, Allocator, Block, BlockKind, Bodies, BodyId, FnSummary, Func, GuardedVec, Inline, InlinePolicy,
+        MAX_CALLER_BLOCKS, MAX_CALLER_INSTS, NoWeights, Op, ParamFactsRec, ParamKind, RefId, RefKind, SiteWeights,
+        TINY_INSTS, TRIVIAL, Ty, Vec, View, block_of_inst, cap, guard_vec, inline_guided, inline_guided_with_cache,
+        inline_trivial, new_map, verify,
     };
     use crate::tests::{must_ok, must_ok_msg, must_some_msg};
     use crate::{
@@ -3250,11 +3242,7 @@ mod tests {
     }
 
     fn inline_slot_write(kind: ParamKind, alloc: Alloc<'_>) -> Func<Alloc<'_>> {
-        let ptr = Param {
-            kind,
-            facts: Facts { size: 8, align: 3, ..Facts::default() },
-            ..Param::of(Ty::PTR)
-        };
+        let ptr = Param { kind, facts: Facts { size: 8, align: 3, ..Facts::default() }, ..Param::of(Ty::PTR) };
         let byval = kind == ParamKind::Byval;
         let result = [Param::of(Ty::I64)];
         let rets: &[Param] = if byval { &result } else { &[] };
@@ -3301,9 +3289,10 @@ mod tests {
         let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), target, body_id(2)));
         let bank = LocalBank { bodies, links };
-        let guided = must_ok_msg(inline_guided(
-            bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-        ), "inline slot writer");
+        let guided = must_ok_msg(
+            inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "inline slot writer",
+        );
         assert_eq!(guided.read[..], [body_id(2)]);
         assert!(!guided.func.ops.contains(&Op::Call.to_byte()));
         assert_eq!(guided.func.ops.contains(&Op::Memcpy.to_byte()), byval);
@@ -3316,10 +3305,8 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let out = inline_slot_write(ParamKind::Sret, alloc);
-        let scalar = must_ok_msg(
-            crate::simplify::memssa::scalarize_small_memops(out.view(), alloc),
-            "scalarization succeeds",
-        );
+        let scalar =
+            must_ok_msg(crate::simplify::memssa::scalarize_small_memops(out.view(), alloc), "scalarization succeeds");
         let scalar = must_some_msg(scalar, "the caller's constant copy length is visible");
         assert!(!scalar.ops.contains(&Op::Memmove.to_byte()));
         let promoted = must_ok_msg(crate::simplify::scalar_replace(scalar.view(), alloc), "SROA succeeds");
@@ -3337,10 +3324,8 @@ mod tests {
         let outcome = must_ok_msg(run_in(out.view(), &[], TEST_FUEL, alloc), "inlined byval runs");
         // The callee reads 7 from its copy and the caller still reads 7 after the write.
         assert!(matches!(outcome, Outcome::Returned(values) if values[..] == [Val::Int(14)]));
-        let scalar = must_ok_msg(
-            crate::simplify::memssa::scalarize_small_memops(out.view(), alloc),
-            "scalarization succeeds",
-        );
+        let scalar =
+            must_ok_msg(crate::simplify::memssa::scalarize_small_memops(out.view(), alloc), "scalarization succeeds");
         let scalar = must_some_msg(scalar, "both constant copies scalarize");
         assert!(!scalar.ops.contains(&Op::Memcpy.to_byte()));
         assert!(!scalar.ops.contains(&Op::Memmove.to_byte()));
@@ -3363,11 +3348,8 @@ mod tests {
             (ParamKind::Byval, 257, 0, 257, false),
             (ParamKind::Byval, 32, 5, 32, false),
         ] {
-            let memory = |bytes| Param {
-                kind,
-                facts: Facts { size: bytes, align, ..Facts::default() },
-                ..Param::of(Ty::PTR)
-            };
+            let memory =
+                |bytes| Param { kind, facts: Facts { size: bytes, align, ..Facts::default() }, ..Param::of(Ty::PTR) };
             let mut b = Builder::<_, Full>::new_in(32, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[memory(size)], &[]);
             b.set_signature(sig);
@@ -3395,9 +3377,10 @@ mod tests {
             let mut links = guard_vec(cap::Vec::new(), alloc);
             links.push((body_id(1), target, body_id(2)));
             let bank = LocalBank { bodies, links };
-            let guided = must_ok_msg(inline_guided(
-                bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-            ), "memory call plan");
+            let guided = must_ok_msg(
+                inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+                "memory call plan",
+            );
             let out = guided.func.view();
             must_ok_msg(verify::verify_in(out, alloc), "memory call verifies");
             assert_eq!(out.ops.contains(&Op::Call.to_byte()), !expected);
@@ -3422,12 +3405,8 @@ mod tests {
                 facts: Facts { bits: ParamFactsRec::NONNULL, ..Param::of(Ty::PTR).facts },
                 ..Param::of(Ty::PTR)
             };
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[p_param, Param::of(Ty::I64)],
-                &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-            );
+            let sig =
+                b.sig(Conv::C, Variadic::No, &[p_param, Param::of(Ty::I64)], &[Param::of(Ty::PTR), Param::of(Ty::I64)]);
             b.set_signature(sig);
             b.set_attrs(FnAttrs::default().with_inline(Inline::Hint));
             let entry = b.create_block(BlockKind::Normal);
@@ -3504,23 +3483,20 @@ mod tests {
         links.push((body_id(3), RefId(0), body_id(1)));
         let bank = LocalBank { bodies, links };
 
-        let nested = must_ok_msg(inline_guided(
-            bank.bodies[2].1.view(), body_id(3), &bank, &NoWeights, InlinePolicy::default(), alloc,
-        ), "nested multi-return inline");
+        let nested = must_ok_msg(
+            inline_guided(bank.bodies[2].1.view(), body_id(3), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "nested multi-return inline",
+        );
         let nested_view = nested.func.view();
         must_ok_msg(verify::verify_in(nested_view, alloc), "nested multi-return output verifies");
         assert_eq!(nested.read[..], [body_id(1), body_id(2)]);
         assert!((0..nested_view.len()).all(|i| !matches!(nested_view.op(i), Op::Call | Op::Project)));
 
         let root_view = bank.bodies[0].1.view();
-        let guided = must_ok_msg(inline_guided(
-            root_view,
-            body_id(1),
-            &bank,
-            &NoWeights,
-            InlinePolicy::default(),
-            alloc,
-        ), "multi-return inline_guided succeeds");
+        let guided = must_ok_msg(
+            inline_guided(root_view, body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "multi-return inline_guided succeeds",
+        );
 
         let out_view = guided.func.view();
         assert_eq!(guided.read[..], [body_id(2)]);
@@ -3530,18 +3506,19 @@ mod tests {
 
         for (x, y, len) in [(10u128, 42u128, 5u128), (0, 99, 1), (7, 1000, 123)] {
             let args = [Val::Int(x), Val::Int(y), Val::Int(len)];
-            let before = must_ok_msg(
-                run_calls_in(root_view, body_id(1), &args, TEST_FUEL, &bank, alloc),
-                "original runs",
-            );
+            let before =
+                must_ok_msg(run_calls_in(root_view, body_id(1), &args, TEST_FUEL, &bank, alloc), "original runs");
             let after = must_ok_msg(run_in(out_view, &args, TEST_FUEL, alloc), "inlined runs");
             assert_eq!(after, before);
             assert_eq!(must_ok_msg(run_in(nested_view, &args, TEST_FUEL, alloc), "nested runs"), before);
-            assert_eq!(after, Outcome::<_>::Returned({
-                let mut v = Vec::new_in(alloc);
-                v.push(Val::Int(y + (len - 1)));
-                v
-            }));
+            assert_eq!(
+                after,
+                Outcome::<_>::Returned({
+                    let mut v = Vec::new_in(alloc);
+                    v.push(Val::Int(y + (len - 1)));
+                    v
+                })
+            );
         }
     }
 
@@ -3554,10 +3531,7 @@ mod tests {
         let lt_fn = {
             let mut b = Builder::<_, Full>::new_in(64, alloc);
             let ref_param = Param {
-                facts: Facts {
-                    bits: ParamFactsRec::NONNULL | ParamFactsRec::READONLY,
-                    ..Param::of(Ty::PTR).facts
-                },
+                facts: Facts { bits: ParamFactsRec::NONNULL | ParamFactsRec::READONLY, ..Param::of(Ty::PTR).facts },
                 ..Param::of(Ty::PTR)
             };
             let bool_ret = Param { ext: Ext::Zext, ..Param::of(Ty::I8) };
@@ -3580,21 +3554,12 @@ mod tests {
         // spills `other` and `self` into stack slots, calls `lt(&other, &self) -> i8`, selects min.
         let min_fn = {
             let mut b = Builder::<_, Full>::new_in(64, alloc);
-            let own_sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
+            let own_sig =
+                b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(own_sig);
             b.set_attrs(FnAttrs::default().with_inline(Inline::Hint));
             let bool_ret = Param { ext: Ext::Zext, ..Param::of(Ty::I8) };
-            let lt_sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::PTR), Param::of(Ty::PTR)],
-                &[bool_ret],
-            );
+            let lt_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[bool_ret]);
             let lt_ref = b.reference(RefKind::Func, 0);
             let entry = b.create_block(BlockKind::Normal);
             b.begin(entry);
@@ -3617,12 +3582,7 @@ mod tests {
         // Caller: `caller(x: i64, y: i64) -> i64` calls `min(x, y)`.
         let caller = {
             let mut b = Builder::<_, Full>::new_in(64, alloc);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let min_ref = b.reference(RefKind::Func, 0);
             let entry = b.create_block(BlockKind::Normal);
@@ -3638,12 +3598,7 @@ mod tests {
         // calling the unwind-free `min -> lt` chain.
         let invoke_caller = {
             let mut b = Builder::<_, Full>::new_in(64, alloc);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let min_ref = b.reference(RefKind::Func, 0);
             let entry = b.create_block(BlockKind::Normal);
@@ -3674,14 +3629,10 @@ mod tests {
 
         // 1. Direct `Op::Call`: both `min` and nested `lt` inline completely.
         let root_view = bank.bodies[0].1.view();
-        let guided = must_ok_msg(inline_guided(
-            root_view,
-            body_id(1),
-            &bank,
-            &NoWeights,
-            InlinePolicy::default(),
-            alloc,
-        ), "nested inline_guided succeeds");
+        let guided = must_ok_msg(
+            inline_guided(root_view, body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "nested inline_guided succeeds",
+        );
 
         let out_view = guided.func.view();
         assert_eq!(guided.read[..], [body_id(2), body_id(3)]);
@@ -3690,48 +3641,41 @@ mod tests {
 
         for (x, y) in [(10u128, 3u128), (3, 10), (7, 7), (0, u128::from(u64::MAX))] {
             let args = [Val::Int(x), Val::Int(y)];
-            let before = must_ok_msg(
-                run_calls_in(root_view, body_id(1), &args, TEST_FUEL, &bank, alloc),
-                "original runs",
-            );
+            let before =
+                must_ok_msg(run_calls_in(root_view, body_id(1), &args, TEST_FUEL, &bank, alloc), "original runs");
             let after = must_ok_msg(run_in(out_view, &args, TEST_FUEL, alloc), "inlined runs");
             assert_eq!(after, before);
-            assert_eq!(after, Outcome::<_>::Returned({
-                let mut v = Vec::new_in(alloc);
-                v.push(Val::Int(x.min(y)));
-                v
-            }));
+            assert_eq!(
+                after,
+                Outcome::<_>::Returned({
+                    let mut v = Vec::new_in(alloc);
+                    v.push(Val::Int(x.min(y)));
+                    v
+                })
+            );
         }
 
         // 2. Unwind-free `Op::Invoke`: both `min` and nested `lt` inline completely with 0 invokes/calls.
         let inv_view = bank.bodies[3].1.view();
-        let inv_guided = must_ok_msg(inline_guided(
-            inv_view,
-            body_id(4),
-            &bank,
-            &NoWeights,
-            InlinePolicy::default(),
-            alloc,
-        ), "invoke nested inline_guided succeeds");
+        let inv_guided = must_ok_msg(
+            inline_guided(inv_view, body_id(4), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "invoke nested inline_guided succeeds",
+        );
         let inv_out = inv_guided.func.view();
         assert_eq!(inv_guided.read[..], [body_id(2), body_id(3)]);
-        assert_eq!(
-            (0..inv_out.len())
-                .filter(|&i| matches!(inv_out.op(i), Op::Call | Op::Invoke))
-                .count(),
-            0
-        );
+        assert_eq!((0..inv_out.len()).filter(|&i| matches!(inv_out.op(i), Op::Call | Op::Invoke)).count(), 0);
         must_ok_msg(verify(inv_out), "invoke inlined func verifies");
         for (x, y) in [(10u128, 3u128), (3, 10), (7, 7)] {
-            let after = must_ok_msg(
-                run_in(inv_out, &[Val::Int(x), Val::Int(y)], TEST_FUEL, alloc),
-                "invoke inlined runs",
+            let after =
+                must_ok_msg(run_in(inv_out, &[Val::Int(x), Val::Int(y)], TEST_FUEL, alloc), "invoke inlined runs");
+            assert_eq!(
+                after,
+                Outcome::<_>::Returned({
+                    let mut v = Vec::new_in(alloc);
+                    v.push(Val::Int(x.min(y)));
+                    v
+                })
             );
-            assert_eq!(after, Outcome::<_>::Returned({
-                let mut v = Vec::new_in(alloc);
-                v.push(Val::Int(x.min(y)));
-                v
-            }));
         }
     }
 
@@ -3744,18 +3688,9 @@ mod tests {
         // `call_indirect fn_ptr(r)` — both may unwind!
         let helper = {
             let mut b = Builder::<_, Full>::new_in(64, alloc);
-            let own_sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::PTR)],
-                &[Param::of(Ty::I64)],
-            );
-            let one_sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
+            let own_sig =
+                b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+            let one_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(own_sig);
             b.set_attrs(FnAttrs::default().with_inline(Inline::Hint));
             let ext_ref = b.reference(RefKind::Func, 0);
@@ -3773,12 +3708,7 @@ mod tests {
         // Caller: `invoke helper(x, fp) -> normal, pad(Cleanup)`
         let caller = {
             let mut b = Builder::<_, Full>::new_in(64, alloc);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::PTR)],
-                &[Param::of(Ty::I64)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let helper_ref = b.reference(RefKind::Func, 0);
             let entry = b.create_block(BlockKind::Normal);
@@ -3803,14 +3733,10 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
-        let guided = must_ok_msg(inline_guided(
-            bank.bodies[0].1.view(),
-            body_id(1),
-            &bank,
-            &NoWeights,
-            InlinePolicy::default(),
-            alloc,
-        ), "unwinding invoke inline succeeds");
+        let guided = must_ok_msg(
+            inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "unwinding invoke inline succeeds",
+        );
         let out = guided.func.view();
         must_ok_msg(verify(out), "rewritten unwinding invoke verifies");
         assert_eq!(guided.read[..], [body_id(2)]);
@@ -3883,14 +3809,10 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
-        let guided = must_ok_msg(inline_guided(
-            bank.bodies[0].1.view(),
-            body_id(1),
-            &bank,
-            &NoWeights,
-            InlinePolicy::default(),
-            alloc,
-        ), "callee with cleanup+resume inlines cleanly");
+        let guided = must_ok_msg(
+            inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "callee with cleanup+resume inlines cleanly",
+        );
         let out = guided.func.view();
         must_ok_msg(verify(out), "inlined cleanup+resume verifies");
         assert_eq!(guided.read[..], [body_id(2)]);
@@ -3975,14 +3897,10 @@ mod tests {
         links.push((body_id(2), RefId(0), body_id(3)));
         let bank = LocalBank { bodies, links };
 
-        let guided = must_ok_msg(inline_guided(
-            bank.bodies[0].1.view(),
-            body_id(1),
-            &bank,
-            &NoWeights,
-            InlinePolicy::default(),
-            alloc,
-        ), "3-level nested invoke/call/resume inlines");
+        let guided = must_ok_msg(
+            inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "3-level nested invoke/call/resume inlines",
+        );
         let out = guided.func.view();
         must_ok_msg(verify(out), "3-level nested unwinding LIR verifies");
         assert_eq!(guided.read[..], [body_id(2), body_id(3)]);
@@ -4132,25 +4050,17 @@ mod tests {
         links.push((body_id(3), RefId(0), body_id(4)));
         let bank = LocalBank { bodies, links };
 
-        let ok_inlined = must_ok_msg(inline_guided(
-            bank.bodies[0].1.view(),
-            body_id(1),
-            &bank,
-            &NoWeights,
-            InlinePolicy::default(),
-            alloc,
-        ), "plain callee into catch succeeds");
+        let ok_inlined = must_ok_msg(
+            inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "plain callee into catch succeeds",
+        );
         must_ok_msg(verify(ok_inlined.func.view()), "plain callee inlined into catch verifies");
         assert_eq!(ok_inlined.read[..], [body_id(2)]);
 
-        let refused_shadow = must_ok_msg(inline_guided(
-            bank.bodies[2].1.view(),
-            body_id(3),
-            &bank,
-            &NoWeights,
-            InlinePolicy::default(),
-            alloc,
-        ), "inner-eh callee into catch stays un-inlined cleanly");
+        let refused_shadow = must_ok_msg(
+            inline_guided(bank.bodies[2].1.view(), body_id(3), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "inner-eh callee into catch stays un-inlined cleanly",
+        );
         must_ok_msg(verify(refused_shadow.func.view()), "un-inlined catch caller verifies");
         assert!(refused_shadow.read.is_empty());
     }
@@ -4184,12 +4094,8 @@ mod tests {
 
         let caller = {
             let mut b = Builder::<_, Full>::new_in(64, alloc);
-            let own_sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
+            let own_sig =
+                b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             let call_sig = b.sig(
                 Conv::C,
                 Variadic::No,
@@ -4222,14 +4128,10 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
-        let guided = must_ok_msg(inline_guided(
-            bank.bodies[0].1.view(),
-            body_id(1),
-            &bank,
-            &NoWeights,
-            InlinePolicy::default(),
-            alloc,
-        ), "multi-ret unwinding invoke inlines");
+        let guided = must_ok_msg(
+            inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "multi-ret unwinding invoke inlines",
+        );
         let out = guided.func.view();
         must_ok_msg(verify(out), "multi-ret unwinding invoke verifies");
         assert_eq!(guided.read[..], [body_id(2)]);
@@ -4247,7 +4149,8 @@ mod tests {
         let callee = {
             let mut b = Builder::<_, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
-            let var_sig = b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+            let var_sig =
+                b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
             b.set_signature(sig);
             b.set_attrs(FnAttrs::default().with_inline(Inline::Hint));
             let ext_fcntl = b.reference(RefKind::Func, 99);
@@ -4288,18 +4191,18 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
-        let guided = must_ok_msg(inline_guided(
-            bank.bodies[0].1.view(),
-            body_id(1),
-            &bank,
-            &NoWeights,
-            InlinePolicy::default(),
-            alloc,
-        ), "variadic wrapper inlines into invoke caller");
+        let guided = must_ok_msg(
+            inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "variadic wrapper inlines into invoke caller",
+        );
         let out = guided.func.view();
         must_ok_msg(verify(out), "inlined variadic call verifies");
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 1, "variadic C call must stay Op::Call");
-        assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Invoke).count(), 0, "variadic C call must never be promoted to Op::Invoke");
+        assert_eq!(
+            (0..out.len()).filter(|&i| out.op(i) == Op::Invoke).count(),
+            0,
+            "variadic C call must never be promoted to Op::Invoke"
+        );
     }
 
     fn unary_body<A: Allocator + Copy>(alloc: A, inline: Inline, adds: usize, calls: &[usize]) -> Func<A> {
@@ -4347,9 +4250,18 @@ mod tests {
         let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
-        let guided = must_ok_msg(inline_guided_with_cache(
-            caller.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), &mut summaries, alloc,
-        ), "stale summary must leave the call intact");
+        let guided = must_ok_msg(
+            inline_guided_with_cache(
+                caller.view(),
+                body_id(1),
+                &bank,
+                &NoWeights,
+                InlinePolicy::default(),
+                &mut summaries,
+                alloc,
+            ),
+            "stale summary must leave the call intact",
+        );
         assert!(guided.read.is_empty());
         assert!(guided.func.ops.contains(&Op::Call.to_byte()));
         assert!(!guided.func.ops.contains(&Op::StackSave.to_byte()));
@@ -4368,9 +4280,10 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
         let policy = InlinePolicy { allow_external_refs: false, ..InlinePolicy::default() };
-        let guided = must_ok_msg(inline_guided_with_cache(
-            caller.view(), body_id(1), &bank, &NoWeights, policy, &mut summaries, alloc,
-        ), "prune the open callee before emitting the splice");
+        let guided = must_ok_msg(
+            inline_guided_with_cache(caller.view(), body_id(1), &bank, &NoWeights, policy, &mut summaries, alloc),
+            "prune the open callee before emitting the splice",
+        );
         assert!(guided.read.is_empty());
         assert!(guided.func.ops.contains(&Op::Call.to_byte()));
     }
@@ -4394,11 +4307,7 @@ mod tests {
                 plain
             };
             let ptr = b.data_addr(data);
-            let result = if relocated {
-                b.load(Ty::PTR, Flags::NONE, ptr, 0, MemAttrs::aligned(3))
-            } else {
-                ptr
-            };
+            let result = if relocated { b.load(Ty::PTR, Flags::NONE, ptr, 0, MemAttrs::aligned(3)) } else { ptr };
             b.ret(&[result]);
             let callee = must_ok_msg(b.finish_checked(), "data provider builds");
 
@@ -4431,9 +4340,10 @@ mod tests {
             // Budget for one copy only. Splicing just the first call would
             // make it compare unequal to the out-of-line second result.
             let policy = InlinePolicy { max_growth: 3, ..InlinePolicy::default() };
-            let guided = must_ok_msg(inline_guided(
-                caller.view(), body_id(1), &bank, &NoWeights, policy, alloc,
-            ), "plan data provider");
+            let guided = must_ok_msg(
+                inline_guided(caller.view(), body_id(1), &bank, &NoWeights, policy, alloc),
+                "plan data provider",
+            );
             assert!(guided.read.is_empty());
             let after = must_ok_msg(
                 run_calls_in(guided.func.view(), body_id(1), &[], TEST_FUEL, &bank, alloc),
@@ -4545,9 +4455,10 @@ mod tests {
             let mut links = guard_vec(cap::Vec::new(), alloc);
             links.push((body_id(1), target, body_id(2)));
             let bank = LocalBank { bodies, links };
-            let guided = must_ok_msg(inline_guided(
-                bank.bodies[0].1.view(), body_id(1), &bank, &Weight(weight), policy, alloc,
-            ), "repeated calls inline");
+            let guided = must_ok_msg(
+                inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &Weight(weight), policy, alloc),
+                "repeated calls inline",
+            );
             let out = guided.func.view();
             must_ok_msg(verify::verify_in(out, alloc), "repeated caller verifies");
             assert_eq!(
@@ -4570,9 +4481,10 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         links.push((body_id(1), RefId(1), body_id(3)));
         let bank = LocalBank { bodies, links };
-        let guided = must_ok_msg(inline_guided(
-            bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-        ), "both callees inline");
+        let guided = must_ok_msg(
+            inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "both callees inline",
+        );
         let out = guided.func.view();
         must_ok_msg(verify::verify_in(out, alloc), "two-callee output verifies");
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 2);
@@ -4602,9 +4514,10 @@ mod tests {
             let mut links = guard_vec(cap::Vec::new(), alloc);
             links.push((body_id(1), RefId(0), body_id(2)));
             let bank = LocalBank { bodies, links };
-            let guided = must_ok_msg(inline_guided(
-                bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-            ), "feature-aware inlining");
+            let guided = must_ok_msg(
+                inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+                "feature-aware inlining",
+            );
             let out = guided.func.view();
             must_ok_msg(verify::verify_in(out, alloc), "feature-aware output verifies");
             assert_eq!(out.features, available.as_bytes());
@@ -4652,9 +4565,10 @@ mod tests {
         let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
-        let guided = must_ok_msg(inline_guided(
-            bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-        ), "repeated calls inline");
+        let guided = must_ok_msg(
+            inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "repeated calls inline",
+        );
         let out = guided.func.view();
         must_ok_msg(verify::verify_in(out, alloc), "block-bounded output verifies");
         // One original block plus two per splice leaves the last call intact.
@@ -4702,9 +4616,10 @@ mod tests {
             links.push((body_id(1), RefId(0), body_id(if direct { 1 } else { 2 })));
             links.push((body_id(2), RefId(0), body_id(1)));
             let bank = LocalBank { bodies, links };
-            let guided = must_ok_msg(inline_guided(
-                bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-            ), "recursive plan");
+            let guided = must_ok_msg(
+                inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+                "recursive plan",
+            );
             let out = guided.func.view();
             must_ok_msg(verify::verify_in(out, alloc), "recursive output verifies");
             assert_eq!(out.blocks(), if direct { 1 } else { 3 });

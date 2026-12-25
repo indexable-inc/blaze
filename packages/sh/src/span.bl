@@ -89,10 +89,8 @@ pub fn line_col(src: &str, offset: u32) -> LineCol {
             line_start = i + 1;
         }
     }
-    let line_end = src.get(line_start..)
-        .and_then(|tail| tail.find('\n'))
-        .map(|rel| line_start + rel)
-        .unwrap_or(src.len());
+    let line_end =
+        src.get(line_start..).and_then(|tail| tail.find('\n')).map(|rel| line_start + rel).unwrap_or(src.len());
     let col = u32::try_from(src.get(line_start..target).unwrap_or_default().chars().count())
         .unwrap_or(u32::MAX)
         .saturating_add(1);

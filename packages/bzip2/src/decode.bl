@@ -40,8 +40,10 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Erased, cap::Vec, replace_linear,
+    Erased,
+    cap::Vec,
     planted::{NoPlant, Planted},
+    replace_linear,
 };
 
 use crate::{

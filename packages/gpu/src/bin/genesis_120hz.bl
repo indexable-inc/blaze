@@ -31,15 +31,14 @@
 pub mod numeric;
 
 use blaze_silicon::{
-    FRAME_RING_LEN, LiveMetalWindow, MetalBuf, MetalDevice, MetalLanguageVersion, MetalTexFormat,
-    MetalTexture2d, RtComputePass,
+    FRAME_RING_LEN, LiveMetalWindow, MetalBuf, MetalDevice, MetalLanguageVersion, MetalTexFormat, MetalTexture2d,
+    RtComputePass,
 };
 use gpu::diff::{EvalVal, emit_msl_symbolic_grad, eval_symbolic_grad_fn};
 use gpu::emit::{IrEntry, IrFn, IrTy, ShaderModule, emit_msl};
 use gpu::prelude::{
-    Texture2d, Texture2dWrite, Thread, UVec3, UVec4, Vec2, Vec3, Vec4, abs, atan2, cos, cross,
-    dot, exp, floor, fract, length, mix, normalize, pow, reflect, refract, sin, smoothstep, sqrt,
-    to_f32, uvec2, uvec4, vec2, vec3, vec4,
+    Texture2d, Texture2dWrite, Thread, UVec3, UVec4, Vec2, Vec3, Vec4, abs, atan2, cos, cross, dot, exp, floor, fract,
+    length, mix, normalize, pow, reflect, refract, sin, smoothstep, sqrt, to_f32, uvec2, uvec4, vec2, vec3, vec4,
 };
 use std::env;
 use std::process::ExitCode;
@@ -95,21 +94,17 @@ const _: () = {
 #[gpu::helper]
 pub fn terrain_height(xz: Vec2) -> f32 {
     // Domain warp breaks axis symmetry into sweeping tectonic Alpine folds.
-    let wx: f32 =
-        xz.x + 7.2 * sin(xz.y * 0.024 + 0.4) + 3.1 * cos(xz.x * 0.031 - xz.y * 0.019);
-    let wz: f32 =
-        xz.y + 7.2 * cos(xz.x * 0.022 - 0.7) + 3.1 * sin(xz.x * 0.018 + xz.y * 0.029);
+    let wx: f32 = xz.x + 7.2 * sin(xz.y * 0.024 + 0.4) + 3.1 * cos(xz.x * 0.031 - xz.y * 0.019);
+    let wz: f32 = xz.y + 7.2 * cos(xz.x * 0.022 - 0.7) + 3.1 * sin(xz.x * 0.018 + xz.y * 0.029);
 
     // Octave 1: Primary Alpine massifs (smooth C-infinity ridge folding via sqrt(s^2 + eps)).
-    let s1: f32 = sin(wx * 0.035 + 0.35) * cos(wz * 0.033 - 0.55)
-        + 0.45 * sin((wx * 0.78 - wz * 0.62) * 0.041 + 1.1);
+    let s1: f32 = sin(wx * 0.035 + 0.35) * cos(wz * 0.033 - 0.55) + 0.45 * sin((wx * 0.78 - wz * 0.62) * 0.041 + 1.1);
     let r1: f32 = 1.0 - sqrt(s1 * s1 + 0.0025);
 
     // Octave 2: Golden-angle rotated secondary ridges.
     let u2: f32 = wx * 0.80 - wz * 0.60;
     let v2: f32 = wx * 0.60 + wz * 0.80;
-    let s2: f32 =
-        sin(u2 * 0.078 + 1.4) * cos(v2 * 0.074 - 0.8) + 0.34 * cos((u2 + v2) * 0.062);
+    let s2: f32 = sin(u2 * 0.078 + 1.4) * cos(v2 * 0.074 - 0.8) + 0.34 * cos((u2 + v2) * 0.062);
     let r2: f32 = 1.0 - sqrt(s2 * s2 + 0.0025);
 
     // Octave 3: Glacial cirques & sharp alpine arêtes.
@@ -125,12 +120,10 @@ pub fn terrain_height(xz: Vec2) -> f32 {
     let r4: f32 = 1.0 - sqrt(s4 * s4 + 0.0025);
 
     // Octave 5: Fine alpine strata micro-relief.
-    let s5: f32 = sin((wx * 0.67 + wz * 0.74) * 0.68 + 0.6)
-        * cos((-wx * 0.74 + wz * 0.67) * 0.64 - 1.5);
+    let s5: f32 = sin((wx * 0.67 + wz * 0.74) * 0.68 + 0.6) * cos((-wx * 0.74 + wz * 0.67) * 0.64 - 1.5);
     let r5: f32 = 1.0 - sqrt(s5 * s5 + 0.0025);
 
-    let ridge_sum: f32 =
-        r1 * r1 * 21.5 + r2 * r2 * 10.2 + r3 * r3 * 4.6 + r4 * 1.85 + r5 * 0.68;
+    let ridge_sum: f32 = r1 * r1 * 21.5 + r2 * r2 * 10.2 + r3 * r3 * 4.6 + r4 * 1.85 + r5 * 0.68;
     let macro_swell: f32 = 5.4 * sin(wx * 0.017 - 0.6) * cos(wz * 0.019 + 0.4) + 3.6;
 
     // Deep volcanic/glacial caldera ocean basin around (0, 0) + surrounding cathedral peaks.
@@ -410,8 +403,7 @@ pub fn eval_clouds(rd: Vec3, sun_dir: Vec3, time: f32) -> Vec4 {
 
     let base_c: Vec3 = vec3(0.28, 0.25, 0.38);
     let lit_c: Vec3 = vec3(1.65, 0.84, 0.40);
-    let col: Vec3 = mix(base_c, lit_c, (transmittance * 0.76 + 0.24).clamp(0.0, 1.0))
-        + lit_c * (silver_lining * 0.45);
+    let col: Vec3 = mix(base_c, lit_c, (transmittance * 0.76 + 0.24).clamp(0.0, 1.0)) + lit_c * (silver_lining * 0.45);
     vec4(col.x, col.y, col.z, (density * 0.78).clamp(0.0, 0.88))
 }
 
@@ -432,9 +424,7 @@ pub fn eval_sky(rd: Vec3, sun_dir: Vec3, time: f32) -> Vec3 {
     let mie_wide: f32 = pow(sun_dot, 5.0) * 0.62;
     let mie_tight: f32 = pow(sun_dot, 44.0) * 2.15;
     let sun_disk: f32 = smoothstep(0.9985, 0.9996, sun_dot) * 20.0;
-    sky += vec3(1.0, 0.65, 0.30) * mie_wide
-        + vec3(1.0, 0.86, 0.58) * mie_tight
-        + vec3(1.0, 0.95, 0.80) * sun_disk;
+    sky += vec3(1.0, 0.65, 0.30) * mie_wide + vec3(1.0, 0.86, 0.58) * mie_tight + vec3(1.0, 0.95, 0.80) * sun_disk;
 
     let clouds: Vec4 = eval_clouds(rd, sun_dir, time);
     mix(sky, clouds.xyz(), clouds.w)
@@ -501,14 +491,7 @@ pub fn eval_caustics(bed_p: Vec3, sun_dir: Vec3, time: f32) -> f32 {
 /// Photorealistic Alpine terrain shader driven by exact symbolic `grad_h = grad_terrain_height_xz(xz)`:
 /// sunlit cliffside granite, wet glossy shoreline, meadow, pine slopes, and alpenglow snow peaks!
 #[gpu::helper]
-pub fn shade_terrain(
-    p: Vec3,
-    grad_h: Vec2,
-    view_d: Vec3,
-    sun_dir: Vec3,
-    time: f32,
-    shadow: f32,
-) -> Vec3 {
+pub fn shade_terrain(p: Vec3, grad_h: Vec2, view_d: Vec3, sun_dir: Vec3, time: f32, shadow: f32) -> Vec3 {
     let slope: f32 = length(grad_h);
     let n: Vec3 = normalize(vec3(-grad_h.x, 1.0, -grad_h.y));
 
@@ -684,24 +667,15 @@ pub fn shade_sunken_ruins(p: Vec3, view_d: Vec3, sun_dir: Vec3, time: f32) -> Ve
 /// - Crisp reflections of alpenglow peaks, sunset clouds & Gargantua Einstein Ring + GGX sun glitter
 /// - Lapping shoreline foam, vertical-velocity whitecaps (`gw.z`) & radial splash ring foam!
 #[gpu::helper]
-pub fn shade_ocean(
-    p: Vec3,
-    grad_w: Vec3,
-    rd: Vec3,
-    sun_dir: Vec3,
-    splash: Vec4,
-    env_t: Vec4,
-) -> Vec3 {
+pub fn shade_ocean(p: Vec3, grad_w: Vec3, rd: Vec3, sun_dir: Vec3, splash: Vec4, env_t: Vec4) -> Vec3 {
     let time: f32 = env_t.x;
     let portal_active: f32 = env_t.y;
     let xz: Vec2 = vec2(p.x, p.z);
     let sg: Vec3 = splash_wave_grad(xz, splash);
 
     // Analytic capillary wind micro-ripples so close-up waves look razor-sharp and wet!
-    let cap_x: f32 = 0.024 * cos(p.x * 3.1 + p.z * 2.4 + time * 4.8)
-        + 0.014 * sin(p.x * -5.4 + p.z * 4.2 - time * 6.2);
-    let cap_z: f32 = 0.022 * sin(p.x * 2.6 - p.z * 3.5 + time * 5.1)
-        + 0.014 * cos(p.x * 4.7 + p.z * 5.3 + time * 6.5);
+    let cap_x: f32 = 0.024 * cos(p.x * 3.1 + p.z * 2.4 + time * 4.8) + 0.014 * sin(p.x * -5.4 + p.z * 4.2 - time * 6.2);
+    let cap_z: f32 = 0.022 * sin(p.x * 2.6 - p.z * 3.5 + time * 5.1) + 0.014 * cos(p.x * 4.7 + p.z * 5.3 + time * 6.5);
 
     let gx: f32 = grad_w.x + sg.x;
     let gz: f32 = grad_w.y + sg.y;
@@ -724,11 +698,7 @@ pub fn shade_ocean(
     let mut bed_p: Vec3 = p + refr_d * 14.0;
     for _step in 0u32..11u32 {
         let q: Vec3 = p + refr_d * u_t;
-        let dr: f32 = if length(vec2(q.x, q.z)) < 9.5 && q.y < -4.5 {
-            sunken_ruins_sdf(q)
-        } else {
-            6.0
-        };
+        let dr: f32 = if length(vec2(q.x, q.z)) < 9.5 && q.y < -4.5 { sunken_ruins_sdf(q) } else { 6.0 };
         if dr < 0.08 {
             bed_p = q;
             hit_bed = 2u32;
@@ -751,19 +721,12 @@ pub fn shade_ocean(
     let path_len: f32 = if hit_bed != 0u32 { u_t } else { 18.0 };
 
     // Rich Beer-Lambert depth absorption: pale aquamarine (0..2m) -> Mediterranean turquoise (2..6m) -> deep sapphire (6..16m)!
-    let beer: Vec3 = vec3(
-        exp(-path_len * 0.42),
-        exp(-path_len * 0.115),
-        exp(-path_len * 0.068),
-    );
+    let beer: Vec3 = vec3(exp(-path_len * 0.42), exp(-path_len * 0.115), exp(-path_len * 0.068));
     let shallow_c: Vec3 = vec3(0.07, 0.56, 0.58);
     let mid_turq: Vec3 = vec3(0.015, 0.30, 0.40);
     let abyss_c: Vec3 = vec3(0.005, 0.045, 0.125);
-    let water_body: Vec3 = mix(
-        mix(shallow_c, mid_turq, smoothstep(0.8, 5.2, path_len)),
-        abyss_c,
-        smoothstep(5.0, 14.0, path_len),
-    );
+    let water_body: Vec3 =
+        mix(mix(shallow_c, mid_turq, smoothstep(0.8, 5.2, path_len)), abyss_c, smoothstep(5.0, 14.0, path_len));
 
     let bed_col: Vec3 = if hit_bed == 2u32 {
         shade_sunken_ruins(bed_p, -refr_d, sun_dir, time)
@@ -778,10 +741,8 @@ pub fn shade_ocean(
     let crest_h: f32 = (p.y + 0.18).clamp(0.0, 1.3);
     let sun_fwd: f32 = pow(dot(rd, sun_dir).max(0.0), 2.8);
     let grazing: f32 = pow(1.0 - ndv, 2.2);
-    let sss_i: f32 = smoothstep(0.08, 0.72, crest_h)
-        * (0.48 + 1.55 * sun_fwd)
-        * (0.42 + 0.85 * grazing)
-        * (0.55 + 0.72 * slope_w);
+    let sss_i: f32 =
+        smoothstep(0.08, 0.72, crest_h) * (0.48 + 1.55 * sun_fwd) * (0.42 + 0.85 * grazing) * (0.55 + 0.72 * slope_w);
     refracted += vec3(0.04, 0.78, 0.62) * (sss_i * 0.82);
 
     // 3. Crisp Reflections: golden sky, backlit clouds, snow-capped alpenglow peaks & Gargantua Einstein Ring!
@@ -828,8 +789,8 @@ pub fn shade_ocean(
     // 5. Crisp lapping shoreline foam + dynamic wave-crest whitecaps (`gw.z`) + live splash ring foam!
     let foam_n: f32 = value_noise_2d(xz * 1.35 + vec2(time * 0.42, -time * 0.32));
     let shore_wave: f32 = 0.5 + 0.5 * sin(v_depth * 14.5 - time * 3.8 + foam_n * 4.2);
-    let shore_foam: f32 = (1.0 - smoothstep(0.04, 0.58, v_depth))
-        * smoothstep(0.24, 0.76, shore_wave * 0.65 + foam_n * 0.55);
+    let shore_foam: f32 =
+        (1.0 - smoothstep(0.04, 0.58, v_depth)) * smoothstep(0.24, 0.76, shore_wave * 0.65 + foam_n * 0.55);
     let crest_foam: f32 = smoothstep(0.42, 0.78, vy * 0.85 + slope_w * 0.68 + (foam_n - 0.5) * 0.22);
     let splash_foam: f32 = sg.z * (0.55 + 0.45 * foam_n);
     let foam: f32 = (shore_foam * 0.88 + crest_foam * 0.48 + splash_foam * 0.92).clamp(0.0, 0.95);
@@ -841,14 +802,7 @@ pub fn shade_ocean(
 
 /// Ancient obsidian-and-gold Sanctuary double torus rings & floating faceted crystal spire shader.
 #[gpu::helper]
-pub fn shade_monolith(
-    p: Vec3,
-    grad_m: Vec3,
-    view_d: Vec3,
-    sun_dir: Vec3,
-    time: f32,
-    portal_active: f32,
-) -> Vec3 {
+pub fn shade_monolith(p: Vec3, grad_m: Vec3, view_d: Vec3, sun_dir: Vec3, time: f32, portal_active: f32) -> Vec3 {
     let n: Vec3 = normalize(grad_m);
     let q: Vec3 = p - vec3(0.0, 14.0, 0.0);
     let r_xz: f32 = length(vec2(q.x, q.z));
@@ -890,13 +844,7 @@ pub fn shade_monolith(
 /// Evaluates one volumetric step of the **Interstellar Gargantua** Doppler-beamed relativistic
 /// accretion disk + photon ring (shifts to blazing emerald-gold Portal Finale at 8/8 relics!).
 #[gpu::helper]
-pub fn eval_gargantua_step(
-    to_c: Vec3,
-    sing_r: f32,
-    dt: f32,
-    time: f32,
-    portal_active: f32,
-) -> Vec3 {
+pub fn eval_gargantua_step(to_c: Vec3, sing_r: f32, dt: f32, time: f32, portal_active: f32) -> Vec3 {
     let mut emit: Vec3 = Vec3::splat(0.0);
 
     let ph_d: f32 = sing_r - 1.94;
@@ -905,16 +853,14 @@ pub fn eval_gargantua_step(
     let outer_halo: f32 = exp(-(halo_d * halo_d) * 1.65);
     let ph_col: Vec3 = mix(vec3(2.85, 2.08, 1.24), vec3(0.75, 3.10, 1.85), portal_active);
     let halo_col: Vec3 = mix(vec3(0.28, 0.60, 1.28), vec3(0.18, 1.65, 0.95), portal_active);
-    emit += (ph_col * photon_ring + halo_col * (outer_halo * (0.24 + 0.32 * portal_active)))
-        * (dt * 1.38);
+    emit += (ph_col * photon_ring + halo_col * (outer_halo * (0.24 + 0.32 * portal_active))) * (dt * 1.38);
 
     let dy: f32 = to_c.y * 0.9659 + to_c.z * 0.2588;
     let dz: f32 = -to_c.y * 0.2588 + to_c.z * 0.9659;
     let dx: f32 = to_c.x;
     let r_disk: f32 = sqrt(dx * dx + dz * dz + 0.001);
     if r_disk > 1.85 && r_disk < 5.75 && abs(dy) < 1.05 {
-        let radial_env: f32 =
-            smoothstep(1.92, 2.52, r_disk) * (1.0 - smoothstep(3.85, 5.70, r_disk));
+        let radial_env: f32 = smoothstep(1.92, 2.52, r_disk) * (1.0 - smoothstep(3.85, 5.70, r_disk));
         let slab: f32 = exp(-abs(dy) * (6.2 + (r_disk - 2.0) * 0.75));
         let ang: f32 = atan2(dz, dx);
         let kepler: f32 = ang + time * (2.45 / sqrt(r_disk)) + r_disk * 2.55;
@@ -938,14 +884,7 @@ pub fn eval_gargantua_step(
 /// Analytically renders one glowing spinning Golden-Cyan Energy Relic Orb + Orbital Halo Ring +
 /// Subtle Vertical Light Beacon Beam along ray `(ro, rd)` up to `max_t` (zero extra raymarch steps!).
 #[gpu::helper]
-pub fn eval_relic_beam(
-    ro: Vec3,
-    rd: Vec3,
-    max_t: f32,
-    relic: Vec4,
-    time: f32,
-    underwater: f32,
-) -> Vec3 {
+pub fn eval_relic_beam(ro: Vec3, rd: Vec3, max_t: f32, relic: Vec4, time: f32, underwater: f32) -> Vec3 {
     if relic.w > 0.5 {
         return Vec3::splat(0.0);
     }
@@ -1017,13 +956,7 @@ pub fn eval_relic_beam(
 /// Volumetric underwater crepuscular sun shafts (god-rays) slicing diagonally down through the ocean,
 /// driven directly by overhead symbolic `grad_ocean_wave_p` wave focusing!
 #[gpu::helper]
-pub fn eval_underwater_godrays(
-    ro: Vec3,
-    rd: Vec3,
-    max_t: f32,
-    sun_dir: Vec3,
-    time: f32,
-) -> Vec3 {
+pub fn eval_underwater_godrays(ro: Vec3, rd: Vec3, max_t: f32, sun_dir: Vec3, time: f32) -> Vec3 {
     let march_len: f32 = max_t.min(44.0);
     if march_len < 0.8 {
         return Vec3::splat(0.0);
@@ -1050,13 +983,7 @@ pub fn eval_underwater_godrays(
 
 /// Fast procedural drifting sunlit underwater plankton motes & rising dive bubbles right after splash!
 #[gpu::helper]
-pub fn eval_underwater_particles(
-    ro: Vec3,
-    rd: Vec3,
-    max_t: f32,
-    time: f32,
-    splash_age: f32,
-) -> Vec3 {
+pub fn eval_underwater_particles(ro: Vec3, rd: Vec3, max_t: f32, time: f32, splash_age: f32) -> Vec3 {
     let bubble_boost: f32 = (1.0 - smoothstep(0.0, 2.8, splash_age)).clamp(0.0, 1.0);
     let mut glow: Vec3 = Vec3::splat(0.0);
 
@@ -1098,13 +1025,7 @@ pub fn eval_underwater_particles(
 /// Fast above-water sky + hovering Sanctuary + Gargantua Einstein Ring + alpenglow mountain trace
 /// used when looking UP from underwater right through **Snell's Window**!
 #[gpu::helper]
-pub fn trace_snell_air(
-    ro: Vec3,
-    air_rd: Vec3,
-    sun_dir: Vec3,
-    time: f32,
-    portal_active: f32,
-) -> Vec3 {
+pub fn trace_snell_air(ro: Vec3, air_rd: Vec3, sun_dir: Vec3, time: f32, portal_active: f32) -> Vec3 {
     let center: Vec3 = vec3(0.0, 14.0, 0.0);
     let mut rd: Vec3 = air_rd;
     let mut p: Vec3 = ro + rd * 0.4;
@@ -1169,13 +1090,7 @@ pub fn trace_snell_air(
 /// - Looking DOWN / AROUND: Deep sculpted coral-sand & volcanic reefs, blazing caustic networks,
 ///   glowing ancient sunken sanctuary ruins, hydrothermal vents, volumetric god-rays, plankton & dive bubbles!
 #[gpu::helper]
-pub fn trace_underwater(
-    ro: Vec3,
-    rd: Vec3,
-    sun_dir: Vec3,
-    splash: Vec4,
-    env_t: Vec4,
-) -> Vec4 {
+pub fn trace_underwater(ro: Vec3, rd: Vec3, sun_dir: Vec3, splash: Vec4, env_t: Vec4) -> Vec4 {
     let time: f32 = env_t.x;
     let portal_active: f32 = env_t.y;
 
@@ -1213,11 +1128,7 @@ pub fn trace_underwater(
 
         // 2. Hit sunken ancient bioluminescent sanctuary ruins on the deep caldera floor!
         let r_center: f32 = length(xz);
-        let d_ruin: f32 = if r_center < 11.0 && p.y < -3.5 {
-            sunken_ruins_sdf(p)
-        } else {
-            (r_center - 9.0).max(2.0)
-        };
+        let d_ruin: f32 = if r_center < 11.0 && p.y < -3.5 { sunken_ruins_sdf(p) } else { (r_center - 9.0).max(2.0) };
         if d_ruin < 0.03 {
             hit_kind = 3u32;
             break;
@@ -1307,16 +1218,8 @@ pub fn trace_underwater(
 
     // Depth-accurate underwater Beer-Lambert fog + volumetric crepuscular god-rays + drifting plankton/bubbles!
     let cam_depth: f32 = (-ro.y).max(0.0);
-    let fog_tint: Vec3 = mix(
-        vec3(0.024, 0.30, 0.39),
-        vec3(0.006, 0.085, 0.175),
-        smoothstep(0.5, 11.0, cam_depth),
-    );
-    let trans: Vec3 = vec3(
-        exp(-dist * 0.082),
-        exp(-dist * 0.032),
-        exp(-dist * 0.020),
-    );
+    let fog_tint: Vec3 = mix(vec3(0.024, 0.30, 0.39), vec3(0.006, 0.085, 0.175), smoothstep(0.5, 11.0, cam_depth));
+    let trans: Vec3 = vec3(exp(-dist * 0.082), exp(-dist * 0.032), exp(-dist * 0.020));
     let mut col: Vec3 = surf_col * trans + fog_tint * (Vec3::splat(1.0) - trans);
     col += eval_underwater_godrays(ro, rd, dist, sun_dir, time);
     col += eval_underwater_particles(ro, rd, dist, time, splash.z);
@@ -1461,11 +1364,7 @@ pub fn overlay_hud(
             let filled: f32 = 1.0 - smoothstep(oxygen - 0.008, oxygen + 0.008, fill_u);
             let low_o2: f32 = 1.0 - smoothstep(0.18, 0.26, oxygen);
             let warn_pulse: f32 = 0.5 + 0.5 * sin(time * 12.0);
-            let ox_col: Vec3 = mix(
-                vec3(0.10, 1.38, 1.62),
-                vec3(2.35, 0.28, 0.18) * (0.65 + 0.65 * warn_pulse),
-                low_o2,
-            );
+            let ox_col: Vec3 = mix(vec3(0.10, 1.38, 1.62), vec3(2.35, 0.28, 0.18) * (0.65 + 0.65 * warn_pulse), low_o2);
             col = mix(col, col * 0.30 + vec3(0.03, 0.08, 0.12), inside * 0.65);
             col = mix(col, ox_col, inside * filled * 0.92);
             col += ox_col * (exp(-d_ox.max(0.0) * 0.45) * filled * 0.18);
@@ -1551,11 +1450,7 @@ fn grad_gravity_potential_p(p: Vec3) -> Vec3 {
 ///   with SSS + refracted seabed + splash ripples, floating Sanctuary & Gargantua Einstein Ring).
 /// - **Both Regimes**: All 8 live analytical Golden-Cyan Relic Orbs, Halo Rings & Light Beacons!
 #[gpu::kernel(threads = (8, 8), ir)]
-pub fn genesis_world_pass(
-    t: Thread,
-    root: &GenesisRoot,
-    hdr_tex: &Texture2dWrite,
-) {
+pub fn genesis_world_pass(t: Thread, root: &GenesisRoot, hdr_tex: &Texture2dWrite) {
     let gid: UVec3 = t.global();
     let px: u32 = gid.x;
     let py: u32 = gid.y;
@@ -1578,9 +1473,7 @@ pub fn genesis_world_pass(
 
     let ro: Vec3 = root.cam_pos.xyz();
     let mut rd: Vec3 = normalize(
-        root.cam_fwd.xyz()
-            + root.cam_right.xyz() * (ndc_x * aspect * fov_tan)
-            + root.cam_up.xyz() * (ndc_y * fov_tan),
+        root.cam_fwd.xyz() + root.cam_right.xyz() * (ndc_x * aspect * fov_tan) + root.cam_up.xyz() * (ndc_y * fov_tan),
     );
     let init_rd: Vec3 = rd;
 
@@ -1599,8 +1492,7 @@ pub fn genesis_world_pass(
         let mut dist: f32 = 0.25;
         let mut p: Vec3 = ro + rd * dist;
         let mut prev_p: Vec3 = p;
-        let mut prev_w: f32 =
-            p.y - (ocean_wave(vec3(p.x, p.z, time)) + splash_wave_height(vec2(p.x, p.z), splash));
+        let mut prev_w: f32 = p.y - (ocean_wave(vec3(p.x, p.z, time)) + splash_wave_height(vec2(p.x, p.z), splash));
         let mut hit_kind: u32 = 0u32;
         let mut lens_glow: Vec3 = Vec3::splat(0.0);
         let mut god_ray: f32 = 0.0;
@@ -1618,11 +1510,7 @@ pub fn genesis_world_pass(
                 break;
             }
 
-            let d_mono: f32 = if sing_r < 13.0 {
-                monolith_sdf(p)
-            } else {
-                sing_r - 11.5
-            };
+            let d_mono: f32 = if sing_r < 13.0 { monolith_sdf(p) } else { sing_r - 11.5 };
             if d_mono < 0.025 {
                 hit_kind = 3u32;
                 break;
@@ -1729,12 +1617,7 @@ pub fn genesis_world_pass(
 /// Pass 2: Dual-Radius + Anamorphic XDR HDR Bloom + Speed-Streak & Collect/O2 Visor FX +
 /// Extended-Range ACES XDR Tone Mapping + Display P3 + Sleek Minimal AAA Glass HUD!
 #[gpu::kernel(threads = (8, 8), ir)]
-pub fn genesis_bloom_present_pass(
-    t: Thread,
-    root: &GenesisRoot,
-    hdr_tex: &Texture2d,
-    out_tex: &Texture2dWrite,
-) {
+pub fn genesis_bloom_present_pass(t: Thread, root: &GenesisRoot, hdr_tex: &Texture2d, out_tex: &Texture2dWrite) {
     let gid: UVec3 = t.global();
     let px: u32 = gid.x;
     let py: u32 = gid.y;
@@ -1951,21 +1834,17 @@ fn build_relic_course(lap: u32) -> [Vec4; 8] {
     };
 
     // Relic 0 stays right off the cliff diving lip on Lap 0 so W + Space plunges straight through it!
-    let r0 = if lap == 0 {
-        vec4(0.0, 4.4, 23.6, 0.0)
-    } else {
-        safe_air(0.0, 22.0, 4.4)
-    };
+    let r0 = if lap == 0 { vec4(0.0, 4.4, 23.6, 0.0) } else { safe_air(0.0, 22.0, 4.4) };
 
     [
-        r0,                                     // 0: Cliff-Dive Plunge Gate!
-        safe_air(-12.5, 12.5, 2.0),             // 1: Sea-Skim Wave Runner!
-        safe_underwater(-10.8, -2.5, -6.2),     // 2: Deep Coral Canyon Reef!
-        vec4(0.0, -7.0, 0.0, 0.0),              // 3: Sunken Bioluminescent Sanctuary Heart!
-        safe_underwater(11.5, 6.5, -5.8),       // 4: Eastern Hydrothermal Reef!
-        safe_underwater(6.8, -12.5, -6.6),      // 5: Northern Abyssal God-Ray Trench!
-        safe_air(12.2, -3.5, 7.2),              // 6: Dolphin-Breach Sky Ring!
-        safe_air(-6.8, -4.5, 13.8),             // 7: Gargantua Slingshot Crown!
+        r0,                                 // 0: Cliff-Dive Plunge Gate!
+        safe_air(-12.5, 12.5, 2.0),         // 1: Sea-Skim Wave Runner!
+        safe_underwater(-10.8, -2.5, -6.2), // 2: Deep Coral Canyon Reef!
+        vec4(0.0, -7.0, 0.0, 0.0),          // 3: Sunken Bioluminescent Sanctuary Heart!
+        safe_underwater(11.5, 6.5, -5.8),   // 4: Eastern Hydrothermal Reef!
+        safe_underwater(6.8, -12.5, -6.6),  // 5: Northern Abyssal God-Ray Trench!
+        safe_air(12.2, -3.5, 7.2),          // 6: Dolphin-Breach Sky Ring!
+        safe_air(-6.8, -4.5, 13.8),         // 7: Gargantua Slingshot Crown!
     ]
 }
 
@@ -1975,9 +1854,7 @@ fn format_mm_ss(secs: f32) -> String {
 }
 
 fn alloc_hdr_texture(metal: &MetalDevice, w: u32, h: u32) -> Result<MetalTexture2d, String> {
-    metal
-        .new_texture_2d(w, h, MetalTexFormat::Rgba16Float)
-        .map_err(|e| format!("hdr_tex alloc ({w}x{h}) failed: {e}"))
+    metal.new_texture_2d(w, h, MetalTexFormat::Rgba16Float).map_err(|e| format!("hdr_tex alloc ({w}x{h}) failed: {e}"))
 }
 
 fn run() -> Result<(), String> {
@@ -1999,8 +1876,7 @@ fn run() -> Result<(), String> {
 
     // 1. Emit pure-Rust Shader IR -> Metal 3.2 MSL + synthesize ALL 4 exact symbolic gradients!
     let mut msl_src = String::with_capacity(64 * 1024);
-    emit_msl(&GENESIS_SHADER_MODULE, &mut msl_src)
-        .map_err(|e| format!("Rust -> MSL emission failed: {e}"))?;
+    emit_msl(&GENESIS_SHADER_MODULE, &mut msl_src).map_err(|e| format!("Rust -> MSL emission failed: {e}"))?;
 
     let mut diff_msl = String::with_capacity(16 * 1024);
     emit_msl_symbolic_grad(&terrain_height::IR, "xz", &mut diff_msl)
@@ -2025,20 +1901,10 @@ fn run() -> Result<(), String> {
     let diff_bytes = diff_msl.len();
 
     let kernel_world = metal
-        .compile_msl_with_version(
-            &msl_src,
-            genesis_world_pass::ENTRY.name,
-            MetalLanguageVersion::V3_2,
-        )
-        .map_err(|e| {
-            format!("Metal 3.2 genesis_world_pass compile failed: {e}\n--- emitted MSL ---\n{msl_src}")
-        })?;
+        .compile_msl_with_version(&msl_src, genesis_world_pass::ENTRY.name, MetalLanguageVersion::V3_2)
+        .map_err(|e| format!("Metal 3.2 genesis_world_pass compile failed: {e}\n--- emitted MSL ---\n{msl_src}"))?;
     let kernel_present = metal
-        .compile_msl_with_version(
-            &msl_src,
-            genesis_bloom_present_pass::ENTRY.name,
-            MetalLanguageVersion::V3_2,
-        )
+        .compile_msl_with_version(&msl_src, genesis_bloom_present_pass::ENTRY.name, MetalLanguageVersion::V3_2)
         .map_err(|e| format!("Metal 3.2 genesis_bloom_present_pass compile failed: {e}"))?;
 
     // 2. Allocate triple-buffered zero-bubble uniform ring (`[MetalBuf<GenesisRoot>; 3]`).
@@ -2175,10 +2041,8 @@ fn run() -> Result<(), String> {
         let flat_fwd = vec3(sy, 0.0, -cy);
         let flat_right = vec3(cy, 0.0, sy);
 
-        let move_f = (if input.move_fwd { 1.0_f32 } else { 0.0 })
-            - (if input.move_back { 1.0_f32 } else { 0.0 });
-        let move_r = (if input.move_right { 1.0_f32 } else { 0.0 })
-            - (if input.move_left { 1.0_f32 } else { 0.0 });
+        let move_f = (if input.move_fwd { 1.0_f32 } else { 0.0 }) - (if input.move_back { 1.0_f32 } else { 0.0 });
+        let move_r = (if input.move_right { 1.0_f32 } else { 0.0 }) - (if input.move_left { 1.0_f32 } else { 0.0 });
         let wish_len = (move_f * move_f + move_r * move_r).sqrt().max(1.0);
         let mf = move_f / wish_len;
         let mr = move_r / wish_len;
@@ -2188,8 +2052,7 @@ fn run() -> Result<(), String> {
         let ground_h = terrain_height(cur_xz);
         let grad_h = grad_terrain_height_xz(cur_xz);
         let slope_mag = length(grad_h);
-        let water_h = ocean_wave(vec3(cam_pos.x, cam_pos.z, sim_time))
-            + splash_wave_height(cur_xz, splash);
+        let water_h = ocean_wave(vec3(cam_pos.x, cam_pos.z, sim_time)) + splash_wave_height(cur_xz, splash);
         let is_underwater = cam_pos.y < water_h;
 
         // Water Surface Crossing: Plunge In (cliff-dive splash!) OR Dolphin Breach Out!
@@ -2217,15 +2080,12 @@ fn run() -> Result<(), String> {
         if boosting {
             boost_energy = (boost_energy - 0.38 * dt).max(0.0);
         } else {
-            let downhill_bonus = if !is_underwater
-                && cam_pos.y <= ground_h + 2.35
-                && slope_mag > 0.50
-                && length(cam_vel) > 4.5
-            {
-                2.5
-            } else {
-                1.0
-            };
+            let downhill_bonus =
+                if !is_underwater && cam_pos.y <= ground_h + 2.35 && slope_mag > 0.50 && length(cam_vel) > 4.5 {
+                    2.5
+                } else {
+                    1.0
+                };
             boost_energy = (boost_energy + 0.22 * downhill_bonus * dt).min(1.0);
         }
 
@@ -2282,7 +2142,13 @@ fn run() -> Result<(), String> {
                 cam_vel += wish_tan * (thrust * dt);
 
                 cam_vel -= surf_n * dot(cam_vel, surf_n);
-                let drag = if boosting { 0.52 } else if slope_mag > 0.45 { 0.85 } else { 2.6 };
+                let drag = if boosting {
+                    0.52
+                } else if slope_mag > 0.45 {
+                    0.85
+                } else {
+                    2.6
+                };
                 cam_vel *= (-dt * drag).exp();
 
                 let spd = length(cam_vel);
@@ -2431,9 +2297,7 @@ fn run() -> Result<(), String> {
         let edr_headroom = window.max_edr_headroom();
         let aspect = to_f32(w) / to_f32(h);
 
-        let root_buf = root_ring
-            .get_mut(slot)
-            .ok_or_else(|| format!("invalid root ring slot {slot}"))?;
+        let root_buf = root_ring.get_mut(slot).ok_or_else(|| format!("invalid root ring slot {slot}"))?;
         let root = root_buf
             .try_as_mut_slice()
             .map_err(|e| format!("root_ring[{slot}] mapping failed: {e}"))?
@@ -2449,12 +2313,7 @@ fn run() -> Result<(), String> {
             sanctuary: vec4(gargantua_center.x, gargantua_center.y, gargantua_center.z, victory_flash),
             splash,
             hud_state: vec4(oxygen, boost_energy, speed_norm, collect_flash),
-            compass: vec4(
-                target_angle,
-                target_aligned,
-                if is_underwater { 1.0 } else { 0.0 },
-                visor_drip,
-            ),
+            compass: vec4(target_angle, target_aligned, if is_underwater { 1.0 } else { 0.0 }, visor_drip),
             relics,
         };
 
@@ -2466,8 +2325,7 @@ fn run() -> Result<(), String> {
         let p1_bufs = [(genesis_world_pass::typed::root.index(), root_buf.raw_buffer_ref())];
         let p1_write_tex = [(genesis_world_pass::typed::hdr_tex.index(), &hdr_tex)];
 
-        let p2_bufs =
-            [(genesis_bloom_present_pass::typed::root.index(), root_buf.raw_buffer_ref())];
+        let p2_bufs = [(genesis_bloom_present_pass::typed::root.index(), root_buf.raw_buffer_ref())];
         let p2_read_tex = [(genesis_bloom_present_pass::typed::hdr_tex.index(), &hdr_tex)];
 
         let passes = [
@@ -2493,9 +2351,8 @@ fn run() -> Result<(), String> {
             },
         ];
 
-        let timing = window
-            .present_rt_passes(&metal, &passes, &[], None)
-            .map_err(|e| format!("present_rt_passes failed: {e}"))?;
+        let timing =
+            window.present_rt_passes(&metal, &passes, &[], None).map_err(|e| format!("present_rt_passes failed: {e}"))?;
 
         if timing.presented {
             frame_idx = frame_idx.wrapping_add(1);
@@ -2513,11 +2370,7 @@ fn run() -> Result<(), String> {
                 Some(b) => format!(" | Best {}", format_mm_ss(b)),
                 None => String::new(),
             };
-            let lock_str = if !input.cursor_locked && smoke_frames == 0 {
-                " | Click/Tab=lock mouse"
-            } else {
-                ""
-            };
+            let lock_str = if !input.cursor_locked && smoke_frames == 0 { " | Click/Tab=lock mouse" } else { "" };
             let title = format!(
                 "BLAZE ABYSS | {collected_count}/8 Relics{portal_str}{combo_str} | \
                  Score {score} | {time_str}{best_str} | {fps:.0} FPS{lock_str}"

@@ -18,8 +18,8 @@ use core::simd::num::{SimdFloat, SimdInt};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
 use crate::{
-    Interval, IntervalPlant, Real, TurnUnit, acos, asin, atan, atan2, cbrt, ceil, cos, exp, exp2, floor, hypot, ln, log2, next_down,
-    next_up, pow, round, round_ties_even, sin, sin_cos_turns, sqrt, tan, trunc, ulp_distance,
+    Interval, IntervalPlant, Real, TurnUnit, acos, asin, atan, atan2, cbrt, ceil, cos, exp, exp2, floor, hypot, ln,
+    log2, next_down, next_up, pow, round, round_ties_even, sin, sin_cos_turns, sqrt, tan, trunc, ulp_distance,
 };
 
 const SPECIALS: [f64; 16] = [
@@ -68,9 +68,13 @@ enum MathBroken {
 impl fmt::Display for MathBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MathBroken::Differs { what, x, got, want } => write!(f, "{what}({x:e}) = {got:e}, the reference says {want:e}"),
+            MathBroken::Differs { what, x, got, want } => {
+                write!(f, "{what}({x:e}) = {got:e}, the reference says {want:e}")
+            }
             MathBroken::Shape { what, x, y } => write!(f, "{what} fails at {x:e}, {y:e}"),
-            MathBroken::Escapes { op, a, b, got } => write!(f, "{a:?} {op} {b:?} = {got:?} does not hold the exact result"),
+            MathBroken::Escapes { op, a, b, got } => {
+                write!(f, "{a:?} {op} {b:?} = {got:?} does not hold the exact result")
+            }
         }
     }
 }
@@ -78,18 +82,18 @@ impl fmt::Display for MathBroken {
 #[test]
 fn box_faces_wind_outward_and_cover_the_surface_once() {
     use crate::{Aabb3, Vec3};
-    let b = Aabb3::new(Vec3::new(-2.0,3.0,0.0),Vec3::new(1.0,5.0,4.0));
+    let b = Aabb3::new(Vec3::new(-2.0, 3.0, 0.0), Vec3::new(1.0, 5.0, 4.0));
     let mut total = 0.0;
     let mut normals = Vec3::ZERO;
-    for [p,q,r,s] in b.faces() {
-        let area = (q-p).cross(s-p);
-        assert!(area.dot(p-b.center()) > 0.0);
-        assert_eq!((s-r).cross(q-r),area);
-        normals = normals+area;
+    for [p, q, r, s] in b.faces() {
+        let area = (q - p).cross(s - p);
+        assert!(area.dot(p - b.center()) > 0.0);
+        assert_eq!((s - r).cross(q - r), area);
+        normals = normals + area;
         total += area.length();
     }
-    assert_eq!(normals,Vec3::ZERO);
-    assert_eq!(total,52.0);
+    assert_eq!(normals, Vec3::ZERO);
+    assert_eq!(total, 52.0);
 }
 
 #[test]
@@ -134,11 +138,22 @@ fn arithmetic_quiets_nan_payloads_in_scalar_and_vector_rounding_and_transcendent
     let xs = [f64::from_bits(0xfff0_0000_0000_1234), f64::from_bits(0x7ff8_0000_0000_1234)];
     let lanes = Simd::from_array(xs);
     for values in [
-        xs.map(trunc), xs.map(floor), xs.map(ceil), xs.map(round), xs.map(round_ties_even),
-        xs.map(atan), xs.map(exp), xs.map(exp2),
-        trunc(lanes).to_array(), floor(lanes).to_array(), ceil(lanes).to_array(),
-        round(lanes).to_array(), round_ties_even(lanes).to_array(), atan(lanes).to_array(),
-        exp(lanes).to_array(), exp2(lanes).to_array(),
+        xs.map(trunc),
+        xs.map(floor),
+        xs.map(ceil),
+        xs.map(round),
+        xs.map(round_ties_even),
+        xs.map(atan),
+        xs.map(exp),
+        xs.map(exp2),
+        trunc(lanes).to_array(),
+        floor(lanes).to_array(),
+        ceil(lanes).to_array(),
+        round(lanes).to_array(),
+        round_ties_even(lanes).to_array(),
+        atan(lanes).to_array(),
+        exp(lanes).to_array(),
+        exp2(lanes).to_array(),
     ] {
         assert_eq!(values.map(f64::to_bits), [0x7ff8_0000_0000_0000; 2]);
     }
@@ -228,7 +243,10 @@ fn extreme_vector_lengths_and_directions() {
         assert_eq!(Vec2::new(-x, 0.0).length(), x);
         let axis = Vec3::new(-x, -0.0, 0.0);
         assert_eq!(axis.length(), x);
-        assert_eq!(axis.normalized().map(|v| v.to_array().map(f64::to_bits)), Some([-1.0_f64, -0.0, 0.0].map(f64::to_bits)));
+        assert_eq!(
+            axis.normalized().map(|v| v.to_array().map(f64::to_bits)),
+            Some([-1.0_f64, -0.0, 0.0].map(f64::to_bits))
+        );
         assert!(Vec3::splat(x).normalized().is_some_and(|v| (v.length() - 1.0).abs() <= f64::EPSILON));
     }
     for x in [-0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
@@ -334,7 +352,8 @@ fn odd_even_and_ordered_on_drawn_inputs() {
     check(Config::cases(4000), |tape| {
         let x = tape.f64_in(-1e5..=1e5, "x");
         let y = tape.f64_in(-1e5..=1e5, "y");
-        let odd: [(&'static str, fn(f64) -> f64); 5] = [("sin", sin), ("atan", atan), ("cbrt", cbrt), ("tan", tan), ("asin", asin)];
+        let odd: [(&'static str, fn(f64) -> f64); 5] =
+            [("sin", sin), ("atan", atan), ("cbrt", cbrt), ("tan", tan), ("asin", asin)];
         for (what, f) in odd {
             let v = if what == "asin" { x / 1e5 } else { x };
             if !same(f(-v), -f(v)) {
@@ -430,7 +449,12 @@ fn lanes_case(tape: &Tape) -> Result<(), Broken<MathBroken>> {
         for i in 0..4 {
             let s = f(xs[i]);
             if !same(f64::from(lanes[i]), f64::from(s)) {
-                return Err(Broken::Oracle(MathBroken::Differs { what, x: f64::from(xs[i]), got: f64::from(lanes[i]), want: f64::from(s) }));
+                return Err(Broken::Oracle(MathBroken::Differs {
+                    what,
+                    x: f64::from(xs[i]),
+                    got: f64::from(lanes[i]),
+                    want: f64::from(s),
+                }));
             }
         }
     }
@@ -544,8 +568,10 @@ fn containment(tape: &Tape, plant: impl Planted<IntervalPlant>) -> Result<(), Br
     let x = pick(tape, alo, ahi);
     let y = pick(tape, blo, bhi);
     let (dx, dy) = (Dyadic::of(x), Dyadic::of(y));
-    let inside = |r: Interval, exact: Dyadic| dyadic_le(Dyadic::of(r.lo()), exact) && dyadic_le(exact, Dyadic::of(r.hi()));
-    let escapes = |op, got: Interval| MathBroken::Escapes { op, a: (alo, ahi), b: (blo, bhi), got: (got.lo(), got.hi()) };
+    let inside =
+        |r: Interval, exact: Dyadic| dyadic_le(Dyadic::of(r.lo()), exact) && dyadic_le(exact, Dyadic::of(r.hi()));
+    let escapes =
+        |op, got: Interval| MathBroken::Escapes { op, a: (alo, ahi), b: (blo, bhi), got: (got.lo(), got.hi()) };
     let sum = a.add_with(b, plant);
     if !inside(sum, dx.add(dy)) {
         return Err(Broken::Oracle(escapes("+", sum)));

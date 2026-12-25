@@ -1,4 +1,8 @@
-use alloc::{string::{String, ToString}, vec, vec::Vec};
+use alloc::{
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 use blaze_ids::rng::SplitMix64;
 use blaze_sim::Config;
@@ -148,8 +152,11 @@ fn reference(bytes: &[u8]) -> [u8; 32] {
         any(
             all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"),
             all(
-                target_arch = "x86_64", target_feature = "sse2",
-                target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
+                target_arch = "x86_64",
+                target_feature = "sse2",
+                target_feature = "sha",
+                target_feature = "ssse3",
+                target_feature = "sse4.1"
             )
         )
     ),
@@ -159,16 +166,23 @@ fn paths() -> Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> {
     let mut out: Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> = Vec::new();
     out.push(("portable", portable));
     #[cfg(all(
-        not(miri), target_arch = "aarch64", target_endian = "little",
-        target_feature = "neon", target_feature = "sha2"
+        not(miri),
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        target_feature = "sha2"
     ))]
     if AARCH64_SHA2 {
         // SAFETY: the target guarantees NEON and SHA-256.
         out.push(("aarch64 sha2", |state, blocks| unsafe { aarch64::compress(state, blocks) }));
     }
     #[cfg(all(
-        not(miri), target_arch = "x86_64", target_feature = "sse2",
-        target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
+        not(miri),
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_feature = "sha",
+        target_feature = "ssse3",
+        target_feature = "sse4.1"
     ))]
     if X86_SHA_NI {
         // SAFETY: the target guarantees SHA-NI, SSE2, SSSE3 (which implies SSE3) and SSE4.1.
@@ -199,7 +213,12 @@ fn known_digests() {
     ];
     for (input, want) in cases {
         assert_eq!(blaze_hex::Hex(&digest(input)).to_string(), want, "{}", String::from_utf8_lossy(input));
-        assert_eq!(blaze_hex::Hex(&reference(input)).to_string(), want, "reference: {}", String::from_utf8_lossy(input));
+        assert_eq!(
+            blaze_hex::Hex(&reference(input)).to_string(),
+            want,
+            "reference: {}",
+            String::from_utf8_lossy(input)
+        );
     }
     let million = vec![b'a'; 1_000_000];
     assert_eq!(
@@ -212,8 +231,7 @@ fn known_digests() {
 #[test]
 fn every_length_around_the_padding() {
     let bytes = noise(70_000, 1);
-    for len in [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1024, 4096, 16384, 69_952, 70_000]
-    {
+    for len in [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1024, 4096, 16384, 69_952, 70_000] {
         assert_eq!(digest(&bytes[..len]), reference(&bytes[..len]), "{len} bytes");
     }
 }
@@ -321,8 +339,7 @@ fn matches_the_reference() {
         let bytes: Vec<u8> = tape.bytes(0..=1999, "bytes");
         let want = reference(&bytes);
         assert_eq!(digest(&bytes), want);
-        let mut cuts: Vec<usize> =
-            tape.vec(0..=5, "cuts", |tape| tape.int_in(0..=bytes.len(), "cut"));
+        let mut cuts: Vec<usize> = tape.vec(0..=5, "cuts", |tape| tape.int_in(0..=bytes.len(), "cut"));
         cuts.sort_unstable();
         let mut hasher = Sha256::new();
         let mut at = 0;

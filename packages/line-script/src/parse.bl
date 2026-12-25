@@ -1,24 +1,41 @@
 //! From words to a tree.
 
 use crate::token::{Builtin, Token, Word, tokens};
-use crate::tree::{Array, Expr, From, Function, How, Named, Op, Order, Pattern, Place, Program, Rule, SPECIALS, Stmt, To, When};
+use crate::tree::{
+    Array, Expr, From, Function, How, Named, Op, Order, Pattern, Place, Program, Rule, SPECIALS, Stmt, To, When,
+};
 use std::rc::Rc;
 
 /// Reads a program.
 pub fn program(text: &str) -> Result<Program, String> {
-    let program = Program { begin: Vec::new(), rules: Vec::new(), finish: Vec::new(), functions: Vec::new(), names: Vec::new(), patterns: Vec::new() };
-    let mut parser = Parser { tokens: tokens(text)?, at: 0, program, function: None, plain: Plain { greater: false, within: false }, passed: Vec::new(), loops: 0 };
+    let program = Program {
+        begin: Vec::new(),
+        rules: Vec::new(),
+        finish: Vec::new(),
+        functions: Vec::new(),
+        names: Vec::new(),
+        patterns: Vec::new(),
+    };
+    let mut parser = Parser {
+        tokens: tokens(text)?,
+        at: 0,
+        program,
+        function: None,
+        plain: Plain { greater: false, within: false },
+        passed: Vec::new(),
+        loops: 0,
+    };
     // The program itself fills these two.
     for name in ["ENVIRON", "ARGV"] {
         parser.array(name);
     }
     parser.global("ARGC");
     match parser.all() {
-        Ok(()) => {},
+        Ok(()) => {}
         Err(error) => {
             let line = parser.tokens.get(parser.at).map_or(0, |(_, line)| *line);
             return Err(format!("line {line}: {error}"));
-        },
+        }
     }
     parser.finish()
 }
@@ -72,7 +89,10 @@ impl Parser {
                     outer.array = true;
                     more = true;
                 }
-                if known && !inner && let Some(named) = program.functions[passed.function].owned.get_mut(passed.place) {
+                if known
+                    && !inner
+                    && let Some(named) = program.functions[passed.function].owned.get_mut(passed.place)
+                {
                     named.array = true;
                     more = true;
                 }
@@ -172,7 +192,9 @@ impl Parser {
     }
 
     fn function(mut self) -> Result<(), String> {
-        let (Token::Name(name) | Token::Called(name)) = self.peek() else { return Err("a function has no name".to_owned()) };
+        let (Token::Name(name) | Token::Called(name)) = self.peek() else {
+            return Err("a function has no name".to_owned())
+        };
         let name = name.clone();
         self.at += 1;
         let number = self.called(&name);
@@ -209,7 +231,12 @@ impl Parser {
         if let Some(at) = self.program.functions.iter().position(|function| function.name == name) {
             return at;
         }
-        self.program.functions.push(Function { name: name.to_owned(), owned: Vec::new(), body: Vec::new(), known: false });
+        self.program.functions.push(Function {
+            name: name.to_owned(),
+            owned: Vec::new(),
+            body: Vec::new(),
+            known: false,
+        });
         self.program.functions.len() - 1
     }
 
@@ -240,7 +267,9 @@ impl Parser {
         let place = self.named(name);
         if let Place::Global(at) = place {
             self.program.names[at].value = true;
-        } else if let Place::Own(at) = place && let Some(function) = self.function {
+        } else if let Place::Own(at) = place
+            && let Some(function) = self.function
+        {
             self.program.functions[function].owned[at].value = true;
         }
         place
@@ -309,7 +338,7 @@ impl Parser {
                 }
                 all.push(Stmt::If(when, yes, no));
                 return Ok(());
-            },
+            }
             Some(Word::While) => {
                 self.at += 1;
                 self.need("(")?;
@@ -317,7 +346,7 @@ impl Parser {
                 self.need(")")?;
                 all.push(Stmt::While(when, self.turns()?));
                 return Ok(());
-            },
+            }
             Some(Word::Do) => {
                 self.at += 1;
                 let body = self.turns()?;
@@ -329,16 +358,16 @@ impl Parser {
                 let when = self.inner()?;
                 self.need(")")?;
                 all.push(Stmt::Until(body, when));
-            },
+            }
             Some(Word::For) => {
                 self.at += 1;
                 all.push(self.each()?);
                 return Ok(());
-            },
+            }
             Some(_) | None => {
                 let simple = self.simple()?;
                 all.push(move simple);
-            },
+            }
         }
         // The end of a block ends its last statement too.
         if !self.is("}") && !matches!(self.peek(), Token::End) {
@@ -361,7 +390,14 @@ impl Parser {
     /// What follows `for`.
     fn each(mut self) -> Result<Stmt, String> {
         self.need("(")?;
-        if let [(Token::Name(name), _), (Token::Word(Word::In), _), (Token::Name(array), _), (Token::Mark(")"), _), ..] = &self.tokens[self.at..] {
+        if let [
+            (Token::Name(name), _),
+            (Token::Word(Word::In), _),
+            (Token::Name(array), _),
+            (Token::Mark(")"), _),
+            ..,
+        ] = &self.tokens[self.at..]
+        {
             let (name, array) = (name.clone(), array.clone());
             self.at += 4;
             let place = self.variable(&name);
@@ -405,7 +441,9 @@ impl Parser {
                     }
                     self.newlines();
                 }
-                if let [Expr::List(_)] = parts.as_slice() && let Some(Expr::List(inner)) = parts.pop() {
+                if let [Expr::List(_)] = parts.as_slice()
+                    && let Some(Expr::List(inner)) = parts.pop()
+                {
                     parts = inner;
                 }
                 let how = if self.eat(">") {
@@ -429,13 +467,15 @@ impl Parser {
                 } else {
                     Stmt::Printf(parts, to)
                 }
-            },
+            }
             Word::Break if self.loops > 0 => Stmt::Break,
             Word::Continue if self.loops > 0 => Stmt::Continue,
             Word::Next => Stmt::Next,
             Word::NextFile => Stmt::NextFile,
             Word::Exit => Stmt::Exit(if self.ended() { None } else { Some(self.expr()?) }),
-            Word::Return if self.function.is_some() => Stmt::Return(if self.ended() { None } else { Some(self.expr()?) }),
+            Word::Return if self.function.is_some() => {
+                Stmt::Return(if self.ended() { None } else { Some(self.expr()?) })
+            }
             Word::Delete => {
                 let Token::Name(name) = self.peek() else { return Err("delete needs an array".to_owned()) };
                 let name = name.clone();
@@ -443,12 +483,12 @@ impl Parser {
                 let array = self.array(&name);
                 let subscripts = if self.eat("[") { self.subscripts()? } else { Vec::new() };
                 Stmt::Delete(array, subscripts)
-            },
-            Word::Begin | Word::Finish | Word::Function | Word::If | Word::Else | Word::While | Word::For | Word::Do | Word::Break
-            | Word::Continue | Word::Return | Word::In | Word::Getline => {
+            }
+            Word::Begin | Word::Finish | Word::Function | Word::If | Word::Else | Word::While | Word::For
+            | Word::Do | Word::Break | Word::Continue | Word::Return | Word::In | Word::Getline => {
                 self.at -= 1;
                 return Err(format!("{} does not belong here", self.shown()));
-            },
+            }
         })
     }
 
@@ -535,7 +575,9 @@ impl Parser {
 
     /// An expression as a pattern.
     fn pattern(self, move expr: Expr) -> Pattern {
-        if let Expr::Match(on, Pattern::Known(number), false) = &expr && matches!(on.as_ref(), Expr::Get(Place::Field(0))) {
+        if let Expr::Match(on, Pattern::Known(number), false) = &expr
+            && matches!(on.as_ref(), Expr::Get(Place::Field(0)))
+        {
             return Pattern::Known(*number);
         }
         Pattern::Made(Box::new(move expr))
@@ -569,7 +611,12 @@ impl Parser {
                 continue;
             }
             let more = match self.peek() {
-                Token::Number(_) | Token::Text(_) | Token::Regex(_) | Token::Name(_) | Token::Called(_) | Token::Builtin(_) => true,
+                Token::Number(_)
+                | Token::Text(_)
+                | Token::Regex(_)
+                | Token::Name(_)
+                | Token::Called(_)
+                | Token::Builtin(_) => true,
                 Token::Mark(mark) => matches!(*mark, "$" | "!" | "(" | "-" | "+" | "++" | "--"),
                 Token::Word(_) | Token::Newline | Token::End => false,
             };
@@ -616,7 +663,11 @@ impl Parser {
         }
         if self.eat("-") {
             let value = self.signed()?;
-            return Ok(if let Expr::Number(number) = value { Expr::Number(-number) } else { Expr::Minus(Box::new(move value)) });
+            return Ok(if let Expr::Number(number) = value {
+                Expr::Number(-number)
+            } else {
+                Expr::Minus(Box::new(move value))
+            });
         }
         if self.eat("+") {
             return Ok(Expr::Plus(Box::new(self.signed()?)));
@@ -698,10 +749,10 @@ impl Parser {
                     None => {
                         self.program.patterns.push(text.clone());
                         self.program.patterns.len() - 1
-                    },
+                    }
                 };
                 Ok(Expr::Match(Box::new(Expr::Get(Place::Field(0))), Pattern::Known(at), false))
-            },
+            }
             Token::Mark("$") => {
                 let which = if self.is("++") || self.is("--") {
                     self.stepped()?
@@ -710,11 +761,14 @@ impl Parser {
                 } else {
                     self.primary()?
                 };
-                if let Expr::Number(number) = which && number >= 0.0 && number < 1e9 {
+                if let Expr::Number(number) = which
+                    && number >= 0.0
+                    && number < 1e9
+                {
                     return Ok(Expr::Get(Place::Field(number as usize)));
                 }
                 Ok(Expr::Get(Place::FieldAt(Box::new(move which))))
-            },
+            }
             Token::Mark("(") => {
                 let first = self.inner()?;
                 if self.eat(",") {
@@ -731,14 +785,14 @@ impl Parser {
                 self.need(")")?;
                 // A variable in parentheses is no place for a new value, but `$(x)` and `(x)++` are used.
                 Ok(first)
-            },
+            }
             Token::Name(name) => {
                 if self.eat("[") {
                     let array = self.array(&name);
                     return Ok(Expr::Get(Place::Item(array, self.subscripts()?)));
                 }
                 Ok(Expr::Get(self.variable(&name)))
-            },
+            }
             Token::Called(name) => {
                 self.need("(")?;
                 let function = self.called(&name);
@@ -765,7 +819,7 @@ impl Parser {
                     }
                 }
                 Ok(Expr::Call(function, values))
-            },
+            }
             Token::Word(Word::Getline) => {
                 let to = self.target()?;
                 if self.eat("<") {
@@ -773,12 +827,12 @@ impl Parser {
                     return Ok(Expr::GetLine(From::File(Box::new(move name)), to));
                 }
                 Ok(Expr::GetLine(From::Main, to))
-            },
+            }
             Token::Builtin(builtin) => self.builtin(builtin),
             Token::Mark(_) | Token::Word(_) | Token::Newline | Token::End => {
                 self.at -= 1;
                 Err(format!("{} does not belong here", self.shown()))
-            },
+            }
         }
     }
 
@@ -805,7 +859,9 @@ impl Parser {
                 let Some(text) = values.pop() else { return Err("split needs a text".to_owned()) };
                 return Ok(Expr::Split(Box::new(move text), array, by));
             }
-            if builtin == .Length && let Some(name) = self.bare() {
+            if builtin == .Length
+                && let Some(name) = self.bare()
+            {
                 values.push(move name);
             } else {
                 values.push(self.inner()?);
@@ -821,14 +877,16 @@ impl Parser {
             Builtin::Index | Builtin::Atan2 | Builtin::Match | Builtin::Split => (2, 2),
             Builtin::Sub | Builtin::Gsub => (2, 3),
             Builtin::Sprintf => (1, usize::MAX),
-            Builtin::Sin | Builtin::Cos | Builtin::Exp | Builtin::Log | Builtin::Sqrt | Builtin::Int | Builtin::Lower
-            | Builtin::Upper | Builtin::System | Builtin::Close => (1, 1),
+            Builtin::Sin | Builtin::Cos | Builtin::Exp | Builtin::Log | Builtin::Sqrt | Builtin::Int
+            | Builtin::Lower | Builtin::Upper | Builtin::System | Builtin::Close => (1, 1),
         };
         if values.len() < least || values.len() > most {
             return Err(format!("{} takes another number of values", format!("{builtin:?}").to_lowercase()));
         }
         if builtin == .Match {
-            let (Some(by), Some(text)) = (values.pop(), values.pop()) else { return Err("match needs two values".to_owned()) };
+            let (Some(by), Some(text)) = (values.pop(), values.pop()) else {
+                return Err("match needs two values".to_owned())
+            };
             return Ok(Expr::Find(Box::new(move text), self.pattern(move by)));
         }
         if matches!(builtin, Builtin::Sub | Builtin::Gsub) {
@@ -836,7 +894,9 @@ impl Parser {
                 None => Place::Field(0),
                 Some(value) => place_of(move value).map_err(|_| "sub and gsub need a variable to change".to_owned())?,
             };
-            let (Some(new), Some(by)) = (values.pop(), values.pop()) else { return Err("sub needs two values".to_owned()) };
+            let (Some(new), Some(by)) = (values.pop(), values.pop()) else {
+                return Err("sub needs two values".to_owned())
+            };
             return Ok(Expr::Replace(self.pattern(move by), Box::new(move new), place, builtin == .Gsub));
         }
         Ok(Expr::Builtin(builtin, values))
@@ -847,9 +907,29 @@ impl Parser {
 fn listed(move expr: Expr) -> Vec<Expr> {
     match move expr {
         Expr::List(all) => all,
-        other @ (Expr::Number(_) | Expr::Text(_) | Expr::Get(_) | Expr::Set(..) | Expr::Change(..) | Expr::Step(..) | Expr::Binary(..) | Expr::Compare(..)
-        | Expr::Match(..) | Expr::Join(_) | Expr::And(..) | Expr::Or(..) | Expr::If(..) | Expr::Not(_) | Expr::Minus(_) | Expr::Plus(_) | Expr::In(..)
-        | Expr::Call(..) | Expr::Builtin(..) | Expr::Split(..) | Expr::Replace(..) | Expr::Find(..) | Expr::GetLine(..)) => vec![other],
+        other @ (Expr::Number(_)
+        | Expr::Text(_)
+        | Expr::Get(_)
+        | Expr::Set(..)
+        | Expr::Change(..)
+        | Expr::Step(..)
+        | Expr::Binary(..)
+        | Expr::Compare(..)
+        | Expr::Match(..)
+        | Expr::Join(_)
+        | Expr::And(..)
+        | Expr::Or(..)
+        | Expr::If(..)
+        | Expr::Not(_)
+        | Expr::Minus(_)
+        | Expr::Plus(_)
+        | Expr::In(..)
+        | Expr::Call(..)
+        | Expr::Builtin(..)
+        | Expr::Split(..)
+        | Expr::Replace(..)
+        | Expr::Find(..)
+        | Expr::GetLine(..)) => vec![other],
     }
 }
 
@@ -857,16 +937,38 @@ fn listed(move expr: Expr) -> Vec<Expr> {
 fn place_of(move expr: Expr) -> Result<Place, Expr> {
     match move expr {
         Expr::Get(place) => Ok(place),
-        other @ (Expr::Number(_) | Expr::Text(_) | Expr::Set(..) | Expr::Change(..) | Expr::Step(..) | Expr::Binary(..) | Expr::Compare(..) | Expr::Match(..)
-        | Expr::Join(_) | Expr::And(..) | Expr::Or(..) | Expr::If(..) | Expr::Not(_) | Expr::Minus(_) | Expr::Plus(_) | Expr::In(..) | Expr::Call(..)
-        | Expr::Builtin(..) | Expr::Split(..) | Expr::Replace(..) | Expr::Find(..) | Expr::GetLine(..) | Expr::List(_)) => Err(other),
+        other @ (Expr::Number(_)
+        | Expr::Text(_)
+        | Expr::Set(..)
+        | Expr::Change(..)
+        | Expr::Step(..)
+        | Expr::Binary(..)
+        | Expr::Compare(..)
+        | Expr::Match(..)
+        | Expr::Join(_)
+        | Expr::And(..)
+        | Expr::Or(..)
+        | Expr::If(..)
+        | Expr::Not(_)
+        | Expr::Minus(_)
+        | Expr::Plus(_)
+        | Expr::In(..)
+        | Expr::Call(..)
+        | Expr::Builtin(..)
+        | Expr::Split(..)
+        | Expr::Replace(..)
+        | Expr::Find(..)
+        | Expr::GetLine(..)
+        | Expr::List(_)) => Err(other),
     }
 }
 
 /// The parts as one expression.
 fn joined(move parts: Vec<Expr>) -> Expr {
     let mut parts = parts;
-    if parts.len() == 1 && let Some(only) = parts.pop() {
+    if parts.len() == 1
+        && let Some(only) = parts.pop()
+    {
         return only;
     }
     Expr::Join(parts)

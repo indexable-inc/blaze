@@ -142,11 +142,8 @@ impl StreamId {
     #[inline]
     #[must_use]
     pub const fn new(initiator: Side, dir: Dir, index: u64) -> Self {
-        let index = if index < crate::wire::MAX_STREAM_COUNT {
-            index
-        } else {
-            crate::wire::MAX_STREAM_COUNT.saturating_sub(1)
-        };
+        let index =
+            if index < crate::wire::MAX_STREAM_COUNT { index } else { crate::wire::MAX_STREAM_COUNT.saturating_sub(1) };
         let side_bit = match initiator {
             Side::Client => 0u64,
             Side::Server => 1u64,
@@ -303,19 +300,27 @@ impl TransportFailure {
 }
 
 impl From<TransportErrorCode> for TransportFailure {
-    fn from(code: TransportErrorCode) -> Self { Self::Code(code) }
+    fn from(code: TransportErrorCode) -> Self {
+        Self::Code(code)
+    }
 }
 
 impl From<AllocFailure> for TransportFailure {
-    fn from(error: AllocFailure) -> Self { Self::Allocation(error) }
+    fn from(error: AllocFailure) -> Self {
+        Self::Allocation(error)
+    }
 }
 
 impl<T> From<Refused<T>> for TransportFailure {
-    fn from(error: Refused<T>) -> Self { Self::Allocation(error.why) }
+    fn from(error: Refused<T>) -> Self {
+        Self::Allocation(error.why)
+    }
 }
 
 impl From<TryFromIntError> for TransportFailure {
-    fn from(error: TryFromIntError) -> Self { Self::Integer(error) }
+    fn from(error: TryFromIntError) -> Self {
+        Self::Integer(error)
+    }
 }
 
 impl TransportErrorCode {
@@ -522,11 +527,7 @@ pub enum ConnectError {
 
 impl From<blaze_tls::TlsError> for ConnectError {
     fn from(error: blaze_tls::TlsError) -> Self {
-        if error == blaze_tls::TlsError::InvalidServerName {
-            Self::InvalidServerName
-        } else {
-            Self::Tls(error)
-        }
+        if error == blaze_tls::TlsError::InvalidServerName { Self::InvalidServerName } else { Self::Tls(error) }
     }
 }
 
@@ -650,15 +651,9 @@ impl fmt::Debug for EndpointEvent {
 pub enum ConnectionEvent<'a> {
     /// The endpoint could not register a unique route for the peer's reset token.
     ResetRouteFailed,
-    Datagram {
-        now: Duration,
-        remote: SocketAddr,
-        bytes: Buffer<'a, u8>,
-    },
+    Datagram { now: Duration, remote: SocketAddr, bytes: Buffer<'a, u8> },
     /// Response to [`EndpointEvent::CheckTicketNonce`].
-    TicketNonceResult {
-        accepted: bool,
-    },
+    TicketNonceResult { accepted: bool },
 }
 
 /// Incoming new QUIC connection awaiting [`crate::Endpoint::accept`] or [`crate::Endpoint::refuse`].

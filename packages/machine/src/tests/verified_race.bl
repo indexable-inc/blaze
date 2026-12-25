@@ -70,25 +70,19 @@ fn run_verified_race_dst<P: crate::Planted<crate::RacePlant>>(plant: P) {
         let mut schedule: FixedVec<(crate::RaceSlot, u64), 32> = FixedVec::new();
         let mut clock_us: u64 = 100;
         for _ in 0..32 {
-            let slot = if tape.below(2, "slot") == 0 {
-                crate::RaceSlot::First
-            } else {
-                crate::RaceSlot::Second
-            };
+            let slot = if tape.below(2, "slot") == 0 { crate::RaceSlot::First } else { crate::RaceSlot::Second };
             let delta = tape.below(50, "delta_us") + 1;
             clock_us = clock_us.saturating_add(delta);
             assert!(schedule.push((slot, clock_us)).is_ok());
         }
 
-        let verdict = Race::new(branch_a, branch_b)
-            .into_verified(GraceBudget::DEFAULT)
-            .drive_schedule_with(
-                schedule.as_slice(),
-                |&(_payload, ok)| ok,
-                |&(_payload, ok)| ok,
-                64,
-                plant,
-            );
+        let verdict = Race::new(branch_a, branch_b).into_verified(GraceBudget::DEFAULT).drive_schedule_with(
+            schedule.as_slice(),
+            |&(_payload, ok)| ok,
+            |&(_payload, ok)| ok,
+            64,
+            plant,
+        );
 
         match verdict {
             crate::RaceVerdict::FirstWon {

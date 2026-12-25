@@ -42,13 +42,7 @@ pub struct CellMetrics {
 
 impl Default for CellMetrics {
     fn default() -> Self {
-        Self {
-            cw: 8.0,
-            ch: 18.0,
-            ui_adv: [0.0; 95],
-            ui_bold_adv: [0.0; 95],
-            chrome_ratio: 0.92,
-        }
+        Self { cw: 8.0, ch: 18.0, ui_adv: [0.0; 95], ui_bold_adv: [0.0; 95], chrome_ratio: 0.92 }
     }
 }
 
@@ -197,24 +191,14 @@ impl HitRect {
 impl From<blaze_tiling::TileRect> for HitRect {
     #[inline]
     fn from(r: blaze_tiling::TileRect) -> Self {
-        Self {
-            x0: r.x0,
-            y0: r.y0,
-            x1: r.x1,
-            y1: r.y1,
-        }
+        Self { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }
     }
 }
 
 impl From<HitRect> for blaze_tiling::TileRect {
     #[inline]
     fn from(r: HitRect) -> Self {
-        Self {
-            x0: r.x0,
-            y0: r.y0,
-            x1: r.x1,
-            y1: r.y1,
-        }
+        Self { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }
     }
 }
 
@@ -391,31 +375,17 @@ pub struct DirPreviewEntry {
 pub enum HoverKind {
     Tooltip { title: String, subtitle: Option<String> },
     Directory { cwd: String },
-    GitBranch {
-        current: String,
-        branches: Vec<String>,
-        relation: Option<crate::prompt::BranchRelation>,
-    },
+    GitBranch { current: String, branches: Vec<String>, relation: Option<crate::prompt::BranchRelation> },
     GitChanges {
         files: Vec<(String, &'static str, &'static str)>,
         details: Vec<crate::prompt::ChangedFileDetail>,
         total: u32,
     },
-    GitStashes {
-        stashes: Vec<String>,
-        entries: Vec<crate::prompt::GitStashEntry>,
-        total: u32,
-    },
+    GitStashes { stashes: Vec<String>, entries: Vec<crate::prompt::GitStashEntry>, total: u32 },
     Toolchains { items: Vec<(&'static str, &'static str, &'static str)> },
     /// Hovering a file entry in `ls` grid or table; lazily hydrated into `FilePreview` / `DirPreview`.
     /// `git_change` marks a `git status` row, whose preview is the file's diff.
-    FileEntry {
-        full_path: String,
-        name: String,
-        icon: Option<&'static str>,
-        is_dir: bool,
-        git_change: bool,
-    },
+    FileEntry { full_path: String, name: String, icon: Option<&'static str>, is_dir: bool, git_change: bool },
     /// Hydrated rich syntax-highlighted / tabular / markdown preview popover rendered in dark glass.
     FilePreview {
         full_path: String,
@@ -436,15 +406,9 @@ pub enum HoverKind {
         hidden_count: usize,
     },
     /// Live processes running inside `cwd` (and subfolders + grandchildren/great-grandchildren).
-    FolderProcs {
-        summary: crate::sysmon_driver::FolderProcSnapshot,
-    },
+    FolderProcs { summary: crate::sysmon_driver::FolderProcSnapshot },
     /// Hoverable token span inside a command line; lazily hydrated into `CommandExplain`.
-    CommandToken {
-        source: String,
-        token_start: usize,
-        token_end: usize,
-    },
+    CommandToken { source: String, token_start: usize, token_end: usize },
     /// Hydrated explanation popover for a hovered command/subcommand/flag/operator token.
     CommandExplain {
         source: String,
@@ -552,17 +516,12 @@ pub fn extract_visual_lines(runs: &[TextRun], m: CellMetrics, min_y: f32, max_y:
     if m.cw <= 0.0 || m.ch <= 0.0 {
         return Vec::new();
     }
-    let mut eligible: Vec<&TextRun> = runs
-        .iter()
-        .filter(|r| !r.text.is_empty() && r.y >= min_y && r.y + m.ch <= max_y)
-        .collect();
+    let mut eligible: Vec<&TextRun> =
+        runs.iter().filter(|r| !r.text.is_empty() && r.y >= min_y && r.y + m.ch <= max_y).collect();
     if eligible.is_empty() {
         return Vec::new();
     }
-    eligible.sort_by(|a, b| {
-        a.y.total_cmp(&b.y)
-            .then_with(|| a.x.total_cmp(&b.x))
-    });
+    eligible.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
     let mut grouped: Vec<(f32, Vec<&TextRun>)> = Vec::new();
     for run in eligible {
         if let Some((_, row)) = grouped.last_mut().filter(|line| (run.y - line.0).abs() <= m.ch * 0.45) {
@@ -611,11 +570,7 @@ pub fn output_nav_geometry(
         return (cursor_rect, Vec::new(), ch_str);
     };
     let al = al.min(lines.len() - 1);
-    let ((l0, c0), (l1, c1)) = if (al, ac) <= (li, ci) {
-        ((al, ac), (li, ci))
-    } else {
-        ((li, ci), (al, ac))
-    };
+    let ((l0, c0), (l1, c1)) = if (al, ac) <= (li, ci) { ((al, ac), (li, ci)) } else { ((li, ci), (al, ac)) };
 
     let mut rects = Vec::new();
     let mut text_lines = Vec::new();
@@ -651,17 +606,11 @@ pub fn compute_text_selection(
     if m.cw <= 0.0 || m.ch <= 0.0 {
         return (Vec::new(), String::new());
     }
-    let mut eligible: Vec<&TextRun> = runs
-        .iter()
-        .filter(|r| !r.text.is_empty() && r.y + m.ch > min_y)
-        .collect();
+    let mut eligible: Vec<&TextRun> = runs.iter().filter(|r| !r.text.is_empty() && r.y + m.ch > min_y).collect();
     if eligible.is_empty() {
         return (Vec::new(), String::new());
     }
-    eligible.sort_by(|a, b| {
-        a.y.total_cmp(&b.y)
-            .then_with(|| a.x.total_cmp(&b.x))
-    });
+    eligible.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
 
     // Group runs into visual lines by vertical proximity.
     let mut lines: Vec<(f32, Vec<&TextRun>)> = Vec::new();
@@ -681,20 +630,13 @@ pub fn compute_text_selection(
     let [hx, hy] = sel.head;
     let same_row = (ay - hy).abs() <= m.ch * 0.55;
     let forward = if same_row { ax <= hx } else { ay < hy };
-    let ([start_x, start_y], [end_x, end_y]) = if forward {
-        (sel.anchor, sel.head)
-    } else {
-        (sel.head, sel.anchor)
-    };
+    let ([start_x, start_y], [end_x, end_y]) = if forward { (sel.anchor, sel.head) } else { (sel.head, sel.anchor) };
 
     // Find visual line indices intersecting [start_y, end_y].
-    let line_for_y = |py: f32| -> Option<usize> {
-        lines.iter().position(|(ly, _)| py >= *ly - 2.0 && py <= *ly + m.ch + 2.0)
-    };
-    let first_line = line_for_y(start_y)
-        .or_else(|| lines.iter().position(|(ly, _)| *ly + m.ch >= start_y));
-    let last_line = line_for_y(end_y)
-        .or_else(|| lines.iter().rposition(|(ly, _)| *ly <= end_y));
+    let line_for_y =
+        |py: f32| -> Option<usize> { lines.iter().position(|(ly, _)| py >= *ly - 2.0 && py <= *ly + m.ch + 2.0) };
+    let first_line = line_for_y(start_y).or_else(|| lines.iter().position(|(ly, _)| *ly + m.ch >= start_y));
+    let last_line = line_for_y(end_y).or_else(|| lines.iter().rposition(|(ly, _)| *ly <= end_y));
     let (Some(l0), Some(l1)) = (first_line, last_line) else {
         return (Vec::new(), String::new());
     };
@@ -721,11 +663,8 @@ pub fn compute_text_selection(
             if run_x1 <= row_x0 || run_x0 >= row_x1 {
                 continue;
             }
-            let c0 = if row_x0 <= run_x0 {
-                0
-            } else {
-                crate::pixel_count(((row_x0 - run_x0) / m.cw).floor()).min(nchars)
-            };
+            let c0 =
+                if row_x0 <= run_x0 { 0 } else { crate::pixel_count(((row_x0 - run_x0) / m.cw).floor()).min(nchars) };
             let c1 = if row_x1 >= run_x1 {
                 nchars
             } else {
@@ -768,10 +707,8 @@ pub fn select_at_point(
     if m.cw <= 0.0 || m.ch <= 0.0 || y < min_y {
         return None;
     }
-    let mut row: Vec<&TextRun> = runs
-        .iter()
-        .filter(|r| !r.text.is_empty() && y >= r.y - 2.0 && y <= r.y + m.ch + 2.0)
-        .collect();
+    let mut row: Vec<&TextRun> =
+        runs.iter().filter(|r| !r.text.is_empty() && y >= r.y - 2.0 && y <= r.y + m.ch + 2.0).collect();
     if row.is_empty() {
         return None;
     }
@@ -788,7 +725,9 @@ pub fn select_at_point(
         let run_x1 = run.x + crate::count_f32(count) * m.cw;
         if x >= run.x - m.cw * 0.25 && x <= run_x1 + m.cw * 0.25 && count > 0 {
             let idx = crate::pixel_count(((x - run.x) / m.cw).floor()).min(count - 1);
-            let is_word = |c: char| !c.is_whitespace() && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';');
+            let is_word = |c: char| {
+                !c.is_whitespace() && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';')
+            };
             let (byte, ch) = run.text.char_indices().nth(idx)?;
             let want_word = is_word(ch);
             let same = |c: &char| is_word(*c) == want_word;
@@ -862,10 +801,17 @@ pub struct Scene {
 }
 
 fn round_rect_inst(
-    rect: [f32; 4], radius: f32, color: [f32; 4], border_w: f32, border_color: [f32; 4], clip_id: u32,
+    rect: [f32; 4],
+    radius: f32,
+    color: [f32; 4],
+    border_w: f32,
+    border_color: [f32; 4],
+    clip_id: u32,
 ) -> RectInst {
     RectInst {
-        rect, color, border_color,
+        rect,
+        color,
+        border_color,
         params: [radius, border_w, 0.0, prim_kind::ROUND_RECT],
         clip_info: [clip_id, 0, 0, 0],
     }
@@ -873,7 +819,9 @@ fn round_rect_inst(
 
 fn shadow_inst(rect: [f32; 4], radius: f32, blur: f32, color: [f32; 4], clip_id: u32) -> RectInst {
     RectInst {
-        rect, color, border_color: [0.0; 4],
+        rect,
+        color,
+        border_color: [0.0; 4],
         params: [radius, 0.0, blur, prim_kind::SHADOW],
         clip_info: [clip_id, 0, 0, 0],
     }
@@ -910,8 +858,15 @@ impl ImageQuad {
 }
 
 fn push_text_run(
-    runs: &mut Vec<TextRun>, x: f32, y: f32, text: String, color: [f32; 4], bold: bool, italic: bool,
-    face: TextFace, clip_id: u32,
+    runs: &mut Vec<TextRun>,
+    x: f32,
+    y: f32,
+    text: String,
+    color: [f32; 4],
+    bold: bool,
+    italic: bool,
+    face: TextFace,
+    clip_id: u32,
 ) {
     if !text.is_empty() {
         runs.push(TextRun { font: FontSetId::WINDOW, x, y, text, color, bold, italic, face, clip_id });
@@ -920,10 +875,7 @@ fn push_text_run(
 
 impl Scene {
     pub fn new() -> Self {
-        let infinite_clip = ClipRectGpu {
-            rect: [-1.0e6, -1.0e6, 1.0e6, 1.0e6],
-            params: [0.0; 4],
-        };
+        let infinite_clip = ClipRectGpu { rect: [-1.0e6, -1.0e6, 1.0e6, 1.0e6], params: [0.0; 4] };
         Self {
             rects: Vec::new(),
             text_runs: Vec::new(),
@@ -967,10 +919,7 @@ impl Scene {
             }
             return EMPTY_CLIP;
         }
-        self.clips.push(ClipRectGpu {
-            rect: [x0, y0, x1, y1],
-            params: [radius, 0.0, 0.0, 0.0],
-        });
+        self.clips.push(ClipRectGpu { rect: [x0, y0, x1, y1], params: [radius, 0.0, 0.0, 0.0] });
         id
     }
 
@@ -982,14 +931,30 @@ impl Scene {
     }
 
     pub fn round_rect(
-        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, fill: [f32; 4], border_w: f32,
-        border_color: [f32; 4], clip_id: u32,
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        fill: [f32; 4],
+        border_w: f32,
+        border_color: [f32; 4],
+        clip_id: u32,
     ) {
         self.rects.push(round_rect_inst([x0, y0, x1, y1], radius, fill, border_w, border_color, clip_id));
     }
 
     pub fn shadow(
-        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, blur: f32, color: [f32; 4], clip_id: u32,
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        blur: f32,
+        color: [f32; 4],
+        clip_id: u32,
     ) {
         self.rects.push(shadow_inst([x0, y0, x1, y1], radius, blur, color, clip_id));
     }
@@ -1003,21 +968,44 @@ impl Scene {
     }
 
     pub fn text_with_face(
-        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-        italic: bool, face: TextFace, clip_id: u32,
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        face: TextFace,
+        clip_id: u32,
     ) {
         push_text_run(&mut self.text_runs, x, y, text.into(), color, bold, italic, face, clip_id);
     }
 
     pub fn overlay_round_rect(
-        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, fill: [f32; 4], border_w: f32,
-        border_color: [f32; 4], clip_id: u32,
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        fill: [f32; 4],
+        border_w: f32,
+        border_color: [f32; 4],
+        clip_id: u32,
     ) {
         self.overlay_rects.push(round_rect_inst([x0, y0, x1, y1], radius, fill, border_w, border_color, clip_id));
     }
 
     pub fn overlay_shadow(
-        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, blur: f32, color: [f32; 4], clip_id: u32,
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        blur: f32,
+        color: [f32; 4],
+        clip_id: u32,
     ) {
         self.overlay_rects.push(shadow_inst([x0, y0, x1, y1], radius, blur, color, clip_id));
     }
@@ -1031,90 +1019,132 @@ impl Scene {
     }
 
     pub fn overlay_text_with_face(
-        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-        italic: bool, face: TextFace, clip_id: u32,
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        face: TextFace,
+        clip_id: u32,
     ) {
         push_text_run(&mut self.overlay_text, x, y, text.into(), color, bold, italic, face, clip_id);
     }
 
     pub fn text(
-        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-        italic: bool, clip_id: u32,
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        clip_id: u32,
     ) {
         self.text_with_face(x, y, text, color, bold, italic, TextFace::Mono, clip_id);
     }
 
     pub fn mono_small(
-        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-        italic: bool, clip_id: u32,
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        clip_id: u32,
     ) {
         self.text_with_face(x, y, text, color, bold, italic, TextFace::MonoSmall, clip_id);
     }
 
     pub fn ui_text(
-        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-        italic: bool, clip_id: u32,
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        clip_id: u32,
     ) {
         self.text_with_face(x, y, text, color, bold, italic, TextFace::Ui, clip_id);
     }
 
     pub fn ui_small(
-        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-        italic: bool, clip_id: u32,
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        clip_id: u32,
     ) {
         self.text_with_face(x, y, text, color, bold, italic, TextFace::UiSmall, clip_id);
     }
 
     pub fn overlay_text_run(
-        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-        italic: bool, clip_id: u32,
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        clip_id: u32,
     ) {
         self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::Mono, clip_id);
     }
 
     pub fn overlay_mono_small(
-        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-        italic: bool, clip_id: u32,
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        clip_id: u32,
     ) {
         self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::MonoSmall, clip_id);
     }
 
     pub fn overlay_ui_text(
-        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-        italic: bool, clip_id: u32,
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        clip_id: u32,
     ) {
         self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::Ui, clip_id);
     }
 
     pub fn overlay_ui_small(
-        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-        italic: bool, clip_id: u32,
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        clip_id: u32,
     ) {
         self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::UiSmall, clip_id);
     }
 
-    pub fn over_round_rect(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        radius: f32,
-        fill: [f32; 4],
-        clip_id: u32,
-    ) {
+    pub fn over_round_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, fill: [f32; 4], clip_id: u32) {
         self.over_rects.push(round_rect_inst([x0, y0, x1, y1], radius, fill, 0.0, [0.0; 4], clip_id));
     }
 
-    pub fn line(
-        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4], clip_id: u32,
-    ) {
+    pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4], clip_id: u32) {
         self.over_rects.push(line_inst([x0, y0, x1, y1], thickness, color, clip_id));
     }
 
-    pub fn overlay_line(
-        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4], clip_id: u32,
-    ) {
+    pub fn overlay_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4], clip_id: u32) {
         self.overlay_rects.push(line_inst([x0, y0, x1, y1], thickness, color, clip_id));
     }
 
@@ -1126,15 +1156,7 @@ impl Scene {
         self.over_ring(cx, cy, radius, 0.0, fill, clip_id);
     }
 
-    pub fn over_ring(
-        &mut self,
-        cx: f32,
-        cy: f32,
-        radius: f32,
-        ring_width: f32,
-        color: [f32; 4],
-        clip_id: u32,
-    ) {
+    pub fn over_ring(&mut self, cx: f32, cy: f32, radius: f32, ring_width: f32, color: [f32; 4], clip_id: u32) {
         self.over_rects.push(circle_inst(cx, cy, radius, ring_width, color, clip_id));
     }
 
@@ -1146,39 +1168,15 @@ impl Scene {
         self.overlay_icons.push(IconQuad { x, y, w: size, h: size, name, alpha: 1.0, clip_id });
     }
 
-    pub fn svg_icon_alpha(
-        &mut self,
-        x: f32,
-        y: f32,
-        size: f32,
-        name: &'static str,
-        alpha: f32,
-        clip_id: u32,
-    ) {
+    pub fn svg_icon_alpha(&mut self, x: f32, y: f32, size: f32, name: &'static str, alpha: f32, clip_id: u32) {
         self.icon_quads.push(IconQuad { x, y, w: size, h: size, name, alpha, clip_id });
     }
 
     /// Draw a full-color Retina emoji or custom Unicode symbol (e.g. `"🦑"`, `"👋🌎"`), returning
     /// its logical horizontal width in pixels.
-    pub fn emoji_symbol(
-        &mut self,
-        x: f32,
-        y: f32,
-        height: f32,
-        text: &str,
-        alpha: f32,
-        clip_id: u32,
-    ) -> f32 {
+    pub fn emoji_symbol(&mut self, x: f32, y: f32, height: f32, text: &str, alpha: f32, clip_id: u32) -> f32 {
         let w = symbol_badge_width(text, height);
-        self.emoji_quads.push(EmojiQuad {
-            x,
-            y,
-            w,
-            h: height,
-            text: text.to_owned(),
-            alpha,
-            clip_id,
-        });
+        self.emoji_quads.push(EmojiQuad { x, y, w, h: height, text: text.to_owned(), alpha, clip_id });
         w
     }
 
@@ -1196,27 +1194,12 @@ impl Scene {
         self.custom_symbols.push(CustomSymbolQuad { x, y, w, h, name, tint, alpha, clip_id });
     }
 
-    pub fn heading_text(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        clip_id: u32,
-    ) {
+    pub fn heading_text(&mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], clip_id: u32) {
         self.text_with_face(x, y, text, color, true, false, TextFace::Heading, clip_id);
     }
 
     /// Fixed-size native macOS titlebar & pane-header SF Pro text (immune to `Cmd+`/`Cmd-` zoom).
-    pub fn chrome_text(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        bold: bool,
-        clip_id: u32,
-    ) {
+    pub fn chrome_text(&mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool, clip_id: u32) {
         self.text_with_face(x, y, text, color, bold, false, TextFace::Chrome, clip_id);
     }
 
@@ -1317,12 +1300,8 @@ impl Scene {
         // covers the rest); positions still come from the whole `pane_rect`.
         let vx0 = pane_rect.x0.max(visible.x0);
         let vy0 = pane_rect.y0.max(visible.y0);
-        let pane_rect = HitRect::new(
-            vx0,
-            vy0,
-            pane_rect.x1.min(visible.x1).max(vx0),
-            pane_rect.y1.min(visible.y1).max(vy0),
-        );
+        let pane_rect =
+            HitRect::new(vx0, vy0, pane_rect.x1.min(visible.x1).max(vx0), pane_rect.y1.min(visible.y1).max(vy0));
         let pane_clip = self.push_clip(pane_rect.x0, pane_rect.y0, pane_rect.x1, pane_rect.y1, radius);
 
         let mut clip_map: Vec<u32> = Vec::with_capacity(sub.clips.len().min(4096));
@@ -1352,12 +1331,8 @@ impl Scene {
                 }
             }
         }
-        let map_clip = |cid: u32| -> u32 {
-            clip_map.get(crate::u32_to_usize(cid)).copied().unwrap_or(pane_clip)
-        };
-        let map_ov_clip = |cid: u32| -> u32 {
-            overlay_clip_map.get(crate::u32_to_usize(cid)).copied().unwrap_or(0)
-        };
+        let map_clip = |cid: u32| -> u32 { clip_map.get(crate::u32_to_usize(cid)).copied().unwrap_or(pane_clip) };
+        let map_ov_clip = |cid: u32| -> u32 { overlay_clip_map.get(crate::u32_to_usize(cid)).copied().unwrap_or(0) };
         let translate_bounds = |[x0, y0, x1, y1]: [f32; 4]| [x0 + dx, y0 + dy, x1 + dx, y1 + dy];
         let xlat_rect = |mut r: RectInst, overlay: bool| -> RectInst {
             r.rect = translate_bounds(r.rect);
@@ -1374,10 +1349,16 @@ impl Scene {
         self.text_runs.extend(sub.text_runs.into_iter().map(|t| text(map_clip(t.clip_id), t)));
         self.icon_quads.extend(sub.icon_quads.into_iter().map(|q| icon(map_clip(q.clip_id), q)));
         self.emoji_quads.extend(sub.emoji_quads.into_iter().map(|q| EmojiQuad {
-            x: q.x + dx, y: q.y + dy, clip_id: map_clip(q.clip_id), ..q
+            x: q.x + dx,
+            y: q.y + dy,
+            clip_id: map_clip(q.clip_id),
+            ..q
         }));
         self.custom_symbols.extend(sub.custom_symbols.into_iter().map(|q| CustomSymbolQuad {
-            x: q.x + dx, y: q.y + dy, clip_id: map_clip(q.clip_id), ..q
+            x: q.x + dx,
+            y: q.y + dy,
+            clip_id: map_clip(q.clip_id),
+            ..q
         }));
         self.image_quads.extend(sub.image_quads.into_iter().map(|q| image(map_clip(q.clip_id), q)));
         self.over_rects.extend(sub.over_rects.into_iter().map(|r| xlat_rect(r, false)));
@@ -1437,9 +1418,20 @@ pub fn format_value_cell_at(val: &Value<'_>, now_ns: Option<i64>) -> String {
         Value::Record(r) => format!("{{record {}}}", r.len()),
         Value::Table(t) => format!("[table {}x{}]", t.nrows(), t.ncols()),
         Value::Nothing => "—".to_owned(),
-        Value::Date(_) | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Path { .. }
-        | Value::Size(_) | Value::Duration(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-        | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
+        Value::Date(_)
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::String(_)
+        | Value::Path { .. }
+        | Value::Size(_)
+        | Value::Duration(_)
+        | Value::Range(_)
+        | Value::Binary(_)
+        | Value::Output(_)
+        | Value::Closure(_)
+        | Value::CellPath(_)
+        | Value::Error(_) => {
             let mut out = String::new();
             if let (Value::Date(dt), Some(now)) = (val, now_ns) {
                 let _ = blaze_sh::format_relative_time(*dt, now, &mut out);
@@ -1483,11 +1475,7 @@ pub fn format_duration_ns(ns: u64) -> String {
     } else if ns < 10_000_000 {
         let ms = ns / 1_000_000;
         let tenths = (ns % 1_000_000) / 100_000;
-        if tenths == 0 {
-            format!("{ms}ms")
-        } else {
-            format!("{ms}.{tenths}ms")
-        }
+        if tenths == 0 { format!("{ms}ms") } else { format!("{ms}.{tenths}ms") }
     } else {
         format_duration_ms(ns / 1_000_000)
     }

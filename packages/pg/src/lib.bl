@@ -96,11 +96,10 @@ pub mod scram;
 mod tests;
 
 pub use conn::{
-    BackendKey, Bound, Columns, Config, Connection, Event, Expect, HELD_MOST, PIPELINE_MOST,
-    ParamType, Values,
+    BackendKey, Bound, Columns, Config, Connection, Event, Expect, HELD_MOST, PIPELINE_MOST, ParamType, Values,
 };
 pub use error::{
-    AuthError, Error, Fatal, ProtocolError, QueryId, Refused, Returns, Round, ServerError, Stage,
-    State, StatementId, Text, What,
+    AuthError, Error, Fatal, ProtocolError, QueryId, Refused, Returns, Round, ServerError, Stage, State, StatementId,
+    Text, What,
 };
 pub use proto::{MESSAGE_MOST, STARTUP_MESSAGE_MOST, backend_name};

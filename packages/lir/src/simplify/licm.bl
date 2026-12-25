@@ -11,16 +11,11 @@ use core::alloc::Allocator;
 use blaze_own::Alloc;
 
 use super::{
-    scratch_filled, scratch_vec,
     SimplifyError,
     dce::{NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, for_each_operand_use},
-    set_at,
+    scratch_filled, scratch_vec, set_at,
 };
-use crate::{
-    GuardedVec, Block, Flags, Func, Op, Ty, View,
-    arith::wide_value,
-    cfg::CfgAnalysis,
-};
+use crate::{Block, Flags, Func, GuardedVec, Op, Ty, View, arith::wide_value, cfg::CfgAnalysis};
 
 #[inline]
 fn u32_ix(v: u32) -> usize {
@@ -79,9 +74,9 @@ fn is_pure_non_sret_call(view: &View<'_>, inst: usize) -> bool {
     let sig = view.sig(crate::func::SigId(sig_id));
     // PURE guarantees totality only on valid inputs. The loop guard may
     // establish a parameter range, such as a nonzero divisor.
-    sig.params.iter().all(|p| {
-        p.facts == 0 && crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Value)
-    })
+    sig.params
+        .iter()
+        .all(|p| p.facts == 0 && crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Value))
 }
 
 /// Verified `#[blaze::pure]` (`Flags::PURE`) non-void, non-sret direct `Op::Call` taking only
@@ -337,10 +332,7 @@ fn is_expensive_wide_const(v: u64) -> bool {
 /// enclosing loops (including multi-back-edge loops) to the nearest dominating non-loop block.
 ///
 /// Returns `(rewritten_func, hoisted_count)`.
-pub fn hoist_loop_invariants<A: Allocator + Copy>(
-    view: View<'_>,
-    alloc: A,
-) -> Result<(Func<A>, u32), SimplifyError> {
+pub fn hoist_loop_invariants<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<(Func<A>, u32), SimplifyError> {
     let blocks = view.blocks();
     let len = view.len();
     if blocks < 2 {
@@ -477,11 +469,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                     continue;
                 }
                 let Some(ty) = inst_ty(&view, inst) else { continue };
-                if !(ty.is_scalar()
-                    && ty.is_int()
-                    && ty.bits(ptr_bits) == 64
-                    && ty.const_words() == 2)
-                {
+                if !(ty.is_scalar() && ty.is_int() && ty.bits(ptr_bits) == 64 && ty.const_words() == 2) {
                     continue;
                 }
                 let Some(at) = get_u32(view.data, inst).map(u32_ix) else { continue };
@@ -515,8 +503,8 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                 }
                 let op = view.op(inst);
                 // Intrinsic purity depends on the declaration, unlike opcode-only loop transforms.
-                let pure = LoopPass::Licm.is_pure(op)
-                    || (op == Op::TargetIntrinsic && view.is_pure_target_intrinsic(inst));
+                let pure =
+                    LoopPass::Licm.is_pure(op) || (op == Op::TargetIntrinsic && view.is_pure_target_intrinsic(inst));
                 if !is_value_only_pure_call(&view, inst) && (!pure || !inst_flags_zero(&view, inst)) {
                     continue;
                 }
@@ -537,9 +525,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                         && !in_loop.get(u32_ix(def_b)).copied().unwrap_or(true)
                         && dom.dominates(def_b, preheader);
                     let h_blk = get_u32(&hoist_to, vi).unwrap_or(NONE);
-                    let already_hoisted_here = h_blk != NONE
-                        && h_blk <= preheader
-                        && dom.dominates(h_blk, preheader);
+                    let already_hoisted_here = h_blk != NONE && h_blk <= preheader && dom.dominates(h_blk, preheader);
                     // Uninit may choose fresh bits on each dynamic use.
                     if (!defined_outside && !already_hoisted_here) || view.op(vi) == Op::Uninit {
                         all_ok = false;
@@ -675,12 +661,7 @@ mod tests {
         let alloc = TestHeap;
         let func_licm = {
             let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64)],
-                &[Param::of(Ty::F64)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::F64)]);
             b.set_signature(sig);
             let entry = b.create_block(BlockKind::Normal);
             let header = b.create_block(BlockKind::Normal);
@@ -714,15 +695,14 @@ mod tests {
             must_ok_msg(b.finish_checked(), "builds LICM uitofp loop")
         };
 
-        let (hoisted_fn, hoisted_count) =
-            must_ok_msg(hoist_loop_invariants(func_licm.view(), alloc), "LICM runs");
+        let (hoisted_fn, hoisted_count) = must_ok_msg(hoist_loop_invariants(func_licm.view(), alloc), "LICM runs");
         assert!(hoisted_count >= 1, "expected loop-invariant UitoFp to be hoisted");
         must_ok_msg(verify(hoisted_fn.view()), "verified after LICM");
         let hv = hoisted_fn.view();
         // `UitoFp` must now live in entry block 0, not in the loop body!
         let uitofp_in_entry = hv.block(Block(0)).any(|i| hv.op(i) == Op::UitoFp);
-        let uitofp_elsewhere = (1..hv.blocks())
-            .any(|bi| hv.block(Block(u32::try_from(bi).unwrap_or(0))).any(|i| hv.op(i) == Op::UitoFp));
+        let uitofp_elsewhere =
+            (1..hv.blocks()).any(|bi| hv.block(Block(u32::try_from(bi).unwrap_or(0))).any(|i| hv.op(i) == Op::UitoFp));
         assert!(uitofp_in_entry, "UitoFp should be hoisted into entry preheader");
         assert!(!uitofp_elsewhere, "no UitoFp should remain inside the loop");
         for (nv, cv) in [(7u128, 0u128), (7, 5), (1024, 3)] {

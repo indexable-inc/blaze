@@ -13,8 +13,8 @@ use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::{CONTROL_SEEDS, Plant, path, root};
 use crate::{Key, Kv};
-use blaze_runtime::{Cx, io::Io};
 use blaze_file_system::{Fs, ReadWrite};
+use blaze_runtime::{Cx, io::Io};
 
 const KEYS: [&str; 4] = ["alpha", "beta", "gamma.v2", "never"];
 

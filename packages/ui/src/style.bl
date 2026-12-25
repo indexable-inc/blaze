@@ -120,10 +120,15 @@ impl LayoutStyle {
                 return false;
             }
         }
-        self.min_w >= 0.0 && self.min_w <= self.max_w && self.max_w.is_finite()
-            && self.min_h >= 0.0 && self.min_h <= self.max_h && self.max_h.is_finite()
+        self.min_w >= 0.0
+            && self.min_w <= self.max_w
+            && self.max_w.is_finite()
+            && self.min_h >= 0.0
+            && self.min_h <= self.max_h
+            && self.max_h.is_finite()
             && self.gap.is_finite()
-            && self.padding.horizontal().is_finite() && self.padding.vertical().is_finite()
+            && self.padding.horizontal().is_finite()
+            && self.padding.vertical().is_finite()
     }
 
     #[inline]
@@ -256,11 +261,14 @@ impl Default for PaintStyle {
 impl PaintStyle {
     pub(crate) fn is_finite(&self) -> bool {
         let colors = [
-            self.bg, self.bg_hover, self.bg_active, self.bg_selected, self.border,
-            self.border_hover, self.border_focus, self.shadow_color, self.text, self.text_muted,
+            self.bg, self.bg_hover, self.bg_active, self.bg_selected, self.border, self.border_hover,
+            self.border_focus, self.shadow_color, self.text, self.text_muted,
         ];
-        self.text_size.is_finite() && self.radius.is_finite() && self.border_width.is_finite()
-            && self.shadow_blur.is_finite() && self.shadow_offset_y.is_finite()
+        self.text_size.is_finite()
+            && self.radius.is_finite()
+            && self.border_width.is_finite()
+            && self.shadow_blur.is_finite()
+            && self.shadow_offset_y.is_finite()
             && colors.iter().all(|color| color.0.iter().all(|v| v.is_finite()))
     }
 
@@ -464,11 +472,7 @@ pub struct StylePrefabs {
 
 impl StylePrefabs {
     /// Spawn all canonical `Style::*` `Prefab` entities into `world` using `theme`.
-    pub fn spawn_in<'a>(
-        world: &mut World<'a>,
-        theme: &Theme,
-    ) -> Result<Self, UiError>
-    using alloc: Alloc<'a> {
+    pub fn spawn_in<'a>(world: &mut World<'a>, theme: &Theme) -> Result<Self, UiError> using alloc: Alloc<'a> {
         let root = world.spawn_prefab("Style::Root")?;
         let panel = world.spawn_prefab("Style::Panel")?;
         let card = world.spawn_prefab("Style::Card")?;
@@ -479,28 +483,13 @@ impl StylePrefabs {
         let row = world.spawn_prefab("Style::Row")?;
         let tooltip = world.spawn_prefab("Style::Tooltip")?;
 
-        let prefabs = Self {
-            root,
-            panel,
-            card,
-            toolbar,
-            button,
-            button_primary,
-            input,
-            row,
-            tooltip,
-        };
+        let prefabs = Self { root, panel, card, toolbar, button, button_primary, input, row, tooltip };
         prefabs.apply_theme(world, theme)?;
         Ok(prefabs)
     }
 
     /// Update every prefab entity's [`PaintStyle`] from `theme` (cascades live via `IsA`).
-    pub fn apply_theme<'a>(
-        &self,
-        world: &mut World<'a>,
-        theme: &Theme,
-    ) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    pub fn apply_theme<'a>(&self, world: &mut World<'a>, theme: &Theme) -> Result<(), UiError> using alloc: Alloc<'a> {
         let mut root_style = PaintStyle::transparent(theme);
         root_style.bg = theme.bg;
         world.set_copy(self.root, root_style)?;

@@ -75,7 +75,8 @@ fn sd_squircle_is_a_distance_on_its_axes_and_round_at_n_2() {
 #[test]
 fn sd_seg_and_sd_stub_are_the_distance_to_the_segment() {
     blaze_sim::check(Config::DEFAULT, |tape| {
-        let v = |tape: &Tape, x: &'static str, y: &'static str| vec2(f(tape, -100.0, 100.0, x), f(tape, -100.0, 100.0, y));
+        let v =
+            |tape: &Tape, x: &'static str, y: &'static str| vec2(f(tape, -100.0, 100.0, x), f(tape, -100.0, 100.0, y));
         let (p, a, b) = (v(tape, "p.x", "p.y"), v(tape, "a.x", "a.y"), v(tape, "b.x", "b.y"));
         tape.assume(length(b - a) > 1e-2);
         let d = sd_seg(p, a, b);
@@ -282,9 +283,7 @@ fn slug_root_code_counts_the_crossings() {
         let (y1, y2, y3) = (y(tape, "y1"), y(tape, "y2"), y(tape, "y3"));
         let below = |v: f32| v.is_sign_negative();
         let expect = match (below(y1), below(y2), below(y3)) {
-            (a, b, c) if a == c => {
-                if a != b { 0x0101 } else { 0 }
-            }
+            (a, b, c) if a == c => if a != b { 0x0101 } else { 0 },
             (false, _, true) => 0x0001,
             _ => 0x0100,
         };
@@ -308,7 +307,10 @@ fn slug_solvers_find_the_crossing() {
         let p12 = vec4(p1.x, p1.y, q.x, q.y);
         // By bits, so a NaN made the same way on both is the same too.
         let bits = |r: Vec2| (r.x.to_bits(), r.y.to_bits());
-        assert_eq!(bits(slug_solve_vert(vec4(p12.y, p12.x, p12.w, p12.z), vec2(p3.y, p3.x))), bits(slug_solve_horiz(p12, p3)));
+        assert_eq!(
+            bits(slug_solve_vert(vec4(p12.y, p12.x, p12.w, p12.z), vec2(p3.y, p3.x))),
+            bits(slug_solve_horiz(p12, p3))
+        );
         // (-1, 1), (0, -1), (1, 1): y(t) = (2t - 1)^2, a double root at t = 1/2, x = 0.
         assert_eq!(slug_solve_horiz(vec4(-1.0, 1.0, 0.0, -1.0), vec2(1.0, 1.0)), vec2(0.0, 0.0));
     });
@@ -471,7 +473,8 @@ fn sprite_cov_shades_and_blocks() {
         let (w, h) = (i(tape, 1, 40, "w"), i(tape, 1, 60, "h"));
         let a = tape.int_in(0u32..=3, "side");
         let b = tape.int_in(0u8..=8, "share");
-        let s = |kind, a, b| SpriteInst { rect: ivec4(0, 0, w, h), shape: uvec4(kind, a, b, 1), ..SpriteInst::default() };
+        let s =
+            |kind, a, b| SpriteInst { rect: ivec4(0, 0, w, h), shape: uvec4(kind, a, b, 1), ..SpriteInst::default() };
         assert_eq!(sprite_cov(s(SPRITE_SHADE, 51, 0), ivec2(0, 0)), 0.2);
         // Round nonnegative eighths to the nearest pixel, with ties rounding up.
         let along = |n: i32| (n * i32::from(b) + 4) / 8;
@@ -479,7 +482,13 @@ fn sprite_cov_shades_and_blocks() {
         let block = s(SPRITE_BLOCK, a, u32::from(b));
         let got = count(w, h, |p| sprite_cov(block, p) == 1.0);
         assert_eq!(got, expect, "block side {a} share {b}/8");
-        let first = if a == 1 { ivec2(w - 1, 0) } else if a == 3 { ivec2(0, h - 1) } else { ivec2(0, 0) };
+        let first = if a == 1 {
+            ivec2(w - 1, 0)
+        } else if a == 3 {
+            ivec2(0, h - 1)
+        } else {
+            ivec2(0, 0)
+        };
         assert_eq!(sprite_cov(block, first) == 1.0, b > 0 && expect > 0, "flush to side {a}");
     });
 }
@@ -489,7 +498,12 @@ fn sprite_cov_shades_and_blocks() {
 #[test]
 fn panel_vs_pads_its_rect() {
     let fr = frame();
-    let p = PanelInst { rect: vec4(10.0, 20.0, 40.0, 30.0), fx: vec4(2.0, 0.0, 0.0, 0.0), shape: vec4(0.0, 0.0, 0.0, 1.0), ..PanelInst::default() };
+    let p = PanelInst {
+        rect: vec4(10.0, 20.0, 40.0, 30.0),
+        fx: vec4(2.0, 0.0, 0.0, 0.0),
+        shape: vec4(0.0, 0.0, 0.0, 1.0),
+        ..PanelInst::default()
+    };
     // pad = 2 * 2 + 1 + |0| + 3 = 8
     let tl = panel_vs(VertexIndex(0), InstanceIndex(0), &fr, &[p]);
     let br = panel_vs(VertexIndex(3), InstanceIndex(0), &fr, &[p]);
@@ -550,7 +564,12 @@ fn line_fs_covers_the_stroke_and_splits_its_joins() {
 #[test]
 fn path_fs_fills_by_winding() {
     let fr = frame();
-    let edges = [vec4(0.0, 0.0, 10.0, 0.0), vec4(10.0, 0.0, 10.0, 10.0), vec4(10.0, 10.0, 0.0, 10.0), vec4(0.0, 10.0, 0.0, 0.0)];
+    let edges = [
+        vec4(0.0, 0.0, 10.0, 0.0),
+        vec4(10.0, 0.0, 10.0, 10.0),
+        vec4(10.0, 10.0, 0.0, 10.0),
+        vec4(0.0, 10.0, 0.0, 0.0),
+    ];
     for rule in [0.0, 1.0] {
         let p = PathInst { col_l: Vec4::splat(1.0), shape: vec4(0.0, 4.0, rule, 1.0), ..PathInst::default() };
         let at = |pt| path_fs(LineV { pos: Position::default(), pt, inst: Flat(0) }, &fr, &[p], &edges);
@@ -566,11 +585,20 @@ fn quads_cover_their_rects() {
     let fr = frame();
     let rect = vec4(10.0, 20.0, 40.0, 30.0);
     let img = ImageInst { rect, ..ImageInst::default() };
-    let (a, b) = (image_vs(VertexIndex(0), InstanceIndex(0), &fr, &[img]), image_vs(VertexIndex(3), InstanceIndex(0), &fr, &[img]));
+    let (a, b) = (
+        image_vs(VertexIndex(0), InstanceIndex(0), &fr, &[img]),
+        image_vs(VertexIndex(3), InstanceIndex(0), &fr, &[img]),
+    );
     assert_eq!((a.x, a.y, b.x, b.y, a.uv, b.uv), (10.0, 20.0, 50.0, 50.0, vec2(0.0, 0.0), vec2(1.0, 1.0)));
     let sf = SurfaceInst { rect, uv: vec4(0.25, 0.5, 0.75, 1.0), ..SurfaceInst::default() };
-    let (a, b) = (surface_vs(VertexIndex(0), InstanceIndex(0), &fr, &[sf]), surface_vs(VertexIndex(3), InstanceIndex(0), &fr, &[sf]));
-    assert_eq!((a.local, b.local, a.uv, b.uv), (vec2(-20.0, -15.0), vec2(20.0, 15.0), vec2(0.25, 0.5), vec2(0.75, 1.0)));
+    let (a, b) = (
+        surface_vs(VertexIndex(0), InstanceIndex(0), &fr, &[sf]),
+        surface_vs(VertexIndex(3), InstanceIndex(0), &fr, &[sf]),
+    );
+    assert_eq!(
+        (a.local, b.local, a.uv, b.uv),
+        (vec2(-20.0, -15.0), vec2(20.0, 15.0), vec2(0.25, 0.5), vec2(0.75, 1.0))
+    );
     let pa = PathInst { rect, ..PathInst::default() };
     assert_eq!(path_vs(VertexIndex(0), InstanceIndex(0), &fr, &[pa]).pt, vec2(9.0, 19.0));
     assert_eq!(path_vs(VertexIndex(3), InstanceIndex(0), &fr, &[pa]).pt, vec2(51.0, 51.0));
@@ -633,5 +661,8 @@ fn harness_slots() {
     assert_eq!((path_fs::frame, path_fs::insts, path_fs::edges), (b(0), b(1), b(2)));
     assert_eq!((image_fs::tex, image_fs::smp, surface_fs::tex, surface_fs::smp), (t(0), s(0), t(0), s(0)));
     assert_eq!(sprite_fs::insts, b(0));
-    assert_eq!((glyph_fs::frame, glyph_fs::atlas, glyph_fs::smp, glyph_fs::curves, glyph_fs::bands), (b(0), t(0), s(0), b(1), b(2)));
+    assert_eq!(
+        (glyph_fs::frame, glyph_fs::atlas, glyph_fs::smp, glyph_fs::curves, glyph_fs::bands),
+        (b(0), t(0), s(0), b(1), b(2))
+    );
 }

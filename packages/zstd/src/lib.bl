@@ -85,11 +85,7 @@ pub struct ZstdLimits {
 
 impl ZstdLimits {
     /// Generous default bounds (64 MiB output, 8 MiB window, 1,024 frames).
-    pub const USUAL: Self = Self {
-        most_output_bytes: 64 << 20,
-        most_window_bytes: 8 << 20,
-        most_frames: 1_024,
-    };
+    pub const USUAL: Self = Self { most_output_bytes: 64 << 20, most_window_bytes: 8 << 20, most_frames: 1_024 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -150,10 +146,9 @@ impl fmt::Display for ZstdError {
             ZstdError::UnsupportedDictionary { dict_id } => {
                 write!(f, "zstd: unsupported dictionary id 0x{dict_id:08x}")
             }
-            ZstdError::WindowTooLarge { window_bytes, limit } => write!(
-                f,
-                "zstd: frame window ({window_bytes} bytes) exceeds limit ({limit} bytes)"
-            ),
+            ZstdError::WindowTooLarge { window_bytes, limit } => {
+                write!(f, "zstd: frame window ({window_bytes} bytes) exceeds limit ({limit} bytes)")
+            }
             ZstdError::OutputTooLarge { limit } => {
                 write!(f, "zstd: decompressed output exceeds limit ({limit} bytes)")
             }
@@ -168,18 +163,15 @@ impl fmt::Display for ZstdError {
             ZstdError::CorruptHuffman => write!(f, "zstd: corrupt Huffman stream or table"),
             ZstdError::CorruptFse => write!(f, "zstd: corrupt FSE table or header"),
             ZstdError::CorruptSequences => write!(f, "zstd: corrupt sequences section"),
-            ZstdError::BadOffset { offset, available } => write!(
-                f,
-                "zstd: invalid match offset {offset} with {available} bytes available"
-            ),
-            ZstdError::ContentSizeMismatch { expected, actual } => write!(
-                f,
-                "zstd: frame content size mismatch (declared {expected}, decoded {actual})"
-            ),
-            ZstdError::ChecksumMismatch { expected, actual } => write!(
-                f,
-                "zstd: content checksum mismatch (expected 0x{expected:08x}, got 0x{actual:08x})"
-            ),
+            ZstdError::BadOffset { offset, available } => {
+                write!(f, "zstd: invalid match offset {offset} with {available} bytes available")
+            }
+            ZstdError::ContentSizeMismatch { expected, actual } => {
+                write!(f, "zstd: frame content size mismatch (declared {expected}, decoded {actual})")
+            }
+            ZstdError::ChecksumMismatch { expected, actual } => {
+                write!(f, "zstd: content checksum mismatch (expected 0x{expected:08x}, got 0x{actual:08x})")
+            }
             ZstdError::Alloc(err) => write!(f, "zstd: allocation failed ({err})"),
         }
     }
@@ -189,11 +181,7 @@ impl core::error::Error for ZstdError {}
 
 /// Decompress one or more concatenated RFC 8878 Zstandard frames (including skippable frames)
 /// into `alloc`, enforcing `limits`.
-pub fn decompress_in<A: Allocator + Copy>(
-    input: &[u8],
-    limits: ZstdLimits,
-    alloc: A,
-) -> Result<Vec<u8, A>, ZstdError> {
+pub fn decompress_in<A: Allocator + Copy>(input: &[u8], limits: ZstdLimits, alloc: A) -> Result<Vec<u8, A>, ZstdError> {
     decode::decompress_in_inner(input, limits, alloc, false)
 }
 
@@ -210,11 +198,7 @@ pub fn decompress_with_dict_in<A: Allocator + Copy>(
 }
 
 /// Compress `input` into a valid RFC 8878 Zstandard frame in `alloc`.
-pub fn compress_in<A: Allocator + Copy>(
-    input: &[u8],
-    opts: CompressOpts,
-    alloc: A,
-) -> Result<Vec<u8, A>, ZstdError> {
+pub fn compress_in<A: Allocator + Copy>(input: &[u8], opts: CompressOpts, alloc: A) -> Result<Vec<u8, A>, ZstdError> {
     ZstdEncoder::try_new_in(alloc)?.compress(input, opts)
 }
 

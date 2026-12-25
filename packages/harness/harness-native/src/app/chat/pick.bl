@@ -29,15 +29,15 @@
 //! (den's: muted, the warning tone from [`WARN`], the failed tone from [`FULL`]); under the pointer, its popover
 //! (context.bl) says how full, with the percentage, and with what. After it, how much of the person's plan is used
 //! (plan.bl), once any agent of the chat's kind has said.
-use super::*;
-use harness_native_ui_look_api::Stroke;
-use harness_native_ui_text_api::Vector;
 use super::wire::ModelChoice;
-use blaze_own::DefaultIn as _;
-use harness_native_ui_view::level::{self, Swipe};
-use harness_native_ui_view::search::{self, Edit, Entry};
+use super::*;
 use crate::haptic::Haptic;
 use crate::look::PickFeel;
+use blaze_own::DefaultIn as _;
+use harness_native_ui_look_api::Stroke;
+use harness_native_ui_text_api::Vector;
+use harness_native_ui_view::level::{self, Swipe};
+use harness_native_ui_view::search::{self, Edit, Entry};
 use std::collections::BTreeMap;
 
 /// The share of the window from which the meter shows in the warning tone, and from which in the failed tone (den's).
@@ -84,7 +84,8 @@ fn maker(cur: Option<&ModelChoice>, model: &str, agent: &str) -> &'static str {
     if is(&["claude", "opus", "sonnet", "haiku", "fable"]) {
         "claude"
     } else if is(&["gpt", "o1", "o3", "o4", "codex"])
-        || names.iter().any(|name| matches!(name.to_ascii_lowercase().as_str(), "astra" | "sol" | "terra" | "luna")) {
+        || names.iter().any(|name| matches!(name.to_ascii_lowercase().as_str(), "astra" | "sol" | "terra" | "luna"))
+    {
         "codex"
     } else {
         match agent {
@@ -130,7 +131,12 @@ struct Label<'a> {
 
 impl<'a> Label<'a> {
     /// Chat `t`'s, an agent of kind `kind`, its kind's kept lists `kept`, the daemon's listing `listed`.
-    fn of(t: &'a Transcript, kind: &'a str, kept: &'a BTreeMap<String, Vec<ModelChoice>>, listed: (&'a str, &'a str)) -> Self {
+    fn of(
+        t: &'a Transcript,
+        kind: &'a str,
+        kept: &'a BTreeMap<String, Vec<ModelChoice>>,
+        listed: (&'a str, &'a str),
+    ) -> Self {
         let models = models_of(t, kind, kept);
         let (model, effort) = shown(t, listed);
         let cur = current(t, models, model);
@@ -187,7 +193,10 @@ impl Capability {
 
 /// A provider identity plus the same curated capability used for sorting; effort never changes this glyph.
 #[derive(Clone, Copy)]
-enum ModelProvider { Claude, Codex }
+enum ModelProvider {
+    Claude,
+    Codex,
+}
 
 #[derive(Clone, Copy)]
 struct ModelIcon {
@@ -236,7 +245,10 @@ pub(in crate::app) fn model_icon(slot: View<'_>, family: &str, agent: &str) {
 /// the model picker does; no effort or capability is invented for a model the agent has not described.
 #[cfg(test)]
 fn sidebar_model(
-    transcript: Option<&Transcript>, kind: &str, kept: &BTreeMap<String, Vec<ModelChoice>>, listed: (&str, &str),
+    transcript: Option<&Transcript>,
+    kind: &str,
+    kept: &BTreeMap<String, Vec<ModelChoice>>,
+    listed: (&str, &str),
 ) -> (String, String, Option<(usize, usize)>) {
     let empty = Transcript::new_in(super::wire::test_al());
     let label = Label::of(transcript.unwrap_or(&empty), kind, kept, listed);
@@ -252,7 +264,8 @@ fn sidebar_label(label: &Label<'_>, effort: &str) -> (String, String, Option<(us
         let (family, version) = family_version(label.name);
         (family, version, String::new())
     });
-    let mut tip = if label.cur.is_some() && !version.is_empty() { format!("{family} {version}") } else { label.name.to_owned() };
+    let mut tip =
+        if label.cur.is_some() && !version.is_empty() { format!("{family} {version}") } else { label.name.to_owned() };
     if let Some(c) = capability {
         tip.push_str(&format!("\n{} capability", c.word()));
     }
@@ -267,7 +280,9 @@ fn sidebar_control(w: WorldRef<'_>, sid: u64, page: Pick) -> Option<View<'_>> {
     let name = format!("chat:pick:{sid}:{}", if page == Pick::Effort { "effort" } else { "model" });
     let mut found = None;
     w.new_query::<&Action>().each_entity(|e, action| {
-        if action.name.as_str() == name { found = Some(View::of(e)); }
+        if action.name.as_str() == name {
+            found = Some(View::of(e));
+        }
     });
     found
 }
@@ -286,7 +301,9 @@ pub(super) fn tokens(n: u64) -> String {
 /// The ring's arc for share `f` of the window: clockwise from the top of a 12-unit box, radius 5 (a hair at the least, the
 /// whole circle at the most). Zero usage draws no arc, leaving only the empty track.
 fn arc(f: f64) -> String {
-    if f <= 0.0 { return String::new(); }
+    if f <= 0.0 {
+        return String::new();
+    }
     let f = f.clamp(0.01, 1.0);
     if f >= 0.999 {
         return "M6 1 A5 5 0 1 1 6 11 A5 5 0 1 1 6 1".to_owned();
@@ -382,7 +399,17 @@ fn sidebar_meter(slot: View<'_>, sid: u64, context: Option<&super::wire::Context
             v.entity().remove(harness_native_ui_input_api::Pressable::id());
             v.action("");
         }
-        let tip = context.map_or_else(|| "Context\nUsage has not arrived yet".to_owned(), |c| format!("Context · {:.0}% used\n{} of {} tokens\nClick for breakdown", crate::app::wide(c.used) * 100.0 / crate::app::wide(c.window.max(1)), tokens(c.used), tokens(c.window)));
+        let tip = context.map_or_else(
+            || "Context\nUsage has not arrived yet".to_owned(),
+            |c| {
+                format!(
+                    "Context · {:.0}% used\n{} of {} tokens\nClick for breakdown",
+                    crate::app::wide(c.used) * 100.0 / crate::app::wide(c.window.max(1)),
+                    tokens(c.used),
+                    tokens(c.window)
+                )
+            },
+        );
         v.set(Tooltip { text: tip.as_str().into() });
     });
 }
@@ -460,9 +487,11 @@ impl App {
             });
         }
         // A loaded transcript supplies the breakdown when it is current; else the daemon's summary.
-        let summary = summary
-            .filter(|c| c.window > 0)
-            .map(|c| super::wire::ContextUse { used: c.used, window: c.window, ..super::wire::ContextUse::default_in(t.allocator()) });
+        let summary = summary.filter(|c| c.window > 0).map(|c| super::wire::ContextUse {
+            used: c.used,
+            window: c.window,
+            ..super::wire::ContextUse::default_in(t.allocator())
+        });
         let rich = t.context.as_ref().filter(|c| c.window > 0);
         let context = match (rich, summary.as_ref()) {
             (Some(rich), Some(summary)) if rich.used != summary.used || rich.window != summary.window => Some(summary),
@@ -472,7 +501,15 @@ impl App {
             sidebar_meter(slot, sid, context, t.busy);
             if let Some(pop) = bar.part("context_pop") {
                 let agent = if t.agent.is_empty() { kind } else { t.agent.as_str() };
-                super::context::fill_context_pop(pop, slot.part("meter"), context, agent, menu_open || self.palette.is_some(), ctx_open, (self.pointer.x, self.pointer.y));
+                super::context::fill_context_pop(
+                    pop,
+                    slot.part("meter"),
+                    context,
+                    agent,
+                    menu_open || self.palette.is_some(),
+                    ctx_open,
+                    (self.pointer.x, self.pointer.y),
+                );
             }
         }
         // "Quiz me": once the agent has answered and rests, the conversation becomes a short course of checks.
@@ -502,7 +539,13 @@ impl App {
     }
 
     /// The selected row's model/effort menu, hosted outside tree clipping and anchored to its inline control.
-    pub(super) fn fill_chat_pick(&self, bar: View<'_>, session: PickSession<'_>, open: Option<Pick>, nav: &mut PickNav) {
+    pub(super) fn fill_chat_pick(
+        &self,
+        bar: View<'_>,
+        session: PickSession<'_>,
+        open: Option<Pick>,
+        nav: &mut PickNav,
+    ) {
         let PickSession { sid, t, kind, eff, listed, ended } = session;
         let w = self.world.world_ref();
         let kept = self.link.agent_models();
@@ -543,7 +586,10 @@ impl App {
         let w = self.world.world_ref();
         if let Some(e) = self.entity_of(sid) {
             for parent in core::iter::successors(w.entity_from_id(e).parent(), |p| p.parent()).take(64) {
-                if parent.has(model::Device::id()) { model::set_folded(w, parent.id().0, false); break; }
+                if parent.has(model::Device::id()) {
+                    model::set_folded(w, parent.id().0, false);
+                    break;
+                }
             }
         }
         self.side_open = true;
@@ -564,7 +610,9 @@ impl App {
     pub(in crate::app) fn chat_pick_action(&mut self, rest: &str) {
         let Some((sid, page)) = rest.split_once(':') else { return };
         if let (Ok(sid), Some(page)) = (sid.parse(), Pick::parse(page)) {
-            if self.external_session(sid).is_some() { return; }
+            if self.external_session(sid).is_some() {
+                return;
+            }
             if let Some(entity) = self.entity_of(sid) {
                 self.select(Some(entity));
                 self.tree_focus = false;
@@ -611,7 +659,10 @@ impl App {
     /// chat `sid`'s directory, selected once it exists; chat `sid` is archived in its place when nothing was sent in it.
     pub(in crate::app) fn chat_pick_spawn(&mut self, rest: &str) {
         let mut it = rest.splitn(3, ':');
-        let (Some(sid), Some(kind), Some(m)) = (it.next().and_then(|s| s.parse::<u64>().ok()), it.next(), it.next()) else { return };
+        let (Some(sid), Some(kind), Some(m)) = (it.next().and_then(|s| s.parse::<u64>().ok()), it.next(), it.next())
+        else {
+            return
+        };
         if self.external_session(sid).is_some() {
             return;
         }
@@ -666,7 +717,9 @@ impl App {
     /// Type into chat `sid`'s open searchable menu (the models', or both): whether it took the text.
     pub(in crate::app) fn chat_pick_type(&mut self, sid: u64, e: Edit<'_>) -> bool {
         let mut states = self.chat.borrow_mut();
-        let Some(st) = states.get_mut(&sid).filter(|st| matches!(st.pick, Some(Pick::Model | Pick::All))) else { return false };
+        let Some(st) = states.get_mut(&sid).filter(|st| matches!(st.pick, Some(Pick::Model | Pick::All))) else {
+            return false
+        };
         st.pick_nav.search.edit(e);
         drop(states);
         self.poke();
@@ -707,8 +760,9 @@ impl App {
         let w = self.world.world_ref();
         let menus = [view::prefab(w, "ui.Menu"), view::prefab(w, "ui.SearchMenu"), view::prefab(w, "hn.ChatPickMenu")];
         let ours = |n: EntityView<'_>| {
-            n.try_cloned::<&Action>().is_some_and(|a| ["chat:pick:", "chat:set:", "chat:spawn:", "chat:older:"].iter().any(|p| a.name.as_str().starts_with(p)))
-                || menus.iter().flatten().any(|m| n.owns((flecs::IsA::ID, m.id().0)))
+            n.try_cloned::<&Action>().is_some_and(|a| {
+                ["chat:pick:", "chat:set:", "chat:spawn:", "chat:older:"].iter().any(|p| a.name.as_str().starts_with(p))
+            }) || menus.iter().flatten().any(|m| n.owns((flecs::IsA::ID, m.id().0)))
         };
         let hovered = w.entity_named(APP).target(Hovered::id(), 0);
         let inside = hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(ours));
@@ -870,7 +924,16 @@ impl App {
             }
         }
         if !held {
-            if let Some(w) = self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).effort.wish.as_mut().filter(|w| w.held) {
+            if let Some(w) = self
+                .chat
+                .borrow_mut()
+                .entry(sid)
+                .or_insert_with(|| ChatState::new(self.alloc))
+                .effort
+                .wish
+                .as_mut()
+                .filter(|w| w.held)
+            {
                 w.held = false;
                 w.at = self.time;
             }
@@ -1034,7 +1097,16 @@ fn breathe(v: View<'_>, working: bool) {
 fn meter(v: View<'_>, (used, window): (u64, u64), ink: Fill) {
     let w = v.entity().world();
     let f = crate::app::wide(used) / crate::app::wide(window.max(1));
-    let tone = fill_of(w, if f >= FULL { "hn.ChatContextTone.full" } else if f >= WARN { "hn.ChatContextTone.warn" } else { "hn.ChatContextTone.ok" });
+    let tone = fill_of(
+        w,
+        if f >= FULL {
+            "hn.ChatContextTone.full"
+        } else if f >= WARN {
+            "hn.ChatContextTone.warn"
+        } else {
+            "hn.ChatContextTone.ok"
+        },
+    );
     let Some(ring) = v.part("ring") else { return };
     if let Some(track) = ring.part("track") {
         let s = Stroke { dark: Rgba { a: TRACK_ALPHA, ..ink.dark }, light: Rgba { a: TRACK_ALPHA, ..ink.light } };
@@ -1146,7 +1218,10 @@ fn family_version(name: &str) -> (String, String) {
         match t.to_ascii_lowercase().as_str() {
             "gpt" if i == 0 => maker = Some("GPT"),
             "claude" if i == 0 => maker = Some("Claude"),
-            _ if version.is_empty() && t.starts_with(|c: char| c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || c == '.') => {
+            _ if version.is_empty()
+                && t.starts_with(|c: char| c.is_ascii_digit())
+                && t.chars().all(|c| c.is_ascii_digit() || c == '.') =>
+            {
                 t.clone_into(&mut version);
             }
             _ if !version.is_empty() && t.chars().all(|c| c.is_ascii_digit()) => {
@@ -1176,9 +1251,9 @@ fn model_order(models: &[ModelChoice], words: &[(String, String, String)], runni
     let mut order: Vec<usize> = (0..models.len()).collect(); // alloc: indices of one open menu's models
     order.sort_by_cached_key(|&i| {
         let model = models.get(i);
-        let older = words.get(i).is_some_and(|(family, version, _)| {
-            words.iter().any(|(f, v, _)| f == family && newer(v, version))
-        });
+        let older = words
+            .get(i)
+            .is_some_and(|(family, version, _)| words.iter().any(|(f, v, _)| f == family && newer(v, version)));
         (older && running != model.map(|m| m.id.as_str()), core::cmp::Reverse(model.and_then(Capability::of)))
     });
     order
@@ -1211,14 +1286,19 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
         let older = |family: &str, version: &str| words.iter().any(|(f, v, _)| f == family && newer(v, version));
         let runs = |m: &ModelChoice| own && c.cur.is_some_and(|x| x.id == m.id);
         let fold = !searching && !nav.older.iter().any(|k| k == kind);
-        let folded: Vec<bool> = models.iter().zip(&words).map(|(m, (family, version, _))| fold && older(family, version) && !runs(m)).collect(); // alloc: per model
+        let folded: Vec<bool> = models
+            .iter()
+            .zip(&words)
+            .map(|(m, (family, version, _))| fold && older(family, version) && !runs(m))
+            .collect(); // alloc: per model
         let hidden = folded.iter().filter(|f| **f).count();
         // Newest generations first, strongest tier first; provider order breaks ties. The fold and selected tick
         // still follow model identity, so sorting never changes which model the chat runs.
         let order = model_order(models, &words, c.cur.filter(|_| own).map(|m| m.id.as_str()));
-        let shown: Vec<(&ModelChoice, &(String, String, String))> = order.iter().filter_map(|&i| {
-            if *folded.get(i)? { None } else { Some((models.get(i)?, words.get(i)?)) }
-        }).collect(); // alloc: per model
+        let shown: Vec<(&ModelChoice, &(String, String, String))> = order
+            .iter()
+            .filter_map(|&i| if *folded.get(i)? { None } else { Some((models.get(i)?, words.get(i)?)) })
+            .collect(); // alloc: per model
         rows.extend(shown.into_iter().map(|(m, (label, meta, about))| {
             let (label, meta, about) = (label.clone(), meta.clone(), about.clone());
             let on = runs(m);
@@ -1283,7 +1363,10 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
     if !nav.seeded && !rows.is_empty() {
         nav.seeded = true;
         if nav.search.query.is_empty() && nav.search.nav.hot.is_none() {
-            nav.search.nav.retarget(rows.iter().position(|r| matches!(r, Entry::Item { data: Choice { on: true, .. }, .. })), None);
+            nav.search.nav.retarget(
+                rows.iter().position(|r| matches!(r, Entry::Item { data: Choice { on: true, .. }, .. })),
+                None,
+            );
         }
     }
     let picks = &nav.picks;
@@ -1293,7 +1376,11 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
     // The row the pointer is on (one of the items' children, or inside one), if it can be chosen.
     let items_id = items.id();
     let under = hovered
-        .and_then(|h| core::iter::successors(Some(h), |n| n.parent()).take(16).find(|n| n.parent().is_some_and(|p| p.id() == items_id)))
+        .and_then(|h| {
+            core::iter::successors(Some(h), |n| n.parent())
+                .take(16)
+                .find(|n| n.parent().is_some_and(|p| p.id() == items_id))
+        })
         .and_then(|row| row.name().strip_prefix('r').and_then(|i| i.parse::<usize>().ok()))
         .filter(|&i| nav.picks.get(i).is_some_and(Option::is_some));
     nav.search.nav.pointer(under);
@@ -1331,7 +1418,9 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
             harness_native_ui_view::menu::light(v.entity(), hot == Some(i));
             v.action(&c.action);
             if let Some(lead) = v.part("lead") {
-                view::for_each_of(lead, c.icon.map(|spec| ("model", "hn.ModelIconSlot", spec)), |slot, spec, _| icon(slot, Some(spec)));
+                view::for_each_of(lead, c.icon.map(|spec| ("model", "hn.ModelIconSlot", spec)), |slot, spec, _| {
+                    icon(slot, Some(spec))
+                });
             }
             if let Some(l) = v.part("label") {
                 l.text(&c.label);
@@ -1364,7 +1453,9 @@ fn effort_section(slot: View<'_>, c: &MenuCtx<'_>, page: Pick, nav: &mut PickNav
         Some(_) | None if page == Pick::Model => None,
         Some(_) if !efforts.is_empty() => None,
         Some(_) => Some(format!("{} has no effort levels.", c.name)),
-        None if c.own.is_empty() => Some(format!("Model list arrives when a {} chat starts.", kind_title(c.titles, c.kind))),
+        None if c.own.is_empty() => {
+            Some(format!("Model list arrives when a {} chat starts.", kind_title(c.titles, c.kind)))
+        }
         None => Some(format!("{} is not in the model list, so its efforts are unknown.", c.name)),
     };
     let slider = page != Pick::Model && note.is_none();
@@ -1414,9 +1505,15 @@ mod tests {
     #[test]
     fn a_models_line_splits_into_its_version_and_the_rest() {
         let s = |n: &str, a: &str| split_about(n, a);
-        assert_eq!(s("Opus", "Opus 5.5 \u{b7} Best for everyday, complex tasks"), ("5.5".into(), "Best for everyday, complex tasks".into()));
+        assert_eq!(
+            s("Opus", "Opus 5.5 \u{b7} Best for everyday, complex tasks"),
+            ("5.5".into(), "Best for everyday, complex tasks".into())
+        );
         assert_eq!(s("Opus", "Best for everyday tasks"), (String::new(), "Best for everyday tasks".into()));
-        assert_eq!(s("gpt-6.1", "A frontier agentic coding model for long work \u{b7} reasoning"), (String::new(), "A frontier agentic coding model for long work \u{b7} reasoning".into()));
+        assert_eq!(
+            s("gpt-6.1", "A frontier agentic coding model for long work \u{b7} reasoning"),
+            (String::new(), "A frontier agentic coding model for long work \u{b7} reasoning".into())
+        );
         assert_eq!(s("Sonnet", "Sonnet \u{b7} Fast"), (String::new(), "Fast".into()));
     }
 
@@ -1437,9 +1534,18 @@ mod tests {
             about: txt(about),
             ..ModelChoice::default_in(a())
         };
-        assert_eq!(row_words(&m("GPT-6.1 Terra", "GPT-6.1 Terra Codex model.")), ("Terra".into(), "6.1".into(), String::new()));
-        assert_eq!(row_words(&m("GPT-6-Luna", "Fast and affordable model for easier tasks.")), ("Luna".into(), "6".into(), "Fast and affordable model for easier tasks.".into()));
-        assert_eq!(row_words(&m("Opus", "Opus 5.5 · Best for everyday, complex tasks")), ("Opus".into(), "5.5".into(), "Best for everyday, complex tasks".into()));
+        assert_eq!(
+            row_words(&m("GPT-6.1 Terra", "GPT-6.1 Terra Codex model.")),
+            ("Terra".into(), "6.1".into(), String::new())
+        );
+        assert_eq!(
+            row_words(&m("GPT-6-Luna", "Fast and affordable model for easier tasks.")),
+            ("Luna".into(), "6".into(), "Fast and affordable model for easier tasks.".into())
+        );
+        assert_eq!(
+            row_words(&m("Opus", "Opus 5.5 · Best for everyday, complex tasks")),
+            ("Opus".into(), "5.5".into(), "Best for everyday, complex tasks".into())
+        );
         assert!(newer("6.1", "6") && newer("6", "5.6") && !newer("5.6", "6") && !newer("", "6") && !newer("6", "6"));
     }
 
@@ -1447,21 +1553,29 @@ mod tests {
     #[test]
     fn capable_models_lead_without_losing_old_or_unknown_models() {
         let named = |name: &str| ModelChoice { id: txt(name), name: txt(name), ..ModelChoice::default_in(a()) };
-        let models: Vec<ModelChoice> = ["GPT-6.1-Sol", "GPT-6-Luna", "GPT-6-Astra", "GPT-6.1-Terra", "Unknown-A", "GPT-6-Sol", "Unknown-B"]
-            .into_iter().map(named).collect();
+        let models: Vec<ModelChoice> =
+            ["GPT-6.1-Sol", "GPT-6-Luna", "GPT-6-Astra", "GPT-6.1-Terra", "Unknown-A", "GPT-6-Sol", "Unknown-B"]
+                .into_iter()
+                .map(named)
+                .collect();
         let words: Vec<_> = models.iter().map(row_words).collect();
         assert_eq!(model_order(&models, &words, None), [2, 0, 3, 1, 4, 6, 5]);
         assert_eq!(model_order(&models, &words, Some("GPT-6-Sol")), [2, 0, 3, 5, 1, 4, 6]);
         assert_eq!(Capability::of(&models[4]), None, "an unfamiliar family has no guessed capability");
-        let claude: Vec<ModelChoice> = ["Fable 5.2", "Haiku 5.5", "Opus 5.5", "Sonnet 5.5"]
-            .into_iter().map(named).collect();
+        let claude: Vec<ModelChoice> =
+            ["Fable 5.2", "Haiku 5.5", "Opus 5.5", "Sonnet 5.5"].into_iter().map(named).collect();
         assert_eq!(model_order(&claude, &claude.iter().map(row_words).collect::<Vec<_>>(), None), [0, 2, 3, 1]);
     }
 
     use crate::app::chat::wire::{Body, Event};
 
     fn kept() -> BTreeMap<String, Vec<ModelChoice>> {
-        let mut opus = ModelChoice { id: txt("opus"), model: txt("claude-opus-5-5"), name: txt("Opus 5.5"), ..ModelChoice::default_in(a()) };
+        let mut opus = ModelChoice {
+            id: txt("opus"),
+            model: txt("claude-opus-5-5"),
+            name: txt("Opus 5.5"),
+            ..ModelChoice::default_in(a())
+        };
         opus.efforts.extend(["low", "medium", "high", "xhigh"].map(txt));
         BTreeMap::from([("claude".to_owned(), vec![opus])])
     }
@@ -1501,7 +1615,12 @@ mod tests {
 
         // The agent is up: its `session` names the model as it runs; then the daemon's listing; then its own list.
         let ev = |body: Body| Event { ts: 1, body };
-        t.apply(&ev(Body::Session { agent: txt("claude"), model: txt("claude-opus-5-5"), session_id: None, effort: Some(txt("high")) }));
+        t.apply(&ev(Body::Session {
+            agent: txt("claude"),
+            model: txt("claude-opus-5-5"),
+            session_id: None,
+            effort: Some(txt("high")),
+        }));
         assert_eq!(said(&Label::of(&t, "claude", &kept, ("", ""))), first);
         assert_eq!(said(&Label::of(&t, "claude", &kept, ("claude-opus-5-5", "high"))), first);
         t.apply(&ev(Body::Models { models: crate::proto::List::from_slice_in(&kept["claude"], a()) }));

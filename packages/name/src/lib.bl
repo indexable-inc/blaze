@@ -93,21 +93,31 @@ fn checked_name(kind: &'static str, raw: &str) -> Result<Arc<str>, NameError> {
 pub struct KeyName(Arc<str>);
 
 impl KeyName {
-    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("KeyName", raw).map(Self) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn new(raw: &str) -> Result<Self, NameError> {
+        checked_name("KeyName", raw).map(Self)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Display for KeyName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl fmt::Debug for KeyName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "KeyName({:?})", self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KeyName({:?})", self.as_str())
+    }
 }
 
 impl TryFrom<&str> for KeyName {
     type Error = NameError;
-    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+    fn try_from(raw: &str) -> Result<Self, NameError> {
+        Self::new(raw)
+    }
 }
 
 /// A certificate authority: what `blaze_trust_roots::Roots` is a set of.
@@ -115,21 +125,31 @@ impl TryFrom<&str> for KeyName {
 pub struct Authority(Arc<str>);
 
 impl Authority {
-    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("Authority", raw).map(Self) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn new(raw: &str) -> Result<Self, NameError> {
+        checked_name("Authority", raw).map(Self)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Display for Authority {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl fmt::Debug for Authority {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "Authority({:?})", self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Authority({:?})", self.as_str())
+    }
 }
 
 impl TryFrom<&str> for Authority {
     type Error = NameError;
-    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+    fn try_from(raw: &str) -> Result<Self, NameError> {
+        Self::new(raw)
+    }
 }
 
 /// A time zone, as the zone database names it (`Europe/Paris`).
@@ -137,21 +157,31 @@ impl TryFrom<&str> for Authority {
 pub struct ZoneName(Arc<str>);
 
 impl ZoneName {
-    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("ZoneName", raw).map(Self) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn new(raw: &str) -> Result<Self, NameError> {
+        checked_name("ZoneName", raw).map(Self)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Display for ZoneName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl fmt::Debug for ZoneName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "ZoneName({:?})", self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ZoneName({:?})", self.as_str())
+    }
 }
 
 impl TryFrom<&str> for ZoneName {
     type Error = NameError;
-    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+    fn try_from(raw: &str) -> Result<Self, NameError> {
+        Self::new(raw)
+    }
 }
 
 /// A language tag (`en-GB`).
@@ -159,21 +189,31 @@ impl TryFrom<&str> for ZoneName {
 pub struct Language(Arc<str>);
 
 impl Language {
-    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("Language", raw).map(Self) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn new(raw: &str) -> Result<Self, NameError> {
+        checked_name("Language", raw).map(Self)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Display for Language {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl fmt::Debug for Language {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "Language({:?})", self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Language({:?})", self.as_str())
+    }
 }
 
 impl TryFrom<&str> for Language {
     type Error = NameError;
-    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+    fn try_from(raw: &str) -> Result<Self, NameError> {
+        Self::new(raw)
+    }
 }
 
 /// A user's login name.
@@ -181,21 +221,31 @@ impl TryFrom<&str> for Language {
 pub struct UserName(Arc<str>);
 
 impl UserName {
-    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("UserName", raw).map(Self) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn new(raw: &str) -> Result<Self, NameError> {
+        checked_name("UserName", raw).map(Self)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Display for UserName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl fmt::Debug for UserName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "UserName({:?})", self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "UserName({:?})", self.as_str())
+    }
 }
 
 impl TryFrom<&str> for UserName {
     type Error = NameError;
-    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+    fn try_from(raw: &str) -> Result<Self, NameError> {
+        Self::new(raw)
+    }
 }
 
 /// A module of native code: what `blaze_code::Code` loads.
@@ -203,21 +253,31 @@ impl TryFrom<&str> for UserName {
 pub struct ModuleName(Arc<str>);
 
 impl ModuleName {
-    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("ModuleName", raw).map(Self) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn new(raw: &str) -> Result<Self, NameError> {
+        checked_name("ModuleName", raw).map(Self)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Display for ModuleName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl fmt::Debug for ModuleName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "ModuleName({:?})", self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ModuleName({:?})", self.as_str())
+    }
 }
 
 impl TryFrom<&str> for ModuleName {
     type Error = NameError;
-    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+    fn try_from(raw: &str) -> Result<Self, NameError> {
+        Self::new(raw)
+    }
 }
 
 /// An application another one drives: what `blaze_automation::Automation` takes.
@@ -225,21 +285,31 @@ impl TryFrom<&str> for ModuleName {
 pub struct AppName(Arc<str>);
 
 impl AppName {
-    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("AppName", raw).map(Self) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn new(raw: &str) -> Result<Self, NameError> {
+        checked_name("AppName", raw).map(Self)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Display for AppName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl fmt::Debug for AppName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "AppName({:?})", self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AppName({:?})", self.as_str())
+    }
 }
 
 impl TryFrom<&str> for AppName {
     type Error = NameError;
-    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+    fn try_from(raw: &str) -> Result<Self, NameError> {
+        Self::new(raw)
+    }
 }
 
 /// A device: a sound card, a camera, a display, a serial port.
@@ -247,21 +317,31 @@ impl TryFrom<&str> for AppName {
 pub struct DeviceName(Arc<str>);
 
 impl DeviceName {
-    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("DeviceName", raw).map(Self) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn new(raw: &str) -> Result<Self, NameError> {
+        checked_name("DeviceName", raw).map(Self)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Display for DeviceName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl fmt::Debug for DeviceName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "DeviceName({:?})", self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DeviceName({:?})", self.as_str())
+    }
 }
 
 impl TryFrom<&str> for DeviceName {
     type Error = NameError;
-    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+    fn try_from(raw: &str) -> Result<Self, NameError> {
+        Self::new(raw)
+    }
 }
 
 /// A service a Bluetooth device offers.
@@ -269,19 +349,29 @@ impl TryFrom<&str> for DeviceName {
 pub struct ServiceName(Arc<str>);
 
 impl ServiceName {
-    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("ServiceName", raw).map(Self) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn new(raw: &str) -> Result<Self, NameError> {
+        checked_name("ServiceName", raw).map(Self)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Display for ServiceName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl fmt::Debug for ServiceName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "ServiceName({:?})", self.as_str()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ServiceName({:?})", self.as_str())
+    }
 }
 
 impl TryFrom<&str> for ServiceName {
     type Error = NameError;
-    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+    fn try_from(raw: &str) -> Result<Self, NameError> {
+        Self::new(raw)
+    }
 }

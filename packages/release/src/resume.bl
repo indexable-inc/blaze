@@ -4,25 +4,12 @@
 //! leaves the same range pending. Only verified() may feed the store.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Request {
-    Offline |
-    Range(digest: crate::Digest, offset: usize, remaining: usize) |
-    Ready
-}
+pub type Request { Offline | Range(digest: crate::Digest, offset: usize, remaining: usize) | Ready }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Error {
-    InvalidLength |
-    WrongRange |
-    WrongDigest
-}
+pub type Error { InvalidLength | WrongRange | WrongDigest }
 
-sealed type Download<'a>(
-    digest: crate::Digest,
-    bytes: &'a mut [u8],
-    received: usize,
-    corrupt: bool,
-)
+sealed type Download<'a>(digest: crate::Digest, bytes: &'a mut [u8], received: usize, corrupt: bool)
 
 impl<'a> Download<'a> {
     /// The caller bounds the size before allocating. The size and digest
@@ -45,15 +32,21 @@ impl<'a> Download<'a> {
     }
 
     pub fn saved(self) -> Result<usize, Error> {
-        if self.corrupt { return Err(Error::WrongDigest); }
+        if self.corrupt {
+            return Err(Error::WrongDigest);
+        }
         Ok(self.received)
     }
 
     pub fn next(self, online: bool) -> Result<Request, Error> {
         let offset = self.saved()?;
         let remaining = self.bytes.len() - offset;
-        if remaining == 0 { return Ok(Request::Ready); }
-        if !online { return Ok(Request::Offline); }
+        if remaining == 0 {
+            return Ok(Request::Ready);
+        }
+        if !online {
+            return Ok(Request::Offline);
+        }
         Ok(Request::Range { digest: self.digest, offset, remaining })
     }
 
@@ -61,8 +54,7 @@ impl<'a> Download<'a> {
     /// Reject duplicates, holes and changes to the declared object size
     /// before writing any bytes. Discard a corrupt partial as a unit.
     pub fn accept(mut self, offset: usize, total: usize, chunk: &[u8]) -> Result<(), Error> {
-        if offset != self.saved()? || total != self.bytes.len() ||
-            chunk.is_empty() || chunk.len() > total - offset {
+        if offset != self.saved()? || total != self.bytes.len() || chunk.is_empty() || chunk.len() > total - offset {
             return Err(Error::WrongRange);
         }
         let end = offset + chunk.len();
@@ -88,7 +80,9 @@ fn resume_at_every_cut_including_a_complete_offline_hit() {
         let mut scratch = [0; 9];
         let saved = {
             let mut first = Download::open(digest, &mut scratch, 0).unwrap();
-            if cut > 0 { first.accept(0, size, &object[..cut]).unwrap(); }
+            if cut > 0 {
+                first.accept(0, size, &object[..cut]).unwrap();
+            }
             first.saved().unwrap()
         };
         let mut resumed = Download::open(digest, &mut scratch, saved).unwrap();

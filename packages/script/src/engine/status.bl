@@ -65,12 +65,17 @@ pub struct BlazeStatus {
 
 // Keep status payloads out of diagnostics. Settings can include private environment values.
 fn int_of(message: &Map, field: &str, where_: &str) -> Result<i64, Fault> {
-    message.get(field).and_then(Value::as_i64)
+    message
+        .get(field)
+        .and_then(Value::as_i64)
         .ok_or_else(|| Fault::Failed(format!("{where_}'s `{field}` must be a signed 64-bit integer")))
 }
 
 fn str_of(message: &Map, field: &str, where_: &str) -> Result<String, Fault> {
-    message.get(field).and_then(Value::as_str).map(str::to_owned)
+    message
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
         .ok_or_else(|| Fault::Failed(format!("{where_}'s `{field}` must be a string")))
 }
 
@@ -109,9 +114,13 @@ pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
         only(
             &inner,
             it,
-            &["pid", "build", "exe", "uptime_ms", "memory_bytes", "budget_bytes", "bugs", "requests", "views", "history", "settings"],
+            &[
+                "pid", "build", "exe", "uptime_ms", "memory_bytes", "budget_bytes", "bugs", "requests", "views",
+                "history", "settings",
+            ],
         )?;
-        let (Some(Value::List(requests_raw)), Some(Value::Map(settings_raw))) = (it.get("requests"), it.get("settings"))
+        let (Some(Value::List(requests_raw)), Some(Value::Map(settings_raw))) =
+            (it.get("requests"), it.get("settings"))
         else {
             return failed(format!("{inner}'s `requests` must be a list and `settings` an object"));
         };
@@ -168,7 +177,9 @@ pub fn blaze_status(blaze: &str, env: &Env, cwd: &Path, timeout: f64) -> Result<
     let words = vec![blaze.to_owned(), "status".to_owned(), "--json".to_owned()];
     match run_to_end(&words, cwd, env, timeout) {
         Err(Unran::Start(e)) => Err((os_error_name(&e), crate::os_error(&e, blaze))),
-        Err(Unran::After { what, error }) => Err(("Failed", format!("`{blaze} status --json`: {what} failed: {error}"))),
+        Err(Unran::After { what, error }) => {
+            Err(("Failed", format!("`{blaze} status --json`: {what} failed: {error}")))
+        }
         Ok(Ended::TimedOut { .. }) => {
             let listed: Vec<String> = words.iter().map(|it| repr_str(it)).collect();
             // The timeout as the caller wrote it: every caller gives a whole number of seconds.

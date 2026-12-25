@@ -45,8 +45,8 @@ pub mod enc;
 /// SoCal-style factored multi-buffer recursive tree SoA.
 pub mod factored_tree;
 pub use factored_tree::{
-    ColumnSlot, ExprColumns, FactoredColumns, FactoredCursor, FactoredField, FactoredTree,
-    RecursiveChild, Shape, variant_count, variant_name,
+    ColumnSlot, ExprColumns, FactoredColumns, FactoredCursor, FactoredField, FactoredTree, RecursiveChild, Shape,
+    variant_count, variant_name,
 };
 #[cfg(test)]
 mod tests;
@@ -322,8 +322,7 @@ fn offset_failure(error: AllocFailure) -> ColumnError {
 impl<A: Allocator> Texts<A> {
     /// Adds `value`, or refuses past `u32::MAX` bytes or if either buffer cannot grow.
     pub fn try_push(&mut self, value: &str) -> Result<(), ColumnError> {
-        let bytes = self.text.len().checked_add(value.len())
-            .ok_or(ColumnError::TextTooLarge { bytes: usize::MAX })?;
+        let bytes = self.text.len().checked_add(value.len()).ok_or(ColumnError::TextTooLarge { bytes: usize::MAX })?;
         let Ok(end) = u32::try_from(bytes) else { return Err(ColumnError::TextTooLarge { bytes }) };
         // Reserve the offset first so a failed append leaves both lengths intact.
         self.offsets.try_reserve(1).map_err(offset_failure)?;
@@ -454,11 +453,14 @@ impl<A: Allocator> Values<A> {
     pub fn strs(&self) -> Option<Strs<'_, A>> {
         match self {
             Values::Text(texts) => Some(Strs { keys: None, texts, valid: None }),
-            Values::Dict { keys, values } => {
-                Some(Strs { keys: Some(keys.as_slice()), texts: values, valid: None })
-            }
-            Values::Bool(_) | Values::I32(_) | Values::I64(_) | Values::U16(_)
-            | Values::U32(_) | Values::U64(_) | Values::F64(_) => None,
+            Values::Dict { keys, values } => Some(Strs { keys: Some(keys.as_slice()), texts: values, valid: None }),
+            Values::Bool(_)
+            | Values::I32(_)
+            | Values::I64(_)
+            | Values::U16(_)
+            | Values::U32(_)
+            | Values::U64(_)
+            | Values::F64(_) => None,
         }
     }
 
@@ -473,9 +475,7 @@ impl<A: Allocator> Values<A> {
         let Values::Dict { keys, values } = self else { return Ok(()) };
         for (row, &key) in keys.iter().enumerate() {
             let read = match valid {
-                Some(bits) => {
-                    *bits.get(row).ok_or(ColumnError::Validity { len: bits.len(), rows: keys.len() })?
-                }
+                Some(bits) => *bits.get(row).ok_or(ColumnError::Validity { len: bits.len(), rows: keys.len() })?,
                 None => true,
             };
             if read && key.widen_to::<usize>() >= values.len() {
@@ -518,9 +518,18 @@ impl<A: Allocator> PartialEq for Values<A> {
             (Values::Dict { keys: a, values: x }, Values::Dict { keys: b, values: y }) => {
                 a.as_slice() == b.as_slice() && x == y
             }
-            (Values::Bool(_) | Values::I32(_) | Values::I64(_) | Values::U16(_)
-            | Values::U32(_) | Values::U64(_) | Values::F64(_) | Values::Text(_)
-            | Values::Dict { .. }, _) => false,
+            (
+                Values::Bool(_)
+                | Values::I32(_)
+                | Values::I64(_)
+                | Values::U16(_)
+                | Values::U32(_)
+                | Values::U64(_)
+                | Values::F64(_)
+                | Values::Text(_)
+                | Values::Dict { .. },
+                _,
+            ) => false,
         }
     }
 }
@@ -757,7 +766,10 @@ impl<A: Allocator + Clone> Column<A> {
     }
 
     /// A text column of the texts an iterator gives, null where `None`.
-    pub fn opt_texts_of<'s>(texts: impl IntoIterator<Item = Option<&'s str>>, alloc: A) -> Result<Column<A>, ColumnError> {
+    pub fn opt_texts_of<'s>(
+        texts: impl IntoIterator<Item = Option<&'s str>>,
+        alloc: A,
+    ) -> Result<Column<A>, ColumnError> {
         let mut out = Texts::blank(0, alloc.clone()).map_err(offset_failure)?;
         let mut valid = Vec::new_in(alloc);
         for text in texts {

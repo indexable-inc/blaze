@@ -99,11 +99,17 @@ impl<'a> RawWorkspace<'a> {
                     // `base` is an ancestor of `dir`. A match excludes its entire subtree,
                     // unless an explicit member wins higher up in the prefix index.
                     for (subtree, at) in patterns.iter() {
-                        let invalid = || LayoutError::Expected { at: *at, key: "workspace.exclude", kind: "a valid path pattern" };
+                        let invalid = || LayoutError::Expected {
+                            at: *at,
+                            key: "workspace.exclude",
+                            kind: "a valid path pattern",
+                        };
                         let tail = dir.strip_prefix(base).ok_or_else(invalid)?.trim_start_matches('/');
                         let direct = subtree.strip_suffix("/**").ok_or_else(invalid)?;
                         // A trailing `/**` requires at least one more segment.
-                        if exclusion_pattern(direct, *at)?.matches(tail) || exclusion_pattern(subtree, *at)?.matches(tail) {
+                        if exclusion_pattern(direct, *at)?.matches(tail)
+                            || exclusion_pattern(subtree, *at)?.matches(tail)
+                        {
                             excluded = true;
                             break;
                         }
@@ -387,49 +393,55 @@ pub(super) struct Raw<'a> {
 
 /// Reads `text`, the manifest `id`, whose path is `path` (for the error).
 pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>) -> Result<Raw<'a>, LayoutError<'a>> {
-    Document::with_parsed(text, Limits::CARGO, alloc, |doc| BrandedAlloc::scope(alloc, |cx| {
-        // A single inline table may contain every dependency. Bound the backward
-        // scan for each span without allocating an offset for every blank line.
-        let mut starts = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
-        let mut start = 0;
-        // A block's base and the byte after its last newline are bounded by text.len().
-        for (index, block) in text.as_bytes().chunks(LINE_BLOCK).enumerate() {
-            starts.push(cx, start);
-            if let Some(last) = block.iter().rposition(|&b| b == b'\n') {
-                start = index * LINE_BLOCK + last + 1;
-            }
-        }
-        starts.push(cx, start);
-        let r = Reader { text, starts: starts.as_slice(), id, alloc };
-        let root = doc.root();
-        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let workspace = match root.get("workspace") {
-            Some(ws) => Some(r.workspace(ws, dir)?),
-            None => None,
-        };
-        let package = match root.get("package") {
-            Some(package) => Some(r.package(root, package, dir)?),
-            None => None,
-        };
-        if workspace.is_some() {
-            if let Some((_, at)) = package.as_ref().and_then(|package| package.workspace.as_ref()) {
-                return Err(LayoutError::Expected { at: *at, key: "package.workspace", kind: "absent in a workspace root" });
-            }
-        }
-        let mut patches = Vec::new_in(alloc);
-        if let Some(patch) = root.get("patch") {
-            r.table(patch, "patch")?;
-            for source in patch.children() {
-                let source_key = source.key();
-                r.table(source, "patch")?;
-                for entry in source.children() {
-                    let dep = r.dep(entry, "patch", DepKind::Normal, None)?;
-                    patches.push((String::from_str_in(source_key, alloc), dep));
+    Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        BrandedAlloc::scope(alloc, |cx| {
+            // A single inline table may contain every dependency. Bound the backward
+            // scan for each span without allocating an offset for every blank line.
+            let mut starts = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+            let mut start = 0;
+            // A block's base and the byte after its last newline are bounded by text.len().
+            for (index, block) in text.as_bytes().chunks(LINE_BLOCK).enumerate() {
+                starts.push(cx, start);
+                if let Some(last) = block.iter().rposition(|&b| b == b'\n') {
+                    start = index * LINE_BLOCK + last + 1;
                 }
             }
-        }
-        Ok(Raw { workspace, package, patches })
-    }))
+            starts.push(cx, start);
+            let r = Reader { text, starts: starts.as_slice(), id, alloc };
+            let root = doc.root();
+            let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let workspace = match root.get("workspace") {
+                Some(ws) => Some(r.workspace(ws, dir)?),
+                None => None,
+            };
+            let package = match root.get("package") {
+                Some(package) => Some(r.package(root, package, dir)?),
+                None => None,
+            };
+            if workspace.is_some() {
+                if let Some((_, at)) = package.as_ref().and_then(|package| package.workspace.as_ref()) {
+                    return Err(LayoutError::Expected {
+                        at: *at,
+                        key: "package.workspace",
+                        kind: "absent in a workspace root",
+                    });
+                }
+            }
+            let mut patches = Vec::new_in(alloc);
+            if let Some(patch) = root.get("patch") {
+                r.table(patch, "patch")?;
+                for source in patch.children() {
+                    let source_key = source.key();
+                    r.table(source, "patch")?;
+                    for entry in source.children() {
+                        let dep = r.dep(entry, "patch", DepKind::Normal, None)?;
+                        patches.push((String::from_str_in(source_key, alloc), dep));
+                    }
+                }
+            }
+            Ok(Raw { workspace, package, patches })
+        })
+    })
     .map_err(|error| LayoutError::Toml { manifest: String::from_str_in(path, alloc), error })?
 }
 
@@ -458,7 +470,10 @@ impl<'s, 'a> Reader<'s, 'a> {
         };
         let block = from / LINE_BLOCK;
         let base = block * LINE_BLOCK;
-        let start = self.text.as_bytes().get(base..from)
+        let start = self
+            .text
+            .as_bytes()
+            .get(base..from)
             .and_then(|bytes| bytes.iter().rposition(|&b| b == b'\n'))
             .map(|i| base + i + 1)
             .or_else(|| self.starts.get(block).copied())
@@ -519,7 +534,9 @@ impl<'s, 'a> Reader<'s, 'a> {
     fn table(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<(), LayoutError<'a>> {
         match item.kind() {
             Kind::Table => Ok(()),
-            Kind::Array | Kind::String | Kind::Integer | Kind::Float | Kind::Bool | Kind::Datetime => Err(self.expected(item, key, "a table")),
+            Kind::Array | Kind::String | Kind::Integer | Kind::Float | Kind::Bool | Kind::Datetime => {
+                Err(self.expected(item, key, "a table"))
+            }
         }
     }
 
@@ -538,7 +555,9 @@ impl<'s, 'a> Reader<'s, 'a> {
                         return Err(self.expected(entry, field, "a nonempty path"));
                     }
                     if seen.insert(path, ()).is_none() {
-                        with alloc = self.alloc { out.push((String::from_str_in(path, self.alloc), self.line(entry))); }
+                        with alloc = self.alloc {
+                            out.push((String::from_str_in(path, self.alloc), self.line(entry)));
+                        }
                     }
                 }
             }
@@ -596,7 +615,8 @@ impl<'s, 'a> Reader<'s, 'a> {
             if let Some(item) = package.get("edition") {
                 workspace.edition = Some(self.edition_value(item)?.0);
             }
-            workspace.version = package.get("version").map(|item| self.release(item, "workspace.package.version")).transpose()?;
+            workspace.version =
+                package.get("version").map(|item| self.release(item, "workspace.package.version")).transpose()?;
             for (at, (slot, key)) in workspace.meta.iter_mut().zip(META_KEYS).enumerate() {
                 if let Some(item) = package.get(key) {
                     *slot = Some(self.meta_value(item, at, key, root)?);
@@ -614,7 +634,13 @@ impl<'s, 'a> Reader<'s, 'a> {
     /// The metadata key `META_KEYS[at]`'s value `item` in the form a crate reads it (meta.bl):
     /// `authors` an array of strings joined with `:`; `readme` a path, `true` (`README.md`) or
     /// `false` (`""`); every other key a string.
-    fn meta_value(&self, item: It<'_, '_, '_>, at: usize, key: &'static str, dir: &str) -> Result<Text<'a>, LayoutError<'a>> {
+    fn meta_value(
+        &self,
+        item: It<'_, '_, '_>,
+        at: usize,
+        key: &'static str,
+        dir: &str,
+    ) -> Result<Text<'a>, LayoutError<'a>> {
         if at == AUTHORS {
             let authors = self.texts(item, key)?;
             let mut joined = String::new_in(self.alloc);
@@ -679,13 +705,19 @@ impl<'s, 'a> Reader<'s, 'a> {
         Ok((text, version))
     }
 
-    fn package(&self, root: It<'_, '_, '_>, package: It<'_, '_, '_>, dir: &str) -> Result<RawPackage<'a>, LayoutError<'a>> {
+    fn package(
+        &self,
+        root: It<'_, '_, '_>,
+        package: It<'_, '_, '_>,
+        dir: &str,
+    ) -> Result<RawPackage<'a>, LayoutError<'a>> {
         self.table(package, "package")?;
         let span = self.line(package);
         let name = match package.get("name") {
             Some(item) => {
                 let name = self.text(item, "package.name")?;
-                crate::names::package_name(&name).map_err(|_| self.expected(item, "package.name", "a valid package name"))?;
+                crate::names::package_name(&name)
+                    .map_err(|_| self.expected(item, "package.name", "a valid package name"))?;
                 name
             }
             None => return Err(LayoutError::NoPackageName { at: span }),
@@ -723,7 +755,9 @@ impl<'s, 'a> Reader<'s, 'a> {
             }
             for bin in list.children() {
                 let target = self.target(bin, "bin")?;
-                with alloc = self.alloc { bins.push(target); }
+                with alloc = self.alloc {
+                    bins.push(target);
+                }
             }
         }
         let autotests = self.opt_bool(package, "autotests")?;
@@ -738,7 +772,9 @@ impl<'s, 'a> Reader<'s, 'a> {
                 }
                 for table in list.children() {
                     let extra = self.extra(table, key, kind)?;
-                    with alloc = self.alloc { extras.push(extra); }
+                    with alloc = self.alloc {
+                        extras.push(extra);
+                    }
                 }
             }
         }
@@ -773,23 +809,27 @@ impl<'s, 'a> Reader<'s, 'a> {
                     let valid = if let Some(alias) = edge.strip_prefix("dep:") {
                         aliases.get(alias) == Some(&true)
                     } else if let Some((alias, child)) = edge.split_once('/') {
-                        feature_name(child) && match alias.strip_suffix('?') {
-                            Some(name) => aliases.get(name) == Some(&true),
-                            None => aliases.contains_key(alias),
-                        }
+                        feature_name(child)
+                            && match alias.strip_suffix('?') {
+                                Some(name) => aliases.get(name) == Some(&true),
+                                None => aliases.contains_key(alias),
+                            }
                     } else {
                         feature_name(edge)
                     };
                     if !valid {
-                        return Err(self.expected(feature, "features", "a feature, dependency/feature, or optional dep:name or name?/feature"));
+                        return Err(self.expected(
+                            feature,
+                            "features",
+                            "a feature, dependency/feature, or optional dep:name or name?/feature",
+                        ));
                     }
                 }
-                let row = Feature {
-                    name: String::from_str_in(feature.key(), self.alloc),
-                    enables,
-                    span: self.line(feature),
-                };
-                with alloc = self.alloc { features.push(row); }
+                let row =
+                    Feature { name: String::from_str_in(feature.key(), self.alloc), enables, span: self.line(feature) };
+                with alloc = self.alloc {
+                    features.push(row);
+                }
             }
         }
         let build = match package.get("build") {
@@ -855,7 +895,12 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     /// A `[[test]]`, `[[example]]` or `[[bench]]` table: `name`, `path`, `harness`, `test` and
     /// `required-features` (the Cargo Book, "Cargo Targets", "Configuring a target").
-    fn extra(&self, table: It<'_, '_, '_>, key: &'static str, kind: ExtraKind) -> Result<RawExtra<'a>, LayoutError<'a>> {
+    fn extra(
+        &self,
+        table: It<'_, '_, '_>,
+        key: &'static str,
+        kind: ExtraKind,
+    ) -> Result<RawExtra<'a>, LayoutError<'a>> {
         self.table(table, key)?;
         let required_features = match table.get("required-features") {
             Some(item) => self.texts(item, "required-features")?,
@@ -947,7 +992,9 @@ impl<'s, 'a> Reader<'s, 'a> {
         self.table(deps, key)?;
         for dep in deps.children() {
             let row = self.dep(dep, key, kind, target)?;
-            with alloc = self.alloc { out.push(row); }
+            with alloc = self.alloc {
+                out.push(row);
+            }
         }
         Ok(())
     }
@@ -1058,18 +1105,21 @@ impl<'s, 'a> Reader<'s, 'a> {
             let text = item.as_str().ok_or_else(|| self.expected(item, "git", "a string"))?;
             let url = crate::lock::git_url(text, self.alloc)
                 .ok_or_else(|| self.expected(dep, "git", "a repository URL without a query or fragment"))?;
-            let reference = match (self.opt_text(dep, "branch")?, self.opt_text(dep, "tag")?, self.opt_text(dep, "rev")?) {
-                (None, None, None) => GitRef::DefaultBranch,
-                (Some(s), None, None) | (None, Some(s), None) | (None, None, Some(s))
-                    if s.is_empty() || s.as_str().contains(char::is_control) =>
-                {
-                    return Err(self.expected(dep, "git", "a non-empty reference without control characters"));
-                }
-                (Some(branch), None, None) => GitRef::Branch(branch),
-                (None, Some(tag), None) => GitRef::Tag(tag),
-                (None, None, Some(rev)) => GitRef::Rev(crate::lock::git_rev(rev)),
-                (Some(_), Some(_), _) | (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => return Err(LayoutError::GitReferences { at: raw.span }),
-            };
+            let reference =
+                match (self.opt_text(dep, "branch")?, self.opt_text(dep, "tag")?, self.opt_text(dep, "rev")?) {
+                    (None, None, None) => GitRef::DefaultBranch,
+                    (Some(s), None, None) | (None, Some(s), None) | (None, None, Some(s))
+                        if s.is_empty() || s.as_str().contains(char::is_control) =>
+                    {
+                        return Err(self.expected(dep, "git", "a non-empty reference without control characters"));
+                    }
+                    (Some(branch), None, None) => GitRef::Branch(branch),
+                    (None, Some(tag), None) => GitRef::Tag(tag),
+                    (None, None, Some(rev)) => GitRef::Rev(crate::lock::git_rev(rev)),
+                    (Some(_), Some(_), _) | (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => {
+                        return Err(LayoutError::GitReferences { at: raw.span })
+                    }
+                };
             raw.git = Some((url, reference));
         } else if dep.get("branch").is_some() || dep.get("tag").is_some() || dep.get("rev").is_some() {
             return Err(self.expected(dep, "git", "specified with a branch, tag or rev"));
@@ -1080,7 +1130,8 @@ impl<'s, 'a> Reader<'s, 'a> {
         if raw.git.is_some() && raw.registry.is_some() {
             return Err(self.expected(dep, "registry", "absent for git dependencies"));
         }
-        if raw.workspace && (raw.version.is_some() || raw.path.is_some() || raw.git.is_some() || raw.registry.is_some()) {
+        if raw.workspace && (raw.version.is_some() || raw.path.is_some() || raw.git.is_some() || raw.registry.is_some())
+        {
             return Err(self.expected(dep, key, "inherited without a local version or source"));
         }
         if !raw.workspace && raw.version.is_none() && raw.path.is_none() && raw.git.is_none() {
@@ -1161,7 +1212,11 @@ impl<'s, 'a> Reader<'s, 'a> {
                     }
                     return Err(self.expected(item, "artifact", "`\"bin:<name>\"` with a valid non-empty binary name"));
                 }
-                Err(self.expected(item, "artifact", "one of `\"bin\"`, `\"bin:<name>\"`, `\"cdylib\"`, or `\"staticlib\"`"))
+                Err(self.expected(
+                    item,
+                    "artifact",
+                    "one of `\"bin\"`, `\"bin:<name>\"`, `\"cdylib\"`, or `\"staticlib\"`",
+                ))
             }
         }
     }
@@ -1194,13 +1249,19 @@ mod tests {
         }
         assert!(matches!(parse("[package]"), Err(LayoutError::NoPackageName { .. })));
         for name in ["", "a/b", "9app", "a::"] {
-            assert!(matches!(parse(&format!("[package]\nname = '{name}'")), Err(LayoutError::Expected { key: "package.name", .. })));
+            assert!(matches!(
+                parse(&format!("[package]\nname = '{name}'")),
+                Err(LayoutError::Expected { key: "package.name", .. })
+            ));
         }
     }
 
     #[test]
     fn versions_are_validated_even_without_local_edges() {
-        for (header, field) in [("[package]\nname = 'p'", "package.version"), ("[workspace.package]", "workspace.package.version")] {
+        for (header, field) in [
+            ("[package]\nname = 'p'", "package.version"),
+            ("[workspace.package]", "workspace.package.version"),
+        ] {
             for bad in ["", "1.2", "01.2.3", "18446744073709551616.0.0", "1.2.3-01", "1.2.3+"] {
                 let text = format!("{header}\nversion = '{bad}'");
                 assert!(matches!(parse(&text), Err(LayoutError::Expected { key, .. }) if key == field), "{text}");
@@ -1250,7 +1311,9 @@ mod tests {
         text.push_str("[package.metadata]\nx = ");
         text.push_str(&"[".repeat(4096));
         text.push_str(&"]".repeat(4096));
-        assert!(matches!(parse(&text), Err(LayoutError::Toml { error, .. }) if matches!(error.what, blaze_toml::What::TooDeep { .. })));
+        assert!(
+            matches!(parse(&text), Err(LayoutError::Toml { error, .. }) if matches!(error.what, blaze_toml::What::TooDeep { .. }))
+        );
         Ok(())
     }
 }

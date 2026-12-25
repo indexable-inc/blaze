@@ -72,10 +72,9 @@ pub fn build(w: WorldRef<'_>) {
     // Scalar metrics encoded as Size.
     fixed_w(theme, "archive_after", tok(w, "archive_after_s"));
     fixed_w(theme, "chat_working_breath_at", tok(w, "chat_working_breath"));
-    theme.child("work_bar").set(Size {
-        w: Sizing::fixed(tok(w, "work_bar_share")),
-        h: Sizing::fixed(tok(w, "work_bar_period")),
-    });
+    theme
+        .child("work_bar")
+        .set(Size { w: Sizing::fixed(tok(w, "work_bar_share")), h: Sizing::fixed(tok(w, "work_bar_period")) });
     fixed_w(theme, "chat_activity_air", tok(w, "chat_activity_below"));
     fixed_w(theme, "tree_linger_for", tok(w, "tree_linger_s"));
     fixed_w(theme, "archive_done_after", tok(w, "archive_done_after_s"));
@@ -104,12 +103,7 @@ pub fn build(w: WorldRef<'_>) {
         .child("chat_stream")
         .set(Motion { omega: tok(w, "chat_follow_omega"), zeta: tok(w, "chat_follow_zeta") })
         .set(Size { w: Sizing::fixed(tok(w, "chat_follow_far")), h: Sizing::fixed(1.0) })
-        .set(GlyphsArrive {
-            dur: tok(w, "chat_glyph_dur"),
-            by: tok(w, "chat_glyph_rise"),
-            ease: Ease::Out,
-            born: 0.0,
-        })
+        .set(GlyphsArrive { dur: tok(w, "chat_glyph_dur"), by: tok(w, "chat_glyph_rise"), ease: Ease::Out, born: 0.0 })
         .set(Pace {
             lag: tok(w, "chat_pace_lag"),
             min: tok(w, "chat_pace_min"),
@@ -136,10 +130,7 @@ pub fn build(w: WorldRef<'_>) {
         keep: tok(w, "web_keep"),
     });
 
-    theme.child("window_back").set(Motion {
-        omega: tok(w, "window_back_omega"),
-        zeta: tok(w, "window_back_zeta"),
-    });
+    theme.child("window_back").set(Motion { omega: tok(w, "window_back_omega"), zeta: tok(w, "window_back_zeta") });
 
     theme.child("chat_pick").set(PickFeel {
         step: tok(w, "chat_pick_swipe_step"),

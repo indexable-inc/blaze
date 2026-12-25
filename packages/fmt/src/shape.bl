@@ -1,8 +1,8 @@
 // Follows `src/tools/rustfmt/src/shape.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::borrow::Cow;
 use core::cmp::min;
 use core::ops::{Add, Sub};
+use std::borrow::Cow;
 
 use crate::span::Span;
 
@@ -18,15 +18,11 @@ pub(crate) struct Indent {
     pub(crate) alignment: usize,
 }
 
-const INDENT_BUFFER: &str =
-    "\n                                                                                ";
+const INDENT_BUFFER: &str = "\n                                                                                ";
 
 impl Indent {
     pub(crate) fn new(block_indent: usize, alignment: usize) -> Indent {
-        Indent {
-            block_indent,
-            alignment,
-        }
+        Indent { block_indent, alignment }
     }
 
     pub(crate) fn from_width(config: &Config, width: usize) -> Indent {
@@ -43,10 +39,7 @@ impl Indent {
     }
 
     pub(crate) fn block_only(&self) -> Indent {
-        Indent {
-            block_indent: self.block_indent,
-            alignment: 0,
-        }
+        Indent { block_indent: self.block_indent, alignment: 0 }
     }
 
     pub(crate) fn block_indent(mut self, config: &Config) -> Indent {
@@ -118,10 +111,7 @@ impl Sub for Indent {
     type Output = Indent;
 
     fn sub(self, rhs: Indent) -> Indent {
-        Indent::new(
-            self.block_indent.saturating_sub(rhs.block_indent),
-            self.alignment.saturating_sub(rhs.alignment),
-        )
+        Indent::new(self.block_indent.saturating_sub(rhs.block_indent), self.alignment.saturating_sub(rhs.alignment))
     }
 }
 
@@ -171,35 +161,20 @@ impl Shape {
     // |<---->|          indent
     //        |<--->|    width
     pub(crate) fn legacy(width: usize, indent: Indent) -> Shape {
-        Shape {
-            width,
-            indent,
-            offset: indent.alignment,
-        }
+        Shape { width, indent, offset: indent.alignment }
     }
 
     pub(crate) fn indented(indent: Indent, config: &Config) -> Shape {
-        Shape {
-            width: config.max_width().saturating_sub(indent.width()),
-            indent,
-            offset: indent.alignment,
-        }
+        Shape { width: config.max_width().saturating_sub(indent.width()), indent, offset: indent.alignment }
     }
 
     pub(crate) fn with_max_width(&self, config: &Config) -> Shape {
-        Shape {
-            width: config.max_width().saturating_sub(self.indent.width()),
-            ..*self
-        }
+        Shape { width: config.max_width().saturating_sub(self.indent.width()), ..*self }
     }
 
     pub(crate) fn visual_indent(&self, delta: usize) -> Shape {
         let alignment = self.offset.saturating_add(delta);
-        Shape {
-            width: self.width,
-            indent: Indent::new(self.indent.block_indent, alignment),
-            offset: alignment,
-        }
+        Shape { width: self.width, indent: Indent::new(self.indent.block_indent, alignment), offset: alignment }
     }
 
     pub(crate) fn block_indent(&self, delta: usize) -> Shape {
@@ -218,57 +193,32 @@ impl Shape {
         }
     }
 
-    pub(crate) fn block_left(
-        &self,
-        delta: usize,
-        span: Span,
-    ) -> Result<Shape, ExceedsMaxWidthError> {
+    pub(crate) fn block_left(&self, delta: usize, span: Span) -> Result<Shape, ExceedsMaxWidthError> {
         self.block_indent(delta).sub_width(delta, span)
     }
 
     pub(crate) fn add_offset(&self, delta: usize) -> Shape {
-        Shape {
-            offset: self.offset.saturating_add(delta),
-            ..*self
-        }
+        Shape { offset: self.offset.saturating_add(delta), ..*self }
     }
 
     pub(crate) fn block(&self) -> Shape {
-        Shape {
-            indent: self.indent.block_only(),
-            ..*self
-        }
+        Shape { indent: self.indent.block_only(), ..*self }
     }
 
     pub(crate) fn saturating_sub_width(&self, delta: usize) -> Shape {
-        Shape {
-            width: self.width.saturating_sub(delta),
-            ..*self
-        }
+        Shape { width: self.width.saturating_sub(delta), ..*self }
     }
 
-    pub(crate) fn sub_width(
-        &self,
-        delta: usize,
-        span: Span,
-    ) -> Result<Shape, ExceedsMaxWidthError> {
-        self.sub_width_opt(delta)
-            .ok_or_else(|| self.exceeds_max_width_error(span))
+    pub(crate) fn sub_width(&self, delta: usize, span: Span) -> Result<Shape, ExceedsMaxWidthError> {
+        self.sub_width_opt(delta).ok_or_else(|| self.exceeds_max_width_error(span))
     }
 
     pub(crate) fn sub_width_opt(&self, delta: usize) -> Option<Shape> {
-        self.width
-            .checked_sub(delta)
-            .map(|width| Shape { width, ..*self })
+        self.width.checked_sub(delta).map(|width| Shape { width, ..*self })
     }
 
-    pub(crate) fn shrink_left(
-        &self,
-        delta: usize,
-        span: Span,
-    ) -> Result<Shape, ExceedsMaxWidthError> {
-        self.shrink_left_opt(delta)
-            .ok_or_else(|| self.exceeds_max_width_error(span))
+    pub(crate) fn shrink_left(&self, delta: usize, span: Span) -> Result<Shape, ExceedsMaxWidthError> {
+        self.shrink_left_opt(delta).ok_or_else(|| self.exceeds_max_width_error(span))
     }
 
     pub(crate) fn shrink_left_opt(&self, delta: usize) -> Option<Shape> {
@@ -279,13 +229,8 @@ impl Shape {
         })
     }
 
-    pub(crate) fn offset_left(
-        &self,
-        delta: usize,
-        span: Span,
-    ) -> Result<Shape, ExceedsMaxWidthError> {
-        self.offset_left_opt(delta)
-            .ok_or_else(|| self.exceeds_max_width_error(span))
+    pub(crate) fn offset_left(&self, delta: usize, span: Span) -> Result<Shape, ExceedsMaxWidthError> {
+        self.offset_left_opt(delta).ok_or_else(|| self.exceeds_max_width_error(span))
     }
 
     pub(crate) fn offset_left_opt(&self, delta: usize) -> Option<Shape> {
@@ -297,16 +242,11 @@ impl Shape {
     }
 
     pub(crate) fn rhs_overhead(&self, config: &Config) -> usize {
-        config
-            .max_width()
-            .saturating_sub(self.used_width().saturating_add(self.width))
+        config.max_width().saturating_sub(self.used_width().saturating_add(self.width))
     }
 
     pub(crate) fn comment(&self, config: &Config) -> Shape {
-        let width = min(
-            self.width,
-            config.comment_width().saturating_sub(self.indent.width()),
-        );
+        let width = min(self.width, config.comment_width().saturating_sub(self.indent.width()));
         Shape { width, ..*self }
     }
 
@@ -318,16 +258,10 @@ impl Shape {
 
     /// Creates a `Shape` with a virtually infinite width.
     pub(crate) fn infinite_width(&self) -> Shape {
-        Shape {
-            width: INFINITE_SHAPE_WIDTH,
-            ..*self
-        }
+        Shape { width: INFINITE_SHAPE_WIDTH, ..*self }
     }
 
     fn exceeds_max_width_error(&self, span: Span) -> ExceedsMaxWidthError {
-        ExceedsMaxWidthError {
-            configured_width: self.width,
-            span,
-        }
+        ExceedsMaxWidthError { configured_width: self.width, span }
     }
 }

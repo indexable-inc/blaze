@@ -146,7 +146,11 @@ fn a_spread_keeps_the_sum_the_most_and_the_mean() {
     }
     assert_eq!((spread.n, spread.sum.count(Count::StoreGets), spread.most.count(Count::StoreGets)), (3, 18, 10));
     assert_eq!(spread.mean().count(Count::StoreGets), 6);
-    assert_eq!(spread.sum.system.minor_faults, Reading::Unavailable(Why::NotPerThread), "an unavailable reading stays so in a sum");
+    assert_eq!(
+        spread.sum.system.minor_faults,
+        Reading::Unavailable(Why::NotPerThread),
+        "an unavailable reading stays so in a sum"
+    );
 }
 
 /// The system's readings of this thread: on macOS and Linux each is a number or a named
@@ -387,7 +391,10 @@ fn lock_waits_reconcile_and_name_their_holder() {
     lock_waited("store.head", Behind::Holder, 10, holder("parse", 90));
     lock_waited("store.head", Behind::Holder, 25, holder("merge", 20));
     lock_waited("sched.ready", Behind::WriteBehindRead, 7, None);
-    let extra: [&str; LOCK_ROWS + 4] = ["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "la", "lb", "lc", "ld", "le", "lf", "lg", "lh", "li", "lj"];
+    let extra: [&str; LOCK_ROWS + 4] = [
+        "l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "la", "lb", "lc", "ld", "le", "lf", "lg", "lh",
+        "li", "lj",
+    ];
     for lock in extra {
         lock_waited(lock, Behind::ReadBehindWrite, 1, None);
     }
@@ -444,9 +451,19 @@ fn a_thread_frees_what_another_allocated_and_mixed_pairs_are_refused() {
     let (allocated, a_before) = (a.0.expect("thread a's own pair"), a.1);
     let freed = b.expect("thread b's own pair");
     let bytes = BLOCKS * u64::try_from(SIZE).expect("block size fits u64");
-    assert_eq!((allocated.allocations(), allocated.count(Count::HeapBytes), allocated.count(Count::HeapFrees)), (Ok(BLOCKS), bytes, 0));
-    assert_eq!((freed.allocations(), freed.count(Count::HeapFreedBytes), freed.count(Count::HeapFrees)), (Ok(0), bytes, BLOCKS));
-    assert_eq!(freed.heap_kept(), -i128::from(bytes), "a window that frees more than it allocates keeps a negative heap");
+    assert_eq!(
+        (allocated.allocations(), allocated.count(Count::HeapBytes), allocated.count(Count::HeapFrees)),
+        (Ok(BLOCKS), bytes, 0)
+    );
+    assert_eq!(
+        (freed.allocations(), freed.count(Count::HeapFreedBytes), freed.count(Count::HeapFrees)),
+        (Ok(0), bytes, BLOCKS)
+    );
+    assert_eq!(
+        freed.heap_kept(),
+        -i128::from(bytes),
+        "a window that frees more than it allocates keeps a negative heap"
+    );
     assert_eq!(allocated.plus(&freed).heap_kept(), 0, "the two windows together keep nothing");
     assert_eq!(allocated.plus(&freed).overflowed, None);
     // A thread's snapshot paired with another's (its serial is not this thread's: a serial is
@@ -473,7 +490,11 @@ fn a_thread_frees_what_another_allocated_and_mixed_pairs_are_refused() {
     // the panic's numbers: each touched class wraps to near 2^64, and their sum passes u64.
     let wrapped: [u64; SIZES] = core::array::from_fn(|i| stopped.cells.sizes[i].wrapping_sub(real.cells.sizes[i]));
     assert!(wrapped.iter().filter(|class| **class > u64::MAX / 2).count() >= 2, "{wrapped:?}");
-    assert_eq!(wrapped.iter().try_fold(0u64, |sum, class| sum.checked_add(*class)), None, "control: the old pair overflows the sum");
+    assert_eq!(
+        wrapped.iter().try_fold(0u64, |sum, class| sum.checked_add(*class)),
+        None,
+        "control: the old pair overflows the sum"
+    );
     // And the epoch is the only thing refusing it: the same pair in one epoch is a cell that
     // went down, named.
     let same_epoch = Meter { whose: real.whose(), ..stopped };
@@ -498,9 +519,16 @@ fn sums_past_u64_are_named_not_wrapped() {
     let sum = big.plus(&more);
     assert_eq!(sum.cells.sizes[3], u64::MAX);
     assert_eq!(sum.overflowed, Some(Field { group: Group::Sizes, index: 3 }));
-    assert_eq!(sum.allocations(), Err(Overflow { sum: "allocations (the size classes' sum)", at: Field { group: Group::Sizes, index: 4 } }));
+    assert_eq!(
+        sum.allocations(),
+        Err(Overflow { sum: "allocations (the size classes' sum)", at: Field { group: Group::Sizes, index: 4 } })
+    );
     let line = output.render(sum);
-    assert!(line.contains("OVERFLOWED sizes[3]") && line.contains("allocations (the size classes' sum) passed u64 at sizes[4]"), "{line}");
+    assert!(
+        line.contains("OVERFLOWED sizes[3]")
+            && line.contains("allocations (the size classes' sum) passed u64 at sizes[4]"),
+        "{line}"
+    );
     // CONTROL: the same adds under u64 are exact and say nothing of an overflow.
     let mut small = Used::ZERO;
     small.cells.sizes[3] = 7;

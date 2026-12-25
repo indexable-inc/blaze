@@ -77,8 +77,7 @@ impl ModelTx {
     }
 
     /// Captures an immutable snapshot of `model`'s parts and features onto the transaction stack.
-    pub fn checkpoint(&mut self, model: &Model<'_>) -> Result<CheckpointId, ModelError>
-    using alloc: Alloc<'_> {
+    pub fn checkpoint(&mut self, model: &Model<'_>) -> Result<CheckpointId, ModelError> using alloc: Alloc<'_> {
         if self.depth() >= self.most_checkpoints {
             return Err(ModelError::TooManyParts { most: self.most_checkpoints });
         }
@@ -93,16 +92,17 @@ impl ModelTx {
 
         let prev_parts_len = self.parts_pool.len();
         let prev_feat_len = self.features_pool.len();
-        let parts_start = u32::try_from(prev_parts_len)
-            .map_err(crate::out_of_range(ModelError::Alloc { what: "tx parts pool" }))?;
-        let parts_len = u32::try_from(parts.len())
-            .map_err(crate::out_of_range(ModelError::Alloc { what: "tx parts snapshot" }))?;
-        let features_start = u32::try_from(prev_feat_len)
-            .map_err(crate::out_of_range(ModelError::Alloc { what: "tx features pool" }))?;
+        let parts_start =
+            u32::try_from(prev_parts_len).map_err(crate::out_of_range(ModelError::Alloc { what: "tx parts pool" }))?;
+        let parts_len =
+            u32::try_from(parts.len()).map_err(crate::out_of_range(ModelError::Alloc { what: "tx parts snapshot" }))?;
+        let features_start =
+            u32::try_from(prev_feat_len).map_err(crate::out_of_range(ModelError::Alloc { what: "tx features pool" }))?;
         let features_len = u32::try_from(features.len())
             .map_err(crate::out_of_range(ModelError::Alloc { what: "tx features snapshot" }))?;
         let parts_end = parts_start.checked_add(parts_len).ok_or(ModelError::Alloc { what: "tx parts pool" })?;
-        let features_end = features_start.checked_add(features_len).ok_or(ModelError::Alloc { what: "tx features pool" })?;
+        let features_end =
+            features_start.checked_add(features_len).ok_or(ModelError::Alloc { what: "tx features pool" })?;
 
         if let Err(cause) = self.parts_pool.try_extend_from_slice(parts) {
             self.parts_pool.truncate(prev_parts_len);
@@ -156,11 +156,8 @@ impl ModelTx {
     /// (keeping `id` on top of the stack so it can be rolled back to again).
     pub fn rollback(&mut self, model: &mut Model<'_>, id: CheckpointId) -> Result<(), ModelError> {
         let stack = self.checkpoints.as_slice();
-        let invalid = ModelError::Argument {
-            function: "ModelTx::rollback",
-            arg: "id",
-            accepted: "a live CheckpointId",
-        };
+        let invalid =
+            ModelError::Argument { function: "ModelTx::rollback", arg: "id", accepted: "a live CheckpointId" };
         let Ok(idx) = stack.binary_search_by_key(&id, |span| span.id) else { return Err(invalid) };
         let (parts, features) = self.restore(model, idx, "ModelTx::rollback", "id")?;
 

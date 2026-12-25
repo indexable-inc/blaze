@@ -1,9 +1,9 @@
 // Follows `src/tools/rustfmt/src/config/config_type.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::collections::HashSet;
 use core::fmt;
-use std::path::PathBuf;
 use core::str::FromStr;
+use std::collections::HashSet;
+use std::path::PathBuf;
 
 use blaze_data::{Map, Value};
 use blaze_own::Alloc;
@@ -61,21 +61,11 @@ pub(crate) struct OptionRefusal {
 
 impl OptionRefusal {
     pub(super) fn new(item: Item<'_, '_, '_>, what: Refusal) -> OptionRefusal {
-        OptionRefusal {
-            at: item.span().start,
-            below: String::new(),
-            what,
-        }
+        OptionRefusal { at: item.span().start, below: String::new(), what }
     }
 
     pub(super) fn expected(item: Item<'_, '_, '_>, expected: &'static str) -> OptionRefusal {
-        OptionRefusal::new(
-            item,
-            Refusal::Expected {
-                expected,
-                found: item.kind(),
-            },
-        )
+        OptionRefusal::new(item, Refusal::Expected { expected, found: item.kind() })
     }
 
     /// The refusal of a part of the value, `step` (`.key` or `[index]`) below it.
@@ -97,10 +87,7 @@ pub enum Refusal {
     /// An integer past the platform's `isize`.
     NotSigned(i64, core::num::TryFromIntError),
     /// A string that names none of the option's values.
-    UnknownVariant {
-        found: String,
-        allowed: Vec<&'static str>,
-    },
+    UnknownVariant { found: String, allowed: Vec<&'static str> },
     /// A table without a key it must have.
     MissingField(&'static str),
     /// A table with a key it does not take.
@@ -171,18 +158,14 @@ pub(crate) fn toml_text<'a>(text: &str, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
 }
 
 /// The strings of a TOML array, each refused by its index when it is not one.
-fn toml_strings<'d>(
-    item: Item<'d, '_, '_>,
-) -> Result<Vec<&'d str>, OptionRefusal> {
+fn toml_strings<'d>(item: Item<'d, '_, '_>) -> Result<Vec<&'d str>, OptionRefusal> {
     if !item.is_array() {
         return Err(OptionRefusal::expected(item, "an array of strings"));
     }
     item.children()
         .enumerate()
         .map(|(at, element)| {
-            element.as_str().ok_or_else(|| {
-                OptionRefusal::expected(element, "a string").under(format_args!("[{at}]"))
-            })
+            element.as_str().ok_or_else(|| OptionRefusal::expected(element, "a string").under(format_args!("[{at}]")))
         })
         .collect() // alloc: the strings of one option's array, read once
 }
@@ -193,8 +176,7 @@ impl ConfigType for bool {
     }
 
     fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
-        item.as_bool()
-            .ok_or_else(|| OptionRefusal::expected(item, "a boolean"))
+        item.as_bool().ok_or_else(|| OptionRefusal::expected(item, "a boolean"))
     }
 
     fn to_toml<'a>(&self, _alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
@@ -208,9 +190,7 @@ impl ConfigType for usize {
     }
 
     fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
-        let n = item
-            .as_integer()
-            .ok_or_else(|| OptionRefusal::expected(item, "an unsigned integer"))?;
+        let n = item.as_integer().ok_or_else(|| OptionRefusal::expected(item, "an unsigned integer"))?;
         usize::try_from(n).map_err(|cause| OptionRefusal::new(item, Refusal::NotUnsigned(n, cause)))
     }
 
@@ -242,9 +222,7 @@ impl ConfigType for isize {
     }
 
     fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
-        let n = item
-            .as_integer()
-            .ok_or_else(|| OptionRefusal::expected(item, "a signed integer"))?;
+        let n = item.as_integer().ok_or_else(|| OptionRefusal::expected(item, "a signed integer"))?;
         isize::try_from(n).map_err(|cause| OptionRefusal::new(item, Refusal::NotSigned(n, cause)))
     }
 
@@ -259,9 +237,7 @@ impl ConfigType for String {
     }
 
     fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
-        item.as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| OptionRefusal::expected(item, "a string"))
+        item.as_str().map(str::to_owned).ok_or_else(|| OptionRefusal::expected(item, "a string"))
     }
 
     fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
@@ -331,13 +307,9 @@ impl ConfigType for WidthHeuristics {
                 "chain_width" => &mut chain_width,
                 "single_line_if_else_max_width" => &mut single_line_if_else_max_width,
                 "single_line_let_else_max_width" => &mut single_line_let_else_max_width,
-                name => return Err(OptionRefusal::new(
-                    field,
-                    Refusal::UnknownField(name.to_owned()),
-                )),
+                name => return Err(OptionRefusal::new(field, Refusal::UnknownField(name.to_owned()))),
             };
-            *slot = Some(usize::from_toml(field)
-                .map_err(|refusal| refusal.under(format_args!(".{}", field.key())))?);
+            *slot = Some(usize::from_toml(field).map_err(|refusal| refusal.under(format_args!(".{}", field.key())))?);
         }
         let missing = |key| OptionRefusal::new(item, Refusal::MissingField(key));
         Ok(Self {
@@ -347,8 +319,10 @@ impl ConfigType for WidthHeuristics {
             struct_variant_width: struct_variant_width.ok_or_else(|| missing("struct_variant_width"))?,
             array_width: array_width.ok_or_else(|| missing("array_width"))?,
             chain_width: chain_width.ok_or_else(|| missing("chain_width"))?,
-            single_line_if_else_max_width: single_line_if_else_max_width.ok_or_else(|| missing("single_line_if_else_max_width"))?,
-            single_line_let_else_max_width: single_line_let_else_max_width.ok_or_else(|| missing("single_line_let_else_max_width"))?,
+            single_line_if_else_max_width: single_line_if_else_max_width
+                .ok_or_else(|| missing("single_line_if_else_max_width"))?,
+            single_line_let_else_max_width: single_line_let_else_max_width
+                .ok_or_else(|| missing("single_line_let_else_max_width"))?,
         })
     }
 
@@ -373,14 +347,8 @@ impl ConfigType for WidthHeuristics {
 impl super::Config {
     pub(super) fn refresh_option(&mut self, key: &str) {
         match key {
-            "max_width" | "use_small_heuristics"
-            | "fn_call_width"
-            | "attr_fn_like_width"
-            | "struct_lit_width"
-            | "struct_variant_width"
-            | "array_width"
-            | "chain_width"
-            | "single_line_if_else_max_width"
+            "max_width" | "use_small_heuristics" | "fn_call_width" | "attr_fn_like_width" | "struct_lit_width"
+            | "struct_variant_width" | "array_width" | "chain_width" | "single_line_if_else_max_width"
             | "single_line_let_else_max_width" => self.set_heuristics(),
             "merge_imports" => self.set_merge_imports(),
             "fn_args_layout" => self.set_fn_args_layout(),
@@ -416,8 +384,16 @@ impl super::Config {
             ("struct_variant_width", &mut self.struct_variant_width, heuristics.struct_variant_width),
             ("array_width", &mut self.array_width, heuristics.array_width),
             ("chain_width", &mut self.chain_width, heuristics.chain_width),
-            ("single_line_if_else_max_width", &mut self.single_line_if_else_max_width, heuristics.single_line_if_else_max_width),
-            ("single_line_let_else_max_width", &mut self.single_line_let_else_max_width, heuristics.single_line_let_else_max_width),
+            (
+                "single_line_if_else_max_width",
+                &mut self.single_line_if_else_max_width,
+                heuristics.single_line_if_else_max_width,
+            ),
+            (
+                "single_line_let_else_max_width",
+                &mut self.single_line_let_else_max_width,
+                heuristics.single_line_let_else_max_width,
+            ),
         ] {
             if !slot.explicit && !slot.cli {
                 slot.value = width;
@@ -438,10 +414,7 @@ impl ConfigType for IgnoreList {
     }
 
     fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
-        let paths: HashSet<PathBuf> = toml_strings(item)?
-            .into_iter()
-            .map(PathBuf::from)
-            .collect(); // alloc: the option's paths, kept in the config
+        let paths: HashSet<PathBuf> = toml_strings(item)?.into_iter().map(PathBuf::from).collect(); // alloc: the option's paths, kept in the config
         Ok(IgnoreList::from_paths(paths))
     }
 
@@ -449,20 +422,13 @@ impl ConfigType for IgnoreList {
         let paths: Vec<&str> = self
             .sorted_paths()
             .into_iter()
-            .map(|path| {
-                path.to_str()
-                    .ok_or_else(|| NoTomlForm::NotUtf8(path.to_owned()))
-            })
+            .map(|path| path.to_str().ok_or_else(|| NoTomlForm::NotUtf8(path.to_owned())))
             .collect::<Result<_, _>>()?; // alloc: the paths as text, written once
         Ok(Value::from_in(&paths.as_slice(), alloc))
     }
 }
 
-pub(crate) fn is_stable_option_and_value<T>(
-    option_name: &str,
-    option_stable: bool,
-    option_value: &T,
-) -> bool
+pub(crate) fn is_stable_option_and_value<T>(option_name: &str, option_stable: bool, option_value: &T) -> bool
 where
     T: PartialEq + core::fmt::Debug + ConfigType,
 {

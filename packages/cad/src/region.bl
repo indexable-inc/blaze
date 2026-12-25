@@ -12,15 +12,16 @@
 
 #![blaze::limit(io)]
 
+use crate::VecGuard;
 use blaze_cad_field::{
-    Axis, Bound, BoxOpts, CadPlant, CapsuleOpts, CompileOpts, CylinderOpts, Detail, EdgeSelect, Ex, ExtrudeOpts, Graph, Name,
-    OffsetOpts, Placement, Profile, ProfileOpts, RadiusProfile, RayOpts, Scratch, Solid, SphereOpts, SweepCrossSection,
-    SweepFrame, SweepFramesOpts, Tape, VariableOffsetOpts, Weakens, compile, eval_grad, eval_point, ray,
+    Axis, Bound, BoxOpts, CadPlant, CapsuleOpts, CompileOpts, CylinderOpts, Detail, EdgeSelect, Ex, ExtrudeOpts, Graph,
+    Name, OffsetOpts, Placement, Profile, ProfileOpts, RadiusProfile, RayOpts, Scratch, Solid, SphereOpts,
+    SweepCrossSection, SweepFrame, SweepFramesOpts, Tape, VariableOffsetOpts, Weakens, compile, eval_grad, eval_point,
+    ray,
 };
 use blaze_cad_mesh::{FeatureProtect, FeatureRegion, RedistanceOpts, solve_redistance};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::Planted;
-use crate::VecGuard;
 use blaze_own::{Alloc, DropWith, FixedString, cap::Vec};
 use blaze_units::{Angle, Length, Plain};
 
@@ -86,11 +87,7 @@ impl AttachmentFrame {
         curvature_v: f64,
     ) -> AttachmentFrame {
         let n = normal.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-        let v_proj = if finite_vec3(up_hint) {
-            (up_hint - n * up_hint.dot(n)).normalized()
-        } else {
-            None
-        };
+        let v_proj = if finite_vec3(up_hint) { (up_hint - n * up_hint.dot(n)).normalized() } else { None };
         let v_seed = v_proj.unwrap_or_else(|| {
             let fallback = if n.z.abs() < 0.9 {
                 Vec3::new(0.0, 0.0, 1.0)
@@ -105,27 +102,22 @@ impl AttachmentFrame {
         let tangent_v = n.cross(tangent_u).normalized().unwrap_or(v_seed);
         let ku = if curvature_u.is_finite() { curvature_u } else { 0.0 };
         let kv = if curvature_v.is_finite() { curvature_v } else { 0.0 };
-        AttachmentFrame {
-            name,
-            origin,
-            normal: n,
-            tangent_u,
-            tangent_v,
-            curvature_u: ku,
-            curvature_v: kv,
-        }
+        AttachmentFrame { name, origin, normal: n, tangent_u, tangent_v, curvature_u: ku, curvature_v: kv }
     }
 
     fn validate(&self, function: &'static str) -> Result<(), ModelError> {
         checked_point(self.origin)?;
         let [u, v, n] = [self.tangent_u, self.tangent_v, self.normal];
-        if !self.curvature_u.is_finite() || !self.curvature_v.is_finite()
+        if !self.curvature_u.is_finite()
+            || !self.curvature_v.is_finite()
             || ![u, v, n].iter().all(|axis| (axis.dot(*axis) - 1.0).abs() <= 1e-8)
             || !((u.cross(v) - n).length() <= 1e-8)
             || !(u.dot(v).abs() <= 1e-8)
         {
             return Err(ModelError::Argument {
-                function, arg: "frame", accepted: "a finite right-handed orthonormal surface frame",
+                function,
+                arg: "frame",
+                accepted: "a finite right-handed orthonormal surface frame",
             });
         }
         Ok(())
@@ -213,12 +205,7 @@ pub struct SurfaceRegion {
 impl SurfaceRegion {
     /// Construct a [`SurfaceRegion`] from [`SurfaceRegionOpts`].
     pub fn new(o: SurfaceRegionOpts<'_>) -> SurfaceRegion {
-        SurfaceRegion {
-            name: Name::new(o.name),
-            selector: o.selector,
-            up_hint: o.up_hint,
-            half_extent: o.half_extent,
-        }
+        SurfaceRegion { name: Name::new(o.name), selector: o.selector, up_hint: o.up_hint, half_extent: o.half_extent }
     }
 }
 
@@ -226,11 +213,7 @@ impl SurfaceRegion {
 /// 16-step damped Newton projection with sign-change bisection, returning `(point, unit_normal)`.
 pub fn snap_to_surface(tape: &Tape<'_>, start: Vec3, sc: &mut Scratch<'_>) -> Result<(Vec3, Vec3), ModelError> {
     if !finite_vec3(start) {
-        return Err(ModelError::Argument {
-            function: "snap_to_surface",
-            arg: "start",
-            accepted: "a finite 3D point",
-        });
+        return Err(ModelError::Argument { function: "snap_to_surface", arg: "start", accepted: "a finite 3D point" });
     }
     let aabb = tape.aabb();
     let max_step = if finite_aabb(&aabb) && !aabb.is_empty() {
@@ -257,7 +240,11 @@ pub fn snap_to_surface(tape: &Tape<'_>, start: Vec3, sc: &mut Scratch<'_>) -> Re
         let mut step = g_use * (f / g_sq);
         let step_len = step.length();
         if !step_len.is_finite() {
-            return Err(ModelError::Argument { function: "snap_to_surface", arg: "step", accepted: "finite Newton displacement" });
+            return Err(ModelError::Argument {
+                function: "snap_to_surface",
+                arg: "step",
+                accepted: "finite Newton displacement",
+            });
         }
         if step_len > max_step {
             step = step * (max_step / step_len);
@@ -288,7 +275,11 @@ pub fn snap_to_surface(tape: &Tape<'_>, start: Vec3, sc: &mut Scratch<'_>) -> Re
         if !accepted {
             p = p - step * 0.125;
             if !finite_vec3(p) {
-                return Err(ModelError::Argument { function: "snap_to_surface", arg: "step", accepted: "a finite projected point" });
+                return Err(ModelError::Argument {
+                    function: "snap_to_surface",
+                    arg: "step",
+                    accepted: "a finite projected point",
+                });
             }
         }
     }
@@ -306,7 +297,11 @@ pub fn snap_to_surface(tape: &Tape<'_>, start: Vec3, sc: &mut Scratch<'_>) -> Re
 /// Resolve a parametric [`SurfaceRegion`] on a live compiled `tape` into an exact
 /// [`AttachmentFrame`] with orthonormal tangent axes and finite-difference principal directional
 /// curvatures `(curvature_u, curvature_v)`.
-pub fn resolve_region(tape: &Tape<'_>, region: &SurfaceRegion, scratch: Alloc<'_>) -> Result<AttachmentFrame, ModelError> {
+pub fn resolve_region(
+    tape: &Tape<'_>,
+    region: &SurfaceRegion,
+    scratch: Alloc<'_>,
+) -> Result<AttachmentFrame, ModelError> {
     if !region.up_hint.iter().all(|v| v.is_finite()) {
         return Err(ModelError::Argument {
             function: "resolve_region",
@@ -366,7 +361,8 @@ pub fn resolve_region(tape: &Tape<'_>, region: &SurfaceRegion, scratch: Alloc<'_
                     let ray_dir = -pn;
                     let ray_origin = start + pn * (diag + margin);
                     let max_t = 2.0 * (diag + margin);
-                    if let Some(hit) = ray(tape, RayOpts { origin: ray_origin, dir: ray_dir, max_t, min_step, .. }, &mut sc)?
+                    if let Some(hit) =
+                        ray(tape, RayOpts { origin: ray_origin, dir: ray_dir, max_t, min_step, .. }, &mut sc)?
                     {
                         let (hp, hn) = snap_to_surface(tape, ray_origin + ray_dir * hit.t, &mut sc)?;
                         if hn.dot(pn) > n.dot(pn) {
@@ -400,14 +396,8 @@ pub fn resolve_region(tape: &Tape<'_>, region: &SurfaceRegion, scratch: Alloc<'_
         }
     };
 
-    let base_frame = AttachmentFrame::from_surface_point(
-        region.name,
-        origin,
-        normal,
-        Vec3::from_array(region.up_hint),
-        0.0,
-        0.0,
-    );
+    let base_frame =
+        AttachmentFrame::from_surface_point(region.name, origin, normal, Vec3::from_array(region.up_hint), 0.0, 0.0);
     let eps = (diag * 1e-3).clamp(1e-4, 2e-3);
     let curvature_u = directional_curvature(tape, origin, base_frame.tangent_u, eps, &mut sc)?;
     let curvature_v = directional_curvature(tape, origin, base_frame.tangent_v, eps, &mut sc)?;
@@ -494,7 +484,8 @@ pub fn derive_panel<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     let prism_cover = g.place(prism_cover_local, frame_place)?;
 
     let shell_b: Solid<Bound> = shell.weaken();
-    let const_off = |by: Length| VariableOffsetOpts { profile: RadiusProfile::Constant(by), select: EdgeSelect::All, name: None };
+    let const_off =
+        |by: Length| VariableOffsetOpts { profile: RadiusProfile::Constant(by), select: EdgeSelect::All, name: None };
 
     // Offset directly from `shell_b` once so outer/inner skins remain exact parallel iso-surfaces.
     let (outer_skin, cover_inner) = if o.flush_offset > Length::ZERO {
@@ -510,7 +501,8 @@ pub fn derive_panel<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     } else if o.flush_offset < Length::ZERO {
         let recess = checked_nm(o.flush_offset.as_nm().checked_neg())?;
         let outer = g.variable_erode(shell_b, const_off(recess))?;
-        let inner = g.variable_erode(shell_b, const_off(checked_nm(recess.as_nm().checked_add(o.cover_thickness.as_nm()))?))?;
+        let inner =
+            g.variable_erode(shell_b, const_off(checked_nm(recess.as_nm().checked_add(o.cover_thickness.as_nm()))?))?;
         (outer, inner)
     } else {
         let inner = g.variable_erode(shell_b, const_off(o.cover_thickness))?;
@@ -530,16 +522,21 @@ pub fn derive_panel<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
 
     let has_lip = o.lip_width > Length::ZERO && o.lip_thickness > Length::ZERO;
     let (lip, host_with_pocket) = if has_lip {
-        let cover_inner_depth = if o.cover_thickness > o.flush_offset {
-            o.cover_thickness - o.flush_offset
-        } else {
-            Length::ZERO
-        };
+        let cover_inner_depth =
+            if o.cover_thickness > o.flush_offset { o.cover_thickness - o.flush_offset } else { Length::ZERO };
         let lip_start_depth = checked_nm(cover_inner_depth.as_nm().checked_add(o.lip_clearance.as_nm()))?;
         let lip_top = g.variable_erode(shell_b, const_off(lip_start_depth))?;
-        let lip_bot = g.variable_erode(shell_b, const_off(checked_nm(lip_start_depth.as_nm().checked_add(o.lip_thickness.as_nm()))?))?;
+        let lip_bot = g.variable_erode(
+            shell_b,
+            const_off(checked_nm(lip_start_depth.as_nm().checked_add(o.lip_thickness.as_nm()))?),
+        )?;
         let lip_band = g.difference(lip_top, lip_bot)?;
-        let (lip_inner_local, _) = extrude_profile_eroded(g, o.outline, o.projection_depth, checked_nm(o.gap.as_nm().checked_add(o.lip_width.as_nm()))?)?;
+        let (lip_inner_local, _) = extrude_profile_eroded(
+            g,
+            o.outline,
+            o.projection_depth,
+            checked_nm(o.gap.as_nm().checked_add(o.lip_width.as_nm()))?,
+        )?;
         let lip_inner_prism = g.place(lip_inner_local, frame_place)?;
         let lip_ring = g.difference(prism_outer, lip_inner_prism)?;
         let lip_solid = g.intersect(lip_band, lip_ring)?;
@@ -590,14 +587,7 @@ pub fn derive_panel<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
         ..
     });
 
-    Ok(DerivedPanel {
-        host_with_pocket,
-        flush_cover,
-        perimeter_gap,
-        lip,
-        seam_feature,
-        cover_feature,
-    })
+    Ok(DerivedPanel { host_with_pocket, flush_cover, perimeter_gap, lip, seam_feature, cover_feature })
 }
 
 // ============================================================================================
@@ -670,7 +660,11 @@ pub fn project_curve_to_surface<'a>(
         return Err(ModelError::Argument {
             function: "project_curve_to_surface",
             arg: "control_pts",
-            accepted: if o.closed { "at least 3 control points for a closed curve" } else { "at least 2 control points" },
+            accepted: if o.closed {
+                "at least 3 control points for a closed curve"
+            } else {
+                "at least 2 control points"
+            },
         });
     }
     if o.samples_per_segment == 0 || o.samples_per_segment > MAX_SAMPLES_PER_SEGMENT {
@@ -683,12 +677,12 @@ pub fn project_curve_to_surface<'a>(
     let n = control_pts.len();
     let seg_count = if o.closed { n } else { n - 1 };
     let too_many = ModelError::Argument {
-        function: "project_curve_to_surface", arg: "control_pts", accepted: "at most 16384 total sampled points",
+        function: "project_curve_to_surface",
+        arg: "control_pts",
+        accepted: "at most 16384 total sampled points",
     };
     let samples_per_segment = usize::try_from(o.samples_per_segment).map_err(crate::out_of_range(too_many))?;
-    let max_out = seg_count
-        .saturating_mul(samples_per_segment)
-        .saturating_add(usize::from(!o.closed));
+    let max_out = seg_count.saturating_mul(samples_per_segment).saturating_add(usize::from(!o.closed));
     if max_out > MAX_CURVE_SAMPLES {
         return Err(too_many);
     }
@@ -723,7 +717,8 @@ pub fn project_curve_to_surface<'a>(
     };
 
     let invalid_curve = ModelError::Argument {
-        function: "project_curve_to_surface", arg: "control_pts",
+        function: "project_curve_to_surface",
+        arg: "control_pts",
         accepted: "distinct control points that project to distinct surface positions",
     };
     let control = |i: usize| control_pts.get(i).ok_or(invalid_curve);
@@ -751,11 +746,7 @@ pub fn project_curve_to_surface<'a>(
             (p3.u.as_m(), p3.v.as_m())
         };
 
-        let last_k = if !o.closed && seg + 1 == seg_count {
-            o.samples_per_segment
-        } else {
-            o.samples_per_segment - 1
-        };
+        let last_k = if !o.closed && seg + 1 == seg_count { o.samples_per_segment } else { o.samples_per_segment - 1 };
         for k in 0..=last_k {
             let t = f64::from(k) / f64::from(o.samples_per_segment);
             let u_m = catmull_rom(u0, u1, u2, u3, t);
@@ -851,7 +842,9 @@ pub fn sweep_on_surface<P: Planted<CadPlant>>(
     }
     if curve.points.len() > MAX_CURVE_SAMPLES {
         return Err(ModelError::Argument {
-            function: "sweep_on_surface", arg: "curve", accepted: "at most 16384 sampled points",
+            function: "sweep_on_surface",
+            arg: "curve",
+            accepted: "at most 16384 sampled points",
         });
     }
     nonnegative_length("sweep_on_surface", "taper_start", o.taper_start)?;
@@ -877,9 +870,7 @@ pub fn sweep_on_surface<P: Planted<CadPlant>>(
     };
 
     let mut frames: VecGuard<'_, SweepFrame> = VecGuard::new(o.scratch);
-    frames
-        .try_reserve(curve.points.len())
-        .map_err(crate::allocation("surface sweep frames"))?;
+    frames.try_reserve(curve.points.len()).map_err(crate::allocation("surface sweep frames"))?;
 
     let total_m = curve.total_length.as_m();
     let ts_m = o.taper_start.as_m();
@@ -894,7 +885,9 @@ pub fn sweep_on_surface<P: Planted<CadPlant>>(
     for pt in curve.points.iter() {
         if !finite_vec3(pt.point) || pt.tangent.cross(pt.normal).normalized().is_none() {
             return Err(ModelError::Argument {
-                function: "sweep_on_surface", arg: "curve", accepted: "finite points with independent tangent and normal",
+                function: "sweep_on_surface",
+                arg: "curve",
+                accepted: "finite points with independent tangent and normal",
             });
         }
         if pt.width <= Length::ZERO || pt.depth <= Length::ZERO {
@@ -1080,7 +1073,8 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     let (u1, v1) = (raw_aabb.hi.x - b_m, raw_aabb.hi.y - b_m);
 
     let mut sc = Scratch::new(o.scratch);
-    let region_aabb = surface_patch_aabb(parent_tape, frame, [u0.min(u1), u0.max(u1)], [v0.min(v1), v0.max(v1)], depth, &mut sc)?;
+    let region_aabb =
+        surface_patch_aabb(parent_tape, frame, [u0.min(u1), u0.max(u1)], [v0.min(v1), v0.max(v1)], depth, &mut sc)?;
     let feature = FeatureTarget::new(FeatureTargetOpts {
         name: o.name,
         kind: feat_kind,
@@ -1103,17 +1097,24 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     match o.pattern {
         SurfacePattern::Ribs { pitch, width, angle, .. } | SurfacePattern::Knurl { pitch, width, angle, .. } => {
             let mut append = |direction: Angle| {
-                append_rib_family(g, &boundary_tape, [u0, v0, u1, v1], pitch, width, proj_h, direction, o.trim, &mut elements, &mut sc)
+                append_rib_family(
+                    g,
+                    &boundary_tape,
+                    [u0, v0, u1, v1],
+                    pitch,
+                    width,
+                    proj_h,
+                    direction,
+                    o.trim,
+                    &mut elements,
+                    &mut sc,
+                )
             };
             append(angle)?;
             if matches!(o.pattern, SurfacePattern::Knurl { .. }) {
                 let half_turn = Angle::<Plain>::PER_TURN / 2;
                 let angle = Angle::microarcsec(angle.as_microarcsec() % Angle::<Plain>::PER_TURN);
-                append(if angle.as_microarcsec() % half_turn == 0 {
-                    angle + Angle::degrees(90.0)
-                } else {
-                    -angle
-                })?;
+                append(if angle.as_microarcsec() % half_turn == 0 { angle + Angle::degrees(90.0) } else { -angle })?;
             }
         }
         SurfacePattern::Perforations { pitch_u, pitch_v, radius, stagger, .. } => {
@@ -1154,9 +1155,7 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
                         });
                     }
                     let placed = g.place(cyl, Placement::shift(checked_m(u)?, checked_m(v)?, Length::ZERO))?;
-                    elements
-                        .try_push(placed)
-                        .map_err(crate::push_failure("pattern elements"))?;
+                    elements.try_push(placed).map_err(crate::push_failure("pattern elements"))?;
                 }
             }
         }
@@ -1176,7 +1175,8 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     let placed_pattern = g.place(trimmed_local, frame.placement())?;
 
     let shell_b: Solid<Bound> = parent_shell.weaken();
-    let const_off = |by: Length| VariableOffsetOpts { profile: RadiusProfile::Constant(by), select: EdgeSelect::All, name: None };
+    let const_off =
+        |by: Length| VariableOffsetOpts { profile: RadiusProfile::Constant(by), select: EdgeSelect::All, name: None };
     let band = if o.raised {
         let outer = g.variable_grow(shell_b, const_off(depth))?;
         let inner = g.variable_erode(shell_b, const_off(depth * 0.5))?;
@@ -1234,7 +1234,9 @@ pub fn round_selected_edges<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     positive_length("round_selected_edges", "step", o.step)?;
     if g.get_node(s.id()).is_none() {
         return Err(ModelError::Argument {
-            function: "round_selected_edges", arg: "s", accepted: "a valid node in this graph",
+            function: "round_selected_edges",
+            arg: "s",
+            accepted: "a valid node in this graph",
         });
     }
     if g.aabb(s.id()).is_empty() {
@@ -1250,16 +1252,12 @@ pub fn round_selected_edges<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     let support = edge_select_support(g, o.select)?;
     match o.kind {
         FilletKind::ConvexRound => {
-            let eroded = g.variable_erode(
-                s_bound,
-                VariableOffsetOpts { profile: o.profile, select: o.select, name: None },
-            )?;
+            let eroded =
+                g.variable_erode(s_bound, VariableOffsetOpts { profile: o.profile, select: o.select, name: None })?;
             let exact = g.redistance(eroded)?;
             solve_redistance(g, exact, RedistanceOpts { scratch: o.scratch, step: o.step, band, .. })?;
-            let grown = g.variable_grow(
-                exact,
-                VariableOffsetOpts { profile: o.profile, select: o.select, name: o.name },
-            )?;
+            let grown =
+                g.variable_grow(exact, VariableOffsetOpts { profile: o.profile, select: o.select, name: o.name })?;
             match support {
                 Some(sel_box) => {
                     // Restrict material removal to the exact support of `EdgeSelect`:
@@ -1272,16 +1270,12 @@ pub fn round_selected_edges<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
             }
         }
         FilletKind::ConcaveRound => {
-            let grown = g.variable_grow(
-                s_bound,
-                VariableOffsetOpts { profile: o.profile, select: o.select, name: None },
-            )?;
+            let grown =
+                g.variable_grow(s_bound, VariableOffsetOpts { profile: o.profile, select: o.select, name: None })?;
             let exact = g.redistance(grown)?;
             solve_redistance(g, exact, RedistanceOpts { scratch: o.scratch, step: o.step, band, .. })?;
-            let eroded = g.variable_erode(
-                exact,
-                VariableOffsetOpts { profile: o.profile, select: o.select, name: o.name },
-            )?;
+            let eroded =
+                g.variable_erode(exact, VariableOffsetOpts { profile: o.profile, select: o.select, name: o.name })?;
             match support {
                 Some(sel_box) => {
                     let added = g.intersect(eroded, sel_box)?;
@@ -1339,11 +1333,15 @@ fn edge_select_support<P: Planted<CadPlant>>(
             let len = diff.length();
             if len <= 1e-9 {
                 let s = g.sphere(SphereOpts { radius: r, .. })?;
-                return Ok(Some(g.place(s, Placement::shift(checked_m(mid.x)?, checked_m(mid.y)?, checked_m(mid.z)?))?.weaken()));
+                return Ok(Some(
+                    g.place(s, Placement::shift(checked_m(mid.x)?, checked_m(mid.y)?, checked_m(mid.z)?))?.weaken(),
+                ));
             }
             let cap = g.capsule(CapsuleOpts { radius: r, length: checked_m(len)?, .. })?;
             let place = Placement::along(diff, mid).ok_or(ModelError::Argument {
-                function: "round_selected_edges", arg: "select", accepted: "a representable capsule placement",
+                function: "round_selected_edges",
+                arg: "select",
+                accepted: "a representable capsule placement",
             })?;
             Ok(Some(g.place(cap, place)?.weaken()))
         }
@@ -1366,7 +1364,9 @@ fn curve_dimension(nm: f64, floor_nm: i64) -> Result<Length, ModelError> {
 
 fn checked_nm(value: Option<i64>) -> Result<Length, ModelError> {
     value.map(Length::nm).ok_or(ModelError::Argument {
-        function: "surface geometry", arg: "dimensions", accepted: "representable nanometre lengths",
+        function: "surface geometry",
+        arg: "dimensions",
+        accepted: "representable nanometre lengths",
     })
 }
 
@@ -1377,7 +1377,9 @@ pub(crate) fn checked_m(value: f64) -> Result<Length, ModelError> {
         Ok(Length::m(value))
     } else {
         Err(ModelError::Inspect(blaze_cad_field::InspectError::Argument {
-            arg: "length in metres", value, accepted: "finite and representable in nanometres",
+            arg: "length in metres",
+            value,
+            accepted: "finite and representable in nanometres",
         }))
     }
 }
@@ -1414,12 +1416,19 @@ fn unit_dir(dir: [f64; 3], function: &'static str, arg: &'static str) -> Result<
     if !dir.iter().all(|v| v.is_finite()) {
         return Err(ModelError::Argument { function, arg, accepted: "finite 3D direction components" });
     }
-    Vec3::from_array(dir)
-        .normalized()
-        .ok_or(ModelError::Argument { function, arg, accepted: "a non-zero 3D direction" })
+    Vec3::from_array(dir).normalized().ok_or(ModelError::Argument {
+        function,
+        arg,
+        accepted: "a non-zero 3D direction",
+    })
 }
 
-fn bbox_frac_point(aabb: &Aabb3, frac: [f64; 3], function: &'static str, arg: &'static str) -> Result<Vec3, ModelError> {
+fn bbox_frac_point(
+    aabb: &Aabb3,
+    frac: [f64; 3],
+    function: &'static str,
+    arg: &'static str,
+) -> Result<Vec3, ModelError> {
     if !frac.iter().all(|v| v.is_finite()) {
         return Err(ModelError::Argument { function, arg, accepted: "finite bounding-box fractions" });
     }
@@ -1437,14 +1446,23 @@ fn surface_gradient(tape: &Tape<'_>, p: Vec3, g: Vec3, sc: &mut Scratch<'_>) -> 
         return Ok(g);
     }
     let eps = 1e-5;
-    let dx = eval_point(tape, Vec3::new(p.x + eps, p.y, p.z), sc)? - eval_point(tape, Vec3::new(p.x - eps, p.y, p.z), sc)?;
-    let dy = eval_point(tape, Vec3::new(p.x, p.y + eps, p.z), sc)? - eval_point(tape, Vec3::new(p.x, p.y - eps, p.z), sc)?;
-    let dz = eval_point(tape, Vec3::new(p.x, p.y, p.z + eps), sc)? - eval_point(tape, Vec3::new(p.x, p.y, p.z - eps), sc)?;
+    let dx =
+        eval_point(tape, Vec3::new(p.x + eps, p.y, p.z), sc)? - eval_point(tape, Vec3::new(p.x - eps, p.y, p.z), sc)?;
+    let dy =
+        eval_point(tape, Vec3::new(p.x, p.y + eps, p.z), sc)? - eval_point(tape, Vec3::new(p.x, p.y - eps, p.z), sc)?;
+    let dz =
+        eval_point(tape, Vec3::new(p.x, p.y, p.z + eps), sc)? - eval_point(tape, Vec3::new(p.x, p.y, p.z - eps), sc)?;
     let inv = 0.5 / eps;
     Ok(Vec3::new(dx * inv, dy * inv, dz * inv))
 }
 
-fn bisect_segment(tape: &Tape<'_>, mut a: Vec3, mut fa: f64, mut b: Vec3, sc: &mut Scratch<'_>) -> Result<Vec3, ModelError> {
+fn bisect_segment(
+    tape: &Tape<'_>,
+    mut a: Vec3,
+    mut fa: f64,
+    mut b: Vec3,
+    sc: &mut Scratch<'_>,
+) -> Result<Vec3, ModelError> {
     for _ in 0..16 {
         let mid = a * 0.5 + b * 0.5;
         let fm = eval_point(tape, mid, sc)?;
@@ -1464,7 +1482,13 @@ fn bisect_segment(tape: &Tape<'_>, mut a: Vec3, mut fa: f64, mut b: Vec3, sc: &m
     Ok(a * 0.5 + b * 0.5)
 }
 
-fn directional_curvature(tape: &Tape<'_>, origin: Vec3, tangent: Vec3, eps: f64, sc: &mut Scratch<'_>) -> Result<f64, ModelError> {
+fn directional_curvature(
+    tape: &Tape<'_>,
+    origin: Vec3,
+    tangent: Vec3,
+    eps: f64,
+    sc: &mut Scratch<'_>,
+) -> Result<f64, ModelError> {
     let (_, g_plus) = eval_grad(tape, origin + tangent * eps, sc)?;
     let (_, g_minus) = eval_grad(tape, origin - tangent * eps, sc)?;
     let (Some(n_plus), Some(n_minus)) = (g_plus.normalized(), g_minus.normalized()) else {
@@ -1492,7 +1516,11 @@ fn extrude_profile_eroded<P: Planted<CadPlant>>(
             let out = if erode_by > Length::ZERO {
                 g.variable_erode(
                     prism,
-                    VariableOffsetOpts { profile: RadiusProfile::Constant(erode_by), select: EdgeSelect::All, name: None },
+                    VariableOffsetOpts {
+                        profile: RadiusProfile::Constant(erode_by),
+                        select: EdgeSelect::All,
+                        name: None,
+                    },
                 )?
             } else {
                 prism
@@ -1546,13 +1574,7 @@ fn surface_patch_aabb(
     let d_m = depth.as_m().max(1e-3);
     let cu = 0.5 * (u0 + u1);
     let cv = 0.5 * (v0 + v1);
-    let samples = [
-        (cu, cv),
-        (u0, v0),
-        (u1, v0),
-        (u0, v1),
-        (u1, v1),
-    ];
+    let samples = [(cu, cv), (u0, v0), (u1, v0), (u0, v1), (u1, v1)];
     let mut n_lo = -d_m;
     let mut n_hi = d_m;
     for (u, v) in samples {
@@ -1570,12 +1592,7 @@ fn surface_patch_aabb(
             Err(cause) => return Err(cause),
         }
     }
-    Ok(frame_box_aabb(
-        frame,
-        [u0 - d_m, u1 + d_m],
-        [v0 - d_m, v1 + d_m],
-        [n_lo, n_hi],
-    ))
+    Ok(frame_box_aabb(frame, [u0 - d_m, u1 + d_m], [v0 - d_m, v1 + d_m], [n_lo, n_hi]))
 }
 
 fn join_name(base: &str, suffix: &str) -> Result<FixedString<{ Name::CAP }>, ModelError> {
@@ -1589,7 +1606,9 @@ fn join_name(base: &str, suffix: &str) -> Result<FixedString<{ Name::CAP }>, Mod
         base_end -= 1;
     }
     let invalid = ModelError::Argument {
-        function: "derive_panel", arg: "name", accepted: "a UTF-8 name fitting the feature buffer",
+        function: "derive_panel",
+        arg: "name",
+        accepted: "a UTF-8 name fitting the feature buffer",
     };
     let mut name = FixedString::new();
     for text in [base.get(..base_end), suffix.get(..s_len)] {
@@ -1635,7 +1654,9 @@ fn bisect_boundary_t(
 // spans before converting so both signed offsets and their scan counts fit.
 fn pattern_radius(steps: f64, arg: &'static str) -> Result<i32, ModelError> {
     let invalid = ModelError::Argument {
-        function: "fill_region_pattern", arg, accepted: "pitch large enough for at most 512 pattern elements",
+        function: "fill_region_pattern",
+        arg,
+        accepted: "pitch large enough for at most 512 pattern elements",
     };
     if !(0.0..=f64::from(MAX_PATTERN_ELEMENTS)).contains(&steps) {
         return Err(invalid);
@@ -1672,7 +1693,9 @@ fn append_rib_family<P: Planted<CadPlant>>(
     match trim {
         TrimMode::Clip => {
             let count = usize::try_from(2 * k_max + 1).map_err(crate::out_of_range(ModelError::Argument {
-                function: "fill_region_pattern", arg: "pitch", accepted: "a representable rib count",
+                function: "fill_region_pattern",
+                arg: "pitch",
+                accepted: "a representable rib count",
             }))?;
             if elements.as_slice().len().saturating_add(count) > usize::from(MAX_PATTERN_ELEMENTS) {
                 return Err(ModelError::Argument {
@@ -1689,9 +1712,7 @@ fn append_rib_family<P: Planted<CadPlant>>(
                 let cy = cv + s * perp_v;
                 let place = Placement::shift(checked_m(cx)?, checked_m(cy)?, Length::ZERO).then_after(&rot);
                 let placed = g.place(rib_box, place)?;
-                elements
-                    .try_push(placed)
-                    .map_err(crate::push_failure("pattern rib elements"))?;
+                elements.try_push(placed).map_err(crate::push_failure("pattern rib elements"))?;
             }
         }
         TrimMode::CompleteOnly => {
@@ -1724,35 +1745,13 @@ fn append_rib_family<P: Planted<CadPlant>>(
                             bisect_boundary_t(boundary_tape, base_u, base_v, dir_u, dir_v, threshold, prev_t, t, sc)?;
                         in_run = false;
                         push_complete_rib(
-                            g,
-                            base_u,
-                            base_v,
-                            dir_u,
-                            dir_v,
-                            run_start,
-                            run_end,
-                            width,
-                            proj_h,
-                            &rot,
-                            elements,
+                            g, base_u, base_v, dir_u, dir_v, run_start, run_end, width, proj_h, &rot, elements,
                         )?;
                     }
                     prev_t = t;
                 }
                 if in_run {
-                    push_complete_rib(
-                        g,
-                        base_u,
-                        base_v,
-                        dir_u,
-                        dir_v,
-                        run_start,
-                        t_hi,
-                        width,
-                        proj_h,
-                        &rot,
-                        elements,
-                    )?;
+                    push_complete_rib(g, base_u, base_v, dir_u, dir_v, run_start, t_hi, width, proj_h, &rot, elements)?;
                 }
             }
         }
@@ -1790,9 +1789,7 @@ fn push_complete_rib<P: Planted<CadPlant>>(
     let rib: Solid<Bound> = g.cuboid(BoxOpts { size: [checked_m(len_m)?, width, proj_h], .. })?.weaken();
     let place = Placement::shift(checked_m(cx)?, checked_m(cy)?, Length::ZERO).then_after(rot);
     let placed = g.place(rib, place)?;
-    elements
-        .try_push(placed)
-        .map_err(crate::push_failure("pattern rib elements"))
+    elements.try_push(placed).map_err(crate::push_failure("pattern rib elements"))
 }
 
 fn profile_max_radius(profile: RadiusProfile<'_>) -> Result<Length, ModelError> {

@@ -39,10 +39,7 @@ pub struct QueryLimits {
 
 impl QueryLimits {
     /// Generous default bounds (1 MiB, 4,096 parameters).
-    pub const USUAL: Self = Self {
-        most_bytes: 1 << 20,
-        most_params: 4096,
-    };
+    pub const USUAL: Self = Self { most_bytes: 1 << 20, most_params: 4096 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -61,11 +58,7 @@ pub struct MultipartLimits {
 
 impl MultipartLimits {
     /// Generous default bounds (16 MiB, 512 parts, 32 headers per part).
-    pub const USUAL: Self = Self {
-        most_bytes: 16 << 20,
-        most_parts: 512,
-        most_headers_per_part: 32,
-    };
+    pub const USUAL: Self = Self { most_bytes: 16 << 20, most_parts: 512, most_headers_per_part: 32 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -81,10 +74,7 @@ pub struct QueryParam<A: Allocator> {
 
 impl<A: Allocator> fmt::Debug for QueryParam<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("QueryParam")
-            .field("key", &self.key.as_str())
-            .field("value", &self.value.as_str())
-            .finish()
+        f.debug_struct("QueryParam").field("key", &self.key.as_str()).field("value", &self.value.as_str()).finish()
     }
 }
 
@@ -264,10 +254,7 @@ pub fn percent_encode_into<W: fmt::Write>(bytes: &[u8], out: &mut W) -> fmt::Res
 }
 
 /// Percent-encode `bytes` per RFC 3986 §2.1 & §2.3 into a new [`String`] in `alloc`.
-pub fn percent_encode_in<A: Allocator + Copy>(
-    bytes: &[u8],
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn percent_encode_in<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<String<A>, AllocFailure> {
     let mut encoded_len = 0usize;
     for &b in bytes {
         encoded_len = encoded_len.saturating_add(if is_unreserved(b) { 1 } else { 3 });
@@ -327,8 +314,7 @@ fn percent_decode_impl<A: Allocator>(
             let Some(&lo_byte) = bytes.get(i + 2) else {
                 return Err(QueryError::TruncatedPercent { offset: base_offset + i });
             };
-            let (Some(hi), Some(lo)) = (blaze_hex::nibble(hi_byte), blaze_hex::nibble(lo_byte))
-            else {
+            let (Some(hi), Some(lo)) = (blaze_hex::nibble(hi_byte), blaze_hex::nibble(lo_byte)) else {
                 return Err(QueryError::InvalidPercentHex { offset: base_offset + i });
             };
             let decoded = (hi << 4) | lo;
@@ -361,23 +347,15 @@ fn percent_decode_impl<A: Allocator>(
 /// Strictly percent-decode `input` into `out`, leaving `+` literal.
 ///
 /// Refuses truncated `%` escapes and non-hexadecimal `%XX` sequences.
-pub fn percent_decode_into<A: Allocator>(
-    input: &str,
-    out: &mut Vec<u8, A>,
-) -> Result<(), QueryError> {
+pub fn percent_decode_into<A: Allocator>(input: &str, out: &mut Vec<u8, A>) -> Result<(), QueryError> {
     percent_decode_impl(input, 0, false, out)
 }
 
 /// Strictly percent-decode `input` and validate the resulting bytes as UTF-8 in `alloc`.
-pub fn percent_decode_utf8_in<A: Allocator + Copy>(
-    input: &str,
-    alloc: A,
-) -> Result<String<A>, QueryError> {
+pub fn percent_decode_utf8_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<String<A>, QueryError> {
     let mut buf = Vec::new_in(alloc);
     percent_decode_into(input, &mut buf)?;
-    String::from_utf8(buf).map_err(|e| QueryError::InvalidUtf8 {
-        valid_up_to: e.utf8_error().valid_up_to(),
-    })
+    String::from_utf8(buf).map_err(|e| QueryError::InvalidUtf8 { valid_up_to: e.utf8_error().valid_up_to() })
 }
 
 // ---------------------------------------------------------------------------
@@ -392,9 +370,7 @@ fn decode_form_component_in<A: Allocator + Copy>(
 ) -> Result<String<A>, QueryError> {
     let mut buf = Vec::new_in(alloc);
     percent_decode_impl(component, base_offset, plus_as_space, &mut buf)?;
-    String::from_utf8(buf).map_err(|e| QueryError::InvalidUtf8 {
-        valid_up_to: e.utf8_error().valid_up_to(),
-    })
+    String::from_utf8(buf).map_err(|e| QueryError::InvalidUtf8 { valid_up_to: e.utf8_error().valid_up_to() })
 }
 
 /// Parse an `application/x-www-form-urlencoded` query string into owned parameters in `alloc`.
@@ -417,10 +393,7 @@ fn parse_query_in_planted<A: Allocator + Copy>(
     plant_skip_plus_space: bool,
 ) -> Result<Vec<QueryParam<A>, A>, QueryError> {
     if input.len() > limits.most_bytes {
-        return Err(QueryError::InputTooLarge {
-            bytes: input.len(),
-            limit: limits.most_bytes,
-        });
+        return Err(QueryError::InputTooLarge { bytes: input.len(), limit: limits.most_bytes });
     }
 
     let (body, mut offset) = match input.strip_prefix('?') {
@@ -448,9 +421,7 @@ fn parse_query_in_planted<A: Allocator + Copy>(
 
         let key = decode_form_component_in(raw_key, seg_offset, plus_as_space, alloc)?;
         let value = decode_form_component_in(raw_val, val_offset, plus_as_space, alloc)?;
-        params
-            .try_push(QueryParam { key, value })
-            .map_err(|r| QueryError::Alloc(r.why))?;
+        params.try_push(QueryParam { key, value }).map_err(|r| QueryError::Alloc(r.why))?;
     }
 
     Ok(params)
@@ -486,10 +457,7 @@ fn form_encode_component_into<W: fmt::Write>(text: &str, out: &mut W) -> fmt::Re
     Ok(())
 }
 
-fn form_encode_component_string<A: Allocator>(
-    text: &str,
-    out: &mut String<A>,
-) -> Result<(), AllocFailure> {
+fn form_encode_component_string<A: Allocator>(text: &str, out: &mut String<A>) -> Result<(), AllocFailure> {
     let bytes = text.as_bytes();
     let mut seg_start = 0usize;
     let mut i = 0usize;
@@ -548,19 +516,13 @@ pub fn format_query_into<W: fmt::Write>(params: &[(&str, &str)], out: &mut W) ->
 }
 
 /// Format key/value pairs as an `application/x-www-form-urlencoded` query [`String`] in `alloc`.
-pub fn format_query_in<A: Allocator + Copy>(
-    params: &[(&str, &str)],
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn format_query_in<A: Allocator + Copy>(params: &[(&str, &str)], alloc: A) -> Result<String<A>, AllocFailure> {
     let mut cap = 0usize;
     for (idx, &(key, value)) in params.iter().enumerate() {
         if idx > 0 {
             cap = cap.saturating_add(1);
         }
-        cap = cap
-            .saturating_add(form_encoded_len(key))
-            .saturating_add(1)
-            .saturating_add(form_encoded_len(value));
+        cap = cap.saturating_add(form_encoded_len(key)).saturating_add(1).saturating_add(form_encoded_len(value));
     }
     let mut out = String::try_with_capacity_in(cap, alloc)?;
     for (idx, &(key, value)) in params.iter().enumerate() {
@@ -609,9 +571,7 @@ fn build_delim_buf(boundary: &str) -> ([u8; DELIM_BUF_LEN], usize) {
 
 #[inline]
 fn is_safe_quoted_header_param(s: &str) -> bool {
-    !s.as_bytes()
-        .iter()
-        .any(|&b| matches!(b, b'\r' | b'\n' | b'\0' | b'"' | b'\\'))
+    !s.as_bytes().iter().any(|&b| matches!(b, b'\r' | b'\n' | b'\0' | b'"' | b'\\'))
 }
 
 #[inline]
@@ -629,10 +589,7 @@ struct Disposition<'a> {
     filename: Option<&'a str>,
 }
 
-fn parse_content_disposition<'a>(
-    val: &'a str,
-    header_offset: usize,
-) -> Result<Disposition<'a>, QueryError> {
+fn parse_content_disposition<'a>(val: &'a str, header_offset: usize) -> Result<Disposition<'a>, QueryError> {
     let bytes = val.as_bytes();
     let mut i = 0usize;
     while matches!(bytes.get(i), Some(&b' ' | &b'\t')) {
@@ -736,10 +693,7 @@ pub fn parse_multipart_in<'a, A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Vec<Part<'a>, A>, QueryError> {
     if body.len() > limits.most_bytes {
-        return Err(QueryError::InputTooLarge {
-            bytes: body.len(),
-            limit: limits.most_bytes,
-        });
+        return Err(QueryError::InputTooLarge { bytes: body.len(), limit: limits.most_bytes });
     }
     validate_boundary(boundary)?;
 
@@ -802,9 +756,7 @@ pub fn parse_multipart_in<'a, A: Allocator + Copy>(
             };
             header_count += 1;
             if header_count > limits.most_headers_per_part {
-                return Err(QueryError::TooManyHeaders {
-                    limit: limits.most_headers_per_part,
-                });
+                return Err(QueryError::TooManyHeaders { limit: limits.most_headers_per_part });
             }
 
             let line_end = pos + rel_eol;
@@ -847,12 +799,7 @@ pub fn parse_multipart_in<'a, A: Allocator + Copy>(
         let part_body = body.get(pos..body_end).unwrap_or(&[]);
 
         parts
-            .try_push(Part {
-                name,
-                filename: part_filename,
-                content_type: part_content_type,
-                body: part_body,
-            })
+            .try_push(Part { name, filename: part_filename, content_type: part_content_type, body: part_body })
             .map_err(|r| QueryError::Alloc(r.why))?;
 
         // Point `pos` at `--<boundary>` of the next delimiter.
@@ -907,8 +854,7 @@ fn format_multipart_into_planted<A: Allocator>(
 
     for part in parts {
         out.try_extend_from_slice(dash_boundary).map_err(QueryError::Alloc)?;
-        out.try_extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"")
-            .map_err(QueryError::Alloc)?;
+        out.try_extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"").map_err(QueryError::Alloc)?;
         out.try_extend_from_slice(part.name.as_bytes()).map_err(QueryError::Alloc)?;
         out.try_extend_from_slice(b"\"").map_err(QueryError::Alloc)?;
         if let Some(filename) = part.filename {
@@ -940,10 +886,9 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape};
 
     use super::{
-        MultipartLimits, Part, QueryError, QueryLimits, format_multipart_into,
-        format_multipart_into_planted, format_query_in, format_query_into, parse_multipart_in,
-        parse_query_in, parse_query_in_planted, percent_decode_into, percent_decode_utf8_in,
-        percent_encode_in, percent_encode_into,
+        MultipartLimits, Part, QueryError, QueryLimits, format_multipart_into, format_multipart_into_planted,
+        format_query_in, format_query_into, parse_multipart_in, parse_query_in, parse_query_in_planted,
+        percent_decode_into, percent_decode_utf8_in, percent_encode_in, percent_encode_into,
     };
 
     #[test]
@@ -957,42 +902,24 @@ mod tests {
         assert_eq!(enc.as_str(), "AZaz09-._~");
 
         // Spaces, reserved punctuation, and UTF-8 encode as uppercase %XX.
-        let utf8_enc = percent_encode_in("hello world/café+1=2%".as_bytes(), alloc)
-            .expect("encode utf8");
+        let utf8_enc = percent_encode_in("hello world/café+1=2%".as_bytes(), alloc).expect("encode utf8");
         assert_eq!(utf8_enc.as_str(), "hello%20world%2Fcaf%C3%A9%2B1%3D2%25");
 
         let mut via_writer = OwnString::new_in(alloc);
-        percent_encode_into("hello world/café+1=2%".as_bytes(), &mut via_writer)
-            .expect("write percent");
+        percent_encode_into("hello world/café+1=2%".as_bytes(), &mut via_writer).expect("write percent");
         assert_eq!(via_writer.as_str(), utf8_enc.as_str());
 
         // Decode handles both uppercase and lowercase hex and keeps '+' literal.
-        let dec = percent_decode_utf8_in("hello%20world%2fcaf%c3%a9+raw", alloc)
-            .expect("decode utf8");
+        let dec = percent_decode_utf8_in("hello%20world%2fcaf%c3%a9+raw", alloc).expect("decode utf8");
         assert_eq!(dec.as_str(), "hello world/café+raw");
 
         // Strict rejections on truncated and non-hex escapes.
         let mut buf = OwnVec::new_in(alloc);
-        assert_eq!(
-            percent_decode_into("abc%", &mut buf),
-            Err(QueryError::TruncatedPercent { offset: 3 })
-        );
-        assert_eq!(
-            percent_decode_into("abc%2", &mut buf),
-            Err(QueryError::TruncatedPercent { offset: 3 })
-        );
-        assert_eq!(
-            percent_decode_into("abc%ZZ", &mut buf),
-            Err(QueryError::InvalidPercentHex { offset: 3 })
-        );
-        assert_eq!(
-            percent_decode_into("abc%0g", &mut buf),
-            Err(QueryError::InvalidPercentHex { offset: 3 })
-        );
-        assert_eq!(
-            percent_decode_utf8_in("%FF%FE", alloc),
-            Err(QueryError::InvalidUtf8 { valid_up_to: 0 })
-        );
+        assert_eq!(percent_decode_into("abc%", &mut buf), Err(QueryError::TruncatedPercent { offset: 3 }));
+        assert_eq!(percent_decode_into("abc%2", &mut buf), Err(QueryError::TruncatedPercent { offset: 3 }));
+        assert_eq!(percent_decode_into("abc%ZZ", &mut buf), Err(QueryError::InvalidPercentHex { offset: 3 }));
+        assert_eq!(percent_decode_into("abc%0g", &mut buf), Err(QueryError::InvalidPercentHex { offset: 3 }));
+        assert_eq!(percent_decode_utf8_in("%FF%FE", alloc), Err(QueryError::InvalidUtf8 { valid_up_to: 0 }));
     }
 
     #[test]
@@ -1000,23 +927,12 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
 
-        assert!(
-            parse_query_in("", QueryLimits::SHIPPED, alloc)
-                .expect("empty")
-                .is_empty()
-        );
-        assert!(
-            parse_query_in("?", QueryLimits::SHIPPED, alloc)
-                .expect("question only")
-                .is_empty()
-        );
+        assert!(parse_query_in("", QueryLimits::SHIPPED, alloc).expect("empty").is_empty());
+        assert!(parse_query_in("?", QueryLimits::SHIPPED, alloc).expect("question only").is_empty());
 
-        let parsed = parse_query_in(
-            "?a=hello+world&&flag&empty=&token=x=y=z&k%2B1=caf%C3%A9&",
-            QueryLimits::SHIPPED,
-            alloc,
-        )
-        .expect("parse query");
+        let parsed =
+            parse_query_in("?a=hello+world&&flag&empty=&token=x=y=z&k%2B1=caf%C3%A9&", QueryLimits::SHIPPED, alloc)
+                .expect("parse query");
 
         assert_eq!(parsed.len(), 5);
         assert_eq!(parsed[0].key.as_str(), "a");
@@ -1057,38 +973,22 @@ mod tests {
         let bin_payload: &[u8] = &[0x00, 0xFF, b'\r', b'\n', b'-', b'-', 0x42, 0x7F];
         let edge_body: &[u8] = b"----BlazeBoundary7MA4YWxkTrZu0gW"; // no leading \r\n, safe!
         let input_parts = [
-            Part {
-                name: "title",
-                filename: None,
-                content_type: None,
-                body: b"Hello, multipart!",
-            },
+            Part { name: "title", filename: None, content_type: None, body: b"Hello, multipart!" },
             Part {
                 name: "upload",
                 filename: Some("report; final.bin"),
                 content_type: Some("application/octet-stream"),
                 body: bin_payload,
             },
-            Part {
-                name: "empty",
-                filename: None,
-                content_type: Some("text/plain; charset=utf-8"),
-                body: b"",
-            },
-            Part {
-                name: "prefix_only",
-                filename: None,
-                content_type: None,
-                body: edge_body,
-            },
+            Part { name: "empty", filename: None, content_type: Some("text/plain; charset=utf-8"), body: b"" },
+            Part { name: "prefix_only", filename: None, content_type: None, body: edge_body },
         ];
 
         let mut wire = OwnVec::new_in(alloc);
         format_multipart_into(&input_parts, boundary, &mut wire).expect("format multipart");
 
         let parsed =
-            parse_multipart_in(wire.as_slice(), boundary, MultipartLimits::SHIPPED, alloc)
-                .expect("parse multipart");
+            parse_multipart_in(wire.as_slice(), boundary, MultipartLimits::SHIPPED, alloc).expect("parse multipart");
         assert_eq!(parsed.as_slice(), &input_parts);
 
         // Boundary collision inside a part body is refused.
@@ -1109,30 +1009,16 @@ mod tests {
         assert!(out.is_empty());
 
         // Header injection refused.
-        let injected = [Part {
-            name: "bad\"\r\nX-Injected: 1",
-            filename: None,
-            content_type: None,
-            body: b"x",
-        }];
+        let injected = [Part { name: "bad\"\r\nX-Injected: 1", filename: None, content_type: None, body: b"x" }];
         assert_eq!(
             format_multipart_into(&injected, boundary, &mut out),
             Err(QueryError::InvalidHeaderField { part_index: 0 })
         );
 
         // Invalid boundaries refused.
-        assert_eq!(
-            parse_multipart_in(b"", "", MultipartLimits::SHIPPED, alloc),
-            Err(QueryError::InvalidBoundary)
-        );
-        assert_eq!(
-            format_multipart_into(&[], "bad\r\nbound", &mut out),
-            Err(QueryError::InvalidBoundary)
-        );
-        assert_eq!(
-            format_multipart_into(&[], "trailing ", &mut out),
-            Err(QueryError::InvalidBoundary)
-        );
+        assert_eq!(parse_multipart_in(b"", "", MultipartLimits::SHIPPED, alloc), Err(QueryError::InvalidBoundary));
+        assert_eq!(format_multipart_into(&[], "bad\r\nbound", &mut out), Err(QueryError::InvalidBoundary));
+        assert_eq!(format_multipart_into(&[], "trailing ", &mut out), Err(QueryError::InvalidBoundary));
 
         // Limits enforced.
         assert_eq!(
@@ -1146,10 +1032,7 @@ mod tests {
         );
     }
 
-    fn draw_query_pairs<A: Allocator + Copy>(
-        tape: &Tape,
-        alloc: A,
-    ) -> OwnVec<(OwnString<A>, OwnString<A>), A> {
+    fn draw_query_pairs<A: Allocator + Copy>(tape: &Tape, alloc: A) -> OwnVec<(OwnString<A>, OwnString<A>), A> {
         const PIECES: &[&str] =
             &["", "abc", " ", "  ", "+", "&", "=", "%", "%20", "?", "-", ".", "_", "~", "café", "🦀"];
         let count = tape.int_in(0usize..=8, "param_count");
@@ -1192,19 +1075,12 @@ mod tests {
         }
         query_input.push_str(encoded.as_str());
 
-        let parsed = parse_query_in_planted(
-            query_input.as_str(),
-            QueryLimits::SHIPPED,
-            alloc,
-            plant_skip_plus_space,
-        )
-        .map_err(|e| Broke::Oracle(format_in!(alloc, "parse failed: {e}").as_str().into()))?;
+        let parsed = parse_query_in_planted(query_input.as_str(), QueryLimits::SHIPPED, alloc, plant_skip_plus_space)
+            .map_err(|e| Broke::Oracle(format_in!(alloc, "parse failed: {e}").as_str().into()))?;
 
         if parsed.len() != pairs.len() {
             return Err(Broke::Oracle(
-                format_in!(alloc, "len mismatch: expected {}, got {}", pairs.len(), parsed.len())
-                    .as_str()
-                    .into(),
+                format_in!(alloc, "len mismatch: expected {}, got {}", pairs.len(), parsed.len()).as_str().into(),
             ));
         }
         for (idx, (got, (ek, ev))) in parsed.iter().zip(pairs.iter()).enumerate() {
@@ -1243,9 +1119,7 @@ mod tests {
                 .map_err(|e| Broke::Oracle(format_in!(alloc, "decode: {e}").as_str().into()))?;
 
             if decoded.as_slice() != raw.as_slice() {
-                return Err(Broke::Oracle(
-                    format_in!(alloc, "percent round-trip mismatch").as_str().into(),
-                ));
+                return Err(Broke::Oracle(format_in!(alloc, "percent round-trip mismatch").as_str().into()));
             }
             Ok(())
         });
@@ -1268,10 +1142,8 @@ mod tests {
             let alloc = h.alloc();
             const BOUNDARIES: &[&str] = &["BOUND123", "----BlazePart_99", "x", "a-b.c_d"];
             const NAMES: &[&str] = &["field", "file_1", "meta", "empty"];
-            const FILENAMES: &[Option<&str>] =
-                &[None, Some("a.txt"), Some("semi;colon.bin"), Some("photo.png")];
-            const TYPES: &[Option<&str>] =
-                &[None, Some("text/plain"), Some("application/octet-stream")];
+            const FILENAMES: &[Option<&str>] = &[None, Some("a.txt"), Some("semi;colon.bin"), Some("photo.png")];
+            const TYPES: &[Option<&str>] = &[None, Some("text/plain"), Some("application/octet-stream")];
 
             let boundary = tape.pick(BOUNDARIES, "boundary").copied().unwrap_or("BOUND123");
             let count = tape.int_in(0usize..=5, "part_count");
@@ -1292,37 +1164,21 @@ mod tests {
 
             let mut parts: OwnVec<Part<'_>, _> = OwnVec::new_in(alloc);
             for (m, b) in meta.iter().zip(bodies.iter()) {
-                parts.push(Part {
-                    name: m.0,
-                    filename: m.1,
-                    content_type: m.2,
-                    body: b.as_slice(),
-                });
+                parts.push(Part { name: m.0, filename: m.1, content_type: m.2, body: b.as_slice() });
             }
 
             let mut wire = OwnVec::new_in(alloc);
             match format_multipart_into(parts.as_slice(), boundary, &mut wire) {
                 Ok(()) => {
-                    let parsed = parse_multipart_in(
-                        wire.as_slice(),
-                        boundary,
-                        MultipartLimits::SHIPPED,
-                        alloc,
-                    )
-                    .map_err(|e| {
-                        Broke::Oracle(format_in!(alloc, "parse failed: {e}").as_str().into())
-                    })?;
+                    let parsed = parse_multipart_in(wire.as_slice(), boundary, MultipartLimits::SHIPPED, alloc)
+                        .map_err(|e| Broke::Oracle(format_in!(alloc, "parse failed: {e}").as_str().into()))?;
                     if parsed.as_slice() != parts.as_slice() {
-                        return Err(Broke::Oracle(
-                            format_in!(alloc, "multipart round-trip mismatch").as_str().into(),
-                        ));
+                        return Err(Broke::Oracle(format_in!(alloc, "multipart round-trip mismatch").as_str().into()));
                     }
                     Ok(())
                 }
                 Err(QueryError::BoundaryCollision { .. }) => Ok(()),
-                Err(e) => Err(Broke::Oracle(
-                    format_in!(alloc, "unexpected format error: {e}").as_str().into(),
-                )),
+                Err(e) => Err(Broke::Oracle(format_in!(alloc, "unexpected format error: {e}").as_str().into())),
             }
         });
     }
@@ -1349,33 +1205,17 @@ mod tests {
             }
             body.extend_from_slice(b"suffix");
 
-            let parts = [Part {
-                name: "payload",
-                filename: None,
-                content_type: None,
-                body: body.as_slice(),
-            }];
+            let parts = [Part { name: "payload", filename: None, content_type: None, body: body.as_slice() }];
             let mut wire = OwnVec::new_in(alloc);
             match format_multipart_into_planted(&parts, boundary, &mut wire, plant) {
                 Err(QueryError::BoundaryCollision { part_index: 0 }) => Ok(()),
-                Err(e) => Err(Broke::Oracle(
-                    format_in!(alloc, "unexpected format error: {e}").as_str().into(),
-                )),
+                Err(e) => Err(Broke::Oracle(format_in!(alloc, "unexpected format error: {e}").as_str().into())),
                 Ok(()) => {
-                    let parsed = parse_multipart_in(
-                        wire.as_slice(),
-                        boundary,
-                        MultipartLimits::SHIPPED,
-                        alloc,
-                    )
-                    .map_err(|e| {
-                        Broke::Oracle(format_in!(alloc, "corrupt multipart: {e}").as_str().into())
-                    })?;
+                    let parsed = parse_multipart_in(wire.as_slice(), boundary, MultipartLimits::SHIPPED, alloc)
+                        .map_err(|e| Broke::Oracle(format_in!(alloc, "corrupt multipart: {e}").as_str().into()))?;
                     if parsed.as_slice() != parts.as_slice() {
                         return Err(Broke::Oracle(
-                            format_in!(alloc, "boundary collision corrupted part body")
-                                .as_str()
-                                .into(),
+                            format_in!(alloc, "boundary collision corrupted part body").as_str().into(),
                         ));
                     }
                     Ok(())

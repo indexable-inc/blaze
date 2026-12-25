@@ -57,10 +57,7 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
         "roots" => (blaze_trust_roots::Roots::of(io).is_some(), need(blaze_trust_roots::Roots::need(io))),
         "locale" => (io.locale().is_some(), need(io.need_locale())),
         "user" => (blaze_user::User::of(io).is_some(), need(blaze_user::User::need(io))),
-        "procs" => (
-            blaze_process::Procs::of(io).is_some(),
-            need(blaze_process::Procs::need(io)),
-        ),
+        "procs" => (blaze_process::Procs::of(io).is_some(), need(blaze_process::Procs::need(io))),
         "code" => (blaze_code::Code::of(io).is_some(), need(blaze_code::Code::need(io))),
         "windows" => (blaze_window::Window::of(io).is_some(), need(blaze_window::Window::need(io))),
         "automation" => (blaze_automation::Automation::of(io).is_some(), need(blaze_automation::Automation::need(io))),
@@ -123,7 +120,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
         match (offered, needed) {
             (true, Ok(())) => {}
             (false, Err(Missing { capability })) if capability == missing => {}
-            (_, needed) => return Err(Broke::Oracle(format!("requiring {name} gave {needed:?} with it offered {offered}"))),
+            (_, needed) => {
+                return Err(Broke::Oracle(format!("requiring {name} gave {needed:?} with it offered {offered}")))
+            }
         }
     }
     Ok(())
@@ -155,8 +154,8 @@ fn sim_offers_everything_and_sim_with_withholds() {
 
 #[test]
 fn stream_operations_respect_independent_offers() {
-    use blaze_runtime::io::Stream;
     use blaze_output::out::Out;
+    use blaze_runtime::io::Stream;
     let io = Io::sim_with(1, Offers { err: true, ..Offers::NONE });
     assert!(Out::of(&io).is_none());
     assert!(Out::err(&io).is_some());

@@ -212,10 +212,26 @@ const SIGNED: [i64; 20] = [
 /// DWARF 5 section 7.6, figures 22 and 23.
 #[test]
 fn dwarf_tables() {
-    for (value, bytes) in [(2u64, &[2u8][..]), (127, &[127]), (128, &[0x80, 1]), (129, &[0x81, 1]), (130, &[0x82, 1]), (12857, &[0xb9, 100])] {
+    for (value, bytes) in [
+        (2u64, &[2u8][..]),
+        (127, &[127]),
+        (128, &[0x80, 1]),
+        (129, &[0x81, 1]),
+        (130, &[0x82, 1]),
+        (12857, &[0xb9, 100]),
+    ] {
         assert_eq!(u(value).as_slice(), bytes, "{value}");
     }
-    for (value, bytes) in [(2i64, &[2u8][..]), (-2, &[0x7e]), (127, &[0xff, 0]), (-127, &[0x81, 0x7f]), (128, &[0x80, 1]), (-128, &[0x80, 0x7f]), (129, &[0x81, 1]), (-129, &[0xff, 0x7e])] {
+    for (value, bytes) in [
+        (2i64, &[2u8][..]),
+        (-2, &[0x7e]),
+        (127, &[0xff, 0]),
+        (-127, &[0x81, 0x7f]),
+        (128, &[0x80, 1]),
+        (-128, &[0x80, 0x7f]),
+        (129, &[0x81, 1]),
+        (-129, &[0xff, 0x7e]),
+    ] {
         assert_eq!(s(value).as_slice(), bytes, "{value}");
     }
 }
@@ -257,9 +273,8 @@ fn both_signs_in_one_buffer() {
 
 #[test]
 fn lengths_are_what_is_written() {
-    const LENGTHS: [usize; 6] = [
-        len_u64(0), len_u64(u64::MAX), len_i64(-1), len_i64(0), len_i64(i64::MIN), len_i64(i64::MAX),
-    ];
+    const LENGTHS: [usize; 6] =
+        [len_u64(0), len_u64(u64::MAX), len_i64(-1), len_i64(0), len_i64(i64::MIN), len_i64(i64::MAX)];
     assert_eq!(LENGTHS, [1, 10, 1, 1, 10, 10]);
     for value in UNSIGNED {
         assert_eq!(len_u64(value), u(value).len(), "{value:#x}");
@@ -325,10 +340,7 @@ fn shortest_form_reads_refuse_padding() {
     let mut at = 0;
     assert_eq!(read_u64_shortest(&[0x80, 0x00], &mut at), Err(LebError::NotShortest { len: 2, shortest: 1 }));
     assert_eq!(at, 0, "an error leaves the position");
-    assert_eq!(
-        read_u64_shortest(&padded_u32(5), &mut 0),
-        Err(LebError::NotShortest { len: 5, shortest: 1 })
-    );
+    assert_eq!(read_u64_shortest(&padded_u32(5), &mut 0), Err(LebError::NotShortest { len: 5, shortest: 1 }));
     assert_eq!(read_i64_shortest(&[0xff, 0x7f], &mut 0), Err(LebError::NotShortest { len: 2, shortest: 1 }));
     assert_eq!(read_i64_shortest(&[0x80, 0x00], &mut 0), Err(LebError::NotShortest { len: 2, shortest: 1 }));
     assert_eq!(read_i64_shortest(&[0xc0, 0x00], &mut 0), Ok(64), "64 needs the second byte for its sign");
@@ -535,18 +547,11 @@ fn reads_and_writes_into_room_allocate_nothing() {
         write_i64_in(&mut out, -123_456);
         write_u64_in(&mut out, u64::MAX);
         let mut at = 0;
-        let read = (
-            read_u64(&bytes, &mut at),
-            read_i64(&bytes, &mut at),
-            read_u32(&bytes, &mut at),
-            skip(&bytes, &mut at),
-        );
+        let read =
+            (read_u64(&bytes, &mut at), read_i64(&bytes, &mut at), read_u32(&bytes, &mut at), skip(&bytes, &mut at));
         (read, padded_u32(5), padded_i32(-1), put_u64(&mut place, u64::MAX))
     });
-    assert_eq!(
-        read,
-        ((Ok(624_485), Ok(-123_456), Ok(0), Ok(())), padded_u32(5), padded_i32(-1), Ok(10))
-    );
+    assert_eq!(read, ((Ok(624_485), Ok(-123_456), Ok(0), Ok(())), padded_u32(5), padded_i32(-1), Ok(10)));
     assert_eq!(out.as_slice()[..6], [0xe5, 0x8e, 0x26, 0xc0, 0xbb, 0x78]);
 }
 

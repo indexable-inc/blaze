@@ -56,7 +56,10 @@ impl Shape {
     pub const fn fits(self, kind: Kind) -> bool {
         matches!(
             (self, kind),
-            (Shape::Dir, Kind::Dir { .. }) | (Shape::Net, Kind::Net) | (Shape::Env, Kind::Env) | (Shape::Whole, Kind::Whole(_))
+            (Shape::Dir, Kind::Dir { .. })
+                | (Shape::Net, Kind::Net)
+                | (Shape::Env, Kind::Env)
+                | (Shape::Whole, Kind::Whole(_))
         )
     }
 }
@@ -95,7 +98,9 @@ impl Manifest {
                 );
             }
             if !matches!(param.form, Form::One | Form::Optional) {
-                panic!("blaze_entry::main: a `OneOf` or `Many` parameter takes no default yet: grant it with `--grant`");
+                panic!(
+                    "blaze_entry::main: a `OneOf` or `Many` parameter takes no default yet: grant it with `--grant`"
+                );
             }
             let mut before = 0;
             while before < at {
@@ -167,7 +172,8 @@ pub fn ordinary_grants<'a>(
         // alloc: the default's `--grant` line, once per default, in the launcher's allocator.
         let mut line = String::new_in(alloc);
         line.str(default.name).str("=").str(default.value);
-        let granted = grant_arg(manifest, line.as_str(), alloc).map_err(|why| OrdinaryError::Default { default: *default, why })?;
+        let granted =
+            grant_arg(manifest, line.as_str(), alloc).map_err(|why| OrdinaryError::Default { default: *default, why })?;
         spec.put_grant(granted);
     }
     Ok(at.saturating_sub(1))
@@ -203,4 +209,3 @@ impl core::fmt::Display for OrdinaryError<'_> {
 }
 
 impl core::error::Error for OrdinaryError<'_> {}
-

@@ -120,10 +120,7 @@ struct Index<N> {
 
 impl<N: fmt::Debug> fmt::Debug for Relation<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Relation")
-            .field("columns", &self.columns)
-            .field("rows", &self.rows)
-            .finish()
+        f.debug_struct("Relation").field("columns", &self.columns).field("rows", &self.rows).finish()
     }
 }
 
@@ -355,18 +352,12 @@ impl<'p, F: Facts> Evaluator<'p, F> {
     /// # Errors
     ///
     /// [`Error::Internal`] for a program [`Program::parse`] did not check.
-    pub fn new(
-        program: &'p Program<F::Lang>,
-        facts: &'p F,
-        limits: Limits,
-    ) -> Result<Self, FError<F>> {
+    pub fn new(program: &'p Program<F::Lang>, facts: &'p F, limits: Limits) -> Result<Self, FError<F>> {
         let mut names: Vec<String> = Vec::new();
         let mut relation_ids = BTreeMap::new();
         let mut relations = Vec::new();
         for rule in &program.rules {
-            if let alloc::collections::btree_map::Entry::Vacant(entry) =
-                relation_ids.entry(rule.name.as_str())
-            {
+            if let alloc::collections::btree_map::Entry::Vacant(entry) = relation_ids.entry(rule.name.as_str()) {
                 entry.insert(names.len());
                 names.push(rule.name.clone());
                 relations.push(Relation::new(rule.head_vars.clone()));
@@ -392,9 +383,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 .head_vars
                 .iter()
                 .map(|var| {
-                    body.slot(var).ok_or_else(|| {
-                        Error::Internal { what: format!("head variable `{var}` has no slot") }
-                    })
+                    body.slot(var).ok_or_else(|| Error::Internal { what: format!("head variable `{var}` has no slot") })
                 })
                 .collect::<Result<_, _>>()?;
             this.rules.push(CompiledRule { relation, head, body, line: rule.line });
@@ -403,9 +392,10 @@ impl<'p, F: Facts> Evaluator<'p, F> {
     }
 
     fn relation(&self, name: &str) -> Result<usize, FError<F>> {
-        self.relation_ids.get(name).copied().ok_or_else(|| {
-            Error::Internal { what: format!("relation `{name}` missing from the program") }
-        })
+        self.relation_ids
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::Internal { what: format!("relation `{name}` missing from the program") })
     }
 
     fn compile(
@@ -429,9 +419,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     occurrence: self.occurrence()?,
                 },
                 BodyAtom::App(app) => match Builtin::of(&app.name) {
-                    Some(builtin) => {
-                        Step::Builtin { builtin, app, args: args(&mut names, &app.args, true) }
-                    }
+                    Some(builtin) => Step::Builtin { builtin, app, args: args(&mut names, &app.args, true) },
                     None => {
                         let relation = self.relation(&app.name)?;
                         let args = args(&mut names, &app.args, true);
@@ -456,11 +444,9 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     // Local variables get slots that nothing after the count reads.
                     let args = args(&mut names, &count.inner.args, true);
                     let index = self.index_of(relation, &args, count.inner.line)?;
-                    let mut result =
-                        crate::eval::args(&mut names, core::slice::from_ref(&count.result), true);
-                    let result = result.pop().ok_or_else(|| {
-                        Error::Internal { what: "count without a result".to_owned() }
-                    })?;
+                    let mut result = crate::eval::args(&mut names, core::slice::from_ref(&count.result), true);
+                    let result =
+                        result.pop().ok_or_else(|| Error::Internal { what: "count without a result".to_owned() })?;
                     Step::Count { relation, args, index, result }
                 }
             };
@@ -471,9 +457,8 @@ impl<'p, F: Facts> Evaluator<'p, F> {
 
     fn occurrence(&mut self) -> Result<usize, FError<F>> {
         let at = self.occurrences;
-        self.occurrences = at.checked_add(1).ok_or_else(|| Error::Internal {
-            what: "source occurrence overflow".to_owned(),
-        })?;
+        self.occurrences =
+            at.checked_add(1).ok_or_else(|| Error::Internal { what: "source occurrence overflow".to_owned() })?;
         Ok(at)
     }
 
@@ -488,9 +473,8 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         pending: usize,
     ) -> Result<Rc<Vec<Row<F::Node>>>, FError<F>> {
         // A miss retains a key even if the source returns no rows.
-        let cost = inputs.iter().fold(128usize, |sum, input| {
-            sum.saturating_add(input.as_ref().map_or(32, Value::cost))
-        });
+        let cost =
+            inputs.iter().fold(128usize, |sum, input| sum.saturating_add(input.as_ref().map_or(32, Value::cost)));
         self.budget.charge(line, cost)?;
         let key = (occurrence, inputs);
         if let Some(rows) = self.asked.borrow().get(&key) {
@@ -501,8 +485,8 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         if rows.iter().any(|row| row.len() != key.1.len()) {
             return Err(Error::Internal { what: format!("invalid source row width at rules:{line}") });
         }
-        let held = self.held.get().checked_add(rows.len())
-            .ok_or(Error::TooManySourceRows { line, cap: self.limits.rows })?;
+        let held =
+            self.held.get().checked_add(rows.len()).ok_or(Error::TooManySourceRows { line, cap: self.limits.rows })?;
         if held > self.limits.rows.saturating_sub(pending) {
             return Err(Error::TooManySourceRows { line, cap: self.limits.rows });
         }
@@ -516,11 +500,11 @@ impl<'p, F: Facts> Evaluator<'p, F> {
     }
 
     fn index_of(&mut self, relation: usize, args: &[Arg<F::Node>], line: usize) -> Result<Option<usize>, FError<F>> {
-        let columns: Vec<usize> =
-            args.iter().enumerate().filter(|(_, arg)| arg.is_input()).map(|(at, _)| at).collect();
-        let rel = self.relations.get_mut(relation).ok_or_else(|| Error::Internal {
-            what: format!("missing relation {relation}"),
-        })?;
+        let columns: Vec<usize> = args.iter().enumerate().filter(|(_, arg)| arg.is_input()).map(|(at, _)| at).collect();
+        let rel = self
+            .relations
+            .get_mut(relation)
+            .ok_or_else(|| Error::Internal { what: format!("missing relation {relation}") })?;
         if args.len() != rel.columns.len() {
             return Err(Error::Internal { what: format!("invalid width for relation {relation}") });
         }
@@ -533,9 +517,9 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 self.budget.charge(line, row_cost(row).saturating_add(128))?;
             }
         }
-        rel.index(&columns).map(Some).ok_or_else(|| Error::Internal {
-            what: format!("invalid index columns for relation {relation}"),
-        })
+        rel.index(&columns)
+            .map(Some)
+            .ok_or_else(|| Error::Internal { what: format!("invalid index columns for relation {relation}") })
     }
 
     /// Run all rules to a fixpoint.
@@ -555,14 +539,19 @@ impl<'p, F: Facts> Evaluator<'p, F> {
     }
 
     fn stratum(&mut self, stratum: &[usize], cap: usize) -> Result<(), FError<F>> {
-        let members = stratum.iter().map(|&rule| self.rules.get(rule).map(|r| r.relation))
-            .collect::<Option<alloc::collections::BTreeSet<_>>>().ok_or_else(|| Error::Internal {
-                what: "stratum refers to a missing rule".to_owned(),
-            })?;
+        let members = stratum
+            .iter()
+            .map(|&rule| self.rules.get(rule).map(|r| r.relation))
+            .collect::<Option<alloc::collections::BTreeSet<_>>>()
+            .ok_or_else(|| Error::Internal { what: "stratum refers to a missing rule".to_owned() })?;
         for &rule in stratum {
-            for step in &mut self.rules.get_mut(rule).ok_or_else(|| Error::Internal {
-                what: format!("missing rule {rule}"),
-            })?.body.steps {
+            for step in &mut self
+                .rules
+                .get_mut(rule)
+                .ok_or_else(|| Error::Internal { what: format!("missing rule {rule}") })?
+                .body
+                .steps
+            {
                 if let Step::Scan { relation, recursive, .. } = step {
                     *recursive = members.contains(relation);
                 }
@@ -584,13 +573,19 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             self.budget.charge(line, before.len().saturating_mul(16))?;
             let mut grew = false;
             for (relation, row) in staged.drain(..) {
-                if self.relations.get_mut(relation).and_then(|rel| rel.insert(row))
+                if self
+                    .relations
+                    .get_mut(relation)
+                    .and_then(|rel| rel.insert(row))
                     .ok_or_else(|| Error::Internal { what: format!("invalid row for relation {relation}") })?
                 {
                     grew = true;
-                    self.held.set(self.held.get().checked_add(1).ok_or_else(|| Error::Internal {
-                        what: "derived row count overflow".to_owned(),
-                    })?);
+                    self.held.set(
+                        self.held
+                            .get()
+                            .checked_add(1)
+                            .ok_or_else(|| Error::Internal { what: "derived row count overflow".to_owned() })?,
+                    );
                 }
             }
             if !grew {
@@ -600,9 +595,8 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             let delta_from = before;
             before = self.relations.iter().map(|r| r.rows.len()).collect();
             for &rule in stratum {
-                let body = &self.rules.get(rule).ok_or_else(|| Error::Internal {
-                    what: format!("missing rule {rule}"),
-                })?.body;
+                let body =
+                    &self.rules.get(rule).ok_or_else(|| Error::Internal { what: format!("missing rule {rule}") })?.body;
                 self.budget.charge(line, body.steps.len())?;
                 for (position, step) in body.steps.iter().enumerate() {
                     if let Step::Scan { recursive: true, .. } = step {
@@ -623,18 +617,18 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         to: &[usize],
         staged: &mut Vec<(usize, Row<F::Node>)>,
     ) -> Result<(), FError<F>> {
-        let compiled = self.rules.get(rule).ok_or_else(|| Error::Internal {
-            what: format!("missing rule {rule}"),
-        })?;
-        let (relation, name) = self.relations.get(compiled.relation)
-            .zip(self.names.get(compiled.relation)).ok_or_else(|| Error::Internal {
-                what: format!("missing relation for rule {rule}"),
-            })?;
+        let compiled = self.rules.get(rule).ok_or_else(|| Error::Internal { what: format!("missing rule {rule}") })?;
+        let (relation, name) = self
+            .relations
+            .get(compiled.relation)
+            .zip(self.names.get(compiled.relation))
+            .ok_or_else(|| Error::Internal { what: format!("missing relation for rule {rule}") })?;
         self.budget.charge(compiled.line, compiled.body.names.len().saturating_mul(32))?;
         let mut env: Env<F::Node> = vec![None; compiled.body.names.len()];
         let windows = Windows { delta, from, to, line: compiled.line };
         self.solve(&compiled.body, &windows, &mut env, staged, &mut |env, staged| {
-            let row: Option<Row<F::Node>> = compiled.head.iter().map(|&slot| env.get(slot).cloned().flatten()).collect::<Option<_>>();
+            let row: Option<Row<F::Node>> =
+                compiled.head.iter().map(|&slot| env.get(slot).cloned().flatten()).collect::<Option<_>>();
             match row {
                 Some(row) => {
                     let cost = row_cost(&row);
@@ -654,12 +648,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     staged.push((compiled.relation, row));
                     Ok(())
                 }
-                None => Err(Error::Internal {
-                    what: format!(
-                        "rule for `{}` left a head slot unbound",
-                        name
-                    ),
-                }),
+                None => Err(Error::Internal { what: format!("rule for `{}` left a head slot unbound", name) }),
             }
         })
     }
@@ -706,35 +695,34 @@ impl<'p, F: Facts> Evaluator<'p, F> {
     ) -> Result<(&'a [Arg<F::Node>], Rows<'a, F::Node>), FError<F>> {
         // Charge argument construction and key hashing even when an index lookup misses.
         let args = match step {
-            Step::Scan { args, .. } | Step::Not { args, .. } | Step::Count { args, .. }
-            | Step::Source { args, .. } | Step::NotSource { args, .. }
-            | Step::Builtin { args, .. } | Step::NotBuiltin { args, .. } => args,
+            Step::Scan { args, .. }
+            | Step::Not { args, .. }
+            | Step::Count { args, .. }
+            | Step::Source { args, .. }
+            | Step::NotSource { args, .. }
+            | Step::Builtin { args, .. }
+            | Step::NotBuiltin { args, .. } => args,
         };
         for arg in args {
             self.budget.charge(windows.line, input(arg, env).as_ref().map_or(16, Value::cost))?;
         }
         let lookup = |id: usize| -> Result<&'a Relation<F::Node>, FError<F>> {
-            self.relations.get(id).ok_or_else(|| Error::Internal {
-                what: format!("missing relation {id}"),
-            })
+            self.relations.get(id).ok_or_else(|| Error::Internal { what: format!("missing relation {id}") })
         };
         Ok(match step {
             Step::Scan { relation, args, index, .. } => {
-                let window = windows.of(at, *relation).ok_or_else(|| Error::Internal {
-                    what: format!("missing window for relation {relation}"),
-                })?;
-                let rows = candidates::<_, <F::Lang as Language>::Error>(
-                    lookup(*relation)?, *index, args, env, window,
-                )?;
+                let window = windows
+                    .of(at, *relation)
+                    .ok_or_else(|| Error::Internal { what: format!("missing window for relation {relation}") })?;
+                let rows =
+                    candidates::<_, <F::Lang as Language>::Error>(lookup(*relation)?, *index, args, env, window)?;
                 (args.as_slice(), Rows::Scan(rows))
             }
             Step::Not { relation, args, index } => {
                 let rel = lookup(*relation)?;
                 let window = Window { rows: 0..rel.rows.len() };
                 let mut found = false;
-                for row in candidates::<_, <F::Lang as Language>::Error>(
-                    rel, *index, args, env, window,
-                )? {
+                for row in candidates::<_, <F::Lang as Language>::Error>(rel, *index, args, env, window)? {
                     self.budget.charge(windows.line, row_cost(row))?;
                     if let Some(set) = unify(args, row, env) {
                         clear(env, &set);
@@ -748,9 +736,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 let rel = lookup(*relation)?;
                 let window = Window { rows: 0..rel.rows.len() };
                 let mut count = 0i64;
-                for row in candidates::<_, <F::Lang as Language>::Error>(
-                    rel, *index, args, env, window,
-                )? {
+                for row in candidates::<_, <F::Lang as Language>::Error>(rel, *index, args, env, window)? {
                     self.budget.charge(windows.line, row_cost(row))?;
                     if let Some(set) = unify(args, row, env) {
                         clear(env, &set);
@@ -768,17 +754,12 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 (args.as_slice(), Rows::Source(rows, ids))
             }
             Step::NotSource { atom, line, args, occurrence } => {
-                let inputs: Vec<Option<Value<F::Node>>> =
-                    args.iter().map(|arg| input(arg, env)).collect();
+                let inputs: Vec<Option<Value<F::Node>>> = args.iter().map(|arg| input(arg, env)).collect();
                 let rows = self.source_rows(*occurrence, atom, *line, inputs.clone(), pending)?;
                 let mut any = false;
                 for row in rows.iter() {
                     self.budget.charge(*line, row_cost(row))?;
-                    if row
-                        .iter()
-                        .zip(&inputs)
-                        .all(|(value, input)| input.as_ref().map_or(true, |it| it == value))
-                    {
+                    if row.iter().zip(&inputs).all(|(value, input)| input.as_ref().map_or(true, |it| it == value)) {
                         any = true;
                         break;
                     }
@@ -814,9 +795,9 @@ impl<'p, F: Facts> Evaluator<'p, F> {
     ) -> Result<Vec<Row<F::Node>>, FError<F>> {
         let facts = self.facts;
         let regex = || {
-            app.regex.as_ref().ok_or_else(|| {
-                Error::Internal { what: format!("{} at rules:{} has no regex", app.name, app.line) }
-            })
+            app.regex
+                .as_ref()
+                .ok_or_else(|| Error::Internal { what: format!("{} at rules:{} has no regex", app.name, app.line) })
         };
         // Counted repetitions can compile to far more instructions than their spelling.
         // Otherwise charge the pattern length and the number of live capture groups.
@@ -832,18 +813,12 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             Ok(bytes.saturating_add(8).saturating_mul(width).saturating_mul(groups))
         };
         let value = |at: usize| -> Result<Value<F::Node>, FError<F>> {
-            args.get(at).and_then(|arg| input(arg, env)).ok_or_else(|| {
-                Error::Internal {
-                    what: format!(
-                        "builtin `{}` at rules:{} ran with an input unbound",
-                        app.name, app.line
-                    ),
-                }
+            args.get(at).and_then(|arg| input(arg, env)).ok_or_else(|| Error::Internal {
+                what: format!("builtin `{}` at rules:{} ran with an input unbound", app.name, app.line),
             })
         };
-        let display = |at: usize| {
-            app.args.get(at).map_or_else(|| format!("argument {at}"), crate::program::term_display)
-        };
+        let display =
+            |at: usize| app.args.get(at).map_or_else(|| format!("argument {at}"), crate::program::term_display);
         let node = |at: usize| -> Result<F::Node, FError<F>> {
             match value(at)? {
                 Value::Node(node) => Ok(node),
@@ -857,13 +832,11 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         };
         let span = |at: usize| -> Result<(usize, Range<usize>), FError<F>> {
             let n = node(at)?;
-            facts.span(n).ok_or_else(|| {
-                Error::BuiltinNotNode {
-                    line: app.line,
-                    name: app.name.clone(),
-                    arg: display(at),
-                    what: "not syntax",
-                }
+            facts.span(n).ok_or_else(|| Error::BuiltinNotNode {
+                line: app.line,
+                name: app.name.clone(),
+                arg: display(at),
+                what: "not syntax",
             })
         };
         let int = |at: usize| -> Result<i64, FError<F>> {
@@ -885,11 +858,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         Ok(match builtin {
             Builtin::Parent => {
                 let child = node(1)?;
-                facts
-                    .parent(child)
-                    .map(|p| vec![Value::Node(p), Value::Node(child)])
-                    .into_iter()
-                    .collect()
+                facts.parent(child).map(|p| vec![Value::Node(p), Value::Node(child)]).into_iter().collect()
             }
             Builtin::Ancestor => {
                 let descendant = node(1)?;
@@ -910,10 +879,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             Builtin::Precedes => {
                 let (first_file, first) = span(0)?;
                 let (second_file, second) = span(1)?;
-                holds(
-                    first_file == second_file && first.end <= second.start,
-                    vec![value(0)?, value(1)?],
-                )
+                holds(first_file == second_file && first.end <= second.start, vec![value(0)?, value(1)?])
             }
             Builtin::Text => {
                 let n = node(0)?;
@@ -960,9 +926,9 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     let mut row = Vec::new();
                     row.push(subject.clone());
                     row.push(pattern);
-                    row.extend(groups.iter().skip(1).map(|group| {
-                        Value::Text(Arc::from(group.map_or("", |it| it.as_str())))
-                    }));
+                    row.extend(
+                        groups.iter().skip(1).map(|group| Value::Text(Arc::from(group.map_or("", |it| it.as_str())))),
+                    );
                     row
                 });
                 row.into_iter().collect()
@@ -975,9 +941,8 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 let expansion = facts.value_text(&replacement);
                 let mut out = String::new();
                 let mut last = 0;
-                let invalid = || -> FError<F> {
-                    Error::Internal { what: format!("invalid regex span at rules:{}", app.line) }
-                };
+                let invalid =
+                    || -> FError<F> { Error::Internal { what: format!("invalid regex span at rules:{}", app.line) } };
                 let mut matches = regex.captures_iter(&text);
                 loop {
                     // A search can read the entire remaining suffix even on a short match.
@@ -1010,9 +975,8 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     });
                 };
                 self.budget.charge(app.line, text.len().saturating_mul(4))?;
-                let cased = recase(&text, case).ok_or_else(|| {
-                    Error::CaseNotIdentifier { line: app.line, text: text.to_string() }
-                })?;
+                let cased = recase(&text, case)
+                    .ok_or_else(|| Error::CaseNotIdentifier { line: app.line, text: text.to_string() })?;
                 vec![vec![subject, style, Value::Text(Arc::from(cased.as_str()))]]
             }
             Builtin::MisgroupedDigits => {
@@ -1020,10 +984,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 let text = facts.value_text(&subject);
                 self.budget.charge(app.line, text.len().saturating_mul(4))?;
                 let fixed = regroup_digits(&text);
-                fixed
-                    .map(|fixed| vec![subject, Value::Text(Arc::from(fixed.as_str()))])
-                    .into_iter()
-                    .collect()
+                fixed.map(|fixed| vec![subject, Value::Text(Arc::from(fixed.as_str()))]).into_iter().collect()
             }
             Builtin::Lt => holds(int(0)? < int(1)?, vec![value(0)?, value(1)?]),
             Builtin::Le => holds(int(0)? <= int(1)?, vec![value(0)?, value(1)?]),
@@ -1129,37 +1090,28 @@ fn candidates<'r, N: Clone + Eq + Hash, E: core::error::Error + 'static>(
     env: &Env<N>,
     window: Window,
 ) -> Result<Box<dyn Iterator<Item = &'r Row<N>> + 'r>, Error<E>> {
-    let rows = relation.rows.get(window.rows.clone()).ok_or_else(|| Error::Internal {
-        what: format!("invalid scan window {:?}", window.rows),
-    })?;
+    let rows = relation
+        .rows
+        .get(window.rows.clone())
+        .ok_or_else(|| Error::Internal { what: format!("invalid scan window {:?}", window.rows) })?;
     let Some(index) = index else {
         return Ok(Box::new(rows.iter()));
     };
-    let index = relation.indexes.get(index).ok_or_else(|| Error::Internal {
-        what: format!("missing relation index {index}"),
-    })?;
-    let key = index.columns.iter().map(|&c| args.get(c).and_then(|arg| input(arg, env)))
-        .collect::<Option<Vec<_>>>();
+    let index =
+        relation.indexes.get(index).ok_or_else(|| Error::Internal { what: format!("missing relation index {index}") })?;
+    let key = index.columns.iter().map(|&c| args.get(c).and_then(|arg| input(arg, env))).collect::<Option<Vec<_>>>();
     let Some(ids) = key.and_then(|key| index.rows.get(&key)) else {
         return Ok(Box::new(core::iter::empty()));
     };
     let start = ids.partition_point(|&id| id < window.rows.start);
     let rows = &relation.rows;
     let end = window.rows.end;
-    Ok(Box::new(
-        ids.iter().skip(start)
-            .take_while(move |&&id| id < end)
-            .filter_map(move |&id| rows.get(id)),
-    ))
+    Ok(Box::new(ids.iter().skip(start).take_while(move |&&id| id < end).filter_map(move |&id| rows.get(id))))
 }
 
 /// Unify a row with the arguments, binding `Out` slots. Returns the slots it set, or `None` when
 /// the row disagrees (leaving the environment as it was).
-fn unify<N: Clone + PartialEq>(
-    args: &[Arg<N>],
-    row: &[Value<N>],
-    env: &mut Env<N>,
-) -> Option<Vec<usize>> {
+fn unify<N: Clone + PartialEq>(args: &[Arg<N>], row: &[Value<N>], env: &mut Env<N>) -> Option<Vec<usize>> {
     if args.len() != row.len() {
         return None;
     }
@@ -1238,8 +1190,7 @@ pub(crate) fn recase(text: &str, case: &str) -> Option<String> {
             if let Some(sep) = sep {
                 out.push(sep);
             }
-            let upper = case == "upper-snake"
-                || (start && (case == "pascal" || (case == "camel" && !first_word)));
+            let upper = case == "upper-snake" || (start && (case == "pascal" || (case == "camel" && !first_word)));
             out.push(if upper { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() });
             before = Some(c);
             first_word = false;
@@ -1304,11 +1255,7 @@ fn regroup_digits(text: &str) -> Option<String> {
     // digits or fewer stay bare (`1000` is fine as-is).
     let canonical = |run: &str, from_left: bool| {
         let digits: String = run.chars().filter(|c| *c != '_').collect();
-        if run.contains('_') || digits.len() > MAX_UNGROUPED {
-            group_digits(&digits, from_left)
-        } else {
-            Some(digits)
-        }
+        if run.contains('_') || digits.len() > MAX_UNGROUPED { group_digits(&digits, from_left) } else { Some(digits) }
     };
     let mut fixed = canonical(int_part, false)?;
     if let Some(frac) = frac_part {
@@ -1341,11 +1288,7 @@ fn group_digits(digits: &str, from_left: bool) -> Option<String> {
         return None;
     }
     for (index, c) in digits.chars().enumerate() {
-        let at_boundary = if from_left {
-            index % GROUP == 0
-        } else {
-            (digits.len() % GROUP) == (index % GROUP)
-        };
+        let at_boundary = if from_left { index % GROUP == 0 } else { (digits.len() % GROUP) == (index % GROUP) };
         if index > 0 && at_boundary {
             grouped.push('_');
         }

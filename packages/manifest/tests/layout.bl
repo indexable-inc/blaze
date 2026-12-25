@@ -40,14 +40,18 @@ fn read(anchor: &Path, start: &str) -> TestResult<Units<'static>> {
                             if let Some(entries) = optional(std::fs::read_dir(anchor.join(dir.as_str())))? {
                                 for entry in entries {
                                     let entry = entry?;
-                                    let name = entry.file_name().into_string().map_err(|name| format!("non-UTF-8 entry {name:?}"))?;
+                                    let name = entry
+                                        .file_name()
+                                        .into_string()
+                                        .map_err(|name| format!("non-UTF-8 entry {name:?}"))?;
                                     names.push((name, entry.file_type()?.is_dir()));
                                 }
                             } else {
                                 layout.listing(dir, None);
                                 continue;
                             }
-                            let entries: Vec<Entry<'_>> = names.iter().map(|(name, is_dir)| Entry { name, is_dir: *is_dir }).collect();
+                            let entries: Vec<Entry<'_>> =
+                                names.iter().map(|(name, is_dir)| Entry { name, is_dir: *is_dir }).collect();
                             layout.listing(dir, Some(&entries));
                         }
                     }
@@ -75,7 +79,18 @@ fn strings(value: &Json) -> TestResult<Vec<String>> {
 type TargetRow = (String, String, String);
 /// A dependency as cargo prints it: package, rename, kind, target, req, optional, default
 /// features, features, source, path.
-type DepRow = (String, Option<String>, Option<String>, Option<String>, String, bool, bool, Vec<String>, Option<String>, Option<String>);
+type DepRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    bool,
+    bool,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn expected_targets(package: &Json) -> TestResult<BTreeSet<TargetRow>> {
     let mut out = BTreeSet::new();
@@ -138,13 +153,21 @@ fn actual_deps(units: &Units<'_>, member: &Member<'_>) -> TestResult<BTreeSet<De
     let mut out = BTreeSet::new();
     for dep in member.dependencies.iter() {
         let (req_text, source, path) = match &dep.source {
-            Source::Member(i) => (req(None), None, Some(rooted(&units.members.get(*i).ok_or("invalid member index")?.dir))),
+            Source::Member(i) => {
+                (req(None), None, Some(rooted(&units.members.get(*i).ok_or("invalid member index")?.dir)))
+            }
             Source::Path(dir) => (req(None), None, Some(rooted(dir))),
             Source::Registry { req: written, registry } => {
                 assert!(registry.is_none(), "no fixture names a registry");
-                (req(written.as_deref()), Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()), None)
+                (
+                    req(written.as_deref()),
+                    Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()),
+                    None,
+                )
             }
-            Source::Outside(path) => return Err(format!("unexpected dependency outside fixture: {}", path.as_str()).into()),
+            Source::Outside(path) => {
+                return Err(format!("unexpected dependency outside fixture: {}", path.as_str()).into())
+            }
             Source::Git { url, reference } => {
                 let query = match reference {
                     GitRef::DefaultBranch => String::new(),
@@ -182,7 +205,8 @@ fn actual_deps(units: &Units<'_>, member: &Member<'_>) -> TestResult<BTreeSet<De
 fn check(fixture: &str, start: &str) -> TestResult<()> {
     let root = fixtures().join(fixture);
     let expected_text = std::fs::read(root.join("expected.json"))?;
-    let expected: Json = blaze_json::read_in(&expected_text, blaze_json::Limits::DEFAULT, blaze_own::testing::heap().alloc())?;
+    let expected: Json =
+        blaze_json::read_in(&expected_text, blaze_json::Limits::DEFAULT, blaze_own::testing::heap().alloc())?;
     let units = read(&root, start)?;
 
     let packages = expected.get("packages").and_then(Json::as_list).ok_or("missing packages array")?;
@@ -190,7 +214,10 @@ fn check(fixture: &str, start: &str) -> TestResult<()> {
     assert_eq!(units.members.len(), ids.len(), "{fixture}: member count");
     for (member, id) in units.members.iter().zip(ids) {
         let id = id.as_str().ok_or("invalid workspace member id")?;
-        let package = packages.iter().find(|p| p.get("id").and_then(Json::as_str) == Some(id)).ok_or_else(|| format!("unknown id {id}"))?;
+        let package = packages
+            .iter()
+            .find(|p| p.get("id").and_then(Json::as_str) == Some(id))
+            .ok_or_else(|| format!("unknown id {id}"))?;
         assert_eq!(package.get("name").and_then(Json::as_str), Some(member.name.as_str()), "{fixture}: member {id}");
         assert_eq!(
             package.get("manifest_path").and_then(Json::as_str).ok_or("missing manifest path")?,
@@ -213,7 +240,12 @@ fn check(fixture: &str, start: &str) -> TestResult<()> {
             targets.insert(("bin".to_owned(), bin.name.as_str().to_owned(), rooted(&bin.root)));
         }
         assert_eq!(targets, expected_targets(package)?, "{fixture}: {} targets", member.name.as_str());
-        assert_eq!(actual_deps(&units, member)?, expected_deps(package)?, "{fixture}: {} dependencies", member.name.as_str());
+        assert_eq!(
+            actual_deps(&units, member)?,
+            expected_deps(package)?,
+            "{fixture}: {} dependencies",
+            member.name.as_str()
+        );
 
         let features: BTreeSet<(String, Vec<String>)> = member
             .features

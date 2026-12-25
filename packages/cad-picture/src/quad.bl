@@ -15,9 +15,7 @@ use blaze_units::Length;
 
 use crate::compare::compose_grid;
 use crate::shade::quantize;
-use crate::{
-    Camera, Picture, PictureError, PictureOpts, Projection, RenderMode, Shading, StudioOpts, View, render,
-};
+use crate::{Camera, Picture, PictureError, PictureOpts, Projection, RenderMode, Shading, StudioOpts, View, render};
 
 /// One of the four canonical engineering views in a [`quad_preview`] 2×2 sheet.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,10 +87,7 @@ pub fn quad_view(bounds: &Aabb3, kind: QuadView, width: u32, height: u32) -> Res
     let eye_dir = eye_dir_raw.normalized().unwrap_or(Vec3::new(0.0, -1.0, 0.0));
     let forward = -eye_dir;
     let up_hint = Vec3::from_array(up_raw);
-    let right = forward
-        .cross(up_hint)
-        .normalized()
-        .unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+    let right = forward.cross(up_hint).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
     let up = right.cross(forward);
 
     let center = bounds.center();
@@ -256,10 +251,9 @@ pub fn quad_preview<'a>(
         return Err(PictureError::Empty { width: o.panel_width, height: o.panel_height });
     }
     // Check the complete bordered sheet before allocating any of its four panels.
-    let extent = |side: u32| {
-        2 * (u64::from(side) + 2 * u64::from(crate::PANEL_BORDER_PX)) + u64::from(o.gap_px)
-    };
-    let pixels = extent(o.panel_width).checked_mul(extent(o.panel_height))
+    let extent = |side: u32| 2 * (u64::from(side) + 2 * u64::from(crate::PANEL_BORDER_PX)) + u64::from(o.gap_px);
+    let pixels = extent(o.panel_width)
+        .checked_mul(extent(o.panel_height))
         .ok_or(PictureError::TooManyPixels { pixels: u64::MAX, most: crate::MAX_FRAME_PIXELS })?;
     if pixels > crate::MAX_FRAME_PIXELS {
         return Err(PictureError::TooManyPixels { pixels, most: crate::MAX_FRAME_PIXELS });

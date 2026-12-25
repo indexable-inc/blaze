@@ -22,8 +22,7 @@ pub mod proto;
 mod tests;
 
 pub use config::{
-    ConfigLimits, ConfigLoader, HostPattern, HostSummary, LoadStep, ResolvedHost, SshConfig,
-    glob_match, parse_config,
+    ConfigLimits, ConfigLoader, HostPattern, HostSummary, LoadStep, ResolvedHost, SshConfig, glob_match, parse_config,
 };
 pub use known_hosts::{KnownHost, parse_known_hosts};
 pub use proto::{FrameCodec, FrameError, FrameLimits, Message, RemoteCompletion, RemoteGitSummary};

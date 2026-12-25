@@ -62,19 +62,19 @@ pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
 use core::alloc::Allocator;
 
 use blaze_own::planted::{NoPlant, Planted};
+use blaze_safety::ScopeGuard;
 use blaze_sql::Checked;
 use blaze_sql::ast::Statement;
 use blaze_sql::schema::{Schema, Table};
 use blaze_storage::BlockDriver;
-use blaze_safety::ScopeGuard;
 
 pub use crate::catalog::{Catalog, CatalogColumn, CatalogIndex, CatalogTable};
 pub use crate::error::DbError;
 pub use crate::exec::{NullsOrder, ParamBind, ParamValue, ResultSet, Row};
 pub use crate::pager::{
-    BlockIoDriver, DEFAULT_CACHE_SLOTS, DriverRef, MAX_BITMAP_BLOCKS, MIN_VOLUME_BLOCKS, PageRef,
-    Pager, PagerCommitPhase, PagerPlant, PagerStats, PreparedPagerCommit, ReadOnlySnapshot,
-    SUPERBLOCK_MAGIC, SUPERBLOCK_VERSION, SnapId, Superblock, TimeTravelVolume, TxState,
+    BlockIoDriver, DEFAULT_CACHE_SLOTS, DriverRef, MAX_BITMAP_BLOCKS, MIN_VOLUME_BLOCKS, PageRef, Pager,
+    PagerCommitPhase, PagerPlant, PagerStats, PreparedPagerCommit, ReadOnlySnapshot, SUPERBLOCK_MAGIC,
+    SUPERBLOCK_VERSION, SnapId, Superblock, TimeTravelVolume, TxState,
 };
 pub use crate::plan::{AccessKind, ExecStats, JoinStrategy, QueryPlan};
 pub use crate::record::{MAX_KEY_BYTES, MAX_ROW_BYTES, ROW_MAGIC, Value};
@@ -96,11 +96,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     }
 
     /// Formats a fresh volume with a custom bounded clock cache slot count.
-    pub fn create_with_cache(
-        driver: D,
-        cache_slots: usize,
-        alloc: A,
-    ) -> Result<Self, DbError> {
+    pub fn create_with_cache(driver: D, cache_slots: usize, alloc: A) -> Result<Self, DbError> {
         let pager = Pager::format_with_cache(driver, cache_slots, alloc)?;
         let catalog = Catalog::empty(alloc);
         Ok(Self { pager, catalog, rollback_catalog: None, alloc })
@@ -119,12 +115,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     }
 
     /// Opens an existing database with custom read-only flag and clock cache slot count.
-    pub fn open_with_options(
-        driver: D,
-        read_only: bool,
-        cache_slots: usize,
-        alloc: A,
-    ) -> Result<Self, DbError> {
+    pub fn open_with_options(driver: D, read_only: bool, cache_slots: usize, alloc: A) -> Result<Self, DbError> {
         let mut pager = Pager::open_with_cache(driver, read_only, cache_slots, alloc)?;
         let cat_root = pager.catalog_root_pba();
         let catalog = Catalog::load(&mut pager, cat_root, alloc)?;
@@ -135,11 +126,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     ///
     /// Never overwrites a non-zero corrupt volume: propagates superblock corruption errors loudly.
     pub fn open_or_create(driver: D, alloc: A) -> Result<Self, DbError> {
-        if Pager::<D, A>::is_uninitialized(&driver)? {
-            Self::create(driver, alloc)
-        } else {
-            Self::open(driver, alloc)
-        }
+        if Pager::<D, A>::is_uninitialized(&driver)? { Self::create(driver, alloc) } else { Self::open(driver, alloc) }
     }
 
     /// Current committed transaction generation (`txg`).
@@ -241,13 +228,9 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     ) -> Result<ResultSet<A>, DbError> {
         self.pager.require_readable()?;
         match checked.statement() {
-            Statement::Select(_) => {
-                exec::execute_statement(&mut self.pager, &mut self.catalog, checked, params)
-            }
+            Statement::Select(_) => exec::execute_statement(&mut self.pager, &mut self.catalog, checked, params),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
-                self.with_auto_tx(|db| {
-                    exec::execute_statement(&mut db.pager, &mut db.catalog, checked, params)
-                })
+                self.with_auto_tx(|db| exec::execute_statement(&mut db.pager, &mut db.catalog, checked, params))
             }
         }
     }
@@ -319,10 +302,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     }
 
     /// Advances a prepared commit by one phase through the [`Planted<PagerPlant>`] seam.
-    pub fn step_commit_phase<P: Planted<PagerPlant>>(
-        &mut self,
-        plant: P,
-    ) -> Result<PagerCommitPhase, DbError> {
+    pub fn step_commit_phase<P: Planted<PagerPlant>>(&mut self, plant: P) -> Result<PagerCommitPhase, DbError> {
         // Trim can fail only on the step after TrimRetired has published this catalog.
         let phase = self.pager.step_commit_phase(plant)?;
         match phase {
@@ -365,10 +345,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         }
     }
 
-    fn with_auto_tx<R>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<R, DbError>,
-    ) -> Result<R, DbError> {
+    fn with_auto_tx<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, DbError>) -> Result<R, DbError> {
         self.begin_raw()?;
         let mut db = ScopeGuard::new(self, Self::rollback_if_possible);
         let result = f(&mut **db)?;
@@ -435,13 +412,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
     ) -> Result<(), DbError> {
         self.db.pager.require_active()?;
         let res = (|| {
-            let idx_id = self.db.catalog.create_index(
-                index_name,
-                table_name,
-                column_name,
-                unique,
-                self.db.alloc,
-            )?;
+            let idx_id = self.db.catalog.create_index(index_name, table_name, column_name, unique, self.db.alloc)?;
             exec::backfill_index(&mut self.db.pager, &mut self.db.catalog, idx_id)?;
             let old_root = self.db.pager.catalog_root_pba();
             self.db.catalog.save(&mut self.db.pager, old_root)?;
@@ -479,11 +450,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Drop for Tx<'_, D, A> {
 }
 
 /// Maps [`blaze_sql::check`] into our typed lossless [`DbError`].
-fn check_sql<'s, A: Allocator + Copy>(
-    schema: &Schema<'s>,
-    sql: &'s str,
-    alloc: A,
-) -> Result<Checked<'s, A>, DbError> {
+fn check_sql<'s, A: Allocator + Copy>(schema: &Schema<'s>, sql: &'s str, alloc: A) -> Result<Checked<'s, A>, DbError> {
     blaze_sql::check(schema, sql, alloc).map_err(|err| match err {
         blaze_sql::Error::Syntax(s) => DbError::SqlSyntax { start: s.span.start, end: s.span.end },
         blaze_sql::Error::Type(t) => DbError::SqlType { start: t.span.start, end: t.span.end },

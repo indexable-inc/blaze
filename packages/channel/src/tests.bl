@@ -10,10 +10,16 @@ fn reopen_and_resume() {
     assert_eq!(open().read(n).unwrap(), Some(("server".to_string(), true)));
     let reader = c.reader("me").unwrap();
     assert!(reader.process(|_, _| Err(invalid())).is_err());
-    assert!(open().reader("me").unwrap().process(|i, _| {
-        assert_eq!(i, 1);
-        Ok(())
-    }).unwrap());
+    assert!(
+        open()
+            .reader("me")
+            .unwrap()
+            .process(|i, _| {
+                assert_eq!(i, 1);
+                Ok(())
+            })
+            .unwrap()
+    );
     assert!(!reader.process(|_, _| panic!()).unwrap());
     assert!(c.reader("ME").unwrap().process(|_, _| Ok(())).unwrap());
     let error = Channel::<u32>::open(Disk::new(path.clone(), false), "builds").err().unwrap();
@@ -77,7 +83,7 @@ fn crash_at_each_write_boundary() {
     // publication unchanged. A crash after rename can lose the reply.
     for op in 0..3 {
         let len = [18, 17, 16][op];
-        for cut in 0..=len+1 {
+        for cut in 0..=len + 1 {
             let s = Sim::default();
             if op == 0 {
                 s.crash.set(Some(cut));
@@ -123,7 +129,8 @@ fn stale_writers_retry_and_stale_readers_cannot_rewind() {
             })?);
         }
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert!(!r.process(|_, _| panic!()).unwrap());
 }
 
@@ -160,12 +167,17 @@ fn every_order_of_two_senders_and_two_subscribers() {
                 let i = (action - 2) as usize;
                 let reader = c.reader(["a", "b"][i]).unwrap();
                 let available = seen[i] < sent.len();
-                assert_eq!(reader.process(|n, x| {
-                    assert_eq!(x, sent[seen[i]]);
-                    seen[i] += 1;
-                    assert_eq!(n, seen[i] as u64);
-                    Ok(())
-                }).unwrap(), available);
+                assert_eq!(
+                    reader
+                        .process(|n, x| {
+                            assert_eq!(x, sent[seen[i]]);
+                            seen[i] += 1;
+                            assert_eq!(n, seen[i] as u64);
+                            Ok(())
+                        })
+                        .unwrap(),
+                    available
+                );
             }
         }
     }

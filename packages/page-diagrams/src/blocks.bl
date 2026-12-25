@@ -12,11 +12,19 @@ fn again(s: &mut super::State, t: f64) {
 }
 
 fn elapsed(s: super::State, t: f64) -> f64 {
-    if s.scene.still && !s.manual { 99.0 } else if s.race < 0.0 { 0.0 } else { (t - s.race).max(0.0) }
+    if s.scene.still && !s.manual {
+        99.0
+    } else if s.race < 0.0 {
+        0.0
+    } else {
+        (t - s.race).max(0.0)
+    }
 }
 
 fn race(out: &mut impl core::fmt::Write, state: &mut super::State, t: f64) -> core::fmt::Result {
-    if state.race < 0.0 && state.scene.close { state.race = t; }
+    if state.race < 0.0 && state.scene.close {
+        state.race = t;
+    }
     let seconds = elapsed(*state, t);
     let time = seconds / 1.5;
     let b = &mut state.scene;
@@ -53,17 +61,28 @@ fn race(out: &mut impl core::fmt::Write, state: &mut super::State, t: f64) -> co
         }
         b.add([x0 + (x1 - x0) * going, y, 0.19], [0.13; 3], 0.13, paint, 0.0)?;
         b.add([x1 + 0.17, y, 0.13], [0.02, 0.20, 0.13], 0.02, gate, 0.0)?;
-        let status = if time < build { "building" } else if going < 1.0 { "running" }
-            else if index == 1 { "1.1 s" } else { "2.0 s" };
+        let status = if time < build {
+            "building"
+        } else if going < 1.0 {
+            "running"
+        } else if index == 1 {
+            "1.1 s"
+        } else {
+            "2.0 s"
+        };
         write!(out, r##"<template data-target="#speed .lane:nth-of-type({index}) span">{status}</template>"##)?;
     }
     Ok(())
 }
 
-fn spacing(aspect: f64) -> f64 { (2.0 * aspect * 0.97 / 24.0).min(0.62) }
+fn spacing(aspect: f64) -> f64 {
+    (2.0 * aspect * 0.97 / 24.0).min(0.62)
+}
 
 fn go(s: &mut super::State, index: u32, t: f64) {
-    if s.mask >= 16 || t - s.jump < 0.30 { return; }
+    if s.mask >= 16 || t - s.jump < 0.30 {
+        return;
+    }
     s.from = s.to;
     s.to = index & s.mask;
     s.jump = t;
@@ -74,7 +93,9 @@ fn proof(out: &mut impl core::fmt::Write, s: &mut super::State, t: f64) -> core:
     let ok = mask < 16;
     let dt = (t - s.keys_time).clamp(0.0, 0.10);
     s.keys_time = t;
-    if ok && (s.to & mask) != s.to { go(mut *s, s.to, t); }
+    if ok && (s.to & mask) != s.to {
+        go(mut *s, s.to, t);
+    }
     if ok && t - s.jump >= 0.58 && !s.scene.still {
         s.sequence = s.sequence.wrapping_mul(1664525).wrapping_add(1013904223);
         go(mut *s, (s.sequence >> 8) % 24, t);
@@ -103,7 +124,9 @@ fn proof(out: &mut impl core::fmt::Write, s: &mut super::State, t: f64) -> core:
             let color = if reachable {
                 let boost = if b.dark { 0.06 } else { 0.0 };
                 TEAL.map(|v| v + boost + *glow * 0.25)
-            } else { plain };
+            } else {
+                plain
+            };
             b.add([x, 0.0, h - *press * h * 0.7], [width, step * 0.60, h], step * 0.09, color, *glow * 0.5)?;
         } else if reachable {
             b.add([x, 0.0, 0.012], [width, step * 0.60, 0.012], 0.012, HOT, 0.25)?;
@@ -113,7 +136,8 @@ fn proof(out: &mut impl core::fmt::Write, s: &mut super::State, t: f64) -> core:
     let press = s.press.get(s.to as usize).ok_or(core::fmt::Error)?;
     let glow = s.glow.get_mut(s.to as usize).ok_or(core::fmt::Error)?;
     let sink = if ok && phase > 0.9 { *press * h * 1.4 } else { 0.0 };
-    let lift = if ok { math::sin(phase * core::f64::consts::PI) * (0.16 + 0.02 * distance.abs()).min(0.55) } else { 0.0 };
+    let lift =
+        if ok { math::sin(phase * core::f64::consts::PI) * (0.16 + 0.02 * distance.abs()).min(0.55) } else { 0.0 };
     b.add([(x - 11.5) * step, 0.0, 2.0 * h + r - sink + lift], [r; 3], r, HOT, 0.0)?;
     if ok && phase == 1.0 && t - s.jump < 0.38 && *glow < 0.02 {
         *glow = 1.0;
@@ -151,10 +175,14 @@ fn crew(out: &mut impl core::fmt::Write, state: &mut super::State, t: f64) -> co
     let end = if state.rows { 168.0 } else { 96.0 };
     if state.rest > 0.0 {
         state.rest -= dt;
-        if state.rest <= 0.0 { state.scan = -4.0; }
+        if state.rest <= 0.0 {
+            state.scan = -4.0;
+        }
     } else {
         state.scan += dt * 62.0;
-        if state.scan > end + 4.0 { state.rest = 0.9; }
+        if state.scan > end + 4.0 {
+            state.rest = 0.9;
+        }
     }
     let mut blend = [0.0; 11];
     for (i, k) in blend.iter_mut().enumerate() {
@@ -168,7 +196,11 @@ fn crew(out: &mut impl core::fmt::Write, state: &mut super::State, t: f64) -> co
         let target_y = (5.5 - (slot / 14) as f64) * step;
         let near = if state.rest > 0.0 { 0.0 } else { (1.0 - (slot as f64 - state.scan).abs() / 5.0).max(0.0) };
         let k = blend[(i * 37) % 11];
-        if first || b.still { *x = target_x; *y = target_y; *up = 0.0; }
+        if first || b.still {
+            *x = target_x;
+            *y = target_y;
+            *up = 0.0;
+        }
         let far = math::hypot(target_x - *x, target_y - *y);
         *x += (target_x - *x) * k;
         *y += (target_y - *y) * k;
@@ -182,9 +214,14 @@ fn crew(out: &mut impl core::fmt::Write, state: &mut super::State, t: f64) -> co
         let h = step * 0.20;
         b.add([*x, *y, h + 0.01 + *up], [step * 0.43, step * 0.43, h], step * 0.07, base.map(|q| q * v), 0.0)?;
     }
-    super::say(mut *out, "#columns", !state.rows, if state.rows {
-        "56 bytes per sailor, including 24 bytes for a name the loop never uses."
-    } else {
-        "32 bytes per sailor for position and velocity. The names stay in a separate column."
-    })
+    super::say(
+        mut *out,
+        "#columns",
+        !state.rows,
+        if state.rows {
+            "56 bytes per sailor, including 24 bytes for a name the loop never uses."
+        } else {
+            "32 bytes per sailor for position and velocity. The names stay in a separate column."
+        },
+    )
 }

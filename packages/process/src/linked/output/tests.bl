@@ -4,7 +4,9 @@
 
 use blaze_own::{HostPath, OsStr, RootedPath, planted::Planted};
 
-use super::{Collect, CollectPlant, Collector, Got, OutStream, OutputFault, OutputOpts, OutputSpec, Part, PartFault, Step};
+use super::{
+    Collect, CollectPlant, Collector, Got, OutStream, OutputFault, OutputOpts, OutputSpec, Part, PartFault, Step,
+};
 use crate::{Exit, Input};
 
 /// A scripted child: the chunk sizes each stream has written (all already in its pipe), and

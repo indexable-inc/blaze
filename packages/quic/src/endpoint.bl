@@ -12,13 +12,11 @@ use crate::Buffer;
 use crate::config::{ClientConfig, EndpointConfig, ServerConfig};
 use crate::conn::{ClientOpen, Connection, ServerOpen};
 use crate::types::{
-    CloseReason, ConnectError, ConnectionError, ConnectionEvent, ConnectionHandle, ConnectionId,
-    ConnectionRefused, DEFAULT_CID_LEN, DatagramEvent, EndpointEvent, Incoming, Transmit,
-    TransportError, TransportErrorCode,
+    CloseReason, ConnectError, ConnectionError, ConnectionEvent, ConnectionHandle, ConnectionId, ConnectionRefused,
+    DEFAULT_CID_LEN, DatagramEvent, EndpointEvent, Incoming, Transmit, TransportError, TransportErrorCode,
 };
 use crate::wire::{
-    LongPacketType, PacketHeader, QUIC_VERSION_1, StatelessResetToken, inspect_packet,
-    write_long_packet,
+    LongPacketType, PacketHeader, QUIC_VERSION_1, StatelessResetToken, inspect_packet, write_long_packet,
 };
 
 const MAX_REPLAY_NONCES: usize = 1024;
@@ -179,12 +177,7 @@ impl<'a> Endpoint<'a> {
 
     /// Inspect an incoming UDP datagram from `remote` and route it to an existing connection or
     /// surface a [`DatagramEvent::NewConnection`].
-    pub fn handle(
-        &mut self,
-        now: Duration,
-        remote: SocketAddr,
-        datagram: &[u8],
-    ) -> Option<DatagramEvent<'a>> {
+    pub fn handle(&mut self, now: Duration, remote: SocketAddr, datagram: &[u8]) -> Option<DatagramEvent<'a>> {
         if datagram.len() > crate::wire::MAX_UDP_PAYLOAD {
             return None;
         }
@@ -209,17 +202,12 @@ impl<'a> Endpoint<'a> {
         }) {
             return Some(DatagramEvent::ConnectionEvent(
                 handle,
-                ConnectionEvent::Datagram {
-                    now,
-                    remote,
-                    bytes: copy_datagram()?,
-                },
+                ConnectionEvent::Datagram { now, remote, bytes: copy_datagram()? },
             ));
         }
         // RFC 9000 §7.2 + §14.1: New connection requires QUIC v1 Initial, DCID >= 8 bytes, datagram >= 1200 bytes.
-        let Ok(PacketHeader::Long {
-            ty: LongPacketType::Initial, version: QUIC_VERSION_1, dcid, scid, ..
-        }) = hdr else {
+        let Ok(PacketHeader::Long { ty: LongPacketType::Initial, version: QUIC_VERSION_1, dcid, scid, .. }) = hdr
+        else {
             return None;
         };
         if dcid.len() < 8 || datagram.len() < 1200 {
@@ -316,10 +304,7 @@ impl<'a> Endpoint<'a> {
             incoming.now,
             incoming.remote,
             incoming.bytes.as_slice(),
-            &|nonce| {
-                self.seen_ticket_nonces.len() >= MAX_REPLAY_NONCES
-                    || self.seen_ticket_nonces.contains(nonce)
-            },
+            &|nonce| self.seen_ticket_nonces.len() >= MAX_REPLAY_NONCES || self.seen_ticket_nonces.contains(nonce),
         );
         if !conn.has_received_authenticated_packet() {
             return Err(ConnectionRefused {
@@ -360,21 +345,17 @@ impl<'a> Endpoint<'a> {
 
     /// Refuse an [`Incoming`] connection by emitting an Initial `CONNECTION_CLOSE(CONNECTION_REFUSED)`.
     /// A zero size means the response was already issued or could not be sent.
-    pub fn refuse(
-        &mut self,
-        incoming: &Incoming<'a>,
-        response_out: &mut Buffer<'_, u8>,
-    ) -> Transmit {
+    pub fn refuse(&mut self, incoming: &Incoming<'a>, response_out: &mut Buffer<'_, u8>) -> Transmit {
         let Some(budget) = incoming.refusal_budget.get() else {
             return Transmit { destination: incoming.remote, size: 0 };
         };
         let start = response_out.len();
         let keys = derive_initial_keys(incoming.dcid.as_bytes(), false);
         let mut payload = Buffer::new(self.alloc);
-        if payload.put_connection_close_transport(
-            TransportErrorCode::CONNECTION_REFUSED,
-            b"connection refused",
-        ).is_err() {
+        if payload
+            .put_connection_close_transport(TransportErrorCode::CONNECTION_REFUSED, b"connection refused")
+            .is_err()
+        {
             return Transmit { destination: incoming.remote, size: 0 };
         }
         let local_cid = self.cids.next_cid(b'R');
@@ -387,7 +368,9 @@ impl<'a> Endpoint<'a> {
             0,
             &keys.local,
             response_out,
-        ).is_err() {
+        )
+        .is_err()
+        {
             return Transmit { destination: incoming.remote, size: 0 };
         }
         let Some(size) = response_out.len().checked_sub(start).filter(|&n| n != 0 && n <= budget) else {
@@ -399,11 +382,7 @@ impl<'a> Endpoint<'a> {
     }
 
     /// Handle an [`EndpointEvent`] produced by a connection (CID routing cleanup & 0-RTT anti-replay).
-    pub fn handle_event(
-        &mut self,
-        handle: ConnectionHandle,
-        event: EndpointEvent,
-    ) -> Option<ConnectionEvent<'a>> {
+    pub fn handle_event(&mut self, handle: ConnectionHandle, event: EndpointEvent) -> Option<ConnectionEvent<'a>> {
         match event {
             EndpointEvent::Drained => {
                 if let Some(routes) = self.handle_cids.remove(&handle.0) {
@@ -421,7 +400,8 @@ impl<'a> Endpoint<'a> {
                 let routes = self.handle_cids.get_mut(&handle.0)?;
                 let key = token.route_key();
                 let route = (routes.remote, key);
-                if routes.reset_key.is_some() || self.reset_routes.contains_key(&route)
+                if routes.reset_key.is_some()
+                    || self.reset_routes.contains_key(&route)
                     || self.reset_routes.try_insert(route, handle).is_err()
                 {
                     return Some(ConnectionEvent::ResetRouteFailed);
@@ -430,8 +410,7 @@ impl<'a> Endpoint<'a> {
                 None
             }
             EndpointEvent::CheckTicketNonce(nonce) => {
-                let accepted = self.handle_cids.contains_key(&handle.0)
-                    && self.try_consume_ticket_nonce(nonce);
+                let accepted = self.handle_cids.contains_key(&handle.0) && self.try_consume_ticket_nonce(nonce);
                 Some(ConnectionEvent::TicketNonceResult { accepted })
             }
         }
@@ -448,8 +427,7 @@ fn initial_refusal_spends_amplification_budget_once() {
     let header = [0xc0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0x44, 0x9e];
     let mut packet = [0; 1200];
     crate::must_some(packet.get_mut(..header.len()), "Initial header fits").copy_from_slice(&header);
-    let Some(DatagramEvent::NewConnection(incoming)) = endpoint.handle(Duration::ZERO, remote, &packet)
-    else {
+    let Some(DatagramEvent::NewConnection(incoming)) = endpoint.handle(Duration::ZERO, remote, &packet) else {
         panic!("expected an unrouted Initial");
     };
     assert_eq!(incoming.refusal_budget.get(), Some(3600));

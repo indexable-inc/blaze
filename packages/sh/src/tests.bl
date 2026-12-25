@@ -11,9 +11,9 @@ use blaze_own::cap::{String, Vec};
 use blaze_sim::{Broken, Config, check};
 
 use crate::{
-    Answer, Bytes, DateTime, DirEntry, EngineState, ErrorKind, EvalOutcome, ExternalMode, ExternalResult,
-    FileKind, FsOp, Machine, Nanos, ProcEntry, Request, RustEvalResult, Scoped, ShellError, Span, Step,
-    StreamChunk, SysSnapshot, Value, highlight, is_incomplete,
+    Answer, Bytes, DateTime, DirEntry, EngineState, ErrorKind, EvalOutcome, ExternalMode, ExternalResult, FileKind,
+    FsOp, Machine, Nanos, ProcEntry, Request, RustEvalResult, Scoped, ShellError, Span, Step, StreamChunk, SysSnapshot,
+    Value, highlight, is_incomplete,
 };
 
 fn alloc() -> Alloc<'static> {
@@ -71,9 +71,12 @@ fn unquoted_c1_control_has_a_whole_scalar_span() {
     let err = err(crate::lex::tokenize(src, alloc()));
     assert_eq!(err.kind, ErrorKind::Lex);
     assert_eq!(err.span, Span::new(5, 7));
-    assert!(highlight(src, alloc()).as_slice().iter().any(|s| {
-        s.kind == crate::lex::HighlightKind::Error && s.span == err.span
-    }));
+    assert!(
+        highlight(src, alloc())
+            .as_slice()
+            .iter()
+            .any(|s| { s.kind == crate::lex::HighlightKind::Error && s.span == err.span })
+    );
 }
 
 #[test]
@@ -112,9 +115,8 @@ fn nested_shell_owners_release_on_error_clone_and_cancellation() {
         copy.stmts.inner_mut().clear();
         assert_eq!(block.stmts.as_slice().len(), 1);
         assert!(crate::parse("let x = [1 2 3", a).is_err());
-        let err = ShellError::new(ErrorKind::User, Span::ZERO, "failed", a)
-            .with_help("first", a)
-            .with_help("second", a);
+        let err =
+            ShellError::new(ErrorKind::User, Span::ZERO, "failed", a).with_help("first", a).with_help("second", a);
         assert_eq!(some(err.help.as_ref()).as_str(), "second");
 
         let mut machine = Machine::new("open hello.txt", EngineState::new("/work", &[], a));
@@ -146,14 +148,8 @@ impl FakeHost {
             "/work/data.json".into(),
             br#"[{"name":"alpha","n":10},{"name":"beta","n":25},{"name":"gamma","n":5}]"#.to_vec(),
         );
-        files.insert(
-            "/work/Cargo.toml".into(),
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n".to_vec(),
-        );
-        files.insert(
-            "/work/items.csv".into(),
-            b"name,qty,price\napple,3,1.5\nbanana,10,0.5\ncherry,2,4.0\n".to_vec(),
-        );
+        files.insert("/work/Cargo.toml".into(), b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n".to_vec());
+        files.insert("/work/items.csv".into(), b"name,qty,price\napple,3,1.5\nbanana,10,0.5\ncherry,2,4.0\n".to_vec());
         files.insert("/work/hello.txt".into(), b"line1\nline2\nline3\n".to_vec());
 
         let mut dirs = BTreeMap::new();
@@ -167,10 +163,7 @@ impl FakeHost {
                 (".hidden".into(), FileKind::File, 12),
             ],
         );
-        dirs.insert(
-            "/work/src".into(),
-            alloc::vec![("main.rs".into(), FileKind::File, 4096)],
-        );
+        dirs.insert("/work/src".into(), alloc::vec![("main.rs".into(), FileKind::File, 4096)]);
 
         Self {
             files,
@@ -256,14 +249,9 @@ impl FakeHost {
                         self.files.entry(StdString::from(path.as_str())).or_default();
                     }
                     FsOp::Rm { path, recursive, force, permanent } => {
-                        self.rm_ops.push((
-                            StdString::from(path.as_str()),
-                            recursive,
-                            force,
-                            permanent,
-                        ));
-                        let existed = self.files.remove(path.as_str()).is_some()
-                            || self.dirs.remove(path.as_str()).is_some();
+                        self.rm_ops.push((StdString::from(path.as_str()), recursive, force, permanent));
+                        let existed =
+                            self.files.remove(path.as_str()).is_some() || self.dirs.remove(path.as_str()).is_some();
                         if !existed && !force {
                             return Answer::Err(ShellError::new(
                                 ErrorKind::Io,
@@ -368,16 +356,8 @@ impl FakeHost {
             Request::EvalRust { prior_cells, code, input_json, .. } => {
                 let priors: StdVec<StdString> =
                     prior_cells.as_slice().iter().map(|c| StdString::from(c.as_ref())).collect();
-                self.rust_calls.push((
-                    priors,
-                    StdString::from(code.as_str()),
-                    StdString::from(input_json.as_str()),
-                ));
-                let json = if code.as_str().contains("table") {
-                    r#"[{"k":"x","v":1},{"k":"y","v":2}]"#
-                } else {
-                    "42"
-                };
+                self.rust_calls.push((priors, StdString::from(code.as_str()), StdString::from(input_json.as_str())));
+                let json = if code.as_str().contains("table") { r#"[{"k":"x","v":1},{"k":"y","v":2}]"# } else { "42" };
                 Answer::Rust(RustEvalResult {
                     ok: true,
                     output_json: Some(Scoped::new(String::from_str(json), alloc)),
@@ -422,11 +402,7 @@ impl FakeHost {
 }
 
 fn base_state() -> EngineState<'static> {
-    EngineState::new(
-        "/work",
-        &[("HOME", "/work"), ("USER", "blaze"), ("PATH", "/usr/bin")],
-        alloc(),
-    )
+    EngineState::new("/work", &[("HOME", "/work"), ("USER", "blaze"), ("PATH", "/usr/bin")], alloc())
 }
 
 #[test]
@@ -438,10 +414,7 @@ fn diagnostics_round_interior_offsets_to_the_scalar_start() {
 #[test]
 fn explicit_returns_stop_defs_and_closures() {
     let mut host = FakeHost::new();
-    for src in [
-        "def answer [] { 1; return 42; 2 }; answer",
-        "[42] | each {|x| 1; return $x; 2 } | math sum",
-    ] {
+    for src in ["def answer [] { 1; return 42; 2 }; answer", "[42] | each {|x| 1; return $x; 2 } | math sum"] {
         assert_eq!(host.run(src, base_state()).value, Value::Int(42));
     }
 }
@@ -502,10 +475,8 @@ fn completed_machine_releases_replay_buffers_and_ignores_late_answers() {
 
 #[test]
 fn host_requests_see_line_local_cwd_and_path_until_catch_rolls_back() {
-    let mut machine = Machine::new(
-        "try { cd src; $env.PATH = '/custom'; ^missing } catch {|e| which example }",
-        base_state(),
-    );
+    let mut machine =
+        Machine::new("try { cd src; $env.PATH = '/custom'; ^missing } catch {|e| which example }", base_state());
     let Step::Need(Request::ChangeDir { path }) = machine.step() else {
         panic!("expected cd");
     };
@@ -646,14 +617,8 @@ fn strings_interpolation_and_raw() {
     let st = base_state();
     let out = host.run(r#"let who = "blaze"; "hello ($who) (1 + 2)!""#, st);
     assert_eq!(out.value, Value::string("hello blaze 3!", alloc()));
-    assert_eq!(
-        host.run(r#"'no ($interp) here'"#, base_state()).value,
-        Value::string("no ($interp) here", alloc())
-    );
-    assert_eq!(
-        host.run(r##"r#'raw "quotes"'#"##, base_state()).value,
-        Value::string(r#"raw "quotes""#, alloc())
-    );
+    assert_eq!(host.run(r#"'no ($interp) here'"#, base_state()).value, Value::string("no ($interp) here", alloc()));
+    assert_eq!(host.run(r##"r#'raw "quotes"'#"##, base_state()).value, Value::string(r#"raw "quotes""#, alloc()));
 }
 
 #[test]
@@ -689,8 +654,13 @@ fn uniq_checks_numeric_collisions_in_input_order() {
     let mut items = crate::PVec::new(alloc());
     let n = 1i64 << 53;
     for v in [
-        Value::Int(n), Value::Int(n + 1), Value::Float(9_007_199_254_740_992.0),
-        Value::Float(-0.0), Value::Int(0), Value::Float(f64::NAN), Value::Float(f64::NAN),
+        Value::Int(n),
+        Value::Int(n + 1),
+        Value::Float(9_007_199_254_740_992.0),
+        Value::Float(-0.0),
+        Value::Int(0),
+        Value::Float(f64::NAN),
+        Value::Float(f64::NAN),
     ] {
         items.push(v);
     }
@@ -751,16 +721,10 @@ fn closures_control_flow_defs_and_try_catch() {
     let r2 = host.run("[1 2 3 4] | reduce -f 10 {|it, acc| $acc + $it }", st.fork());
     assert_eq!(r2.value, Value::Int(20));
 
-    let r3 = host.run(
-        "def double [n: int, --add(-a): int = 0] { $n * 2 + $add }; double 7 -a 3",
-        st.fork(),
-    );
+    let r3 = host.run("def double [n: int, --add(-a): int = 0] { $n * 2 + $add }; double 7 -a 3", st.fork());
     assert_eq!(r3.value, Value::Int(17));
 
-    let r4 = host.run(
-        r#"try { open does-not-exist.txt } catch {|e| "caught: ($e.kind)" }"#,
-        st.fork(),
-    );
+    let r4 = host.run(r#"try { open does-not-exist.txt } catch {|e| "caught: ($e.kind)" }"#, st.fork());
     assert_eq!(r4.value, Value::string("caught: io", alloc()));
 
     let r5 = host.run("match 5 { 1..=3 => 'low', 4..=10 => 'mid', _ => 'high' }", st.fork());
@@ -899,9 +863,12 @@ fn rust_operators_reach_the_host_as_one_cell() {
             assert_eq!(result.exit_code, 0, "{src}: {:?}", result.value);
             assert_eq!(host.rust_calls.len(), before + 1);
             assert_eq!(some(host.rust_calls.last()).1, code);
-            assert!(highlight(&src, alloc()).as_slice().iter().any(|part| {
-                part.kind == crate::lex::HighlightKind::RustCode && part.span.slice(&src).trim() == code
-            }), "{src}");
+            assert!(
+                highlight(&src, alloc()).as_slice().iter().any(|part| {
+                    part.kind == crate::lex::HighlightKind::RustCode && part.span.slice(&src).trim() == code
+                }),
+                "{src}"
+            );
         }
     }
 }
@@ -911,8 +878,11 @@ fn comptime_header_waits_for_body_without_swallowing_the_next_command() {
     use crate::lex::TokKind;
 
     for src in [
-        ":rs comptime fn", ":rs comptime fn Partial(", ":rs comptime fn(T: type)",
-        ":rs comptime fn Partial(T: Type) ->", ":rs comptime fn Partial(T: Type) -> Type /* { */",
+        ":rs comptime fn",
+        ":rs comptime fn Partial(",
+        ":rs comptime fn(T: type)",
+        ":rs comptime fn Partial(T: Type) ->",
+        ":rs comptime fn Partial(T: Type) -> Type /* { */",
         ":rs comptime fn Partial(T: Type) -> Type\n { T.f().match { x =>",
     ] {
         assert!(is_incomplete(src), "{src}");
@@ -967,8 +937,13 @@ fn shorthand_continuation_stops_before_the_next_shell_command() {
         assert!(is_incomplete(src), "{src}");
     }
     for src in [
-        r#":rs ".match""#, ":rs x // .match", ":rs |x| x > 0", ":rs x.matches()",
-        ":rs x.match_foo()", ":rs x /* .match */", ":rs x | y > 0",
+        r#":rs ".match""#,
+        ":rs x // .match",
+        ":rs |x| x > 0",
+        ":rs x.matches()",
+        ":rs x.match_foo()",
+        ":rs x /* .match */",
+        ":rs x | y > 0",
     ] {
         assert!(!is_incomplete(src), "{src}");
     }
@@ -977,16 +952,21 @@ fn shorthand_continuation_stops_before_the_next_shell_command() {
         let err = err(crate::lex::tokenize(src, alloc()));
         assert_eq!(err.kind, ErrorKind::Lex);
         let spans = highlight(src, alloc());
-        assert!(spans.as_slice().windows(2).any(|pair| {
-            pair[0].kind == crate::lex::HighlightKind::RustCode
-                && pair[0].span.slice(src).contains('x')
-                && pair[1].kind == crate::lex::HighlightKind::Error
-                && pair[1].span == err.span
-        }), "{src}");
+        assert!(
+            spans.as_slice().windows(2).any(|pair| {
+                pair[0].kind == crate::lex::HighlightKind::RustCode
+                    && pair[0].span.slice(src).contains('x')
+                    && pair[1].kind == crate::lex::HighlightKind::Error
+                    && pair[1].span == err.span
+            }),
+            "{src}"
+        );
     }
     for (prefix, opener, accepted) in [
-        (":rs ", "(", 256), ("rust { ", "(", 255),
-        (":rs ", "/*", 256), ("rust { ", "/*", 256),
+        (":rs ", "(", 256),
+        ("rust { ", "(", 255),
+        (":rs ", "/*", 256),
+        ("rust { ", "/*", 256),
     ] {
         let mut src = StdString::from(prefix);
         src.push_str(&opener.repeat(accepted));
@@ -997,12 +977,15 @@ fn shorthand_continuation_stops_before_the_next_shell_command() {
         assert_eq!(err.kind, ErrorKind::Budget);
         assert_eq!(err.span, Span::from_usize(at, at + opener.len()));
         let spans = highlight(&src, alloc());
-        assert!(spans.as_slice().windows(2).any(|pair| {
-            pair[0].kind == crate::lex::HighlightKind::RustCode
-                && pair[0].span.end == err.span.start
-                && pair[1].kind == crate::lex::HighlightKind::Error
-                && pair[1].span == err.span
-        }), "{src}");
+        assert!(
+            spans.as_slice().windows(2).any(|pair| {
+                pair[0].kind == crate::lex::HighlightKind::RustCode
+                    && pair[0].span.end == err.span.start
+                    && pair[1].kind == crate::lex::HighlightKind::Error
+                    && pair[1].span == err.span
+            }),
+            "{src}"
+        );
     }
     for src in [":rs x // .match\recho 1", ":rs x\n.match.name", ":rs x\n.match_foo"] {
         let tokens = ok(crate::lex::tokenize(src, alloc()));
@@ -1057,10 +1040,10 @@ fn highlight_and_incomplete_detection() {
 #[test]
 fn hostile_input_never_panics_and_stays_bounded() {
     const TOKENS: &[&str] = &[
-        "let ", "mut ", "def ", "if ", "else ", "match ", "for ", "in ", "while ", "try ",
-        "catch ", "rust { ", ":rs ", "| ", "; ", "\n", "{", "}", "[", "]", "(", ")", "\"", "'",
-        "r#'", "'#", "$x", "$in", ".a", "?.0", "123", "1.5mb", "50ms", "==", "=~", "++", "..<",
-        "->", "=>", "# hi\n", "where ", "ls ", "-a ", "--raw ", "??", "^git ",
+        "let ", "mut ", "def ", "if ", "else ", "match ", "for ", "in ", "while ", "try ", "catch ", "rust { ", ":rs ",
+        "| ", "; ", "\n", "{", "}", "[", "]", "(", ")", "\"", "'", "r#'", "'#", "$x", "$in", ".a", "?.0", "123",
+        "1.5mb", "50ms", "==", "=~", "++", "..<", "->", "=>", "# hi\n", "where ", "ls ", "-a ", "--raw ", "??",
+        "^git ",
     ];
     check(Config::cases(256), |tape| {
         let len = tape.int_in(1..=16usize, "pieces");
@@ -1110,14 +1093,8 @@ fn sleep_builtin_and_nushell_duration_units() {
     assert_eq!(host.now.utc_ns - before, 15_250_000_000);
 
     // Format durations cleanly without spaces (`15sec`, `500ms`).
-    assert_eq!(
-        host.run("15sec", st.fork()).value.to_display_string(alloc()).as_str(),
-        "15sec"
-    );
-    assert_eq!(
-        host.run("2m + 30secs", st.fork()).value,
-        Value::Duration(Nanos(150_000_000_000))
-    );
+    assert_eq!(host.run("15sec", st.fork()).value.to_display_string(alloc()).as_str(), "15sec");
+    assert_eq!(host.run("2m + 30secs", st.fork()).value, Value::Duration(Nanos(150_000_000_000)));
 }
 
 #[test]
@@ -1169,10 +1146,7 @@ fn regex_parses_escaped_class_members_and_validates_every_branch() {
 
 #[test]
 fn external_argv_preserves_attached_flag_values_and_separate_words() {
-    let mut machine = Machine::new(
-        "^tool --format='one 二' -f='' --output 'a b' ./dest -- --literal=ok",
-        base_state(),
-    );
+    let mut machine = Machine::new("^tool --format='one 二' -f='' --output 'a b' ./dest -- --literal=ok", base_state());
     let Step::Need(Request::SpawnExternal { args, .. }) = machine.step() else {
         panic!("expected external command");
     };
@@ -1241,31 +1215,19 @@ fn rm_defaults_to_trash_and_parses_permanent_flag() {
 
     let r1 = host.run("rm hello.txt", st.fork());
     assert_eq!(r1.exit_code, 0, "got {:?}", r1.value);
-    assert_eq!(
-        host.rm_ops.last(),
-        Some(&(StdString::from("/work/hello.txt"), false, false, false))
-    );
+    assert_eq!(host.rm_ops.last(), Some(&(StdString::from("/work/hello.txt"), false, false, false)));
 
     let r2 = host.run("rm --permanent data.json", st.fork());
     assert_eq!(r2.exit_code, 0, "got {:?}", r2.value);
-    assert_eq!(
-        host.rm_ops.last(),
-        Some(&(StdString::from("/work/data.json"), false, false, true))
-    );
+    assert_eq!(host.rm_ops.last(), Some(&(StdString::from("/work/data.json"), false, false, true)));
 
     let r3 = host.run("rm -P Cargo.toml", st.fork());
     assert_eq!(r3.exit_code, 0, "got {:?}", r3.value);
-    assert_eq!(
-        host.rm_ops.last(),
-        Some(&(StdString::from("/work/Cargo.toml"), false, false, true))
-    );
+    assert_eq!(host.rm_ops.last(), Some(&(StdString::from("/work/Cargo.toml"), false, false, true)));
 
     let r4 = host.run("rm -rfP src", st.fork());
     assert_eq!(r4.exit_code, 0, "got {:?}", r4.value);
-    assert_eq!(
-        host.rm_ops.last(),
-        Some(&(StdString::from("/work/src"), true, true, true))
-    );
+    assert_eq!(host.rm_ops.last(), Some(&(StdString::from("/work/src"), true, true, true)));
 
     // Spec documents `-P` and `--permanent`.
     let Some(spec) = crate::builtins::find_spec("rm") else { panic!("missing rm spec") };
@@ -1279,15 +1241,9 @@ fn tree_builtin_builds_hierarchical_dataframe() {
     // Extend FakeHost with a nested directory under `/work/src/sub` to test 3 levels and connectors.
     host.dirs.insert(
         "/work/src".into(),
-        alloc::vec![
-            ("main.rs".into(), FileKind::File, 4096),
-            ("sub".into(), FileKind::Dir, 64),
-        ],
+        alloc::vec![("main.rs".into(), FileKind::File, 4096), ("sub".into(), FileKind::Dir, 64),],
     );
-    host.dirs.insert(
-        "/work/src/sub".into(),
-        alloc::vec![("deep.rs".into(), FileKind::File, 512)],
-    );
+    host.dirs.insert("/work/src/sub".into(), alloc::vec![("deep.rs".into(), FileKind::File, 512)]);
     let st = base_state();
 
     // Spec registered with all documented flags.
@@ -1310,10 +1266,7 @@ fn tree_builtin_builds_hierarchical_dataframe() {
     };
     assert!(!tbl.default_grid);
     let col_names: StdVec<&str> = tbl.columns.iter().map(|name| name.as_ref()).collect();
-    assert_eq!(
-        col_names,
-        alloc::vec!["name", "size", "modified", "type", "path", "tree_prefix", "depth"]
-    );
+    assert_eq!(col_names, alloc::vec!["name", "size", "modified", "type", "path", "tree_prefix", "depth"]);
     assert_eq!(tbl.col_display(0), crate::ColDisplay::TreeEntry);
     assert_eq!(tbl.col_display(1), crate::ColDisplay::FileSize);
     assert_eq!(tbl.col_display(2), crate::ColDisplay::HumanTime);
@@ -1418,10 +1371,7 @@ fn dot_subject_queries_previous_output_pipeline_and_rows() {
     let mut st = EngineState::new("/work", &[], alloc());
 
     // 1. Seed `$_` with a Cargo.toml-like nested record and query `.package.version` directly!
-    let r0 = host.run(
-        r#"{ package: { name: "hello-world", version: "0.1.0", edition: "blaze-2026.11" } }"#,
-        st.fork(),
-    );
+    let r0 = host.run(r#"{ package: { name: "hello-world", version: "0.1.0", edition: "blaze-2026.11" } }"#, st.fork());
     assert_eq!(r0.exit_code, 0);
     st.set_var("_", r0.value.share(), false);
 
@@ -1500,10 +1450,7 @@ fn schema_infers_nested_lockfile_types_patterns_and_histograms() {
     assert_eq!(fields.get_by_name(src_row, "total"), Some(&Value::Int(4)));
     let sz_row = find_row(".package.size");
     assert!(
-        fields
-            .get_by_name(sz_row, "hist")
-            .and_then(Value::as_str)
-            .is_some_and(|h| h.starts_with("num:")),
+        fields.get_by_name(sz_row, "hist").and_then(Value::as_str).is_some_and(|h| h.starts_with("num:")),
         "numeric column must emit histogram"
     );
 

@@ -1,9 +1,9 @@
 //! The world's standard streams and trust data.
 
 use alloc::{string::String, sync::Arc};
-use core::fmt;
 use blaze_name::Authority;
 use blaze_stop::Stopped;
+use core::fmt;
 
 /// The bytes a world holds for each of its two streams before writing them: every write to a
 /// pipe or a file but a flush's is exactly this long. Eight KiB: std's `BufWriter`'s size, and

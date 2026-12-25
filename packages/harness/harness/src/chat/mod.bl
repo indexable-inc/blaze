@@ -98,15 +98,15 @@ use crate::err::{self, Context, Error};
 use crate::proto::{self, Body, Event, H, Str};
 use crate::sync::Mutex;
 use blaze_data::value;
+use blaze_tasks::sync::broadcast;
+use core::sync::atomic::{AtomicBool, Ordering};
 use harness_proto::event::Kind;
 use harness_proto::{log, migrate};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use blaze_tasks::sync::broadcast;
 
 /// harness-chat's reducer, its state in [`H`].
 pub type Transcript = harness_chat::Transcript<H>;
@@ -193,7 +193,10 @@ fn open_picture(path: &str, remaining: &mut u64) -> err::Result<(std::fs::File, 
     use std::os::unix::fs::OpenOptionsExt;
     // A path can be replaced between validation and sending. Never wait for a FIFO writer.
     let flags = blaze_sys::posix::io::OpenFlags::NONBLOCK;
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(i32::from_ne_bytes(flags.bits().to_ne_bytes())).open(path)
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(i32::from_ne_bytes(flags.bits().to_ne_bytes()))
+        .open(path)
         .with_context(|| format!("opening picture {path}"))?;
     let meta = file.metadata().with_context(|| format!("inspecting picture {path}"))?;
     if !meta.is_file() {
@@ -303,9 +306,12 @@ fn migrate_one(oid: &str, a: H) -> err::Result<()> {
     let converts = steps.iter().any(|s| matches!(s, migrate::Step::WriteTmp(_)));
     for step in steps.iter() {
         match step {
-            migrate::Step::WriteTmp(b) => std::fs::write(&tmp, b.as_slice()).with_context(|| format!("writing {}", tmp.display()))?,
+            migrate::Step::WriteTmp(b) => {
+                std::fs::write(&tmp, b.as_slice()).with_context(|| format!("writing {}", tmp.display()))?
+            }
             migrate::Step::SyncTmp => File::open(&tmp)?.sync_all().with_context(|| format!("fsync {}", tmp.display()))?,
-            migrate::Step::Rename => std::fs::rename(&tmp, &chat).with_context(|| format!("renaming {} over {}", tmp.display(), chat.display()))?,
+            migrate::Step::Rename => std::fs::rename(&tmp, &chat)
+                .with_context(|| format!("renaming {} over {}", tmp.display(), chat.display()))?,
             migrate::Step::SyncDir => File::open(&dir)?.sync_all().with_context(|| format!("fsync {}", dir.display()))?,
             migrate::Step::Mark => crate::db::set_meta(oid, "chat_log", &value!(in a; harness_proto::SCHEMA), a),
         }
@@ -367,7 +373,9 @@ impl Store {
             }
         }
         self.transcript.apply(ev);
-        if matches!(&ev.body, Body::Context(_)) { self.context_updated_ms = ev.ts; }
+        if matches!(&ev.body, Body::Context(_)) {
+            self.context_updated_ms = ev.ts;
+        }
         match slot.and_then(|i| self.replay.get_mut(i)) {
             Some(entry) => *entry = Some(frame),
             None => self.replay.push(Some(frame)),
@@ -415,7 +423,8 @@ pub struct Chat {
 }
 
 pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
@@ -431,7 +440,8 @@ impl Chat {
     pub fn open(oid: &str, dir: &Path, adapter: Box<dyn Adapter>, a: H) -> err::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("chat");
-        let bytes = std::fs::read(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(Vec::new()) } else { Err(e) })?;
+        let bytes = std::fs::read(&path)
+            .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(Vec::new()) } else { Err(e) })?;
         if log::unstarted(&bytes) {
             // New, or cut inside its magic by a crash: nothing recorded yet.
             std::fs::write(&path, log::MAGIC).with_context(|| format!("starting {}", path.display()))?;
@@ -439,7 +449,8 @@ impl Chat {
         let l = log::read(&bytes, a).map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
         let file = std::fs::OpenOptions::new().append(true).open(&path)?;
         if let Some((at, len)) = l.torn {
-            let end = u64::try_from(l.end).with_context(|| format!("invalid log offset {} in {}", l.end, path.display()))?;
+            let end =
+                u64::try_from(l.end).with_context(|| format!("invalid log offset {} in {}", l.end, path.display()))?;
             file.set_len(end).with_context(|| format!("cutting the torn tail off {}", path.display()))?;
             eprintln!("{oid} chat: {len} bytes at {at} of its log are a torn frame (a crash mid-append); cut off");
         }
@@ -458,7 +469,11 @@ impl Chat {
             match &r.event {
                 Ok(ev) => store.absorb(r.frame.into(), ev),
                 Err(e) => {
-                    let why = format!("record {} of this chat's log ({} bytes) is not an event ({e}); skipped", r.n, r.frame.len());
+                    let why = format!(
+                        "record {} of this chat's log ({} bytes) is not an event ({e}); skipped",
+                        r.n,
+                        r.frame.len()
+                    );
                     eprintln!("{oid} chat: {why}");
                     let ev = Event { ts: 0, body: error(&why, a) };
                     store.replay.push(Some(Arc::from(ev.frame(a)?.as_slice())));
@@ -502,7 +517,9 @@ impl Chat {
     pub fn context_summary(&self) -> Option<harness_proto::msg::ContextSummary> {
         let st = self.store.lock();
         st.transcript.context.as_ref().map(|c| harness_proto::msg::ContextSummary {
-            used: c.used, window: c.window, updated_ms: st.context_updated_ms,
+            used: c.used,
+            window: c.window,
+            updated_ms: st.context_updated_ms,
         })
     }
 
@@ -524,7 +541,12 @@ impl Chat {
     /// Nothing to choose; no agent of its kind has listed models yet; a model the list lacks or an effort that model does
     /// not take (each naming the chat, the value and what it offers); the adapter's refusal.
     pub fn choose(
-        &self, kind: &str, model: Option<&str>, effort: Option<&str>, live: bool, tx: &broadcast::Sender<Ev>,
+        &self,
+        kind: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        live: bool,
+        tx: &broadcast::Sender<Ev>,
     ) -> err::Result<Vec<String>> {
         let oid = &self.oid;
         let (model, effort) = (model.filter(|m| !m.is_empty()), effort.filter(|e| !e.is_empty()));
@@ -544,25 +566,44 @@ impl Chat {
                 t.models.as_slice()
             };
             if listed.is_empty() {
-                return Err(Error::msg(format!("chat {oid}: no {kind} has listed its models to harness yet; the list arrives when a {kind} chat starts")));
+                return Err(Error::msg(format!(
+                    "chat {oid}: no {kind} has listed its models to harness yet; the list arrives when a {kind} chat starts"
+                )));
             }
             let ids = || listed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", ");
             let target = match model {
-                Some(m) => Some(listed.iter().find(|c| c.id == m).ok_or_else(|| Error::msg(format!("chat {oid}'s agent offers no model {m:?} (it offers {})", ids())))?),
-                None => [t.chosen_model.as_str(), t.model.as_str()].into_iter().find_map(|m| listed.iter().find(|c| c.is(m))),
+                Some(m) => Some(listed.iter().find(|c| c.id == m).ok_or_else(|| {
+                    Error::msg(format!("chat {oid}'s agent offers no model {m:?} (it offers {})", ids()))
+                })?),
+                None => [t.chosen_model.as_str(), t.model.as_str()]
+                    .into_iter()
+                    .find_map(|m| listed.iter().find(|c| c.is(m))),
             };
             if let Some(e) = effort {
                 let Some(target) = target else {
-                    return Err(Error::msg(format!("chat {oid} runs model {:?}, which is not among the models its agent listed ({}), so its effort is not known to take {e:?}", t.model, ids())));
+                    return Err(Error::msg(format!(
+                        "chat {oid} runs model {:?}, which is not among the models its agent listed ({}), so its effort is not known to take {e:?}",
+                        t.model,
+                        ids()
+                    )));
                 };
                 if !target.efforts.iter().any(|x| x == e) {
-                    let takes = if target.efforts.is_empty() { "takes no effort".to_owned() } else { format!("takes {}", target.efforts.as_slice().join(", ")) };
+                    let takes = if target.efforts.is_empty() {
+                        "takes no effort".to_owned()
+                    } else {
+                        format!("takes {}", target.efforts.as_slice().join(", "))
+                    };
                     return Err(Error::msg(format!("chat {oid}'s model {} {takes}, not {e:?}", target.id)));
                 }
             }
-            let choice = Body::Choice { model: proto::opt_text(model, self.a), effort: proto::opt_text(effort, self.a) };
+            let choice =
+                Body::Choice { model: proto::opt_text(model, self.a), effort: proto::opt_text(effort, self.a) };
             let event = st.prepare(oid, choice)?;
-            let lines = if live { st.adapter.choose(model, effort).map_err(|why| Error::msg(format!("chat {oid}: {why}")))? } else { Vec::new() };
+            let lines = if live {
+                st.adapter.choose(model, effort).map_err(|why| Error::msg(format!("chat {oid}: {why}")))?
+            } else {
+                Vec::new()
+            };
             self.record_locked(st, event, tx);
             lines
         };
@@ -573,7 +614,12 @@ impl Chat {
     /// no turn of which reached its agent: Claude writes a conversation only once a turn runs, so there is none to
     /// resume and a relaunch starts it instead.
     pub fn agent_spoke(&self) -> bool {
-        self.store.lock().transcript.items.iter().any(|i| matches!(i, Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. }))
+        self.store
+            .lock()
+            .transcript
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. }))
     }
 
     /// The agent's own id for this conversation (what resumes it), when its log said one.
@@ -618,7 +664,9 @@ impl Chat {
     pub fn user_lines(&self, text: &str, images: &[String], tx: &broadcast::Sender<Ev>) -> err::Result<Vec<String>> {
         // Admission, recording and enqueueing must agree even with concurrent senders.
         let mut st = self.store.lock();
-        st.adapter.check_turn(text, images).map_err(|why| Error::msg(format!("chat {}: {why}, message not sent", self.oid)))?;
+        st.adapter
+            .check_turn(text, images)
+            .map_err(|why| Error::msg(format!("chat {}: {why}, message not sent", self.oid)))?;
         let user = Body::User { text: proto::text(text, self.a), images: proto::texts(images, self.a) };
         let user = st.prepare(&self.oid, user)?;
         let busy = st.prepare(&self.oid, Body::Busy { busy: true })?;
@@ -788,7 +836,10 @@ mod tests {
             out += &proto::describe(w, a);
         }
         for (b, d) in t.details.iter() {
-            out += &format!("\n{b}: {} {} {:?} {} {} {:?} {:?} {}", d.cell, d.status, d.ms, d.code, d.dropped, *d.value, *d.ui, d.logs);
+            out += &format!(
+                "\n{b}: {} {} {:?} {} {} {:?} {:?} {}",
+                d.cell, d.status, d.ms, d.code, d.dropped, *d.value, *d.ui, d.logs
+            );
             for e in d.effects.iter() {
                 out += &format!(
                     " [{} {} {} {} {} {:?} {:?} {} {:?}]",
@@ -893,7 +944,10 @@ mod tests {
             let (history, _) = back.history_and_subscribe(&tx);
             let parsed = log::read(&log, h())?;
             let live_frames: std::collections::HashSet<&[u8]> = parsed.records.iter().map(|r| r.frame).collect();
-            assert!(history.iter().all(|f| live_frames.contains(&f[..])), "every replayed frame is a live frame as it was sent");
+            assert!(
+                history.iter().all(|f| live_frames.contains(&f[..])),
+                "every replayed frame is a live frame as it was sent"
+            );
             let mut restored = Transcript::new_in(h());
             assert!(restored.feed(&history.concat()).is_clean());
             let want = digest(live);
@@ -904,11 +958,19 @@ mod tests {
             assert!(summary == chat.context_summary(), "list context metadata restores from the same log events");
             let expected = live.context.as_ref().map(|c| (c.used, c.window));
             assert_eq!(summary.map(|c| (c.used, c.window)), expected);
-            let latest_context_ts = parsed.records.iter().filter_map(|r| match &r.event {
-                Ok(Event { ts, body: Body::Context(_), .. }) => Some(*ts),
-                Ok(_) | Err(_) => None,
-            }).last();
-            assert_eq!(summary.map(|c| c.updated_ms), latest_context_ts, "freshness is the recorded event time, not restore time");
+            let latest_context_ts = parsed
+                .records
+                .iter()
+                .filter_map(|r| match &r.event {
+                    Ok(Event { ts, body: Body::Context(_), .. }) => Some(*ts),
+                    Ok(_) | Err(_) => None,
+                })
+                .last();
+            assert_eq!(
+                summary.map(|c| c.updated_ms),
+                latest_context_ts,
+                "freshness is the recorded event time, not restore time"
+            );
             let (again, _) = chat.history_and_subscribe(&tx);
             assert_eq!(history, again, "a reattach to the live chat sends the restore's history, byte for byte");
             Ok(back)
@@ -917,13 +979,18 @@ mod tests {
         let (first, second) = evs.split_at_checked(19).context("missing second turn")?;
         for ev in first {
             let changed = chat.record(ev.clone(), &tx);
-            if matches!(ev, Body::Context(_)) { assert!(changed, "a context-only update must wake list watchers"); }
+            if matches!(ev, Body::Context(_)) {
+                assert!(changed, "a context-only update must wake list watchers");
+            }
         }
         let got = drain(&mut rx);
         assert!(live.feed(&got).is_clean());
         feed.extend_from_slice(&got);
         assert_eq!(live.items.len(), 5, "{:#?}", live.items);
-        assert!(matches!(live.items.get(2), Some(Item::Text { text, .. }) if text == "Counting."), "the text before the call it streamed beside");
+        assert!(
+            matches!(live.items.get(2), Some(Item::Text { text, .. }) if text == "Counting."),
+            "the text before the call it streamed beside"
+        );
         assert_eq!((live.title.as_str(), live.session_id.as_str(), live.busy), ("count the files", "9f2c", false));
         assert_eq!(chat.context_summary().map(|c| (c.used, c.window)), Some((12000, 200000)));
         let back = check(&chat, &live, &feed)?;
@@ -931,7 +998,9 @@ mod tests {
         drop(chat);
         for ev in second {
             let changed = back.record(ev.clone(), &tx);
-            if matches!(ev, Body::Context(_)) { assert!(changed, "a context-only update must wake list watchers"); }
+            if matches!(ev, Body::Context(_)) {
+                assert!(changed, "a context-only update must wake list watchers");
+            }
         }
         let got = drain(&mut rx);
         assert!(live.feed(&got).is_clean());
@@ -981,11 +1050,19 @@ mod tests {
         let mut t = Transcript::new_in(h());
         assert!(t.feed(&history.concat()).is_clean());
         assert_eq!(t.title, "count the files");
-        let errors: Vec<&str> = t.items.iter().filter_map(|i| if let Item::Error { text } = i { Some(text.as_str()) } else { None }).collect();
+        let errors: Vec<&str> = t
+            .items
+            .iter()
+            .filter_map(|i| if let Item::Error { text } = i { Some(text.as_str()) } else { None })
+            .collect();
         assert_eq!(errors.len(), 2, "{:#?}", t.items);
         assert!(errors[0].starts_with("record 4 of this chat's log"), "{errors:?}");
         assert!(errors[1].contains("torn frame"), "{errors:?}");
-        assert!(t.items.iter().any(|i| matches!(i, Item::Thinking { text, .. } if text == "list them")), "the event after the bad frame stands: {:#?}", t.items);
+        assert!(
+            t.items.iter().any(|i| matches!(i, Item::Thinking { text, .. } if text == "list them")),
+            "the event after the bad frame stands: {:#?}",
+            t.items
+        );
         back.record(note("after the crash", h()), &tx);
         drop(back);
         let bytes = std::fs::read(d.join("chat"))?;
@@ -993,7 +1070,9 @@ mod tests {
         assert_eq!(l.torn, None, "the torn tail was cut off");
         let bad: Vec<usize> = l.records.iter().filter(|r| r.event.is_err()).map(|r| r.n).collect();
         assert_eq!(bad, [4], "only the bad frame is bad; the report and the next event are whole");
-        assert!(matches!(&l.records.last().context("missing final record")?.event, Ok(Event { body: Body::Note { text }, .. }) if text == "after the crash"));
+        assert!(
+            matches!(&l.records.last().context("missing final record")?.event, Ok(Event { body: Body::Note { text }, .. }) if text == "after the crash")
+        );
         std::fs::remove_dir_all(&d)?;
         Ok(())
     }
@@ -1004,7 +1083,10 @@ mod tests {
     fn an_ndjson_log_is_converted_once() -> err::Result<()> {
         let d = dir("ndjson")?;
         // Each event as its NDJSON line: its JSON object (`ev`, `ts` and its fields), as the reducer of before wrote it.
-        let lines: String = events()?.iter().map(|b| format!("{}\n", proto::describe(&Event { ts: 7, body: b.clone() }, h()))).collect();
+        let lines: String = events()?
+            .iter()
+            .map(|b| format!("{}\n", proto::describe(&Event { ts: 7, body: b.clone() }, h())))
+            .collect();
         std::fs::write(d.join("chat"), &lines)?;
         let err = Chat::open("s1", &d, Box::new(Quiet), h()).err().context("an NDJSON log is refused")?;
         assert!(format!("{err:#}").contains("NDJSON"), "{err:#}");

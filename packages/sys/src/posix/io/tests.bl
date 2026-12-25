@@ -8,30 +8,28 @@ use core::mem::offset_of;
 use std::vec::Vec;
 
 use super::{
-    Advice, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
-    CLOCK_THREAD_CPUTIME_ID, CWD, ClockId, FIONBIO, GETENTROPY_MAX, IoSlice, IoSliceMut, MapFlags,
-    MsyncFlags, O_ACCMODE, OpenFlags, PollEvents, PollFd, Prot, Timespec, Timeval, Whence,
-    clock_gettime, close, close_on_exec, dup_at_least, fd, fionbio, getentropy, madvise, mincore,
-    mmap_anonymous, mprotect, munmap, nanosleep, openat, pipe, poll, pread, pread_uninit, preadv,
-    pwrite, pwritev, read, set_close_on_exec, set_nonblocking, status_flags, write,
+    Advice, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_THREAD_CPUTIME_ID,
+    CWD, ClockId, FIONBIO, GETENTROPY_MAX, IoSlice, IoSliceMut, MapFlags, MsyncFlags, O_ACCMODE, OpenFlags, PollEvents,
+    PollFd, Prot, Timespec, Timeval, Whence, clock_gettime, close, close_on_exec, dup_at_least, fd, fionbio,
+    getentropy, madvise, mincore, mmap_anonymous, mprotect, munmap, nanosleep, openat, pipe, poll, pread, pread_uninit,
+    preadv, pwrite, pwritev, read, set_close_on_exec, set_nonblocking, status_flags, write,
+};
+#[cfg(target_os = "macos")]
+use super::{
+    AllocateFlags, CLOCK_MONOTONIC_RAW_APPROX, CLOCK_UPTIME_RAW, CLOCK_UPTIME_RAW_APPROX, F_GETPATH, Filter, Fstore,
+    IoPolicy, IoScope, Kevent, KeventFlags, NoteFlags, PosMode, Radvisory, TimeValue, Tm, event, fcntl_getpath,
+    get_io_policy, kevent, kqueue, localtime, read_advise, set_global_no_cache, set_io_policy, set_read_ahead,
 };
 #[cfg(target_os = "linux")]
 use super::{
-    CLOCK_BOOTTIME, CLOCK_MONOTONIC_COARSE, EventFlags, FallocateFlags, InotifyFlags, InotifyMask,
-    MemfdFlags, Seals, add_seals, dup, dup2, dup3, fallocate, ftruncate, memfd_create, mmap, msync,
-};
-#[cfg(target_os = "macos")]
-use super::{
-    AllocateFlags, CLOCK_MONOTONIC_RAW_APPROX, CLOCK_UPTIME_RAW, CLOCK_UPTIME_RAW_APPROX,
-    F_GETPATH, Filter, Fstore, IoPolicy, IoScope, Kevent, KeventFlags, NoteFlags, PosMode,
-    Radvisory, TimeValue, Tm, event, fcntl_getpath, get_io_policy, kevent, kqueue, localtime,
-    read_advise, set_global_no_cache, set_io_policy, set_read_ahead,
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC_COARSE, EventFlags, FallocateFlags, InotifyFlags, InotifyMask, MemfdFlags, Seals,
+    add_seals, dup, dup2, dup3, fallocate, ftruncate, memfd_create, mmap, msync,
 };
 #[cfg(target_os = "macos")]
 use super::{fd::sys_fd, mem::on_macos::sys_mem};
-use crate::test_support::{ok, some};
 use crate::Fd;
 use crate::posix::abi_number;
+use crate::test_support::{ok, some};
 
 // fcntl.h
 const NONBLOCK: c_int = if cfg!(target_os = "linux") { 2048 } else { 4 };
@@ -260,11 +258,7 @@ fn layouts_match_headers() {
         assert_eq!(offset_of!(Kevent, udata), 24, "Kevent.udata");
         layout::<TimeValue>(8, 4);
         assert_eq!(offset_of!(TimeValue, seconds), 0, "TimeValue.seconds");
-        assert_eq!(
-            offset_of!(TimeValue, microseconds),
-            4,
-            "TimeValue.microseconds",
-        );
+        assert_eq!(offset_of!(TimeValue, microseconds), 4, "TimeValue.microseconds",);
         layout::<Radvisory>(16, 8);
         assert_eq!(offset_of!(Radvisory, offset), 0, "Radvisory.offset");
         assert_eq!(offset_of!(Radvisory, count), 8, "Radvisory.count");
@@ -344,10 +338,7 @@ fn zero_pages(len: usize, flags: MapFlags) -> Result<core::ptr::NonNull<u8>, cra
 fn a_mapping_maps_and_unmaps() {
     let len = 1 << 16;
     let flags = MapFlags::SHARED.with(MapFlags::NO_RESERVE);
-    assert_eq!(
-        flags.private_anonymous(),
-        MapFlags::PRIVATE.with(MapFlags::ANONYMOUS).with(MapFlags::NO_RESERVE),
-    );
+    assert_eq!(flags.private_anonymous(), MapFlags::PRIVATE.with(MapFlags::ANONYMOUS).with(MapFlags::NO_RESERVE),);
     let at = ok(zero_pages(len, flags));
     // SAFETY: the mapping is `len` bytes, writable.
     unsafe { at.as_ptr().write(7) };
@@ -460,7 +451,14 @@ fn the_raw_descriptor_calls_answer_as_libcs() {
 #[test]
 fn a_kqueue_fires_a_user_event() {
     let kq = ok(kqueue());
-    let add = Kevent { ident: 7, filter: Filter::USER, flags: KeventFlags::ADD.with(KeventFlags::CLEAR), fflags: NoteFlags::NONE, data: 0, udata: 42 };
+    let add = Kevent {
+        ident: 7,
+        filter: Filter::USER,
+        flags: KeventFlags::ADD.with(KeventFlags::CLEAR),
+        fflags: NoteFlags::NONE,
+        data: 0,
+        udata: 42,
+    };
     assert_eq!(kevent(kq.fd(), &[add], &mut [], None), Ok(0));
     let fire = Kevent { flags: KeventFlags::NONE, fflags: NoteFlags::TRIGGER, ..add };
     let mut out = [add; 1];
@@ -535,7 +533,8 @@ fn poll_millis_rounds_up() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_memfd_takes_seals() {
-    let file = ok(memfd_create(crate::Path::new(c"blaze-sys-io"), MemfdFlags::CLOSE_ON_EXEC.with(MemfdFlags::ALLOW_SEALING)));
+    let file =
+        ok(memfd_create(crate::Path::new(c"blaze-sys-io"), MemfdFlags::CLOSE_ON_EXEC.with(MemfdFlags::ALLOW_SEALING)));
     ok(ftruncate(file.fd(), 4096));
     ok(add_seals(file.fd(), Seals::GROW.with(Seals::SHRINK)));
     assert_eq!(ftruncate(file.fd(), 8192), Err(crate::Errno::Perm));
@@ -583,10 +582,7 @@ fn pwritev_and_preadv_round_trip() {
     let path = dir.join("vec.bin");
     let cpath = ok(std::ffi::CString::new(some(path.to_str())));
 
-    let flags = OpenFlags::READ_WRITE
-        .with(OpenFlags::CREATE)
-        .with(OpenFlags::TRUNCATE)
-        .with(OpenFlags::CLOSE_ON_EXEC);
+    let flags = OpenFlags::READ_WRITE.with(OpenFlags::CREATE).with(OpenFlags::TRUNCATE).with(OpenFlags::CLOSE_ON_EXEC);
     let file = ok(openat(CWD, crate::Path::new(&cpath), flags, 0o600));
 
     assert_eq!(pwritev(file.fd(), &[IoSlice::new(b"hello "), IoSlice::new(b"world!")], 0), Ok(12));
@@ -657,10 +653,7 @@ fn macos_fcntl_cache_read_ahead_and_io_policy() {
     let csrc = ok(std::ffi::CString::new(some(src.to_str())));
     let cdir = ok(std::ffi::CString::new(some(dir.to_str())));
 
-    let flags = OpenFlags::READ_WRITE
-        .with(OpenFlags::CREATE)
-        .with(OpenFlags::TRUNCATE)
-        .with(OpenFlags::CLOSE_ON_EXEC);
+    let flags = OpenFlags::READ_WRITE.with(OpenFlags::CREATE).with(OpenFlags::TRUNCATE).with(OpenFlags::CLOSE_ON_EXEC);
     let file = ok(openat(CWD, crate::Path::new(&csrc), flags, 0o600));
     let payload = [0x5au8; 4096];
     assert_eq!(pwrite(file.fd(), &payload, 0), Ok(payload.len()));

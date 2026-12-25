@@ -102,12 +102,7 @@ fn is_all_zero(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == 0)
 }
 
-fn decode_slot(
-    bytes: &[u8],
-    expected_magic: [u8; 8],
-    expected_version: u32,
-    verify_digest: bool,
-) -> SlotStatus {
+fn decode_slot(bytes: &[u8], expected_magic: [u8; 8], expected_version: u32, verify_digest: bool) -> SlotStatus {
     if bytes.len() != SUPERBLOCK_PAGE_BYTES {
         return SlotStatus::Corrupt;
     }
@@ -122,13 +117,9 @@ fn decode_slot(
         return SlotStatus::Corrupt;
     }
 
-    let (Some(ver_b), Some(flags_b), Some(gen_b), Some(len_b), Some(res_b)) = (
-        bytes.get(8..12),
-        bytes.get(12..16),
-        bytes.get(16..24),
-        bytes.get(24..28),
-        bytes.get(28..32),
-    ) else {
+    let (Some(ver_b), Some(flags_b), Some(gen_b), Some(len_b), Some(res_b)) =
+        (bytes.get(8..12), bytes.get(12..16), bytes.get(16..24), bytes.get(24..28), bytes.get(28..32))
+    else {
         return SlotStatus::Corrupt;
     };
 
@@ -155,11 +146,7 @@ fn decode_slot(
     let plen = idx(payload_len);
     let reserved = u32::from_le_bytes(res_arr);
 
-    if version != expected_version
-        || generation == 0
-        || reserved != 0
-        || plen > SUPERBLOCK_MAX_PAYLOAD
-    {
+    if version != expected_version || generation == 0 || reserved != 0 || plen > SUPERBLOCK_MAX_PAYLOAD {
         return SlotStatus::Corrupt;
     }
 
@@ -178,10 +165,9 @@ fn decode_slot(
     }
 
     let mut payload = [0u8; SUPERBLOCK_MAX_PAYLOAD];
-    if let (Some(dst), Some(src)) = (
-        payload.get_mut(..plen),
-        bytes.get(SUPERBLOCK_HEADER_BYTES..SUPERBLOCK_HEADER_BYTES + plen),
-    ) {
+    if let (Some(dst), Some(src)) =
+        (payload.get_mut(..plen), bytes.get(SUPERBLOCK_HEADER_BYTES..SUPERBLOCK_HEADER_BYTES + plen))
+    {
         dst.copy_from_slice(src);
     } else {
         return SlotStatus::Corrupt;
@@ -233,11 +219,7 @@ pub struct AlternatingSuperblock<P: Planted<StoragePlant> = NoPlant> {
 impl AlternatingSuperblock<NoPlant> {
     /// Opens the alternating superblock on `io` (`LBA 0` and `LBA 1`), verifying BLAKE3 digests
     /// and selecting the highest valid generation.
-    pub fn open<B: BlockIo>(
-        io: &mut B,
-        expected_magic: [u8; 8],
-        expected_version: u32,
-    ) -> Result<Self, BlockError> {
+    pub fn open<B: BlockIo>(io: &mut B, expected_magic: [u8; 8], expected_version: u32) -> Result<Self, BlockError> {
         Self::open_planted(io, expected_magic, expected_version, NoPlant)
     }
 }
@@ -276,22 +258,14 @@ impl<P: Planted<StoragePlant>> AlternatingSuperblock<P> {
             // leaves (Empty, Corrupt), which cleanly recovers the fresh gen 0 state.
             (SlotStatus::Empty, SlotStatus::Corrupt) => fresh,
             (SlotStatus::Valid(a), SlotStatus::Valid(b)) => {
-                if b.header.generation > a.header.generation {
-                    b
-                } else {
-                    a
-                }
+                if b.header.generation > a.header.generation { b } else { a }
             }
             (SlotStatus::Valid(a), SlotStatus::Empty | SlotStatus::Corrupt) => a,
             (SlotStatus::Empty | SlotStatus::Corrupt, SlotStatus::Valid(b)) => b,
             // Both corrupt, or LBA 0 corrupt while LBA 1 is empty (impossible without corruption):
             // refuse loudly, never silently start empty.
             (SlotStatus::Corrupt, SlotStatus::Corrupt | SlotStatus::Empty) => {
-                return Err(core_error(
-                    BlockOp::Open,
-                    Some(Range { at: Lba(0), len: Blocks(2) }),
-                    BlockKind::NoHead,
-                ));
+                return Err(core_error(BlockOp::Open, Some(Range { at: Lba(0), len: Blocks(2) }), BlockKind::NoHead));
             }
         };
 
@@ -333,12 +307,7 @@ impl<P: Planted<StoragePlant>> AlternatingSuperblock<P> {
     /// 3. `io.sync_all()` — makes the new generation durable before returning `Ok(next_gen)`.
     ///
     /// On error (including simulated power loss), the in-memory `state` is left unchanged.
-    pub fn commit_flip<B: BlockIo>(
-        &mut self,
-        io: &mut B,
-        flags: u32,
-        payload: &[u8],
-    ) -> Result<u64, BlockError> {
+    pub fn commit_flip<B: BlockIo>(&mut self, io: &mut B, flags: u32, payload: &[u8]) -> Result<u64, BlockError> {
         let next_gen = self.state.header.generation.checked_add(1).ok_or_else(|| {
             core_error(BlockOp::Write, None, BlockKind::InvalidArg { what: "superblock generation overflow" })
         })?;
@@ -364,13 +333,8 @@ impl<P: Planted<StoragePlant>> AlternatingSuperblock<P> {
         // Step 3: Superblock durability barrier before acknowledging the commit.
         io.sync_all()?;
 
-        self.state.header = SuperblockHeader {
-            magic: self.magic,
-            version: self.version,
-            flags,
-            generation: next_gen,
-            payload_len,
-        };
+        self.state.header =
+            SuperblockHeader { magic: self.magic, version: self.version, flags, generation: next_gen, payload_len };
         self.state.payload.fill(0);
         self.state.payload[..payload.len()].copy_from_slice(payload);
 

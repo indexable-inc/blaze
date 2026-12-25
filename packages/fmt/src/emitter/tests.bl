@@ -26,11 +26,7 @@ fn emit(emitter: &mut Emitter<'_>, original: &str, formatted: &str) -> (EmitterR
     ok(emitter.emit_header(&mut out));
     let result = ok(emitter.emit_formatted_file(
         &mut out,
-        FormattedFile {
-            filename: &filename,
-            original_text: original,
-            formatted_text: formatted,
-        },
+        FormattedFile { filename: &filename, original_text: original, formatted_text: formatted },
     ));
     ok(emitter.emit_footer(&mut out));
     (result, ok(String::from_utf8(out)))
@@ -87,11 +83,10 @@ fn check_backup(initial: Option<&str>, expected: io::ErrorKind) {
         ok(fs::remove_file(&saved));
     }
     let mut emitter = Emitter::Files { print_names: false, backup: true };
-    ok(emitter.emit_formatted_file(&mut io::sink(), FormattedFile {
-        filename: &FileName::Real(source.clone()),
-        original_text: ORIGINAL,
-        formatted_text: formatted,
-    }));
+    ok(emitter.emit_formatted_file(
+        &mut io::sink(),
+        FormattedFile { filename: &FileName::Real(source.clone()), original_text: ORIGINAL, formatted_text: formatted },
+    ));
 
     assert_eq!(output.write("edition = \"2024\"\n").unwrap_err().kind(), expected);
     assert_eq!(ok(fs::read_to_string(&saved)), ORIGINAL);
@@ -232,11 +227,7 @@ fn checkstyle_escapes_both_attributes() {
 fn diff_propagates_session_write_failure() {
     let mut emitter = Emitter::new(&config(EmitMode::Diff), blaze_own::testing::heap().alloc());
     let mut out: &mut [u8] = &mut [];
-    let file = FormattedFile {
-        filename: &FileName::Stdin,
-        original_text: "a\n",
-        formatted_text: "b\n",
-    };
+    let file = FormattedFile { filename: &FileName::Stdin, original_text: "a\n", formatted_text: "b\n" };
     assert_eq!(emitter.emit_formatted_file(&mut out, file).unwrap_err().kind(), io::ErrorKind::WriteZero);
 }
 

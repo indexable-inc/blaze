@@ -11,10 +11,13 @@
 
 use blaze_own::text::format_into;
 
+use blaze_cert::Guarded;
 use blaze_cert::bv_lrat::{BvCounterexample, BvOpts};
 use blaze_cert::pcc::{VerifiedArtifact, serialize_envelope};
-use blaze_cert::Guarded;
-use blaze_own::{Alloc, cap::{String, Vec}};
+use blaze_own::{
+    Alloc,
+    cap::{String, Vec},
+};
 
 use super::cert_text;
 
@@ -38,11 +41,7 @@ pub struct RewriteRuleReport<'a> {
     pub pcc_wire: Option<Guarded<'a, String>>,
 }
 
-fn format_counterexample<'a>(
-    prefix: &str,
-    ce: &BvCounterexample<'_>,
-    alloc: Alloc<'a>,
-) -> Guarded<'a, String> {
+fn format_counterexample<'a>(prefix: &str, ce: &BvCounterexample<'_>, alloc: Alloc<'a>) -> Guarded<'a, String> {
     let mut out = cert_text(alloc, format_args!("{prefix}: counterexample ["));
     let mut first = true;
     for (name, width, val) in ce.bv_values.as_slice() {
@@ -94,9 +93,7 @@ fn check_rewrite_rule<'a, const N: usize>(
     let before = match build_lir_fn(params, ret, alloc, build_before) {
         Ok(f) => f,
         Err(err) => {
-            let summary = cert_text(alloc, format_args!(
-                "failed to build `before` LIR for `{name}`: {err}"
-            ));
+            let summary = cert_text(alloc, format_args!("failed to build `before` LIR for `{name}`: {err}"));
             return RewriteRuleReport {
                 name: name_owned,
                 is_planted_control,
@@ -110,9 +107,7 @@ fn check_rewrite_rule<'a, const N: usize>(
     let after = match build_lir_fn(params, ret, alloc, build_after) {
         Ok(f) => f,
         Err(err) => {
-            let summary = cert_text(alloc, format_args!(
-                "failed to build `after` LIR for `{name}`: {err}"
-            ));
+            let summary = cert_text(alloc, format_args!("failed to build `after` LIR for `{name}`: {err}"));
             return RewriteRuleReport {
                 name: name_owned,
                 is_planted_control,
@@ -141,9 +136,12 @@ fn check_rewrite_rule<'a, const N: usize>(
             }
             BvTranslationVerdict::Certified(cert) => {
                 let steps = cert.verified.checked_steps();
-                let summary = cert_text(alloc, format_args!(
-                    "SOUNDNESS FAILURE: planted control `{name}` was erroneously certified ({steps} LRAT steps)"
-                ));
+                let summary = cert_text(
+                    alloc,
+                    format_args!(
+                        "SOUNDNESS FAILURE: planted control `{name}` was erroneously certified ({steps} LRAT steps)"
+                    ),
+                );
                 RewriteRuleReport {
                     name: name_owned,
                     is_planted_control: true,
@@ -154,9 +152,10 @@ fn check_rewrite_rule<'a, const N: usize>(
                 }
             }
             BvTranslationVerdict::BudgetExceeded { conflicts } => {
-                let summary = cert_text(alloc, format_args!(
-                    "planted control `{name}` exceeded conflict budget after {conflicts} conflicts"
-                ));
+                let summary = cert_text(
+                    alloc,
+                    format_args!("planted control `{name}` exceeded conflict budget after {conflicts} conflicts"),
+                );
                 RewriteRuleReport {
                     name: name_owned,
                     is_planted_control: true,
@@ -167,9 +166,7 @@ fn check_rewrite_rule<'a, const N: usize>(
                 }
             }
             BvTranslationVerdict::Refused { reason } => {
-                let summary = cert_text(alloc, format_args!(
-                    "planted control `{name}` refused: {}", reason.as_str()
-                ));
+                let summary = cert_text(alloc, format_args!("planted control `{name}` refused: {}", reason.as_str()));
                 RewriteRuleReport {
                     name: name_owned,
                     is_planted_control: true,
@@ -184,13 +181,16 @@ fn check_rewrite_rule<'a, const N: usize>(
         match verdict {
             BvTranslationVerdict::Certified(cert) => {
                 let pcc_wire = with alloc = alloc { serialize_envelope(&cert.envelope) };
-                let summary = cert_text(alloc, format_args!(
-                    "certified ({} vars, {} clauses, {} LRAT steps, fresh={})",
-                    cert.lrat_cert.num_vars,
-                    cert.lrat_cert.num_orig_clauses,
-                    cert.verified.checked_steps(),
-                    cert.lrat_cert.fresh_verified,
-                ));
+                let summary = cert_text(
+                    alloc,
+                    format_args!(
+                        "certified ({} vars, {} clauses, {} LRAT steps, fresh={})",
+                        cert.lrat_cert.num_vars,
+                        cert.lrat_cert.num_orig_clauses,
+                        cert.verified.checked_steps(),
+                        cert.lrat_cert.fresh_verified,
+                    ),
+                );
                 RewriteRuleReport {
                     name: name_owned,
                     is_planted_control: false,
@@ -212,9 +212,8 @@ fn check_rewrite_rule<'a, const N: usize>(
                 }
             }
             BvTranslationVerdict::BudgetExceeded { conflicts } => {
-                let summary = cert_text(alloc, format_args!(
-                    "conflict budget exceeded for `{name}` after {conflicts} conflicts"
-                ));
+                let summary =
+                    cert_text(alloc, format_args!("conflict budget exceeded for `{name}` after {conflicts} conflicts"));
                 RewriteRuleReport {
                     name: name_owned,
                     is_planted_control: false,
@@ -250,9 +249,8 @@ pub const fn scalar_int_width_tag(ty: Ty) -> &'static str {
             Scalar::I16 => "i16",
             Scalar::I32 => "i32",
             Scalar::I64 => "i64",
-            Scalar::None | Scalar::I1 | Scalar::I128 | Scalar::F16 | Scalar::F32
-            | Scalar::F64 | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler
-            | Scalar::Tlas => "int",
+            Scalar::None | Scalar::I1 | Scalar::I128 | Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128
+            | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => "int",
         },
         Form::Vector | Form::Scalable | Form::Compound => "int",
     }
@@ -826,10 +824,8 @@ fn push_width_rewrite_rules<'a>(
 /// Certifies all 23 width-polymorphic 2's-complement scalar integer rewrite rules PLUS 4 planted
 /// subtle 2's-complement miscompilation controls for a specific scalar integer width
 /// (`Ty::I8`, `Ty::I16`, `Ty::I32`, or `Ty::I64`).
-pub fn verify_optimizer_rewrite_suite_for_width<'a>(
-    ty: Ty,
-    width_tag: &str,
-) -> Vec<RewriteRuleReport<'a>> using alloc: Alloc<'a> {
+pub fn verify_optimizer_rewrite_suite_for_width<'a>(ty: Ty, width_tag: &str) -> Vec<RewriteRuleReport<'a>>
+using alloc: Alloc<'a> {
     let opts = BvOpts::default_fast();
     let mut reports = crate::guard_vec(Vec::with_capacity(27), alloc);
     push_width_rewrite_rules(ty, width_tag, opts, alloc, |r| {
@@ -884,8 +880,7 @@ mod tests {
     use blaze_own::{Erased, testing::TestHeap};
 
     use super::{
-        SCALAR_INT_TYS, scalar_int_width_tag, verify_optimizer_rewrite_suite,
-        verify_optimizer_rewrite_suite_for_width,
+        SCALAR_INT_TYS, scalar_int_width_tag, verify_optimizer_rewrite_suite, verify_optimizer_rewrite_suite_for_width,
     };
 
     #[test]
@@ -894,11 +889,7 @@ mod tests {
         let alloc = erased.handle();
         let reports = crate::guard_vec(with alloc = alloc { verify_optimizer_rewrite_suite() }, alloc);
 
-        assert_eq!(
-            reports.len(),
-            109,
-            "expected 93 certified rules across i8/i16/i32/i64 + 16 planted controls"
-        );
+        assert_eq!(reports.len(), 109, "expected 93 certified rules across i8/i16/i32/i64 + 16 planted controls");
 
         let effects = EffectManifest::pure_total();
         let mut certified_count: usize = 0;
@@ -959,15 +950,9 @@ mod tests {
         let alloc = erased.handle();
         for ty in SCALAR_INT_TYS {
             let width_tag = scalar_int_width_tag(ty);
-            let reports = crate::guard_vec(
-                with alloc = alloc { verify_optimizer_rewrite_suite_for_width(ty, width_tag) },
-                alloc,
-            );
-            assert_eq!(
-                reports.len(),
-                27,
-                "width `{width_tag}` must check 23 positive rules + 4 planted controls"
-            );
+            let reports =
+                crate::guard_vec(with alloc = alloc { verify_optimizer_rewrite_suite_for_width(ty, width_tag) }, alloc);
+            assert_eq!(reports.len(), 27, "width `{width_tag}` must check 23 positive rules + 4 planted controls");
             let mut pos = 0usize;
             let mut planted = 0usize;
             for report in reports.as_slice() {

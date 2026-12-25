@@ -19,7 +19,12 @@ use blaze_own::{AllocFailure, BrandedAlloc, LinearGuard, cap::BrandedVec};
 
 /// rustc's distance between `a` and `b` in code points, `None` when it is over `limit` (which
 /// also ends the work early when the lengths alone differ by more). See the module for the cost.
-pub fn osa_distance_in<A: Allocator + Clone>(a: &str, b: &str, limit: usize, alloc: A) -> Result<Option<usize>, AllocFailure> {
+pub fn osa_distance_in<A: Allocator + Clone>(
+    a: &str,
+    b: &str,
+    limit: usize,
+    alloc: A,
+) -> Result<Option<usize>, AllocFailure> {
     if a.is_ascii() && b.is_ascii() {
         return BrandedAlloc::scope(alloc, |cx| distance_in(a.as_bytes(), b.as_bytes(), limit, cx));
     }
@@ -32,7 +37,12 @@ pub fn osa_distance_in<A: Allocator + Clone>(a: &str, b: &str, limit: usize, all
 ///
 /// Lowercasing is core's `char::to_lowercase` plus std's one context rule, a capital sigma at the
 /// end of a word as `ς`. Use core's Cased and Case_Ignorable properties for that context.
-pub fn cargo_distance_in<A: Allocator + Clone>(a: &str, b: &str, limit: usize, alloc: A) -> Result<Option<usize>, AllocFailure> {
+pub fn cargo_distance_in<A: Allocator + Clone>(
+    a: &str,
+    b: &str,
+    limit: usize,
+    alloc: A,
+) -> Result<Option<usize>, AllocFailure> {
     let plain = |text: &str| text.is_ascii() && !text.bytes().any(|byte| byte.is_ascii_uppercase());
     if plain(a) && plain(b) {
         return BrandedAlloc::scope(alloc, |cx| distance_in(a.as_bytes(), b.as_bytes(), limit, cx));
@@ -48,7 +58,11 @@ enum Lower {
 }
 
 fn distance_chars_in<A: Allocator>(
-    a: &str, b: &str, limit: usize, lower: Lower, alloc: A,
+    a: &str,
+    b: &str,
+    limit: usize,
+    lower: Lower,
+    alloc: A,
 ) -> Result<Option<usize>, AllocFailure> {
     BrandedAlloc::scope(alloc, |cx| {
         let chars = |text: &str| {
@@ -88,7 +102,10 @@ fn cased_first(mut chars: impl Iterator<Item = char>) -> bool {
 /// The distance over code units (bytes when both are ASCII, else `char`s): stdx's
 /// `edit_distance::distance`, three rows in one buffer.
 fn distance_in<T: PartialEq, A: Allocator>(
-    a: &[T], b: &[T], limit: usize, cx: &BrandedAlloc<'_, A>,
+    a: &[T],
+    b: &[T],
+    limit: usize,
+    cx: &BrandedAlloc<'_, A>,
 ) -> Result<Option<usize>, AllocFailure> {
     let (mut a, mut b) = if a.len() < b.len() { (b, a) } else { (a, b) };
     let min_dist = a.len() - b.len();
@@ -138,7 +155,10 @@ fn distance_in<T: PartialEq, A: Allocator>(
         }
         for j in start..=end {
             let substitution_cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut cell = cmp::min(rows[prev + j] + 1, cmp::min(rows[current + j - 1] + 1, rows[prev + j - 1] + substitution_cost));
+            let mut cell = cmp::min(
+                rows[prev + j] + 1,
+                cmp::min(rows[current + j - 1] + 1, rows[prev + j - 1] + substitution_cost),
+            );
             // `prev_prev` holds a real row whenever `i > 1`: row 0 after the first rotation.
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 cell = cmp::min(cell, rows[prev_prev + j - 2] + 1);
@@ -214,7 +234,8 @@ mod tests {
             current[0] = i;
             for j in 1..=b.len() {
                 let substitution_cost = usize::from(a[i - 1] != b[j - 1]);
-                current[j] = core::cmp::min(prev[j] + 1, core::cmp::min(current[j - 1] + 1, prev[j - 1] + substitution_cost));
+                current[j] =
+                    core::cmp::min(prev[j] + 1, core::cmp::min(current[j - 1] + 1, prev[j - 1] + substitution_cost));
                 if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                     current[j] = core::cmp::min(current[j], prev_prev[j - 2] + 1);
                 }

@@ -109,10 +109,7 @@ impl Reader<'_> {
                 break;
             }
             if c.is_control() {
-                return Err(Error::Dsl {
-                    line,
-                    message: format!("control character {c:?} in bare atom"),
-                });
+                return Err(Error::Dsl { line, message: format!("control character {c:?} in bare atom") });
             }
             text.push(c);
             if text.len() > 256 {
@@ -124,10 +121,7 @@ impl Reader<'_> {
     }
 
     /// The next form, itself inside `depth` lists.
-    fn read_form<S: core::error::Error + 'static>(
-        &mut self,
-        depth: usize,
-    ) -> Result<Option<Sexpr>, Error<S>> {
+    fn read_form<S: core::error::Error + 'static>(&mut self, depth: usize) -> Result<Option<Sexpr>, Error<S>> {
         self.skip_trivia();
         let Some(&c) = self.chars.peek() else {
             return Ok(None);
@@ -171,10 +165,7 @@ impl Reader<'_> {
 /// unknown string escapes, and [`Error::TooDeep`] on lists nested past [`MAX_DEPTH`].
 pub(crate) fn parse<S: core::error::Error + 'static>(src: &str) -> Result<Vec<Sexpr>, Error<S>> {
     if src.len() > MAX_RULE_BYTES {
-        return Err(Error::Dsl {
-            line: 1,
-            message: format!("rules file exceeds {MAX_RULE_BYTES} bytes"),
-        });
+        return Err(Error::Dsl { line: 1, message: format!("rules file exceeds {MAX_RULE_BYTES} bytes") });
     }
     let mut reader = Reader { chars: src.chars().peekable(), line: 1, remaining: MAX_FORMS };
     let mut forms = Vec::new();

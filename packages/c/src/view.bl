@@ -6,9 +6,9 @@ use blaze_format_core::{FormatError, open_as};
 
 use crate::canon::{DeclsRoot, decls_schema};
 use crate::model::{
-    AbiRow, BaseRow, ConstRow, Conv, DeclKind, EnumRow, FieldRow, FloatKind, FnRow, HeaderRow, Linkage,
-    MacroRow, MethodKind, NamespaceRow, RecordKind, RecordRow, Relocation, TypeRow, TypedefRow, Unexpressed,
-    UnexpressedRow, UnitRow, ValueCategory, VarRow, init, is_c_identifier, tag, value,
+    AbiRow, BaseRow, ConstRow, Conv, DeclKind, EnumRow, FieldRow, FloatKind, FnRow, HeaderRow, Linkage, MacroRow,
+    MethodKind, NamespaceRow, RecordKind, RecordRow, Relocation, TypeRow, TypedefRow, Unexpressed, UnexpressedRow,
+    UnitRow, ValueCategory, VarRow, init, is_c_identifier, tag, value,
 };
 use crate::{NONE, at, narrow};
 
@@ -40,10 +40,10 @@ pub type Table {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub type ViewError {
     Format(FormatError) |
-    NameUtf8( row: usize, error: core::str::Utf8Error ) |
-    TypeResolution( table: Table, row: usize, error: crate::ModelError ) |
+    NameUtf8(row: usize, error: core::str::Utf8Error) |
+    TypeResolution(table: Table, row: usize, error: crate::ModelError) |
     /// Row `row` of `table` is not a row of a record [`crate::canon::encode`] writes.
-    Invalid( table: Table, row: u32, what: &'static str )
+    Invalid(table: Table, row: u32, what: &'static str)
 }
 
 /// A checked declaration record. Row accessors return empty slices for
@@ -162,7 +162,9 @@ impl<'b> DeclsView<'b> {
         let mut last: Option<&[u8]> = None;
         for (k, end) in self.name_ends.iter().enumerate() {
             let end = at(*end);
-            let bytes = self.name_bytes.get(start..end)
+            let bytes = self
+                .name_bytes
+                .get(start..end)
                 .ok_or_else(|| bad(Table::Names, k, "an end outside the bytes or before the start"))?;
             let text = core::str::from_utf8(bytes).map_err(|error| ViewError::NameUtf8 { row: k, error })?;
             if !is_c_identifier(text) {
@@ -209,8 +211,7 @@ impl<'b> DeclsView<'b> {
                 tag::FUNCTION => {
                     earlier(row.a)
                         && Conv::from_byte(row.extra).is_some()
-                        && rows(self.type_lists, row.b, row.c)
-                            .is_some_and(|params| params.iter().all(|p| earlier(*p)))
+                        && rows(self.type_lists, row.b, row.c).is_some_and(|params| params.iter().all(|p| earlier(*p)))
                 }
                 tag::RECORD => at(row.a) < self.records.len(),
                 tag::ENUM => at(row.a) < self.enums.len(),
@@ -240,8 +241,12 @@ impl<'b> DeclsView<'b> {
                 return Err(bad(Table::Records, k, "a name, namespace, header or byte out of range"));
             }
             if row.complete == 0 {
-                if row.size != 0 || row.align != 0 || row.pack != 0
-                    || !fields.is_empty() || !units.is_empty() || !bases.is_empty()
+                if row.size != 0
+                    || row.align != 0
+                    || row.pack != 0
+                    || !fields.is_empty()
+                    || !units.is_empty()
+                    || !bases.is_empty()
                 {
                     return Err(bad(Table::Records, k, "an incomplete record with a layout"));
                 }
@@ -249,27 +254,26 @@ impl<'b> DeclsView<'b> {
                 return Err(bad(Table::Records, k, "invalid size, alignment or packing"));
             }
             for (j, unit) in units.iter().enumerate() {
-                let index = at(row.units_start).checked_add(j)
-                    .ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
+                let index =
+                    at(row.units_start).checked_add(j).ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
                 if u64::from(unit.offset) + u64::from(unit.size) > row.size {
                     return Err(bad(Table::Units, index, "a storage unit past the record"));
                 }
             }
             for (j, field) in fields.iter().enumerate() {
-                let index = at(row.fields_start).checked_add(j)
-                    .ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
+                let index =
+                    at(row.fields_start).checked_add(j).ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
                 let unit_ok = match field.bitfield {
                     0 => {
                         let field_ty = TypeRow::resolved(self.types, self.typedefs, crate::TypeId(field.ty))
-                            .map_err(|error| ViewError::TypeResolution {
-                                table: Table::Fields,
-                                row: index,
-                                error,
-                            })?;
-                        field.unit == NONE && field.width == 0
+                            .map_err(|error| ViewError::TypeResolution { table: Table::Fields, row: index, error })?;
+                        field.unit == NONE
+                            && field.width == 0
                             && RecordRow::valid_field(row.kind, row.size, field.offset_bits, field_ty, j, fields.len())
                     }
-                    1 => field.unit.checked_sub(row.units_start)
+                    1 => field
+                        .unit
+                        .checked_sub(row.units_start)
                         .and_then(|index| units.get(at(index)))
                         .is_some_and(|u| u.contains(field.offset_bits, field.width, field.name != NONE)),
                     _ => false,
@@ -279,8 +283,8 @@ impl<'b> DeclsView<'b> {
                 }
             }
             for (j, base) in bases.iter().enumerate() {
-                let index = at(row.bases_start).checked_add(j)
-                    .ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
+                let index =
+                    at(row.bases_start).checked_add(j).ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
                 if at(base.record) >= self.records.len() || base.flags > 1 {
                     return Err(bad(Table::Bases, index, "a base out of range"));
                 }
@@ -290,9 +294,12 @@ impl<'b> DeclsView<'b> {
             let Some(consts) = rows(self.consts, row.consts_start, row.consts_len) else {
                 return Err(bad(Table::Enums, k, "constants out of range"));
             };
-            if !opt_name(row.name) || !ns(row.ns) || !header(row.header)
+            if !opt_name(row.name)
+                || !ns(row.ns)
+                || !header(row.header)
                 || !(row.underlying == NONE || ty(row.underlying))
-                || row.complete > 1 || row.scoped > 1
+                || row.complete > 1
+                || row.scoped > 1
                 || (row.complete == 1 && row.underlying == NONE)
                 || (row.complete == 0 && row.consts_len != 0)
             {
@@ -357,8 +364,12 @@ impl<'b> DeclsView<'b> {
             let refs_ok = match row.kind {
                 value::INT | value::FLOAT | value::STR => row.var == NONE && row.deref == 0,
                 value::SLOT => var(row.var) && row.deref <= 1 && row.str_len == 0,
-                value::ADDRESS_OF => self.vars.get(at(row.var)).is_some_and(|v| row.ty == v.ty)
-                    && row.deref == 0 && row.value == 0 && row.str_len == 0,
+                value::ADDRESS_OF => {
+                    self.vars.get(at(row.var)).is_some_and(|v| row.ty == v.ty)
+                        && row.deref == 0
+                        && row.value == 0
+                        && row.str_len == 0
+                }
                 _ => false,
             };
             let ok = name(row.name)

@@ -28,7 +28,8 @@ impl Pattern {
             longest: true,
         };
         let regex = translated(text, dialect, with)?;
-        let regex = Regex::compile_with_options(&regex, RegexLimits::SHIPPED, options, Global).map_err(|error| error.to_string())?;
+        let regex = Regex::compile_with_options(&regex, RegexLimits::SHIPPED, options, Global)
+            .map_err(|error| error.to_string())?;
         let needle = if with.fold { None } else { plain(text, dialect).map(String::into_bytes) };
         Ok(Pattern { needle, regex })
     }
@@ -135,10 +136,11 @@ impl Hunt<'_, '_, '_> {
     pub fn find(mut self, from: usize) -> Option<Match> {
         if let Some(needle) = &self.finder.pattern.needle {
             let rest = self.text.get(from..)?;
-            let start = from + match needle.as_slice() {
-                [byte] => memchr::memchr(*byte, rest)?,
-                _ => memchr::memmem::find(rest, needle)?,
-            };
+            let start = from
+                + match needle.as_slice() {
+                    [byte] => memchr::memchr(*byte, rest)?,
+                    _ => memchr::memmem::find(rest, needle)?,
+                };
             return Some(Match { start, end: start + needle.len() });
         }
         let finder = &mut *self.finder;
@@ -148,7 +150,7 @@ impl Hunt<'_, '_, '_> {
             None => {
                 let before = finder.flaws.partition_point(|&(_, flaw)| flaw < from);
                 scanner.find_from(&finder.mended, from + before * (FLAW.len_utf8() - 1))
-            },
+            }
         };
         Some(self.finder.place(found.ok().flatten()?))
     }

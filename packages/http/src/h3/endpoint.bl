@@ -26,11 +26,10 @@ use blaze_own::{
     replace_linear,
 };
 use blaze_quic::{
-    ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, FinishError, ReadError,
-    Side, StreamEvent, StreamId, TransportErrorCode, VarInt, WriteError,
+    ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, FinishError, ReadError, Side, StreamEvent,
+    StreamId, TransportErrorCode, VarInt, WriteError,
 };
 
-use crate::Scratch;
 use super::{
     ClientConfig, Error, ServerConfig, Step, Ticket, config,
     frame::{self, Settings, code},
@@ -38,6 +37,7 @@ use super::{
     request::{RequestEnd, RequestId, ResponseHead, Served},
     varint,
 };
+use crate::Scratch;
 
 /// How long after the handshake the peer's SETTINGS may take.
 pub const SETTINGS_WAIT: Duration = Duration::from_secs(10);
@@ -59,8 +59,7 @@ const MOST_TRANSMITS: usize = 4096;
 /// A frame or capsule header has at most two eight-byte varints. Retain
 /// at most one partial unit before adding a new read.
 fn fits_buffer(retained: usize, incoming: usize, batch: usize) -> bool {
-    incoming <= batch && u64::try_from(retained)
-        .is_ok_and(|n| n <= frame::MOST_FRAME.saturating_add(16))
+    incoming <= batch && u64::try_from(retained).is_ok_and(|n| n <= frame::MOST_FRAME.saturating_add(16))
 }
 
 fn frame_end(at: usize, len: usize, available: usize) -> Option<usize> {
@@ -249,8 +248,7 @@ fn next_matching<K: Copy + Ord, V>(
     matches: impl Fn(&V) -> bool,
 ) -> Option<K> {
     use core::ops::Bound::{Excluded, Unbounded};
-    table.range((after.map_or(Unbounded, Excluded), Unbounded))
-        .find_map(|(&key, value)| matches(value).then_some(key))
+    table.range((after.map_or(Unbounded, Excluded), Unbounded)).find_map(|(&key, value)| matches(value).then_some(key))
 }
 
 /// The core. Its tables, queues, buffers and events are in `alloc`, the `SharedAlloc` its maker
@@ -355,9 +353,7 @@ enum State<'a> {
     /// A server's CONNECT that came before the client's SETTINGS.
     Held(SessionRequest<'a>),
     /// A server's CONNECT handed to the asker.
-    Requested {
-        draft02: bool,
-    },
+    Requested { draft02: bool },
     /// A client's session whose CONNECT waits for the server's SETTINGS.
     Waiting,
     /// A client's CONNECT sent, its answer not yet come.
@@ -507,27 +503,16 @@ pub(super) fn error<'a>(
     Error { peer, step, why: blaze_own::text::format(alloc, core::format_args!("{why}")) }
 }
 
-fn handshake<'a>(
-    alloc: SharedAlloc<'a>,
-    peer: SocketAddr,
-    step: Step,
-) -> Result<([u8; 64], u64), Error<'a>> {
-    let seed = crate::roots::os_random::<64>().map_err(|why| {
-        error(alloc, Some(peer), step, format_args!("OS random generation failed: {why}"))
-    })?;
-    let now = crate::roots::wall_clock_unix_secs().map_err(|why| {
-        error(alloc, Some(peer), step, format_args!("system clock before Unix epoch: {why}"))
-    })?;
+fn handshake<'a>(alloc: SharedAlloc<'a>, peer: SocketAddr, step: Step) -> Result<([u8; 64], u64), Error<'a>> {
+    let seed = crate::roots::os_random::<64>()
+        .map_err(|why| error(alloc, Some(peer), step, format_args!("OS random generation failed: {why}")))?;
+    let now = crate::roots::wall_clock_unix_secs()
+        .map_err(|why| error(alloc, Some(peer), step, format_args!("system clock before Unix epoch: {why}")))?;
     Ok((seed, now))
 }
 
 fn gone<'a>(alloc: SharedAlloc<'a>, stream: u64, conn: ConnId) -> Error<'a> {
-    error(
-        alloc,
-        None,
-        Step::Stream,
-        format_args!("stream {stream} of connection {} is not open here", conn.0),
-    )
+    error(alloc, None, Step::Stream, format_args!("stream {stream} of connection {} is not open here", conn.0))
 }
 
 /// Whether a CONNECT with `fields` is draft-02's, whose answer must name the draft.
@@ -645,14 +630,14 @@ impl<'a> Endpoint<'a> {
     }
 
     fn can_connect(&self) -> bool {
-        self.next_conn < u64::MAX && self.conns.len() < MOST_CONNECTIONS
-            && self.events.len() < EVENT_HIGH_WATER
+        self.next_conn < u64::MAX && self.conns.len() < MOST_CONNECTIONS && self.events.len() < EVENT_HIGH_WATER
     }
 
     /// Takes a UDP datagram from `from`. As on a full UDP socket, datagrams
     /// are lost until the driver drains the output queues.
     pub fn received(&mut self, from: SocketAddr, bytes: &[u8]) {
-        if self.events.len() >= EVENT_HIGH_WATER || self.transmits.len() >= MOST_TRANSMITS
+        if self.events.len() >= EVENT_HIGH_WATER
+            || self.transmits.len() >= MOST_TRANSMITS
             || bytes.len() > usize::from(u16::MAX)
         {
             return;
@@ -674,21 +659,29 @@ impl<'a> Endpoint<'a> {
                         return;
                     }
                     let Some(packet) = buf.as_slice().get(..transmit.size) else {
-                        let error = error(self.alloc, Some(from), Step::Datagram,
-                            format_args!("QUIC refusal exceeds its output buffer"));
-                        with alloc = self.alloc.local() { self.events.push_back(Event::Refused { peer: from, error }); }
+                        let error = error(
+                            self.alloc,
+                            Some(from),
+                            Step::Datagram,
+                            format_args!("QUIC refusal exceeds its output buffer"),
+                        );
+                        with alloc = self.alloc.local() {
+                            self.events.push_back(Event::Refused { peer: from, error });
+                        }
                         return;
                     };
-                    with alloc = self.alloc.local() { self.transmits.push_back(Transmit {
-                        to: transmit.destination,
-                        bytes: std::vec::Vec::from(packet),
-                    }); }
+                    with alloc = self.alloc.local() {
+                        self.transmits
+                            .push_back(Transmit { to: transmit.destination, bytes: std::vec::Vec::from(packet) });
+                    }
                     return;
                 }
                 let (seed, now_unix_secs) = match handshake(self.alloc, from, Step::Handshake) {
                     Ok(inputs) => inputs,
                     Err(error) => {
-                        with alloc = self.alloc.local() { self.events.push_back(Event::Refused { peer: from, error }); }
+                        with alloc = self.alloc.local() {
+                            self.events.push_back(Event::Refused { peer: from, error });
+                        }
                         return;
                     }
                 };
@@ -697,30 +690,37 @@ impl<'a> Endpoint<'a> {
                         match self.add(handle, quic, from, cap::String::new(), Side::Server, None, None) {
                             Ok(id) => self.drive(id),
                             Err(error) => {
-                                with alloc = self.alloc.local() { self.events.push_back(Event::Refused { peer: from, error }); }
+                                with alloc = self.alloc.local() {
+                                    self.events.push_back(Event::Refused { peer: from, error });
+                                }
                             }
                         }
                     }
                     Err(refused) => {
                         if let Some(transmit) = refused.response {
                             let Some(packet) = buf.as_slice().get(..transmit.size) else {
-                                let error = error(self.alloc, Some(from), Step::Datagram,
-                                    format_args!("QUIC response exceeds its output buffer"));
-                                with alloc = self.alloc.local() { self.events.push_back(Event::Refused { peer: from, error }); }
+                                let error = error(
+                                    self.alloc,
+                                    Some(from),
+                                    Step::Datagram,
+                                    format_args!("QUIC response exceeds its output buffer"),
+                                );
+                                with alloc = self.alloc.local() {
+                                    self.events.push_back(Event::Refused { peer: from, error });
+                                }
                                 return;
                             };
-                            with alloc = self.alloc.local() { self.transmits.push_back(Transmit {
-                                to: transmit.destination,
-                                bytes: std::vec::Vec::from(packet),
-                            }); }
+                            with alloc = self.alloc.local() {
+                                self.transmits.push_back(Transmit {
+                                    to: transmit.destination,
+                                    bytes: std::vec::Vec::from(packet),
+                                });
+                            }
                         }
-                        let error = error(
-                            self.alloc,
-                            Some(from),
-                            Step::Handshake,
-                            format_args!("{}", refused.cause),
-                        );
-                        with alloc = self.alloc.local() { self.events.push_back(Event::Refused { peer: from, error }); }
+                        let error = error(self.alloc, Some(from), Step::Handshake, format_args!("{}", refused.cause));
+                        with alloc = self.alloc.local() {
+                            self.events.push_back(Event::Refused { peer: from, error });
+                        }
                     }
                 }
             }
@@ -728,12 +728,7 @@ impl<'a> Endpoint<'a> {
         }
     }
 
-    fn connect_quic(
-        &mut self,
-        to: SocketAddr,
-        name: &str,
-        connect: Option<Connect<'a>>,
-    ) -> Result<ConnId, Error<'a>> {
+    fn connect_quic(&mut self, to: SocketAddr, name: &str, connect: Option<Connect<'a>>) -> Result<ConnId, Error<'a>> {
         let shared = self.alloc;
         let Some(client) = self.client.as_mut() else {
             let step = if connect.is_some() { Step::Connect } else { Step::Config };
@@ -746,7 +741,8 @@ impl<'a> Endpoint<'a> {
             let server_name = cap::String::try_from_str(name)
                 .map_err(|why| error(shared, Some(to), step, format_args!("cannot store server name: {why:?}")))?;
             let ticket = client.tickets.take(name);
-            let (handle, quic) = self.quic
+            let (handle, quic) = self
+                .quic
                 .connect(self.now, config, to, name, ticket.as_ref().map(|it| it.data()), seed, now)
                 .map_err(|why| error(shared, Some(to), Step::Handshake, format_args!("{why}")))?;
             self.add(handle, quic, to, server_name, Side::Client, connect, pin_check)
@@ -799,15 +795,25 @@ impl<'a> Endpoint<'a> {
         };
         if let Err(why) = registered {
             drop(self.quic.handle_event(handle, blaze_quic::EndpointEvent::Drained));
-            return Err(error(alloc, Some(peer), Step::Handshake,
-                format_args!("cannot register connection handle: {why:?}")));
+            return Err(error(
+                alloc,
+                Some(peer),
+                Step::Handshake,
+                format_args!("cannot register connection handle: {why:?}"),
+            ));
         }
         let inserted = with alloc = self.alloc.local() { self.conns.try_insert(id, conn) };
         if let Err(err) = inserted {
-            with alloc = self.alloc.local() { self.handles.remove(&handle.0); }
+            with alloc = self.alloc.local() {
+                self.handles.remove(&handle.0);
+            }
             drop(self.quic.handle_event(handle, blaze_quic::EndpointEvent::Drained));
-            return Err(error(alloc, Some(peer), Step::Handshake,
-                format_args!("cannot register connection: {:?}", err.why)));
+            return Err(error(
+                alloc,
+                Some(peer),
+                Step::Handshake,
+                format_args!("cannot register connection: {:?}", err.why),
+            ));
         }
         Ok(id)
     }
@@ -845,14 +851,17 @@ impl<'a> Endpoint<'a> {
                 let mut buf = blaze_quic::Buffer::new(self.alloc);
                 let Some(transmit) = conn.quic.poll_transmit(self.now, 1, &mut buf) else { break };
                 let Some(packet) = buf.as_slice().get(..transmit.size) else {
-                    conn.fail(code::H3_DATAGRAM_ERROR, Step::Datagram,
-                        format_args!("QUIC transmit exceeds its output buffer"), &mut cx);
+                    conn.fail(
+                        code::H3_DATAGRAM_ERROR,
+                        Step::Datagram,
+                        format_args!("QUIC transmit exceeds its output buffer"),
+                        &mut cx,
+                    );
                     break;
                 };
-                with alloc = self.alloc.local() { self.transmits.push_back(Transmit {
-                    to: transmit.destination,
-                    bytes: std::vec::Vec::from(packet),
-                }); }
+                with alloc = self.alloc.local() {
+                    self.transmits.push_back(Transmit { to: transmit.destination, bytes: std::vec::Vec::from(packet) });
+                }
             }
             if was_closed || !conn.quic.is_closed() {
                 break;
@@ -866,9 +875,9 @@ impl<'a> Endpoint<'a> {
             let error = conn.failed.take().or(conn.lost.take());
             // Its loss ended its requests already; any left (none, unless a path above
             // missed one) end here, so none is left without an outcome.
-            let gone = error.clone().unwrap_or_else(|| {
-                conn.error(Step::Request, format_args!("the connection closed with no error"))
-            });
+            let gone = error
+                .clone()
+                .unwrap_or_else(|| conn.error(Step::Request, format_args!("the connection closed with no error")));
             conn.end_requests(&gone, &mut cx);
             let handle = conn.handle.0;
             with alloc = self.alloc.local() {
@@ -886,9 +895,7 @@ impl<'a> Endpoint<'a> {
         f: impl FnOnce(&mut Conn<'a>, &mut Cx<'_, 'a>) -> Result<T, Error<'a>>,
     ) -> Result<T, Error<'a>> {
         let alloc = self.alloc;
-        self.with_or(id, || {
-            Err(error(alloc, None, Step::Session, format_args!("connection {} is gone", id.0)))
-        }, f)
+        self.with_or(id, || Err(error(alloc, None, Step::Session, format_args!("connection {} is gone", id.0))), f)
     }
 
     fn with_or<T>(
@@ -914,12 +921,7 @@ impl<'a> Endpoint<'a> {
     /// Opens a WebTransport session to `to` at `url` (`https://host:port/path`), with `headers`
     /// (lowercase names, no pseudo-fields) on its CONNECT. Its outcome is
     /// [`Event::SessionOpened`] or [`Event::SessionClosed`].
-    pub fn connect(
-        &mut self,
-        to: SocketAddr,
-        url: &str,
-        headers: &[(&str, &str)],
-    ) -> Result<SessionId, Error<'a>> {
+    pub fn connect(&mut self, to: SocketAddr, url: &str, headers: &[(&str, &str)]) -> Result<SessionId, Error<'a>> {
         let alloc = self.alloc;
         let fail = |why: fmt::Arguments<'_>| error(alloc, Some(to), Step::Connect, why);
         if !self.can_connect() || u64::try_from(url.len()).map_or(true, |n| n > frame::MOST_FRAME) {
@@ -936,8 +938,7 @@ impl<'a> Endpoint<'a> {
             return Err(fail(format_args!("`{url}` has no host")));
         };
         // The server's name: an IPv6 address without its brackets.
-        let name =
-            at.host().strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(at.host());
+        let name = at.host().strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(at.host());
         // The CONNECT's `:authority`: the host, and the port when it is not https's.
         let mut host_port = FixedString::<{ blaze_url::HOST_MOST + 6 }>::new();
         let authority = if at.port() == 443 {
@@ -959,8 +960,7 @@ impl<'a> Endpoint<'a> {
             return Err(fail(format_args!("too many CONNECT fields")));
         }
         let mut fields = Scratch::new(alloc);
-        fields.try_reserve(count)
-            .map_err(|why| fail(format_args!("cannot reserve CONNECT fields: {why:?}")))?;
+        fields.try_reserve(count).map_err(|why| fail(format_args!("cannot reserve CONNECT fields: {why:?}")))?;
         fields.extend_from_slice(&pseudo);
         fields.extend_from_slice(headers);
         let mut size = 0usize;
@@ -1007,8 +1007,7 @@ impl<'a> Endpoint<'a> {
     /// answered 200 and its streams start coming.
     pub fn accept(&mut self, session: SessionId) -> Result<(), Error<'a>> {
         let alloc = self.alloc;
-        let sid =
-            quic_id(session.stream).ok_or_else(|| gone(alloc, session.stream, session.conn))?;
+        let sid = quic_id(session.stream).ok_or_else(|| gone(alloc, session.stream, session.conn))?;
         self.with(session.conn, |conn, cx| {
             let Some(entry) = conn.sessions.get_mut(&sid) else {
                 return Err(gone(alloc, session.stream, session.conn));
@@ -1021,14 +1020,12 @@ impl<'a> Endpoint<'a> {
             };
             let mut head = Scratch::new(alloc);
             // At most two short literals, their lengths and the two-byte section prefix.
-            let reserve = |why| error(alloc, Some(conn.peer), Step::Session,
-                format_args!("cannot buffer CONNECT acceptance: {why:?}"));
+            let reserve = |why| {
+                error(alloc, Some(conn.peer), Step::Session, format_args!("cannot buffer CONNECT acceptance: {why:?}"))
+            };
             head.try_reserve(96).map_err(reserve)?;
             if draft02 {
-                qpack::encode(
-                    &[(":status", "200"), ("sec-webtransport-http3-draft", "draft02")],
-                    &mut head,
-                );
+                qpack::encode(&[(":status", "200"), ("sec-webtransport-http3-draft", "draft02")], &mut head);
             } else {
                 qpack::encode(&[(":status", "200")], &mut head);
             }
@@ -1047,29 +1044,26 @@ impl<'a> Endpoint<'a> {
     /// answered and finished, and the streams it held are reset.
     pub fn refuse(&mut self, session: SessionId, status: u16) -> Result<(), Error<'a>> {
         let alloc = self.alloc;
-        let sid =
-            quic_id(session.stream).ok_or_else(|| gone(alloc, session.stream, session.conn))?;
+        let sid = quic_id(session.stream).ok_or_else(|| gone(alloc, session.stream, session.conn))?;
         self.with(session.conn, |conn, cx| {
             if !(300..=599).contains(&status) {
-                return Err(conn.error(
-                    Step::Session,
-                    format_args!("a refusal's status is 300 to 599, and {status} is not"),
-                ));
+                return Err(
+                    conn.error(Step::Session, format_args!("a refusal's status is 300 to 599, and {status} is not"))
+                );
             }
             match conn.sessions.get(&sid).map(|it| &it.state) {
                 Some(State::Requested { .. } | State::Held(_)) => {}
                 None | Some(State::Connecting | State::Waiting | State::Open) => {
                     return Err(conn.error(
                         Step::Session,
-                        format_args!(
-                            "session {} was not asked for, or was answered",
-                            session.stream
-                        ),
+                        format_args!("session {} was not asked for, or was answered", session.stream),
                     ));
                 }
             }
             conn.answer(sid, status, cx)?;
-            with alloc = conn.alloc.local() { conn.sessions.remove(&sid); }
+            with alloc = conn.alloc.local() {
+                conn.sessions.remove(&sid);
+            }
             conn.drop_session_streams(sid, cx);
             Ok(())
         })
@@ -1077,20 +1071,12 @@ impl<'a> Endpoint<'a> {
 
     /// Opens a stream in an open session: `Ok(None)` when the peer allows no more streams now
     /// ([`Event::StreamsAvailable`] says when to ask again).
-    pub fn open(
-        &mut self,
-        session: SessionId,
-        direction: Direction,
-    ) -> Result<Option<StreamRef>, Error<'a>> {
+    pub fn open(&mut self, session: SessionId, direction: Direction) -> Result<Option<StreamRef>, Error<'a>> {
         let alloc = self.alloc;
-        let sid =
-            quic_id(session.stream).ok_or_else(|| gone(alloc, session.stream, session.conn))?;
+        let sid = quic_id(session.stream).ok_or_else(|| gone(alloc, session.stream, session.conn))?;
         self.with(session.conn, |conn, cx| {
             if !matches!(conn.sessions.get(&sid).map(|it| &it.state), Some(State::Open)) {
-                return Err(conn.error(
-                    Step::Session,
-                    format_args!("session {} is not open", session.stream),
-                ));
+                return Err(conn.error(Step::Session, format_args!("session {} is not open", session.stream)));
             }
             if conn.streams.len().saturating_add(conn.acking.len()) >= MOST_STREAMS
                 || cx.events.len() >= EVENT_HIGH_WATER
@@ -1106,8 +1092,10 @@ impl<'a> Endpoint<'a> {
                 }
             };
             let size = varint::len(signal).saturating_add(varint::len(session.stream));
-            stream.out.try_reserve(size).map_err(|why|
-                conn.error(Step::Stream, format_args!("cannot encode stream header: {why:?}")))?;
+            stream
+                .out
+                .try_reserve(size)
+                .map_err(|why| conn.error(Step::Stream, format_args!("cannot encode stream header: {why:?}")))?;
             varint::put(&mut stream.out, signal);
             varint::put(&mut stream.out, session.stream);
             let Some(id) = conn.quic.streams().open(direction.quic()) else { return Ok(None) };
@@ -1133,13 +1121,9 @@ impl<'a> Endpoint<'a> {
         self.with(stream.conn, |conn, cx| {
             conn.may_send(id)?;
             let peer = conn.peer;
-            let entry =
-                conn.wt_stream(id).ok_or_else(|| gone(alloc, stream.stream, stream.conn))?;
+            let entry = conn.wt_stream(id).ok_or_else(|| gone(alloc, stream.stream, stream.conn))?;
             if entry.fin || entry.finished {
-                return Err(conn.error(
-                    Step::Stream,
-                    format_args!("stream {} was finished", stream.stream),
-                ));
+                return Err(conn.error(Step::Stream, format_args!("stream {} was finished", stream.stream)));
             }
             let Some(pending) = entry.out.len().checked_sub(entry.out_at) else {
                 return Err(conn.error(Step::Stream, format_args!("invalid send offset")));
@@ -1151,8 +1135,9 @@ impl<'a> Endpoint<'a> {
                 entry.out.discard_prefix(entry.out_at);
                 entry.out_at = 0;
             }
-            entry.out.try_extend_from_slice(bytes).map_err(|why|
-                error(alloc, Some(peer), Step::Stream, format_args!("cannot queue stream {id}: {why:?}")))?;
+            entry.out.try_extend_from_slice(bytes).map_err(|why| {
+                error(alloc, Some(peer), Step::Stream, format_args!("cannot queue stream {id}: {why:?}"))
+            })?;
             entry.asked = true;
             conn.flush(id, cx);
             Ok(())
@@ -1165,8 +1150,7 @@ impl<'a> Endpoint<'a> {
         let id = quic_id(stream.stream).ok_or_else(|| gone(alloc, stream.stream, stream.conn))?;
         self.with(stream.conn, |conn, cx| {
             conn.may_send(id)?;
-            let entry =
-                conn.wt_stream(id).ok_or_else(|| gone(alloc, stream.stream, stream.conn))?;
+            let entry = conn.wt_stream(id).ok_or_else(|| gone(alloc, stream.stream, stream.conn))?;
             entry.fin = true;
             conn.flush(id, cx);
             Ok(())
@@ -1179,14 +1163,15 @@ impl<'a> Endpoint<'a> {
         let id = quic_id(stream.stream).ok_or_else(|| gone(alloc, stream.stream, stream.conn))?;
         self.with(stream.conn, |conn, _| {
             conn.may_send(id)?;
-            let entry =
-                conn.wt_stream(id).ok_or_else(|| gone(alloc, stream.stream, stream.conn))?;
+            let entry = conn.wt_stream(id).ok_or_else(|| gone(alloc, stream.stream, stream.conn))?;
             entry.out.clear();
             entry.out_at = 0;
             entry.asked = false;
             entry.finished = true;
             // A reset stream is never acknowledged whole: nothing is owed.
-            with alloc = conn.alloc.local() { conn.acking.remove(&id); }
+            with alloc = conn.alloc.local() {
+                conn.acking.remove(&id);
+            }
             // A stream already reset or stopped has nothing left to reset.
             conn.reset_send(id, h3_code(frame::wt_to_h3(code)));
             conn.forget_if_done(id);
@@ -1202,13 +1187,10 @@ impl<'a> Endpoint<'a> {
             if !conn.receives(id) {
                 return Err(conn.error(
                     Step::Stream,
-                    format_args!(
-                        "stream {id} is this side's unidirectional stream: there is nothing to stop"
-                    ),
+                    format_args!("stream {id} is this side's unidirectional stream: there is nothing to stop"),
                 ));
             }
-            let entry =
-                conn.wt_stream(id).ok_or_else(|| gone(alloc, stream.stream, stream.conn))?;
+            let entry = conn.wt_stream(id).ok_or_else(|| gone(alloc, stream.stream, stream.conn))?;
             if !entry.recv_open {
                 return Ok(());
             }
@@ -1224,31 +1206,30 @@ impl<'a> Endpoint<'a> {
     /// Says `bytes` of a stream's [`Event::StreamData`] were taken, so more may be read.
     pub fn consumed(&mut self, stream: StreamRef, bytes: usize) {
         let Some(id) = quic_id(stream.stream) else { return };
-        self.with_or(stream.conn, || (), |conn, cx| {
-            if let Some(entry) = conn.streams.get_mut(&id) {
-                entry.unconsumed = entry.unconsumed.saturating_sub(bytes);
-                conn.read(id, cx);
-            }
-        });
+        self.with_or(
+            stream.conn,
+            || (),
+            |conn, cx| {
+                if let Some(entry) = conn.streams.get_mut(&id) {
+                    entry.unconsumed = entry.unconsumed.saturating_sub(bytes);
+                    conn.read(id, cx);
+                }
+            },
+        );
     }
 
     /// Sends a datagram in an open session.
     pub fn send_datagram(&mut self, session: SessionId, bytes: &[u8]) -> Result<(), Error<'a>> {
         let alloc = self.alloc;
-        let sid =
-            quic_id(session.stream).ok_or_else(|| gone(alloc, session.stream, session.conn))?;
+        let sid = quic_id(session.stream).ok_or_else(|| gone(alloc, session.stream, session.conn))?;
         self.with(session.conn, |conn, _| {
             if !matches!(conn.sessions.get(&sid).map(|it| &it.state), Some(State::Open)) {
-                return Err(conn.error(
-                    Step::Datagram,
-                    format_args!("session {} is not open", session.stream),
-                ));
+                return Err(conn.error(Step::Datagram, format_args!("session {} is not open", session.stream)));
             }
             if !conn.peer_settings.is_some_and(|it| it.h3_datagram) {
-                return Err(conn.error(
-                    Step::Datagram,
-                    format_args!("the peer's SETTINGS have no SETTINGS_H3_DATAGRAM = 1"),
-                ));
+                return Err(
+                    conn.error(Step::Datagram, format_args!("the peer's SETTINGS have no SETTINGS_H3_DATAGRAM = 1"))
+                );
             }
             // Reject payloads larger than any UDP datagram before copying. QUIC enforces
             // the actual packet and peer limits on the prefixed payload.
@@ -1263,8 +1244,9 @@ impl<'a> Endpoint<'a> {
                 return Err(conn.error(Step::Datagram, format_args!("prefixed datagram exceeds UDP limits")));
             }
             let mut payload = Scratch::new(alloc);
-            payload.try_reserve(size).map_err(|why|
-                conn.error(Step::Datagram, format_args!("cannot buffer datagram: {why:?}")))?;
+            payload
+                .try_reserve(size)
+                .map_err(|why| conn.error(Step::Datagram, format_args!("cannot buffer datagram: {why:?}")))?;
             varint::put(&mut payload, quarter);
             payload.extend_from_slice(bytes);
             let peer = conn.peer;
@@ -1279,8 +1261,7 @@ impl<'a> Endpoint<'a> {
     /// connection closes once that is acknowledged, or after [`LINGER`].
     pub fn close(&mut self, session: SessionId, code: u32, reason: &str) -> Result<(), Error<'a>> {
         let alloc = self.alloc;
-        let sid =
-            quic_id(session.stream).ok_or_else(|| gone(alloc, session.stream, session.conn))?;
+        let sid = quic_id(session.stream).ok_or_else(|| gone(alloc, session.stream, session.conn))?;
         self.with(session.conn, |conn, cx| conn.close_session(sid, code, reason, cx))
     }
 
@@ -1291,37 +1272,29 @@ impl<'a> Endpoint<'a> {
         let mut after = None;
         while let Some(id) = next_matching(&self.conns, after, |_| true) {
             after = Some(id);
-            self.with_or(id, || (), |conn, cx| {
-                while let Some((&sid, _)) = conn.sessions.first_key_value() {
-                    if let Err(error) = conn.close_session(sid, code, reason, cx) {
-                        return conn.fail_with(code::H3_EXCESSIVE_LOAD, error, cx);
+            self.with_or(
+                id,
+                || (),
+                |conn, cx| {
+                    while let Some((&sid, _)) = conn.sessions.first_key_value() {
+                        if let Err(error) = conn.close_session(sid, code, reason, cx) {
+                            return conn.fail_with(code::H3_EXCESSIVE_LOAD, error, cx);
+                        }
                     }
-                }
-                if conn.linger.is_none() {
-                    conn.quic.close(
-                        cx.now,
-                        h3_code(code::H3_NO_ERROR),
-                        reason.as_bytes(),
-                    );
-                }
-            });
+                    if conn.linger.is_none() {
+                        conn.quic.close(cx.now, h3_code(code::H3_NO_ERROR), reason.as_bytes());
+                    }
+                },
+            );
         }
     }
 
     /// Serves `identity` to connections from now on; open ones keep theirs.
     pub fn set_identity(&mut self, identity: config::Identity) -> Result<(), Error<'a>> {
         let Some(transport) = self.serving else {
-            return Err(error(
-                self.alloc,
-                None,
-                Step::Config,
-                format_args!("this endpoint does not serve"),
-            ));
+            return Err(error(self.alloc, None, Step::Config, format_args!("this endpoint does not serve")));
         };
-        let server = config::server(
-            &ServerConfig { identity, transport, requests: self.serves_requests },
-            self.alloc,
-        )?;
+        let server = config::server(&ServerConfig { identity, transport, requests: self.serves_requests }, self.alloc)?;
         self.quic.set_server_config(Some(server));
         Ok(())
     }
@@ -1335,15 +1308,20 @@ impl<'a> Endpoint<'a> {
 
     #[cfg(test)]
     pub(crate) fn raw_request_with_fin(&mut self, conn: ConnId, bytes: &[u8], fin: bool) -> StreamId {
-        crate::must_ok(self.with(conn, |conn, cx| {
-            let id = crate::must_some(conn.quic.streams().open(Dir::Bi), "the peer allows a stream");
-            let mut stream = Stream::new(Kind::Request, conn.alloc);
-            stream.out.extend_from_slice(bytes);
-            stream.fin = fin;
-            with alloc = conn.alloc.local() { conn.streams.insert(id, stream); }
-            conn.flush(id, cx);
-            Ok(id)
-        }), "send raw request")
+        crate::must_ok(
+            self.with(conn, |conn, cx| {
+                let id = crate::must_some(conn.quic.streams().open(Dir::Bi), "the peer allows a stream");
+                let mut stream = Stream::new(Kind::Request, conn.alloc);
+                stream.out.extend_from_slice(bytes);
+                stream.fin = fin;
+                with alloc = conn.alloc.local() {
+                    conn.streams.insert(id, stream);
+                }
+                conn.flush(id, cx);
+                Ok(id)
+            }),
+            "send raw request",
+        )
     }
 
     /// The peer of connection `conn`, while it is open.
@@ -1375,7 +1353,9 @@ impl<'a> Conn<'a> {
         let code = h3_code(reason);
         self.stop_recv(id, code);
         self.reset_send(id, code);
-        with alloc = self.alloc.local() { self.streams.remove(&id); }
+        with alloc = self.alloc.local() {
+            self.streams.remove(&id);
+        }
     }
 
     /// An error with this connection's peer at `step`, its words in the endpoint's allocator.
@@ -1399,9 +1379,7 @@ impl<'a> Conn<'a> {
         }
         Err(self.error(
             Step::Stream,
-            format_args!(
-                "stream {id} is the peer's unidirectional stream: this side cannot send on it"
-            ),
+            format_args!("stream {id} is the peer's unidirectional stream: this side cannot send on it"),
         ))
     }
 
@@ -1411,9 +1389,7 @@ impl<'a> Conn<'a> {
         let at = StreamRef { conn: cx.id, stream: u64::from(id) };
         match stream.ended.take() {
             Some(End::Fin) => cx.emit(Event::StreamFinished { stream: at }),
-            Some(End::Reset(code)) => {
-                cx.emit(Event::StreamReset { stream: at, code: frame::h3_to_wt(code) })
-            }
+            Some(End::Reset(code)) => cx.emit(Event::StreamReset { stream: at, code: frame::h3_to_wt(code) }),
             None => {}
         }
     }
@@ -1424,10 +1400,7 @@ impl<'a> Conn<'a> {
         let Some(stream) = self.streams.get_mut(&id) else { return };
         stream.kind = Kind::Wt { session: sid, open: true };
         let session = SessionId { conn: cx.id, stream: u64::from(sid) };
-        cx.emit(Event::StreamOpened {
-            session,
-            stream: StreamRef { conn: cx.id, stream: u64::from(id) },
-        });
+        cx.emit(Event::StreamOpened { session, stream: StreamRef { conn: cx.id, stream: u64::from(id) } });
         self.deliver(id, cx);
         self.tell_end(id, cx);
         self.forget_if_done(id);
@@ -1468,13 +1441,10 @@ impl<'a> Conn<'a> {
     fn end_sessions(&mut self, closed: &Closed<'a>, cx: &mut Cx<'_, 'a>) {
         while let Some((&sid, session)) = self.sessions.first_key_value() {
             // A clean connection close cannot complete a pending CONNECT.
-            let outcome = if matches!(closed, Closed::ByPeer { .. })
-                && !matches!(session.state, State::Open)
-            {
-                Closed::Failed(self.error(
-                    Step::Connect,
-                    format_args!("the connection closed before CONNECT completed"),
-                ))
+            let outcome = if matches!(closed, Closed::ByPeer { .. }) && !matches!(session.state, State::Open) {
+                Closed::Failed(
+                    self.error(Step::Connect, format_args!("the connection closed before CONNECT completed")),
+                )
             } else {
                 closed.clone()
             };
@@ -1505,12 +1475,16 @@ impl<'a> Conn<'a> {
     /// Resets and forgets every stream of session `sid`, telling the asker of each it knew.
     fn drop_session_streams(&mut self, sid: StreamId, cx: &mut Cx<'_, 'a>) {
         // The session's end is its streams' last word: no acknowledgement is told after it.
-        with alloc = self.alloc.local() { self.acking.retain(|_, session| *session != sid); }
+        with alloc = self.alloc.local() {
+            self.acking.retain(|_, session| *session != sid);
+        }
         let gone = h3_code(code::WEBTRANSPORT_SESSION_GONE);
         let mut after = None;
-        while let Some(id) = next_matching(&self.streams, after, |stream| {
-            matches!(stream.kind, Kind::Wt { session, .. } if session == sid)
-        }) {
+        while let Some(id) = next_matching(
+            &self.streams,
+            after,
+            |stream| matches!(stream.kind, Kind::Wt { session, .. } if session == sid),
+        ) {
             after = Some(id);
             let Some(stream) = (with alloc = self.alloc.local() { self.streams.remove(&id) }) else { continue };
             let told = matches!(stream.kind, Kind::Wt { open: true, .. });
@@ -1535,8 +1509,14 @@ impl<'a> Conn<'a> {
         let reason = frame::close_reason(reason);
         let Some(session) = self.sessions.get(&sid) else { return Ok(()) };
         let open = matches!(session.state, State::Open);
-        let reserve = |why| error(self.alloc, Some(self.peer), Step::Session,
-            format_args!("cannot buffer close on stream {sid}: {why:?}"));
+        let reserve = |why| {
+            error(
+                self.alloc,
+                Some(self.peer),
+                Step::Session,
+                format_args!("cannot buffer close on stream {sid}: {why:?}"),
+            )
+        };
         let closed = Closed::Local { code, reason: String::try_from_str_in(reason, self.alloc).map_err(reserve)? };
         if open && self.streams.contains_key(&sid) {
             if let Some(stream) = self.streams.get_mut(&sid) {
@@ -1562,12 +1542,20 @@ impl<'a> Conn<'a> {
         if u64::try_from(payload.len()).map_or(true, |n| n > frame::MOST_FRAME)
             || stream.out.len().saturating_add(payload.len()).saturating_add(16) > MOST_SEND
         {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
-                format_args!("frame queue limit on stream {id}"), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Stream,
+                format_args!("frame queue limit on stream {id}"),
+                cx,
+            );
         }
         if let Err(why) = stream.out.try_reserve(payload.len().saturating_add(16)) {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
-                format_args!("cannot buffer frame on stream {id}: {why:?}"), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Stream,
+                format_args!("cannot buffer frame on stream {id}: {why:?}"),
+                cx,
+            );
         }
         frame::put(&mut stream.out, ty, payload);
         self.flush(id, cx);
@@ -1576,11 +1564,12 @@ impl<'a> Conn<'a> {
     /// Answers the CONNECT on `id` with `status` and finishes it, reading no more of it.
     fn answer(&mut self, id: StreamId, status: u16, cx: &mut Cx<'_, 'a>) -> Result<(), Error<'a>> {
         let mut digits = FixedString::<3>::new();
-        fmt::write(&mut digits, format_args!("{status}")).map_err(|why|
-            self.error(Step::Connect, format_args!("cannot encode CONNECT status: {why}")))?;
+        fmt::write(&mut digits, format_args!("{status}"))
+            .map_err(|why| self.error(Step::Connect, format_args!("cannot encode CONNECT status: {why}")))?;
         let mut head = Scratch::new(self.alloc);
-        let reserve = |why| error(self.alloc, Some(self.peer), Step::Connect,
-            format_args!("cannot buffer CONNECT answer: {why:?}"));
+        let reserve = |why| {
+            error(self.alloc, Some(self.peer), Step::Connect, format_args!("cannot buffer CONNECT answer: {why:?}"))
+        };
         head.try_reserve(32).map_err(reserve)?;
         qpack::encode(&[(":status", digits.as_str())], &mut head);
         if let Some(stream) = self.streams.get_mut(&id) {
@@ -1600,14 +1589,24 @@ impl<'a> Conn<'a> {
         let Some(stream) = self.streams.get_mut(&id) else { return };
         while stream.out_at < stream.out.len() {
             let Some(pending) = stream.out.as_slice().get(stream.out_at..) else {
-                return self.fail(code::H3_FRAME_ERROR, Step::Stream,
-                    format_args!("invalid write offset for stream {id}"), cx);
+                return self.fail(
+                    code::H3_FRAME_ERROR,
+                    Step::Stream,
+                    format_args!("invalid write offset for stream {id}"),
+                    cx,
+                );
             };
             match self.quic.send_stream(id).write(pending) {
                 Ok(0) => return,
                 Ok(n) if n <= pending.len() => stream.out_at = stream.out_at.saturating_add(n),
-                Ok(_) => return self.fail(code::H3_FRAME_ERROR, Step::Stream,
-                    format_args!("QUIC wrote beyond the queued bytes for stream {id}"), cx),
+                Ok(_) => {
+                    return self.fail(
+                        code::H3_FRAME_ERROR,
+                        Step::Stream,
+                        format_args!("QUIC wrote beyond the queued bytes for stream {id}"),
+                        cx,
+                    )
+                }
                 Err(WriteError::Blocked) => return,
                 Err(WriteError::Stopped(_) | WriteError::ClosedStream) => {
                     // The peer's STOP_SENDING comes as its own event, which tells the asker.
@@ -1622,9 +1621,7 @@ impl<'a> Conn<'a> {
         stream.out.clear();
         stream.out_at = 0;
         if core::mem::take(&mut stream.asked) {
-            cx.emit(Event::StreamSent {
-                stream: StreamRef { conn: cx.id, stream: u64::from(id) },
-            });
+            cx.emit(Event::StreamSent { stream: StreamRef { conn: cx.id, stream: u64::from(id) } });
         }
         if stream.fin && !stream.finished {
             stream.finished = true;
@@ -1641,8 +1638,12 @@ impl<'a> Conn<'a> {
                         }
                         let inserted = with alloc = self.alloc.local() { self.acking.try_insert(id, session) };
                         if let Err(err) = inserted {
-                            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
-                                format_args!("cannot track acknowledgement for {id}: {:?}", err.why), cx);
+                            return self.fail(
+                                code::H3_EXCESSIVE_LOAD,
+                                Step::Stream,
+                                format_args!("cannot track acknowledgement for {id}: {:?}", err.why),
+                                cx,
+                            );
                         }
                     }
                 }
@@ -1665,7 +1666,9 @@ impl<'a> Conn<'a> {
             return;
         }
         if (!self.sends(id) || stream.finished) && (!self.receives(id) || !stream.recv_open) {
-            with alloc = self.alloc.local() { self.streams.remove(&id); }
+            with alloc = self.alloc.local() {
+                self.streams.remove(&id);
+            }
         }
     }
 
@@ -1701,10 +1704,8 @@ impl<'a> Conn<'a> {
                 if clean {
                     let closed = Closed::ByPeer { code: 0, reason: String::new_in(self.alloc) };
                     self.end_sessions(&closed, cx);
-                    let error = self.error(
-                        Step::Request,
-                        format_args!("the connection was closed with no error ({reason})"),
-                    );
+                    let error =
+                        self.error(Step::Request, format_args!("the connection was closed with no error ({reason})"));
                     self.end_requests(&error, cx);
                     return;
                 }
@@ -1726,8 +1727,12 @@ impl<'a> Conn<'a> {
             blaze_quic::Event::Stream(StreamEvent::Opened { dir }) => loop {
                 let Some(id) = self.quic.streams().accept(dir) else { break };
                 if self.streams.len() >= MOST_STREAMS || cx.events.len() >= EVENT_HIGH_WATER {
-                    return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
-                        format_args!("peer stream or event limit reached"), cx);
+                    return self.fail(
+                        code::H3_EXCESSIVE_LOAD,
+                        Step::Stream,
+                        format_args!("peer stream or event limit reached"),
+                        cx,
+                    );
                 }
                 let kind = if dir == Dir::Uni { Kind::PeerUni } else { Kind::PeerBidi };
                 if dir == Dir::Bi && self.side == Side::Server {
@@ -1736,8 +1741,12 @@ impl<'a> Conn<'a> {
                 let stream = Stream::new(kind, self.alloc);
                 let inserted = with alloc = self.alloc.local() { self.streams.try_insert(id, stream) };
                 if let Err(err) = inserted {
-                    return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
-                        format_args!("cannot store peer stream {id}: {:?}", err.why), cx);
+                    return self.fail(
+                        code::H3_EXCESSIVE_LOAD,
+                        Step::Stream,
+                        format_args!("cannot store peer stream {id}: {:?}", err.why),
+                        cx,
+                    );
                 }
                 self.read(id, cx);
             },
@@ -1753,9 +1762,7 @@ impl<'a> Conn<'a> {
                     cx.emit(Event::StreamAcked { stream: StreamRef { conn: cx.id, stream: u64::from(id) } });
                 }
             }
-            blaze_quic::Event::Stream(StreamEvent::Stopped { id, error_code }) => {
-                self.stopped(id, error_code, cx)
-            }
+            blaze_quic::Event::Stream(StreamEvent::Stopped { id, error_code }) => self.stopped(id, error_code, cx),
             blaze_quic::Event::Stream(StreamEvent::Available { .. }) => {
                 self.send_waiting(cx);
                 for (sid, session) in self.sessions.iter() {
@@ -1768,9 +1775,9 @@ impl<'a> Conn<'a> {
             blaze_quic::Event::DatagramReceived => {
                 loop {
                     let Some(bytes) = self.quic.datagrams().pop_received() else { break };
-                    let Some((sid, n)) = varint::get(bytes.as_slice()).and_then(|(quarter, n)| {
-                        quarter.checked_mul(4).and_then(quic_id).map(|sid| (sid, n))
-                    }) else {
+                    let Some((sid, n)) = varint::get(bytes.as_slice())
+                        .and_then(|(quarter, n)| quarter.checked_mul(4).and_then(quic_id).map(|sid| (sid, n)))
+                    else {
                         self.fail(
                             code::H3_DATAGRAM_ERROR,
                             Step::Datagram,
@@ -1784,8 +1791,12 @@ impl<'a> Conn<'a> {
                     if matches!(self.sessions.get(&sid).map(|it| &it.state), Some(State::Open)) {
                         let session = SessionId { conn: cx.id, stream: u64::from(sid) };
                         let Some(data) = bytes.as_slice().get(n..) else {
-                            return self.fail(code::H3_DATAGRAM_ERROR, Step::Datagram,
-                                format_args!("truncated datagram stream ID"), cx);
+                            return self.fail(
+                                code::H3_DATAGRAM_ERROR,
+                                Step::Datagram,
+                                format_args!("truncated datagram stream ID"),
+                                cx,
+                            );
                         };
                         if cx.events.len() >= EVENT_HIGH_WATER {
                             // DATAGRAM is unreliable. Keep draining the QUIC receive queue.
@@ -1793,8 +1804,14 @@ impl<'a> Conn<'a> {
                         }
                         let bytes = match Scratch::try_from_slice_in(data, self.alloc) {
                             Ok(bytes) => bytes,
-                            Err(why) => return self.fail(code::H3_EXCESSIVE_LOAD, Step::Datagram,
-                                format_args!("cannot buffer datagram for {sid}: {why:?}"), cx),
+                            Err(why) => {
+                                return self.fail(
+                                    code::H3_EXCESSIVE_LOAD,
+                                    Step::Datagram,
+                                    format_args!("cannot buffer datagram for {sid}: {why:?}"),
+                                    cx,
+                                )
+                            }
                         };
                         cx.emit(Event::Datagram { session, bytes });
                     }
@@ -1807,8 +1824,12 @@ impl<'a> Conn<'a> {
     fn connected(&mut self, cx: &mut Cx<'_, 'a>) {
         // Repeating this transition could resend previously rejected early data.
         if self.connected {
-            return self.fail(code::H3_STREAM_CREATION_ERROR, Step::Handshake,
-                format_args!("duplicate handshake completion"), cx);
+            return self.fail(
+                code::H3_STREAM_CREATION_ERROR,
+                Step::Handshake,
+                format_args!("duplicate handshake completion"),
+                cx,
+            );
         }
         self.connected = true;
         // First, so the streams blaze-quic discarded with refused early data are forgotten
@@ -1828,15 +1849,23 @@ impl<'a> Conn<'a> {
         // One stream type and two frame integers, then two integers per setting.
         let size = 24usize.saturating_add(frame::OURS.len().saturating_mul(16));
         if let Err(why) = control.out.try_reserve(size) {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Settings,
-                format_args!("cannot buffer SETTINGS: {why:?}"), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Settings,
+                format_args!("cannot buffer SETTINGS: {why:?}"),
+                cx,
+            );
         }
         varint::put(&mut control.out, frame::STREAM_CONTROL);
         frame::put_settings(&mut control.out);
         let inserted = with alloc = self.alloc.local() { self.streams.try_insert(id, control) };
         if let Err(err) = inserted {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Settings,
-                format_args!("cannot store control stream: {:?}", err.why), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Settings,
+                format_args!("cannot store control stream: {:?}", err.why),
+                cx,
+            );
         }
         self.flush(id, cx);
         if self.peer_settings.is_none() {
@@ -1879,9 +1908,7 @@ impl<'a> Conn<'a> {
                 if code.into_inner() != code::H3_NO_ERROR && self.sessions.contains_key(&id) {
                     let error = self.error(
                         Step::Session,
-                        format_args!(
-                            "the peer stopped the session's CONNECT stream with code {code}"
-                        ),
+                        format_args!("the peer stopped the session's CONNECT stream with code {code}"),
                     );
                     self.end_session(id, Closed::Failed(error), cx);
                 }
@@ -1889,18 +1916,19 @@ impl<'a> Conn<'a> {
             }
             Kind::Wt { open: true, .. } => {
                 let at = StreamRef { conn: cx.id, stream: u64::from(id) };
-                cx.emit(Event::StreamStopped {
-                    stream: at,
-                    code: frame::h3_to_wt(code.into_inner()),
-                });
+                cx.emit(Event::StreamStopped { stream: at, code: frame::h3_to_wt(code.into_inner()) });
                 self.forget_if_done(id);
             }
             // The client cancelled: its answer is not sent (what was queued is dropped above).
             Kind::Serve(_) => self.forget_if_done(id),
             // A request is sent whole with its FIN, so a server that stops it wants nothing
             // more of it; a refusal comes as the reset of its answer, which ends it.
-            Kind::Get(_) | Kind::PeerUni | Kind::PeerBidi | Kind::PeerControl
-            | Kind::Qpack(_) | Kind::Wt { open: false, .. } => {}
+            Kind::Get(_)
+            | Kind::PeerUni
+            | Kind::PeerBidi
+            | Kind::PeerControl
+            | Kind::Qpack(_)
+            | Kind::Wt { open: false, .. } => {}
         }
     }
 
@@ -1912,13 +1940,16 @@ impl<'a> Conn<'a> {
                 return;
             }
             let room = match stream.kind {
-                Kind::Wt { open: true, .. } | Kind::Get(_) => {
-                    WINDOW.saturating_sub(stream.unconsumed)
-                }
+                Kind::Wt { open: true, .. } | Kind::Get(_) => WINDOW.saturating_sub(stream.unconsumed),
                 // Held for a session not yet open: read no further than its header.
                 Kind::Wt { open: false, .. } => 0,
-                Kind::PeerUni | Kind::PeerBidi | Kind::PeerControl | Kind::Control
-                | Kind::Qpack(_) | Kind::Request | Kind::Serve(_) => WINDOW,
+                Kind::PeerUni
+                | Kind::PeerBidi
+                | Kind::PeerControl
+                | Kind::Control
+                | Kind::Qpack(_)
+                | Kind::Request
+                | Kind::Serve(_) => WINDOW,
             };
             if room == 0 {
                 return;
@@ -1965,12 +1996,20 @@ impl<'a> Conn<'a> {
                 chunks.finalize();
             }
             if let Some(why) = allocation_error {
-                return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
-                    format_args!("cannot buffer read on stream {id}: {why:?}"), cx);
+                return self.fail(
+                    code::H3_EXCESSIVE_LOAD,
+                    Step::Stream,
+                    format_args!("cannot buffer read on stream {id}: {why:?}"),
+                    cx,
+                );
             }
             if invalid_chunk {
-                return self.fail(code::H3_FRAME_ERROR, Step::Stream,
-                    format_args!("invalid read size on stream {id}"), cx);
+                return self.fail(
+                    code::H3_FRAME_ERROR,
+                    Step::Stream,
+                    format_args!("invalid read size on stream {id}"),
+                    cx,
+                );
             }
             let more = got.len() >= room && end.is_none();
             self.took(id, got, end, cx);
@@ -1988,14 +2027,22 @@ impl<'a> Conn<'a> {
             stream.recv_open = false;
         }
         if !fits_buffer(stream.inbuf.len(), got.len(), WINDOW) {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
-                format_args!("input buffer limit on stream {id}"), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Stream,
+                format_args!("input buffer limit on stream {id}"),
+                cx,
+            );
         }
         if stream.inbuf.is_empty() {
             stream.inbuf = got;
         } else if let Err(why) = stream.inbuf.try_extend_from_slice(got.as_slice()) {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
-                format_args!("cannot append input on stream {id}: {why:?}"), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Stream,
+                format_args!("cannot append input on stream {id}: {why:?}"),
+                cx,
+            );
         }
         if let Kind::Wt { open: true, .. } = stream.kind {
             self.deliver(id, cx);
@@ -2030,9 +2077,7 @@ impl<'a> Conn<'a> {
                     let closed = match end {
                         End::Reset(code) => Closed::Failed(self.error(
                             Step::Session,
-                            format_args!(
-                                "the peer reset the session's CONNECT stream with code {code:#x}"
-                            ),
+                            format_args!("the peer reset the session's CONNECT stream with code {code:#x}"),
                         )),
                         End::Fin if !session.capsules.is_empty() || matches!(session.state, State::Connecting) => {
                             Closed::Failed(self.error(
@@ -2047,12 +2092,16 @@ impl<'a> Conn<'a> {
                 } else if stream.fin {
                     self.forget_if_done(id);
                 } else {
-                    with alloc = self.alloc.local() { self.streams.remove(&id); }
+                    with alloc = self.alloc.local() {
+                        self.streams.remove(&id);
+                    }
                 }
             }
             // A stream that ended before its header: nothing to say.
             Kind::PeerUni | Kind::PeerBidi => {
-                with alloc = self.alloc.local() { self.streams.remove(&id); }
+                with alloc = self.alloc.local() {
+                    self.streams.remove(&id);
+                }
             }
             Kind::Get(n) => self.get_ended(n, end, cx),
             Kind::Serve(_) => self.forget_if_done(id),
@@ -2083,14 +2132,15 @@ impl<'a> Conn<'a> {
         // The buffer itself goes to the asker; the stream starts an empty one.
         let bytes = core::mem::replace(&mut stream.inbuf, Scratch::new(alloc));
         if cx.events.len() >= EVENT_HIGH_WATER {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
-                format_args!("event queue full on stream {id}"), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Stream,
+                format_args!("event queue full on stream {id}"),
+                cx,
+            );
         }
         stream.unconsumed = stream.unconsumed.saturating_add(bytes.len());
-        cx.emit(Event::StreamData {
-            stream: StreamRef { conn: cx.id, stream: u64::from(id) },
-            bytes,
-        });
+        cx.emit(Event::StreamData { stream: StreamRef { conn: cx.id, stream: u64::from(id) }, bytes });
     }
 
     /// Parses what stream `id` has buffered, as its kind reads it.
@@ -2112,8 +2162,12 @@ impl<'a> Conn<'a> {
                                 return;
                             }
                             if n > stream.inbuf.len() {
-                                return self.fail(code::H3_FRAME_ERROR, Step::Stream,
-                                    format_args!("invalid control header length"), cx);
+                                return self.fail(
+                                    code::H3_FRAME_ERROR,
+                                    Step::Stream,
+                                    format_args!("invalid control header length"),
+                                    cx,
+                                );
                             }
                             stream.inbuf.discard_prefix(n);
                             stream.kind = Kind::PeerControl;
@@ -2152,25 +2206,31 @@ impl<'a> Conn<'a> {
                             self.fail(
                                 code,
                                 Step::Stream,
-                                format_args!(
-                                    "the peer opened push stream {id}, and no push was allowed"
-                                ),
+                                format_args!("the peer opened push stream {id}, and no push was allowed"),
                                 cx,
                             );
                             return;
                         }
                         frame::STREAM_WEBTRANSPORT => {
-                            let Some((session, m)) = stream.inbuf.as_slice().get(n..).and_then(varint::get) else { return };
+                            let Some((session, m)) = stream.inbuf.as_slice().get(n..).and_then(varint::get) else {
+                                return
+                            };
                             let Some(end) = frame_end(n, m, stream.inbuf.len()) else {
-                                return self.fail(code::H3_FRAME_ERROR, Step::Stream,
-                                    format_args!("invalid WebTransport header length"), cx);
+                                return self.fail(
+                                    code::H3_FRAME_ERROR,
+                                    Step::Stream,
+                                    format_args!("invalid WebTransport header length"),
+                                    cx,
+                                );
                             };
                             stream.inbuf.discard_prefix(end);
                             self.wt_header(id, session, cx);
                         }
                         // A type this endpoint does not know, GREASE included (RFC 9114, 6.2).
                         _ => {
-                            with alloc = self.alloc.local() { self.streams.remove(&id); }
+                            with alloc = self.alloc.local() {
+                                self.streams.remove(&id);
+                            }
                             self.stop_recv(id, h3_code(code::H3_STREAM_CREATION_ERROR));
                             return;
                         }
@@ -2181,8 +2241,12 @@ impl<'a> Conn<'a> {
                     if first == frame::WEBTRANSPORT_STREAM {
                         let Some((session, m)) = stream.inbuf.as_slice().get(n..).and_then(varint::get) else { return };
                         let Some(end) = frame_end(n, m, stream.inbuf.len()) else {
-                            return self.fail(code::H3_FRAME_ERROR, Step::Stream,
-                                format_args!("invalid WebTransport header length"), cx);
+                            return self.fail(
+                                code::H3_FRAME_ERROR,
+                                Step::Stream,
+                                format_args!("invalid WebTransport header length"),
+                                cx,
+                            );
                         };
                         stream.inbuf.discard_prefix(end);
                         self.wt_header(id, session, cx);
@@ -2192,9 +2256,7 @@ impl<'a> Conn<'a> {
                         self.fail(
                             code::H3_STREAM_CREATION_ERROR,
                             Step::Stream,
-                            format_args!(
-                                "the server opened bidirectional stream {id} that is not WebTransport's"
-                            ),
+                            format_args!("the server opened bidirectional stream {id} that is not WebTransport's"),
                             cx,
                         );
                         return;
@@ -2207,8 +2269,14 @@ impl<'a> Conn<'a> {
                 Kind::Qpack(instructions) => {
                     match instructions.consumed(stream.inbuf.as_slice()) {
                         Ok(n) => stream.inbuf.discard_prefix(n),
-                        Err(code) => return self.fail(code, Step::Stream,
-                            format_args!("invalid QPACK instruction for static fields"), cx),
+                        Err(code) => {
+                            return self.fail(
+                                code,
+                                Step::Stream,
+                                format_args!("invalid QPACK instruction for static fields"),
+                                cx,
+                            )
+                        }
                     }
                     return;
                 }
@@ -2221,29 +2289,25 @@ impl<'a> Conn<'a> {
     /// A WebTransport stream named its session: it is the session's if that is open, held if
     /// the session may yet open, refused past [`MOST_HELD`].
     fn wt_header(&mut self, id: StreamId, session: u64, cx: &mut Cx<'_, 'a>) {
-        let Some(sid) =
-            quic_id(session).filter(|it| it.dir() == Dir::Bi && it.initiator() == Side::Client)
-        else {
-            with alloc = self.alloc.local() { self.streams.remove(&id); }
+        let Some(sid) = quic_id(session).filter(|it| it.dir() == Dir::Bi && it.initiator() == Side::Client) else {
+            with alloc = self.alloc.local() {
+                self.streams.remove(&id);
+            }
             self.fail(
                 code::H3_ID_ERROR,
                 Step::Stream,
-                format_args!(
-                    "stream {id} names session {session}, which is not a client's bidirectional stream"
-                ),
+                format_args!("stream {id} names session {session}, which is not a client's bidirectional stream"),
                 cx,
             );
             return;
         };
         let open = matches!(self.sessions.get(&sid).map(|it| &it.state), Some(State::Open));
         if !open {
-            let held = self
-                .streams
-                .values()
-                .filter(|it| matches!(it.kind, Kind::Wt { open: false, .. }))
-                .count();
+            let held = self.streams.values().filter(|it| matches!(it.kind, Kind::Wt { open: false, .. })).count();
             if held >= MOST_HELD {
-                with alloc = self.alloc.local() { self.streams.remove(&id); }
+                with alloc = self.alloc.local() {
+                    self.streams.remove(&id);
+                }
                 let refused = h3_code(code::WEBTRANSPORT_BUFFERED_STREAM_REJECTED);
                 self.stop_recv(id, refused);
                 if id.dir() == Dir::Bi {
@@ -2264,12 +2328,18 @@ impl<'a> Conn<'a> {
     /// Session `sid` opened: the streams held for it are its now.
     fn release(&mut self, sid: StreamId, cx: &mut Cx<'_, 'a>) {
         let mut held = FixedVec::<StreamId, MOST_HELD>::new();
-        let collected = self.streams.iter()
+        let collected = self
+            .streams
+            .iter()
             .filter(|(_, stream)| stream.kind == Kind::Wt { session: sid, open: false })
             .try_for_each(|(id, _)| held.push(*id));
         if collected.is_err() {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
-                format_args!("too many streams held for {sid}"), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Stream,
+                format_args!("too many streams held for {sid}"),
+                cx,
+            );
         }
         for id in held.iter().copied() {
             self.opened(sid, id, cx);
@@ -2281,8 +2351,12 @@ impl<'a> Conn<'a> {
         while self.failed.is_none() {
             let Some(stream) = self.streams.get_mut(&id) else { return };
             let Some(rest) = stream.inbuf.as_slice().get(at..) else {
-                return self.fail(code::H3_FRAME_ERROR, Step::Settings,
-                    format_args!("invalid control frame offset"), cx);
+                return self.fail(
+                    code::H3_FRAME_ERROR,
+                    Step::Settings,
+                    format_args!("invalid control frame offset"),
+                    cx,
+                );
             };
             let found = match frame::next(rest) {
                 Ok(None) => {
@@ -2295,8 +2369,12 @@ impl<'a> Conn<'a> {
                 }
             };
             let Some(end) = frame_end(at, found.len, stream.inbuf.len()) else {
-                return self.fail(code::H3_FRAME_ERROR, Step::Settings,
-                    format_args!("invalid control frame length"), cx);
+                return self.fail(
+                    code::H3_FRAME_ERROR,
+                    Step::Settings,
+                    format_args!("invalid control frame length"),
+                    cx,
+                );
             };
             at = end;
             let ty = found.ty;
@@ -2320,8 +2398,7 @@ impl<'a> Conn<'a> {
                         cx,
                     );
                 }
-                frame::SETTINGS | frame::DATA | frame::HEADERS | frame::PUSH_PROMISE
-                | frame::WEBTRANSPORT_STREAM => {
+                frame::SETTINGS | frame::DATA | frame::HEADERS | frame::PUSH_PROMISE | frame::WEBTRANSPORT_STREAM => {
                     return self.fail(
                         code::H3_FRAME_UNEXPECTED,
                         Step::Settings,
@@ -2338,9 +2415,7 @@ impl<'a> Conn<'a> {
                     );
                 }
                 frame::GOAWAY | frame::MAX_PUSH_ID | frame::CANCEL_PUSH => {
-                    let Some((value, _)) =
-                        varint::get(found.payload).filter(|(_, n)| *n == found.payload.len())
-                    else {
+                    let Some((value, _)) = varint::get(found.payload).filter(|(_, n)| *n == found.payload.len()) else {
                         return self.fail(
                             code::H3_FRAME_ERROR,
                             Step::Settings,
@@ -2351,16 +2426,15 @@ impl<'a> Conn<'a> {
                     if ty == frame::GOAWAY {
                         self.goaway_came(value, cx);
                         let sid = StreamId::new(Side::Client, Dir::Bi, 0);
-                        if self.side == Side::Client && value == 0
+                        if self.side == Side::Client
+                            && value == 0
                             && matches!(self.sessions.get(&sid).map(|s| &s.state), Some(State::Connecting))
                         {
                             let error = self.error(Step::Connect, format_args!("GOAWAY excluded CONNECT"));
                             self.linger = Some(cx.now);
                             self.end_session(sid, Closed::Failed(error), cx);
                         }
-                    } else if ty == frame::MAX_PUSH_ID
-                        && self.max_push_id.map_or(true, |before| value >= before)
-                    {
+                    } else if ty == frame::MAX_PUSH_ID && self.max_push_id.map_or(true, |before| value >= before) {
                         self.max_push_id = Some(value);
                     } else {
                         // No push ID was issued, so none can be cancelled.
@@ -2384,22 +2458,16 @@ impl<'a> Conn<'a> {
         for (&sid, session) in self.sessions.iter_mut() {
             let State::Held(request) = &session.state else { continue };
             let draft02 = draft02(request.headers.as_slice().iter().map(|(n, v)| (n.as_str(), v.as_str())));
-            let State::Held(request) =
-                core::mem::replace(&mut session.state, State::Requested { draft02 })
-            else { continue };
-            cx.emit(Event::SessionRequest {
-                session: SessionId { conn: cx.id, stream: u64::from(sid) },
-                request,
-            });
+            let State::Held(request) = core::mem::replace(&mut session.state, State::Requested { draft02 }) else {
+                continue
+            };
+            cx.emit(Event::SessionRequest { session: SessionId { conn: cx.id, stream: u64::from(sid) }, request });
         }
         let Some(connect) = self.connect.take() else { return };
         let sid = StreamId::new(Side::Client, Dir::Bi, 0);
         let settings = self.peer_settings.unwrap_or_default();
         if let Err(missing) = settings.serves_webtransport() {
-            let error = self.error(
-                Step::Settings,
-                format_args!("the server does not take WebTransport: {missing}"),
-            );
+            let error = self.error(Step::Settings, format_args!("the server does not take WebTransport: {missing}"));
             self.linger = Some(cx.now);
             self.end_session(sid, Closed::Failed(error), cx);
             return;
@@ -2419,8 +2487,12 @@ impl<'a> Conn<'a> {
         let stream = Stream::new(Kind::Request, self.alloc);
         let inserted = with alloc = self.alloc.local() { self.streams.try_insert(sid, stream) };
         if let Err(err) = inserted {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Connect,
-                format_args!("cannot store CONNECT stream: {:?}", err.why), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Connect,
+                format_args!("cannot store CONNECT stream: {:?}", err.why),
+                cx,
+            );
         }
         if let Some(session) = self.sessions.get_mut(&sid) {
             session.state = State::Connecting;
@@ -2439,8 +2511,7 @@ impl<'a> Conn<'a> {
                 return;
             }
             let Some(rest) = input.as_slice().get(at..) else {
-                return self.fail(code::H3_FRAME_ERROR, Step::Connect,
-                    format_args!("invalid CONNECT frame offset"), cx);
+                return self.fail(code::H3_FRAME_ERROR, Step::Connect, format_args!("invalid CONNECT frame offset"), cx);
             };
             let found = match frame::next(rest) {
                 Ok(None) => break,
@@ -2450,8 +2521,7 @@ impl<'a> Conn<'a> {
                 }
             };
             let Some(end) = frame_end(at, found.len, input.len()) else {
-                return self.fail(code::H3_FRAME_ERROR, Step::Connect,
-                    format_args!("invalid CONNECT frame length"), cx);
+                return self.fail(code::H3_FRAME_ERROR, Step::Connect, format_args!("invalid CONNECT frame length"), cx);
             };
             at = end;
             let ty = found.ty;
@@ -2478,8 +2548,13 @@ impl<'a> Conn<'a> {
                 frame::DATA if matches!(state, Some(State::Open)) => {
                     self.capsules(id, found.payload, cx);
                 }
-                frame::DATA | frame::HEADERS | frame::SETTINGS | frame::GOAWAY
-                | frame::MAX_PUSH_ID | frame::CANCEL_PUSH | frame::PUSH_PROMISE
+                frame::DATA
+                | frame::HEADERS
+                | frame::SETTINGS
+                | frame::GOAWAY
+                | frame::MAX_PUSH_ID
+                | frame::CANCEL_PUSH
+                | frame::PUSH_PROMISE
                 | frame::WEBTRANSPORT_STREAM => {
                     return self.fail(
                         code::H3_FRAME_UNEXPECTED,
@@ -2513,17 +2588,11 @@ impl<'a> Conn<'a> {
                 return;
             }
             Err(why) => {
-                return self.fail(
-                    why.code(),
-                    Step::Connect,
-                    format_args!("{why}"),
-                    cx,
-                );
+                return self.fail(why.code(), Step::Connect, format_args!("{why}"), cx);
             }
         };
         let connect = fields.get(":method") == Some("CONNECT");
-        let Some(headers) = requests::valid_request(&fields)
-            .filter(|headers| !connect || headers.length.is_none())
+        let Some(headers) = requests::valid_request(&fields).filter(|headers| !connect || headers.length.is_none())
         else {
             self.reject_stream(id, code::H3_MESSAGE_ERROR);
             self.drop_session_streams(id, cx);
@@ -2601,8 +2670,14 @@ impl<'a> Conn<'a> {
         };
         let request = match build() {
             Ok(request) => request,
-            Err(why) => return self.fail(code::H3_EXCESSIVE_LOAD, Step::Connect,
-                format_args!("cannot store CONNECT fields on stream {id}: {why:?}"), cx),
+            Err(why) => {
+                return self.fail(
+                    code::H3_EXCESSIVE_LOAD,
+                    Step::Connect,
+                    format_args!("cannot store CONNECT fields on stream {id}: {why:?}"),
+                    cx,
+                )
+            }
         };
         let session = SessionId { conn: cx.id, stream: u64::from(id) };
         let (state, event) = if self.peer_settings.is_some() {
@@ -2613,8 +2688,12 @@ impl<'a> Conn<'a> {
         let session = Session { state, capsules: Scratch::new(alloc) };
         let inserted = with alloc = self.alloc.local() { self.sessions.try_insert(id, session) };
         if let Err(err) = inserted {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Connect,
-                format_args!("cannot store CONNECT session: {:?}", err.why), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Connect,
+                format_args!("cannot store CONNECT session: {:?}", err.why),
+                cx,
+            );
         }
         if let Some(event) = event {
             cx.emit(event);
@@ -2632,12 +2711,7 @@ impl<'a> Conn<'a> {
                 return self.end_session(id, Closed::Failed(error), cx);
             }
             Err(why) => {
-                return self.fail(
-                    why.code(),
-                    Step::Connect,
-                    format_args!("{why}"),
-                    cx,
-                );
+                return self.fail(why.code(), Step::Connect, format_args!("{why}"), cx);
             }
         };
         let status = requests::valid_response(&fields)
@@ -2649,9 +2723,7 @@ impl<'a> Conn<'a> {
                 if let Some(session) = self.sessions.get_mut(&id) {
                     session.state = State::Open;
                 }
-                cx.emit(Event::SessionOpened {
-                    session: SessionId { conn: cx.id, stream: u64::from(id) },
-                });
+                cx.emit(Event::SessionOpened { session: SessionId { conn: cx.id, stream: u64::from(id) } });
                 self.release(id, cx);
             }
             Some(status) => {
@@ -2674,18 +2746,25 @@ impl<'a> Conn<'a> {
         if !fits_buffer(session.capsules.len(), payload.len(), WINDOW)
             || u64::try_from(payload.len()).map_or(true, |n| n > frame::MOST_FRAME)
         {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Session,
-                format_args!("capsule buffer limit on stream {id}"), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Session,
+                format_args!("capsule buffer limit on stream {id}"),
+                cx,
+            );
         }
         if let Err(why) = session.capsules.try_extend_from_slice(payload) {
-            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Session,
-                format_args!("cannot buffer capsule on stream {id}: {why:?}"), cx);
+            return self.fail(
+                code::H3_EXCESSIVE_LOAD,
+                Step::Session,
+                format_args!("cannot buffer capsule on stream {id}: {why:?}"),
+                cx,
+            );
         }
         let mut at = 0;
         while at < session.capsules.len() {
             let Some(rest) = session.capsules.as_slice().get(at..) else {
-                return self.fail(code::H3_FRAME_ERROR, Step::Session,
-                    format_args!("invalid capsule offset"), cx);
+                return self.fail(code::H3_FRAME_ERROR, Step::Session, format_args!("invalid capsule offset"), cx);
             };
             let (ty, body, len) = match frame::next_capsule(rest) {
                 Ok(Some(capsule)) => capsule,
@@ -2695,8 +2774,7 @@ impl<'a> Conn<'a> {
                 }
             };
             let Some(end) = frame_end(at, len, session.capsules.len()) else {
-                return self.fail(code::H3_FRAME_ERROR, Step::Session,
-                    format_args!("invalid capsule length"), cx);
+                return self.fail(code::H3_FRAME_ERROR, Step::Session, format_args!("invalid capsule length"), cx);
             };
             at = end;
             if ty == frame::DRAIN_WEBTRANSPORT_SESSION && !body.is_empty() {

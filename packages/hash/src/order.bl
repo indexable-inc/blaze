@@ -35,7 +35,11 @@ use blaze_own::{AllocFailure, Erased, cap::Vec};
 
 use blaze_swiss::At;
 
-use crate::{DropGuard, Equivalent, KeyHash, cap::u32_usize, raw::{RawTable, SLOTS}};
+use crate::{
+    DropGuard, Equivalent, KeyHash,
+    cap::u32_usize,
+    raw::{RawTable, SLOTS},
+};
 
 /// One entry: the key's hash, kept so that the table is rebuilt and searched without the key.
 #[derive(Clone)]
@@ -95,9 +99,9 @@ unsafe impl<#[may_dangle] K, #[may_dangle] V, S, A: Allocator + Clone> Drop for 
 #[inline]
 fn held(at: usize) -> u32 {
     match u32::try_from(at) {
-        Ok(u32::MAX) | Err(_) => crate::raw::fail(AllocFailure::CapacityOverflow {
-            what: "OrderMap", len: at, additional: 1,
-        }),
+        Ok(u32::MAX) | Err(_) => {
+            crate::raw::fail(AllocFailure::CapacityOverflow { what: "OrderMap", len: at, additional: 1 })
+        }
         Ok(it) => it,
     }
 }
@@ -376,9 +380,8 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
         // Named, as `S` is `KeyHash` of both `K` and `Q` here.
         let hash = <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
         let entries = &self.entries;
-        let slot = self.table.find(hash, |&at| {
-            entries.get(u32_usize(at)).is_some_and(|entry| key.equivalent(&entry.key))
-        });
+        let slot =
+            self.table.find(hash, |&at| entries.get(u32_usize(at)).is_some_and(|entry| key.equivalent(&entry.key)));
         slot.map(|slot| u32_usize(*self.table.get(slot)))
     }
 
@@ -424,9 +427,8 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     #[inline(never)]
     fn probe(&mut self, key: &K, hash: u64) -> Result<usize, At<SLOTS>> {
         let entries = &self.entries;
-        let placed = self.table.find_or_room(hash, |&at| {
-            entries.get(u32_usize(at)).is_some_and(|entry| *key == entry.key)
-        });
+        let placed =
+            self.table.find_or_room(hash, |&at| entries.get(u32_usize(at)).is_some_and(|entry| *key == entry.key));
         match placed {
             Ok(slot) => Ok(u32_usize(*self.table.get(slot))),
             Err(Some(at)) if entries.len() < self.capacity() => Err(at),
@@ -445,7 +447,9 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
         let at = entries.len();
         table.insert_at(vacancy, hash, held(at));
         let erased = Erased::new(table.allocator());
-        with alloc = erased.handle() { entries.push(Slot { hash, key, value }); }
+        with alloc = erased.handle() {
+            entries.push(Slot { hash, key, value });
+        }
         at
     }
 
@@ -655,9 +659,7 @@ impl<'a, K, V, S, A: Allocator + Clone> IntoIterator for &'a mut OrderMap<K, V, 
     }
 }
 
-impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> Extend<(K, V)>
-    for OrderMap<K, V, S, A>
-{
+impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> Extend<(K, V)> for OrderMap<K, V, S, A> {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
         let iter = iter.into_iter();
         self.reserve(iter.size_hint().0);
@@ -684,8 +686,7 @@ impl<K: fmt::Debug, V: fmt::Debug, S, A: Allocator + Clone> fmt::Debug for Order
 /// The same entries in the same order.
 impl<K: PartialEq, V: PartialEq, S, A: Allocator + Clone> PartialEq for OrderMap<K, V, S, A> {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len()
-            && self.iter().zip(other.iter()).all(|(a, b)| a.0 == b.0 && a.1 == b.1)
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a.0 == b.0 && a.1 == b.1)
     }
 }
 
@@ -728,11 +729,7 @@ impl<T, S, A: Allocator + Clone> OrderSet<T, S, A> {
     /// (each value at the place it first came).
     #[inline]
     pub fn new(opts: OrderSetOpts<S, A>) -> Self {
-        OrderSet(OrderMap::new(OrderMapOpts {
-            hasher: opts.hasher,
-            alloc: opts.alloc,
-            capacity: opts.capacity,
-        }))
+        OrderSet(OrderMap::new(OrderMapOpts { hasher: opts.hasher, alloc: opts.alloc, capacity: opts.capacity }))
     }
 }
 

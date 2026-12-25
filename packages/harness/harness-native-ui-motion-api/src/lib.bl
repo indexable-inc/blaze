@@ -67,7 +67,8 @@ pub struct Posed {
 
 impl Posed {
     /// Where it stands with nothing said: in place, whole and opaque, on the default spring.
-    pub const REST: Self = Self { x: 0.0, y: 0.0, scale: 1.0, opacity: 1.0, share: 1.0, axis: PoseAxis::Y, omega: 0.0, zeta: 0.0 };
+    pub const REST: Self =
+        Self { x: 0.0, y: 0.0, scale: 1.0, opacity: 1.0, share: 1.0, axis: PoseAxis::Y, omega: 0.0, zeta: 0.0 };
 }
 
 impl Default for Posed {
@@ -93,7 +94,14 @@ impl Posing {
     /// Standing still at `p` until clock time `hold`.
     #[must_use]
     pub fn at(p: Posed, hold: f32) -> Self {
-        Self { x: Spring::at(p.x), y: Spring::at(p.y), scale: Spring::at(p.scale), opacity: Spring::at(p.opacity), share: Spring::at(p.share), hold }
+        Self {
+            x: Spring::at(p.x),
+            y: Spring::at(p.y),
+            scale: Spring::at(p.scale),
+            opacity: Spring::at(p.opacity),
+            share: Spring::at(p.share),
+            hold,
+        }
     }
 
     /// Where its springs are now, with `of`'s axis and tune.
@@ -134,7 +142,13 @@ impl HoverPose {
     #[must_use]
     pub fn mix(&self, p: Posed, t: f32) -> Posed {
         let m = |bit: u8, a: f32, b: f32| if self.set & bit != 0 { a + (b - a) * t } else { a };
-        Posed { x: m(Self::X, p.x, self.x), y: m(Self::Y, p.y, self.y), scale: m(Self::SCALE, p.scale, self.scale), opacity: m(Self::OPACITY, p.opacity, self.opacity), ..p }
+        Posed {
+            x: m(Self::X, p.x, self.x),
+            y: m(Self::Y, p.y, self.y),
+            scale: m(Self::SCALE, p.scale, self.scale),
+            opacity: m(Self::OPACITY, p.opacity, self.opacity),
+            ..p
+        }
     }
 }
 

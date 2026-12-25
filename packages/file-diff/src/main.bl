@@ -19,10 +19,21 @@ const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
     ],
     opts: &[
         cli::OptSpec {
-            long: "unified", short: Some('U'), value_name: "N", default_missing_value: Some("3"),
-            help: "a patch with N lines around each change", ..
+            long: "unified",
+            short: Some('U'),
+            value_name: "N",
+            default_missing_value: Some("3"),
+            help: "a patch with N lines around each change",
+            ..
         },
-        cli::OptSpec { long: "label", short: Some('L'), value_name: "NAME", multiple: true, help: "a name for the first file, then for the second", .. },
+        cli::OptSpec {
+            long: "label",
+            short: Some('L'),
+            value_name: "NAME",
+            multiple: true,
+            help: "a name for the first file, then for the second",
+            ..
+        },
     ],
     positionals: &[
         cli::PositionalSpec { name: "OLD", required: true, help: "a file; `-` is the standard input", .. },
@@ -57,7 +68,7 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
             Err(error) => {
                 tool.complain(&format!("{name}: {}", tool::why(&error)));
                 return Ok(2);
-            },
+            }
         }
     }
     let [old, new] = texts.as_slice() else { return Ok(2) };
@@ -87,7 +98,8 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
         Some(context) => {
             let old_title = old_label.map_or_else(|| title(old_name), |label| label.to_owned());
             let new_title = new_label.map_or_else(|| title(new_name), |label| label.to_owned());
-            let opts = PatchOpts { algorithm, context, old_name: None, new_name: None, budget: usize::MAX, alloc: Global };
+            let opts =
+                PatchOpts { algorithm, context, old_name: None, new_name: None, budget: usize::MAX, alloc: Global };
             match diff::hunks(old, new, opts) {
                 Ok(hunks) => {
                     out.put(format!("--- {old_title}\n+++ {new_title}\n").as_bytes())?;
@@ -95,10 +107,10 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
                         patch(hunk, mut out)?;
                     }
                     None
-                },
+                }
                 Err(error) => Some(error),
             }
-        },
+        }
         None => changes(old, new, algorithm, mut out)?,
     };
     out.finish()?;
@@ -117,7 +129,9 @@ fn read(name: &str) -> Result<Vec<u8>> {
 
 /// The name of a file and when it was written last, in UTC.
 fn title(name: &str) -> String {
-    let written = std::fs::metadata(name).and_then(|about| about.modified()).ok()
+    let written = std::fs::metadata(name)
+        .and_then(|about| about.modified())
+        .ok()
         .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
     let at = written.unwrap_or_default();
     match i64::try_from(at.as_secs()).ok().and_then(|seconds| blaze_time::DateTime::from_unix_secs(seconds)) {
@@ -125,9 +139,15 @@ fn title(name: &str) -> String {
             let (date, time) = (moment.date, moment.time);
             format!(
                 "{name}\t{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} +0000",
-                date.year(), date.month(), date.day(), time.hour(), time.minute(), time.second(), at.subsec_nanos(),
+                date.year(),
+                date.month(),
+                date.day(),
+                time.hour(),
+                time.minute(),
+                time.second(),
+                at.subsec_nanos(),
             )
-        },
+        }
         None => name.to_owned(),
     }
 }
@@ -187,7 +207,10 @@ fn patch<W: std::io::Write>(hunk: &diff::Hunk<'_, Global>, mut out: pieces::Gath
 
 /// The changes without what is around them. The error is that they were not found.
 fn changes<W: std::io::Write>(
-    old: &str, new: &str, algorithm: Algorithm, mut out: pieces::Gather<W>,
+    old: &str,
+    new: &str,
+    algorithm: Algorithm,
+    mut out: pieces::Gather<W>,
 ) -> Result<Option<DiffError>> {
     let old: Vec<&str> = old.split_inclusive('\n').collect();
     let new: Vec<&str> = new.split_inclusive('\n').collect();
@@ -205,7 +228,7 @@ fn changes<W: std::io::Write>(
                 old_at += len;
                 new_at += len;
                 continue;
-            },
+            }
             Op::Delete { len, .. } => gone = len,
             Op::Insert { len, .. } => come = len,
         }
@@ -221,7 +244,11 @@ fn changes<W: std::io::Write>(
             1 => (at + 1).to_string(),
             count => format!("{},{}", at + 1, at + count),
         };
-        let letter = match (gone, come) { (0, _) => 'a', (_, 0) => 'd', _ => 'c' };
+        let letter = match (gone, come) {
+            (0, _) => 'a',
+            (_, 0) => 'd',
+            _ => 'c',
+        };
         out.put(format!("{}{letter}{}\n", side(old_at, gone), side(new_at, come)).as_bytes())?;
         lines(b"< ", &old, old_at..old_at + gone, mut out)?;
         if letter == 'c' {
@@ -234,7 +261,12 @@ fn changes<W: std::io::Write>(
     Ok(None)
 }
 
-fn lines<W: std::io::Write>(mark: &[u8], all: &[&str], move which: std::ops::Range<usize>, mut out: pieces::Gather<W>) -> Result<()> {
+fn lines<W: std::io::Write>(
+    mark: &[u8],
+    all: &[&str],
+    move which: std::ops::Range<usize>,
+    mut out: pieces::Gather<W>,
+) -> Result<()> {
     for line in all.get(move which).unwrap_or_default() {
         out.put(mark)?;
         out.put(line.as_bytes())?;

@@ -43,7 +43,9 @@ impl core::fmt::Display for Error {
             Self::Storage { key, error } => write!(f, "building preference {key}: {error}"),
             Self::Read { path, error } => write!(f, "{}: {error}", path.display()),
             Self::NotJson { path, error } => write!(f, "{}: not JSON: {error}", path.display()),
-            Self::NotObject { path, kind } => write!(f, "{}: a JSON {kind}, not an object of preferences", path.display()),
+            Self::NotObject { path, kind } => {
+                write!(f, "{}: a JSON {kind}, not an object of preferences", path.display())
+            }
             Self::Unwritable { path, error } => write!(f, "{}: {error}", path.display()),
             Self::Write { path, error } => write!(f, "write {}: {error}", path.display()),
         }
@@ -51,7 +53,8 @@ impl core::fmt::Display for Error {
 }
 
 /// How the file is read: blaze-json's shipped bounds, a duplicate key last-wins (serde_json's reading of one).
-const LIMITS: blaze_json::Limits = blaze_json::Limits { duplicates: blaze_json::Duplicates::LastWins, ..blaze_json::Limits::SHIPPED };
+const LIMITS: blaze_json::Limits =
+    blaze_json::Limits { duplicates: blaze_json::Duplicates::LastWins, ..blaze_json::Limits::SHIPPED };
 
 /// The whole object in `a`; none there is an empty one.
 fn read(a: H) -> Result<Map, Error> {
@@ -82,7 +85,9 @@ pub fn get(key: &str, a: H) -> Option<Value> {
 pub fn set(key: &str, value: Value, a: H) {
     let mut m = match read(a) {
         Ok(m) => m,
-        Err(e) => return eprintln!("harness-native: preferences: {e}; `{key}` was not kept and the file is left as it is"),
+        Err(e) => {
+            return eprintln!("harness-native: preferences: {e}; `{key}` was not kept and the file is left as it is")
+        }
     };
     m.insert(proto::text(key, a), value);
     if let Err(e) = write(m, a) {
@@ -119,9 +124,9 @@ pub fn set_marks(
 /// Publish a complete JSON document. Each writer owns a distinct sibling until rename.
 /// Concurrent saves still replace one another in rename order.
 pub(crate) fn replace_json(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use core::sync::atomic::{AtomicU64, Ordering};
     use std::fs;
     use std::io::{ErrorKind, Write};
-    use core::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {

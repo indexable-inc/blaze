@@ -188,8 +188,7 @@ impl<const SLOTS: usize> At<SLOTS> {
     /// Panics for an unrepresentable index.
     #[inline]
     pub fn index(self) -> usize {
-        let Some(index) = self.group.checked_mul(SLOTS).and_then(|base| base.checked_add(self.slot))
-        else {
+        let Some(index) = self.group.checked_mul(SLOTS).and_then(|base| base.checked_add(self.slot)) else {
             panic!("SwissTable slot index exceeds usize");
         };
         index
@@ -295,11 +294,7 @@ fn probe<const SLOTS: usize, T>(
 /// The first empty slot from `hash`'s home group, where an insert of `hash` goes: the group a
 /// [`find`] of it stops at. For the table's one writer. Panics if no slot is empty.
 #[inline]
-pub fn vacant<const SLOTS: usize>(
-    hash: u64,
-    groups: usize,
-    mut ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
-) -> At<SLOTS> {
+pub fn vacant<const SLOTS: usize>(hash: u64, groups: usize, mut ctrl: impl FnMut(usize) -> Ctrl<SLOTS>) -> At<SLOTS> {
     let first = home(hash, groups);
     let mut group = first;
     while groups != 0 {
@@ -652,9 +647,9 @@ impl<A: Allocator + Clone> Index<A> {
                     return;
                 }
                 Err(Full { grow: Some(grow), .. }) => grow.build(&hash_of).publish(&hash_of),
-                Err(Full { level, grow: None }) => panic!(
-                    "Index::insert cannot grow level {level}: another writer is growing the table"
-                ),
+                Err(Full { level, grow: None }) => {
+                    panic!("Index::insert cannot grow level {level}: another writer is growing the table")
+                }
             }
         }
     }
@@ -725,8 +720,7 @@ impl<A: Allocator + Clone> Index<A> {
 
     /// How many values the table in use holds at most before it grows: 0 before the first insert.
     pub fn capacity(&self) -> usize {
-        self.at_level(self.level.load(Ordering::Acquire))
-            .map_or(0, |groups| groups.len() * INDEX_SLOTS * 3 / 4)
+        self.at_level(self.level.load(Ordering::Acquire)).map_or(0, |groups| groups.len() * INDEX_SLOTS * 3 / 4)
     }
 
     /// Frees the tables the index outgrew. With `&mut`, no reader is probing one.
@@ -806,13 +800,7 @@ impl<'a, A: Allocator + Clone> Grow<'a, A> {
                     table.log[at].store(target, Ordering::Relaxed);
                     at = (link - 1).widen_to::<usize>();
                 }
-                let slot = put(
-                    &table.groups,
-                    u64::from(target - 1),
-                    tag(hash),
-                    value,
-                    Ordering::Relaxed,
-                );
+                let slot = put(&table.groups, u64::from(target - 1), tag(hash), value, Ordering::Relaxed);
                 if slot + 1 == INDEX_SLOTS {
                     let next = (dest + 1) & (self.next_groups - 1);
                     table.log[dest].store((next + 1).narrow_or_stop::<u32>(), Ordering::Relaxed);
@@ -878,9 +866,7 @@ fn copy_log<'a, A: Allocator>(
 /// Fills and returns the first free slot from `start` (the hash or a known successor).
 fn put(groups: &[Group], start: u64, key_tag: u8, value: u32, publish: Ordering) -> usize {
     // vacant wraps at groups.len() and empty masks to the INDEX_SLOTS values.
-    let at = vacant(start, groups.len(), |at: usize| {
-        Ctrl::<INDEX_SLOTS>(groups[at].ctrl.load(Ordering::Relaxed))
-    });
+    let at = vacant(start, groups.len(), |at: usize| Ctrl::<INDEX_SLOTS>(groups[at].ctrl.load(Ordering::Relaxed)));
     let group = &groups[at.group];
     group.values[at.slot].store(value, Ordering::Relaxed);
     group.ctrl.store(at.tagged(key_tag).0, publish);
@@ -893,9 +879,9 @@ mod tests {
 
     // The index's tests alone, which a model build leaves out.
     #[cfg(not(blaze_check))]
-    use std::boxed::Box;
-    #[cfg(not(blaze_check))]
     use blaze_own::testing::heap;
+    #[cfg(not(blaze_check))]
+    use std::boxed::Box;
 
     use blaze_sim::{Config, Tape};
 
@@ -980,11 +966,7 @@ mod tests {
     fn agrees<const SLOTS: usize>(bytes: [u8; 8], tag: u8) {
         let word = word::<SLOTS>(bytes);
         let low = Ctrl::<SLOTS>::LOW;
-        assert_eq!(
-            bits(word.matching(tag)),
-            reference::matching(word.0, u64::from(tag), low),
-            "{word:x?} {tag:x}"
-        );
+        assert_eq!(bits(word.matching(tag)), reference::matching(word.0, u64::from(tag), low), "{word:x?} {tag:x}");
         assert_eq!(bits(word.empty()), reference::empty(word.0, low));
         assert_eq!(bits(word.live()), reference::live(word.0, low));
         let naive: Vec<usize> = (0..SLOTS).filter(|&slot| word.tag_at(slot) == tag).collect();
@@ -1042,8 +1024,7 @@ mod tests {
         let key = hash >> 60;
         let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (key << 57);
         let low = Ctrl::<SLOTS>::LOW;
-        let want =
-            reference::find(&words, SLOTS, hash, u64::from(tag(hash)), low, |i| keys[i] == key);
+        let want = reference::find(&words, SLOTS, hash, u64::from(tag(hash)), low, |i| keys[i] == key);
         let got = find::<SLOTS, usize>(
             hash,
             tag(hash),
@@ -1077,13 +1058,8 @@ mod tests {
         assert_eq!(miss, None);
         assert_eq!(reads, 2);
         // Append-only tables may have a live key tagged 0x80 in the last group.
-        let hit = find_or_vacant::<2, usize>(
-            1,
-            tag(1),
-            2,
-            |_| Ctrl(0x8080),
-            |at| (at.index() == 1).then_some(at.index()),
-        );
+        let hit =
+            find_or_vacant::<2, usize>(1, tag(1), 2, |_| Ctrl(0x8080), |at| (at.index() == 1).then_some(at.index()));
         assert_eq!(hit, Ok(1));
     }
 
@@ -1132,11 +1108,7 @@ mod tests {
             }
         }
         assert_eq!(bits(Ctrl::<7>(0x0000_ff00_0081_0000).empty()), 0x0080_0080_8000_8080);
-        assert_eq!(
-            bits(Ctrl::<7>(0x00ff_ffff_ffff_ffff).empty()),
-            0,
-            "byte 7 is never a free slot"
-        );
+        assert_eq!(bits(Ctrl::<7>(0x00ff_ffff_ffff_ffff).empty()), 0, "byte 7 is never a free slot");
         assert_eq!(bits(Ctrl::<7>(0x80).empty()), 0x0080_8080_8080_8000, "dead is not free");
         assert_eq!(bits(Ctrl::<8>(0x0081_80ff_0000_8082).live()), 0x0080_0080_0000_0080);
         assert_eq!(bits(Ctrl::<8>(0x8080_8080_8080_8080).live()), 0);
@@ -1144,9 +1116,7 @@ mod tests {
 
     #[test]
     fn live_skips_empty_and_dead() {
-        for word in
-            [0u64, 0x80, 0x0081_80ff_0000_8082, 0x00ff_ffff_ffff_ffff, 0x0080_8080_8080_8080]
-        {
+        for word in [0u64, 0x80, 0x0081_80ff_0000_8082, 0x00ff_ffff_ffff_ffff, 0x0080_8080_8080_8080] {
             let want: Vec<usize> = (0..7)
                 .filter(|&slot| {
                     let byte = word.to_le_bytes()[slot];
@@ -1195,9 +1165,7 @@ mod tests {
                 if found.is_none() {
                     let value = u32::try_from(keys.len()).expect("test key count");
                     keys.push(key);
-                    index.insert(model.len(), hash_of(key), value, |value| {
-                        hash_of(keys[blaze_int::idx(value)])
-                    });
+                    index.insert(model.len(), hash_of(key), value, |value| hash_of(keys[blaze_int::idx(value)]));
                     assert_eq!(model.insert(key, value), None);
                 }
                 if step % (steps / 4) == 0 {
@@ -1227,9 +1195,7 @@ mod tests {
                 if index.find(hash_of(key), |value| keys[blaze_int::idx(value)] == key).is_none() {
                     let value = u32::try_from(keys.len()).expect("test key count");
                     keys.push(key);
-                    index.insert(keys.len() - 1, hash_of(key), value, |value| {
-                        hash_of(keys[blaze_int::idx(value)])
-                    });
+                    index.insert(keys.len() - 1, hash_of(key), value, |value| hash_of(keys[blaze_int::idx(value)]));
                 }
             }
             for _ in 0..4 {
@@ -1293,9 +1259,8 @@ mod tests {
                         let value = intern(key);
                         assert_eq!(column[blaze_int::idx(value)].load(Ordering::Relaxed), key);
                         let first = n % EARLY;
-                        let found = index.find(hash_of(first), |it| {
-                            column[blaze_int::idx(it)].load(Ordering::Relaxed) == first
-                        });
+                        let found = index
+                            .find(hash_of(first), |it| column[blaze_int::idx(it)].load(Ordering::Relaxed) == first);
                         assert_eq!(found, Some(early[usize::try_from(first).expect("early key")]));
                     }
                 });
@@ -1416,8 +1381,7 @@ mod tests {
     fn a_probe_allocates_nothing() {
         let words = [0x0081_8283_8485_8687u64, 0x0000_0000_0000_0081];
         blaze_alloc_count::assert_at_most(0, "a probe", || {
-            let found =
-                find::<7, usize>(1 << 57, 0x81, 2, |g| Ctrl(words[g]), |at| Some(at.index()));
+            let found = find::<7, usize>(1 << 57, 0x81, 2, |g| Ctrl(words[g]), |at| Some(at.index()));
             let free = vacant::<7>(0, 2, |g| Ctrl(words[g]));
             (found, free)
         });
@@ -1452,9 +1416,7 @@ mod model {
             assert_eq!(index.capacity(), 4);
             let reader = {
                 let index = index.clone();
-                thread::spawn(move || {
-                    (index.find(HASH, |it| it == 0), index.find(HASH, |it| it == 4))
-                })
+                thread::spawn(move || (index.find(HASH, |it| it == 0), index.find(HASH, |it| it == 4)))
             };
             index.insert(4, HASH, 4, |_| HASH);
             index.insert(5, HASH, 5, |_| HASH);
@@ -1462,11 +1424,7 @@ mod model {
             assert_eq!(zero, Some(0), "a value from before the growth is found");
             assert!(four.is_none() || four == Some(4), "a value is found whole or not at all");
             for value in 0..6 {
-                assert_eq!(
-                    index.find(HASH, |it| it == value),
-                    Some(value),
-                    "kept across the growth"
-                );
+                assert_eq!(index.find(HASH, |it| it == value), Some(value), "kept across the growth");
             }
         });
     }
@@ -1512,11 +1470,7 @@ mod model {
             other.join().unwrap();
             assert_eq!(index.level(), 4, "one growth published");
             for value in 0..BEFORE_GROWTH + 2 {
-                assert_eq!(
-                    index.find(HASH, |it| it == value),
-                    Some(value),
-                    "value {value} kept across the swap"
-                );
+                assert_eq!(index.find(HASH, |it| it == value), Some(value), "value {value} kept across the swap");
             }
         });
     }

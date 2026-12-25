@@ -7,10 +7,7 @@
 //! Run: `LANECHECK_WAIT=540 bash /Volumes/Projects/blaze-int-1112-notes/lanecheck.sh blaze-sim
 //! test edge_text` with and without the feature `edge-first`.
 
-#![expect(
-    blaze::error_debug,
-    reason = "a test's failure message shows the values it compared as they are"
-)]
+#![expect(blaze::error_debug, reason = "a test's failure message shows the values it compared as they are")]
 
 #[cfg(feature = "edge-first")]
 use blaze_own::{DropWith, testing};
@@ -22,10 +19,7 @@ use crate::tape::Tape;
 use crate::{check, control, search};
 
 #[cfg(feature = "edge-first")]
-use super::{
-    BYTE_SHAPES, EDGE_CHARS, EDGE_FLOATS, FROM_SHAPES, Leak, NAME_SHAPES, RANGE_EDGES,
-    TEXT_SHAPES, Width,
-};
+use super::{BYTE_SHAPES, EDGE_CHARS, EDGE_FLOATS, FROM_SHAPES, Leak, NAME_SHAPES, RANGE_EDGES, TEXT_SHAPES, Width};
 
 /// Draws per table in the coverage test: with the gate one in four, about a thousand edges
 /// over at most 21 entries.
@@ -88,9 +82,7 @@ fn every_table_entry_is_produced() {
             text[at] += 1;
         }
         let mut out = String::new();
-        if let Some(at) =
-            super::text_from(&tape, "abc", 3, &sizes, "from", &mut |c| out.push(c), Leak::None)
-        {
+        if let Some(at) = super::text_from(&tape, "abc", 3, &sizes, "from", &mut |c| out.push(c), Leak::None) {
             from[at] += 1;
         }
         let mut out = String::new();
@@ -110,28 +102,15 @@ fn every_table_entry_is_produced() {
             f32_finite[float_entry(x, f32::to_bits)] += 1;
         }
         if let Some(x) = super::float_in::<f64>(&tape, -3.0, 5.0, "f64_in") {
-            let edges = [
-                -3.0,
-                5.0,
-                f64::from_bits(0xC007_FFFF_FFFF_FFFF),
-                f64::from_bits(0x4013_FFFF_FFFF_FFFF),
-                0.0,
-                -0.0,
-            ];
+            let edges =
+                [-3.0, 5.0, f64::from_bits(0xC007_FFFF_FFFF_FFFF), f64::from_bits(0x4013_FFFF_FFFF_FFFF), 0.0, -0.0];
             let Some(at) = edges.iter().position(|e| e.to_bits() == x.to_bits()) else {
                 panic!("a range edge is one of the six");
             };
             f64_in[at] += 1;
         }
         if let Some(x) = super::float_in::<f32>(&tape, -3.0, 5.0, "f32_in") {
-            let edges = [
-                -3.0,
-                5.0,
-                f32::from_bits(0xC03F_FFFF),
-                f32::from_bits(0x409F_FFFF),
-                0.0,
-                -0.0,
-            ];
+            let edges = [-3.0, 5.0, f32::from_bits(0xC03F_FFFF), f32::from_bits(0x409F_FFFF), 0.0, -0.0];
             let Some(at) = edges.iter().position(|e| e.to_bits() == x.to_bits()) else {
                 panic!("a range edge is one of the six");
             };
@@ -256,9 +235,7 @@ fn the_oracle_catches_a_text_from_leaking_past_its_alphabet() {
             let mut text = String::new();
             tape.text_from_into(alphabet, 0..=12, "text_from", leak, &mut |c| text.push(c));
             if let Some(c) = text.chars().find(|c| !alphabet.contains(*c)) {
-                return Err(broke(format_args!(
-                    "{c:?} in {text:?} is outside its alphabet {alphabet:?}"
-                )));
+                return Err(broke(format_args!("{c:?} in {text:?} is outside its alphabet {alphabet:?}")));
             }
         }
         Ok(())
@@ -306,9 +283,7 @@ fn the_search_finds_bugs_only_edges_show() {
     println!("U+2028 found at case {case} of {cases}, shrunk to {text:?}");
     assert!(text.contains('\u{2028}'), "the shrunk text {text:?} lost U+2028");
 
-    let four = |tape: &Tape| -> Vec<Vec<u8>> {
-        (0..4).map(|_| tape.bytes(0..=64, "bytes")).collect()
-    };
+    let four = |tape: &Tape| -> Vec<Vec<u8>> { (0..4).map(|_| tape.bytes(0..=64, "bytes")).collect() };
     let verdict = search(Config::DEFAULT, |tape| -> Result<(), Broke> {
         match four(tape).into_iter().find(|bytes| utf8_then_break(bytes)) {
             Some(bytes) => Err(broke(format_args!("{bytes:?} is UTF-8 then a breaking byte"))),
@@ -350,12 +325,7 @@ fn pinned(bytes: &Tape, text: &Tape, floats: &Tape) -> (Vec<u8>, char, String, [
 /// What the pinned tapes give: `[7, 255]`, U+E000, "zx", and infinity, 1.0, the least `f32`
 /// subnormal and the `f32` of bits 0x4049_0FDB (pi).
 fn pinned_expected() -> (Vec<u8>, char, String, [u64; 4]) {
-    (
-        vec![7, 255],
-        '\u{E000}',
-        String::from("zx"),
-        [f64::INFINITY.to_bits(), 1.0f64.to_bits(), 1, 0x4049_0FDB],
-    )
+    (vec![7, 255], '\u{E000}', String::from("zx"), [f64::INFINITY.to_bits(), 1.0f64.to_bits(), 1, 0x4049_0FDB])
 }
 
 /// (e) With `edge-first` off, the three pinned tapes replay to the values the draws gave before
@@ -363,11 +333,7 @@ fn pinned_expected() -> (Vec<u8>, char, String, [u64; 4]) {
 #[cfg(not(feature = "edge-first"))]
 #[test]
 fn pinned_tapes_replay_as_before_with_the_feature_off() {
-    let got = pinned(
-        &Tape::replay(&PINNED_BYTES),
-        &Tape::replay(&PINNED_TEXT),
-        &Tape::replay(&PINNED_FLOATS),
-    );
+    let got = pinned(&Tape::replay(&PINNED_BYTES), &Tape::replay(&PINNED_TEXT), &Tape::replay(&PINNED_FLOATS));
     println!("pinned tapes, edge-first off: {:?} {:?} {:?} {:?}", got.0, got.1, got.2, got.3);
     assert_eq!(got, pinned_expected());
 }
@@ -382,17 +348,8 @@ fn pinned_tapes_replay_as_before_with_the_feature_off() {
 fn pinned_tapes_with_calm_gates_replay_as_before() {
     let c = Tape::replay(&[0, PINNED_TEXT[0], PINNED_TEXT[1]]).char("char");
     let floats = Tape::replay(&[
-        0,
-        PINNED_FLOATS[0],
-        PINNED_FLOATS[1],
-        0,
-        PINNED_FLOATS[2],
-        0,
-        PINNED_FLOATS[3],
-        PINNED_FLOATS[4],
-        0,
-        PINNED_FLOATS[5],
-        PINNED_FLOATS[6],
+        0, PINNED_FLOATS[0], PINNED_FLOATS[1], 0, PINNED_FLOATS[2], 0, PINNED_FLOATS[3], PINNED_FLOATS[4], 0,
+        PINNED_FLOATS[5], PINNED_FLOATS[6],
     ]);
     let f = [
         floats.f64("f64").to_bits(),

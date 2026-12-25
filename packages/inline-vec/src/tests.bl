@@ -6,9 +6,9 @@ use std::{format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};
 
+use crate::InlineVec;
 use blaze_collection_check::plant::Plant;
 use blaze_collection_check::{Failing, Why, counted, ensure, no_leaks, planted, step, under_every_failure};
-use crate::InlineVec;
 
 #[test]
 fn zero_inline_slots_keep_aligned_zsts_without_allocating() {
@@ -149,12 +149,16 @@ fn case(tape: &Tape) -> Result<(), Broke> {
                     model.extend_from_slice(&more);
                     if tape.coin("shrink") {
                         v.try_shrink_to_fit().map_err(|e| Broke::Harness(format!("{e}")))?;
-                        ensure(v.spilled() == (model.len() > 4), || format!("shrink_to_fit left it spilled at {}", model.len()))?;
+                        ensure(v.spilled() == (model.len() > 4), || {
+                            format!("shrink_to_fit left it spilled at {}", model.len())
+                        })?;
                     }
                     "extend"
                 }
             };
-            ensure(v.as_slice() == model.as_slice(), || format!("after {what} the vector differs from the model: {v:?} vs {model:?}"))?;
+            ensure(v.as_slice() == model.as_slice(), || {
+                format!("after {what} the vector differs from the model: {v:?} vs {model:?}")
+            })?;
             ensure(v.capacity() >= v.len(), || format!("capacity below length after {what}"))?;
             if tape.one_in(8, "clone") {
                 let copy = v.clone();
@@ -185,7 +189,9 @@ fn inline_vec_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Broke> 
         let mut v: InlineVec<u64, 2, _> = InlineVec::try_with_capacity_in(1, alloc)?;
         for n in 0..9u64 {
             step(&mut v, look, |v| {
-                v.try_push(n).map_err(|r| if r.value == n { Why::from(r) } else { Why::Changed(format!("{} came back", r.value)) })
+                v.try_push(n).map_err(|r| {
+                    if r.value == n { Why::from(r) } else { Why::Changed(format!("{} came back", r.value)) }
+                })
             })?;
         }
         step(&mut v, look, |v| v.try_insert(0, 100))?;

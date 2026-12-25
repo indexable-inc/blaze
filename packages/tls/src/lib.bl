@@ -71,35 +71,32 @@ use blaze_pqc::zeroize_bytes;
 
 pub use error::{AlertDescription, HandshakeError, RecordError, TlsError, X509Error};
 pub use handshake::{
-    AlpnList, ClientEntropy, HELLO_RETRY_REQUEST_RANDOM, NamedGroup, ProtocolVersion,
-    SignatureScheme, TLS_VERSION_13, TlsPolicy,
+    AlpnList, ClientEntropy, HELLO_RETRY_REQUEST_RANDOM, NamedGroup, ProtocolVersion, SignatureScheme, TLS_VERSION_13,
+    TlsPolicy,
 };
 pub use key_schedule::{
-    Digest, HashAlgorithm, KeySchedule, MasterSecret, SecretBytes, TranscriptHash,
-    derive_resumption_psk,
+    Digest, HashAlgorithm, KeySchedule, MasterSecret, SecretBytes, TranscriptHash, derive_resumption_psk,
 };
 pub use quic_keys::{
-    MAX_QUIC_TRANSPORT_PARAMS_LEN, MAX_SERIALIZED_TICKET_LEN, QUIC_V1_INITIAL_SALT,
-    QuicEncryptionLevel, QuicKeyPair, QuicPacketKeys, QuicTicketData, QuicTlsClient,
-    QuicTlsOutput, QuicTlsServer, compute_quic_retry_integrity_tag, derive_initial_keys,
-    derive_initial_secrets, update_quic_secret, verify_quic_retry_integrity_tag,
+    MAX_QUIC_TRANSPORT_PARAMS_LEN, MAX_SERIALIZED_TICKET_LEN, QUIC_V1_INITIAL_SALT, QuicEncryptionLevel, QuicKeyPair,
+    QuicPacketKeys, QuicTicketData, QuicTlsClient, QuicTlsOutput, QuicTlsServer, compute_quic_retry_integrity_tag,
+    derive_initial_keys, derive_initial_secrets, update_quic_secret, verify_quic_retry_integrity_tag,
 };
 pub use record::{
-    AEAD_TAG_LEN, CipherSuite, ContentType, MAX_CIPHERTEXT_LEN, MAX_PLAINTEXT_LEN,
-    MAX_WIRE_RECORD_LEN, RECORD_HEADER_LEN, RecordCipher,
+    AEAD_TAG_LEN, CipherSuite, ContentType, MAX_CIPHERTEXT_LEN, MAX_PLAINTEXT_LEN, MAX_WIRE_RECORD_LEN,
+    RECORD_HEADER_LEN, RecordCipher,
 };
 pub use server::{
-    MAX_SERVER_CERT_LEN, MAX_SERVER_KEY_LEN, ServerEntropy, ServerSigningKey, TlsServerConfig,
-    TlsServerConnection,
+    MAX_SERVER_CERT_LEN, MAX_SERVER_KEY_LEN, ServerEntropy, ServerSigningKey, TlsServerConfig, TlsServerConnection,
 };
 pub use x509::{
-    BasicConstraints, CertSignatureAlgorithm, CertVerifier, DerCursor, KeyUsage, OwnedPublicKey,
-    ParsedCert, PublicKey, RootCertStore, RootStore, RootStoreVerifier, ServerName, TrustAnchor,
-    parse_certificate, parse_trust_anchor, verify_server_chain,
+    BasicConstraints, CertSignatureAlgorithm, CertVerifier, DerCursor, KeyUsage, OwnedPublicKey, ParsedCert, PublicKey,
+    RootCertStore, RootStore, RootStoreVerifier, ServerName, TrustAnchor, parse_certificate, parse_trust_anchor,
+    verify_server_chain,
 };
 
 use handshake::{HandshakeMachine, Phase};
-use record::{inspect_record, LEGACY_VERSION_TLS12};
+use record::{LEGACY_VERSION_TLS12, inspect_record};
 
 /// Wipe transient secret material even when returning early through `?`.
 struct ZeroizeArray<const N: usize>([u8; N]);
@@ -124,10 +121,7 @@ pub(crate) const EARLY_PLAIN_CAP: usize = 4_096;
 pub(crate) const HS_REASSEMBLY_CAP: usize = 32_768;
 
 /// Return exactly the initialized bytes, leaving the rest of the buffer untouched.
-pub(crate) fn copy_prefix<'a>(
-    dst: &'a mut [u8],
-    src: &[u8],
-) -> Result<&'a mut [u8], HandshakeError> {
+pub(crate) fn copy_prefix<'a>(dst: &'a mut [u8], src: &[u8]) -> Result<&'a mut [u8], HandshakeError> {
     let prefix = dst.get_mut(..src.len()).ok_or(HandshakeError::BufferTooSmall)?;
     prefix.copy_from_slice(src);
     Ok(prefix)
@@ -219,14 +213,12 @@ impl<const N: usize> ByteBuf<N> {
         payload_len: usize,
         scratch: &'a mut [u8; MAX_CIPHERTEXT_LEN],
     ) -> Result<&'a mut [u8], TlsError> {
-        let oversized = RecordError::OversizedCiphertext {
-            len: payload_len,
-            max: MAX_CIPHERTEXT_LEN,
-        };
+        let oversized = RecordError::OversizedCiphertext { len: payload_len, max: MAX_CIPHERTEXT_LEN };
         let total = RECORD_HEADER_LEN.checked_add(payload_len).ok_or(oversized)?;
-        let src = self.as_slice().get(RECORD_HEADER_LEN..total).ok_or(
-            RecordError::TruncatedCiphertext { len: self.len.saturating_sub(RECORD_HEADER_LEN) },
-        )?;
+        let src = self
+            .as_slice()
+            .get(RECORD_HEADER_LEN..total)
+            .ok_or(RecordError::TruncatedCiphertext { len: self.len.saturating_sub(RECORD_HEADER_LEN) })?;
         let payload = scratch.get_mut(..payload_len).ok_or(oversized)?;
         payload.copy_from_slice(src);
         self.consume(total);
@@ -258,21 +250,14 @@ impl<const N: usize> ByteBuf<N> {
     }
 
     /// RFC 8446 §5.1. Check the record boundary before installing keys or emitting replies.
-    fn pop_record_handshake<'a>(
-        &mut self,
-        scratch: &'a mut [u8; N],
-    ) -> Result<Option<(u8, &'a [u8])>, HandshakeError> {
+    fn pop_record_handshake<'a>(&mut self, scratch: &'a mut [u8; N]) -> Result<Option<(u8, &'a [u8])>, HandshakeError> {
         use handshake::{HT_CLIENT_HELLO, HT_FINISHED, HT_KEY_UPDATE, HT_SERVER_HELLO};
 
         let Some((kind, message)) = self.pop_handshake(scratch)? else {
             return Ok(None);
         };
-        if matches!(kind, HT_CLIENT_HELLO | HT_SERVER_HELLO | HT_FINISHED | HT_KEY_UPDATE)
-            && !self.is_empty()
-        {
-            return Err(HandshakeError::MalformedMessage(
-                "coalesced handshake bytes across key-change boundary",
-            ));
+        if matches!(kind, HT_CLIENT_HELLO | HT_SERVER_HELLO | HT_FINISHED | HT_KEY_UPDATE) && !self.is_empty() {
+            return Err(HandshakeError::MalformedMessage("coalesced handshake bytes across key-change boundary"));
         }
         Ok(Some((kind, message)))
     }
@@ -575,10 +560,7 @@ impl TlsClientConnection {
 
     /// Process all complete TLS records buffered via [`read_tls`](Self::read_tls), verifying the
     /// server's certificate with a custom [`CertVerifier`].
-    pub fn process_new_packets_with_verifier(
-        &mut self,
-        verifier: &dyn CertVerifier,
-    ) -> Result<IoState, TlsError> {
+    pub fn process_new_packets_with_verifier(&mut self, verifier: &dyn CertVerifier) -> Result<IoState, TlsError> {
         if self.closed_or_failed {
             return Err(TlsError::ConnectionClosed);
         }
@@ -649,10 +631,7 @@ impl TlsClientConnection {
             ContentType::ChangeCipherSpec => {
                 // RFC 8446 §5: middlebox compatibility CCS (`[0x01]`) is ignored ONLY during
                 // handshake (after ClientHello, before Server Finished) and bounded in count.
-                if matches!(self.hs.phase, Phase::Connected)
-                    || payload != [0x01]
-                    || self.ccs_received_count >= 4
-                {
+                if matches!(self.hs.phase, Phase::Connected) || payload != [0x01] || self.ccs_received_count >= 4 {
                     return Err(RecordError::InvalidChangeCipherSpec.into());
                 }
                 self.ccs_received_count = self.ccs_received_count.saturating_add(1);
@@ -673,12 +652,8 @@ impl TlsClientConnection {
                 self.handle_handshake_bytes(payload, verifier)
             }
             ContentType::ApplicationData => {
-                let cipher = self
-                    .recv_cipher
-                    .as_mut()
-                    .ok_or(RecordError::UnexpectedPlaintextRecord(outer_ct.to_u8()))?;
-                let (inner_ct, plain_len) =
-                    cipher.open_record(header, payload, self.max_record_size)?;
+                let cipher = self.recv_cipher.as_mut().ok_or(RecordError::UnexpectedPlaintextRecord(outer_ct.to_u8()))?;
+                let (inner_ct, plain_len) = cipher.open_record(header, payload, self.max_record_size)?;
                 record::check_handshake_fragment(inner_ct, !self.hs_buf.is_empty())?;
                 let plain = payload.get(..plain_len).ok_or(RecordError::DecryptionFailed)?;
                 match inner_ct {
@@ -718,11 +693,7 @@ impl TlsClientConnection {
         Err(TlsError::AlertReceived { level, description: desc })
     }
 
-    fn handle_handshake_bytes(
-        &mut self,
-        chunk: &[u8],
-        verifier: &dyn CertVerifier,
-    ) -> Result<(), TlsError> {
+    fn handle_handshake_bytes(&mut self, chunk: &[u8], verifier: &dyn CertVerifier) -> Result<(), TlsError> {
         if chunk.is_empty() {
             return Err(HandshakeError::MalformedMessage("empty handshake record").into());
         }
@@ -767,12 +738,7 @@ fn seal_plaintext_chunks(
         }
         let chunk = remaining.get(..fit).ok_or(TlsError::BufferFull)?;
         let rest = remaining.get(fit..).ok_or(TlsError::BufferFull)?;
-        let written = cipher.seal_record(
-            ContentType::ApplicationData,
-            chunk,
-            max_record_size,
-            out_wire.spare_mut(),
-        )?;
+        let written = cipher.seal_record(ContentType::ApplicationData, chunk, max_record_size, out_wire.spare_mut())?;
         out_wire.commit(written);
         remaining = rest;
     }

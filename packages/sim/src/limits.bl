@@ -231,8 +231,7 @@ pub struct SimLimits {
 
 impl SimLimits {
     /// Tightest legal hostile-scale limits (what the calm tape draws).
-    pub const HOSTILE_MIN: SimLimits =
-        SimLimits { segment_bytes: 64, max_segments: 1, batch_items: 1, cache_slots: 1 };
+    pub const HOSTILE_MIN: SimLimits = SimLimits { segment_bytes: 64, max_segments: 1, batch_items: 1, cache_slots: 1 };
 
     /// Upper bound of the default hostile-scale range (`64 B..=4 KiB`, `1..=4` slots).
     pub const HOSTILE_MAX: SimLimits =
@@ -240,12 +239,8 @@ impl SimLimits {
 
     /// Representative production-scale limits (4 GiB segment cap, 64 segments, 1024-item batch,
     /// 4096 cache slots) exercised on a slice of seeds via [`Limits::draw`].
-    pub const SHIPPED: SimLimits = SimLimits {
-        segment_bytes: 4 * 1024 * 1024 * 1024,
-        max_segments: 64,
-        batch_items: 1024,
-        cache_slots: 4096,
-    };
+    pub const SHIPPED: SimLimits =
+        SimLimits { segment_bytes: 4 * 1024 * 1024 * 1024, max_segments: 64, batch_items: 1024, cache_slots: 4096 };
 
     /// Draws strictly hostile-scale limits inside `HOSTILE_MIN..=HOSTILE_MAX` so every seed
     /// crosses rollovers, splits, evictions, and compactions.
@@ -298,22 +293,26 @@ impl Limits for SimLimits {
                 shipped: SimLimits::SHIPPED.segment_bytes,
                 min: SimLimits::HOSTILE_MIN.segment_bytes,
                 hostile_max: SimLimits::HOSTILE_MAX.segment_bytes,
-            }.draw(tape, "segment bytes"),
+            }
+            .draw(tape, "segment bytes"),
             max_segments: CapRange {
                 shipped: SimLimits::SHIPPED.max_segments,
                 min: SimLimits::HOSTILE_MIN.max_segments,
                 hostile_max: SimLimits::HOSTILE_MAX.max_segments,
-            }.draw(tape, "max segments"),
+            }
+            .draw(tape, "max segments"),
             batch_items: CapRange {
                 shipped: SimLimits::SHIPPED.batch_items,
                 min: SimLimits::HOSTILE_MIN.batch_items,
                 hostile_max: SimLimits::HOSTILE_MAX.batch_items,
-            }.draw(tape, "batch items"),
+            }
+            .draw(tape, "batch items"),
             cache_slots: CapRange {
                 shipped: SimLimits::SHIPPED.cache_slots,
                 min: SimLimits::HOSTILE_MIN.cache_slots,
                 hostile_max: SimLimits::HOSTILE_MAX.cache_slots,
-            }.draw(tape, "cache slots"),
+            }
+            .draw(tape, "cache slots"),
         }
     }
 }

@@ -1,7 +1,11 @@
 //! FIPS 180's and RFC 3174's known answers, RFC 2202's HMAC-SHA-1 vectors, the lengths around
 //! the padding against a reference, and parts hashing as the whole.
 
-use alloc::{string::{String, ToString}, vec, vec::Vec};
+use alloc::{
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 use super::*;
 
@@ -135,7 +139,12 @@ fn known_digests() {
     ];
     for (input, want) in cases {
         assert_eq!(blaze_hex::Hex(&digest(input)).to_string(), want, "{}", String::from_utf8_lossy(input));
-        assert_eq!(blaze_hex::Hex(&reference(input)).to_string(), want, "reference: {}", String::from_utf8_lossy(input));
+        assert_eq!(
+            blaze_hex::Hex(&reference(input)).to_string(),
+            want,
+            "reference: {}",
+            String::from_utf8_lossy(input)
+        );
     }
     let million = vec![b'a'; 1_000_000];
     assert_eq!(blaze_hex::Hex(&digest(&million)).to_string(), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");

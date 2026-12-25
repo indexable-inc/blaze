@@ -30,11 +30,11 @@
 //! builder refuses too: a caught unwind goes on in ordinary code, which nothing here has
 //! been shown to split right).
 
+use crate::{GuardedVec, guard_vec};
 use blaze_own::{Alloc, cap};
-use crate::{guard_vec, GuardedVec};
 use core::alloc::Allocator;
 
-use super::{CoroutineError, DIRECT, Emit, PANICKED, Plant, REMADE, Shape, Split, try_filled, split_planted_with};
+use super::{CoroutineError, DIRECT, Emit, PANICKED, Plant, REMADE, Shape, Split, split_planted_with, try_filled};
 use crate::{Block, Op, Ty, View, func::BlockKind, func::NONE};
 
 /// The two finished tags `poll` may go to a block of [`Panics`] on, by rising tag.
@@ -145,7 +145,11 @@ pub(super) fn no_suspend_in_cleanup(view: &View<'_>, cleanup: &[bool]) -> Result
     for (b, _) in cleanup.iter().enumerate().filter(|it| *it.1) {
         let at = view.terminator(Block(super::index_word(b)?));
         if view.op(at) == Op::Suspend {
-            return Err(CoroutineError::Refused { inst: super::index_word(at)?, op: Op::Suspend, why: "a suspension in a cleanup path" });
+            return Err(CoroutineError::Refused {
+                inst: super::index_word(at)?,
+                op: Op::Suspend,
+                why: "a suspension in a cleanup path",
+            });
         }
     }
     Ok(())

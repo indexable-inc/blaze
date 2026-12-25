@@ -38,8 +38,8 @@
 //!   variable gives the forced ambiguity that function falls back to.
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::cap::Vec as CapVec;
 use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
 
 use crate::guarded::guard;
 
@@ -49,8 +49,8 @@ use crate::error::{Limit, ParamHead, SolveError, Stop, Unsupported};
 use crate::facts::{AssocDef, AssocKind, AssocTy, Facts, ImplFlags, ImplPolarity, Portable, TraitDef};
 use crate::fold;
 use crate::term::{
-    AliasKind, Certainty, Children, Def, Flags, GoalSource, Lang, List, Polarity, Pred, Rigid, Ty, TyKind, TypingMode, Var,
-    VarKind, children,
+    AliasKind, Certainty, Children, Def, Flags, GoalSource, Lang, List, Polarity, Pred, Rigid, Ty, TyKind, TypingMode,
+    Var, VarKind, children,
 };
 use crate::trait_goals::TraitGoal;
 use crate::tys::Tys;
@@ -109,12 +109,17 @@ fn unsupported(what: Unsupported) -> Stop {
 }
 
 #[track_caller]
-fn malformed() -> Stop { Stop::Error(SolveError::Malformed(crate::error::bad_pred())) }
+fn malformed() -> Stop {
+    Stop::Error(SolveError::Malformed(crate::error::bad_pred()))
+}
 
 /// Bounds and defaults can ignore every argument. Compare both declared
 /// counts before substitution, even when their sum matches the projection.
 pub(crate) fn checked_member<'w>(
-    trait_: Def, item: Def, assoc: AssocDef, td: TraitDef<'w>,
+    trait_: Def,
+    item: Def,
+    assoc: AssocDef,
+    td: TraitDef<'w>,
 ) -> Result<&'w AssocTy, Stop> {
     let Some(member) = td.assoc.iter().find(|m| m.def == item) else {
         return Err(unsupported(Unsupported::MemberNotFiled { trait_, item }));
@@ -134,7 +139,10 @@ fn alias_parts<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, t: Ty) -> Option<(Rigid,
 /// Validate the whole projection even for rigid bounds and well-formedness,
 /// where no substitution need read the last argument.
 pub(crate) fn checked_projection<T: Tys, F: Facts>(
-    cx: &mut Cx<'_, '_, T, F>, item: Def, kind: AliasKind, args: List,
+    cx: &mut Cx<'_, '_, T, F>,
+    item: Def,
+    kind: AliasKind,
+    args: List,
 ) -> Result<(Def, u32, AssocDef), Stop> {
     // Keep the declared counts for checks against the trait's member table.
     let declared = cx.assoc(item)?;
@@ -177,9 +185,7 @@ fn projection_signature(a: AssocDef, kind: AliasKind, arity: u32) -> Result<(Def
 /// The type/const arities in facts omit the object's lifetime arguments.
 /// Only a complete lifetime prefix witnessed by the principal can extend
 /// the trait part of a projection. The item's own arity is unchanged.
-pub(crate) fn object_parent_generics<T: Tys, F: Facts>(
-    cx: &Cx<'_, '_, T, F>, a: AssocDef, args: List,
-) -> u32 {
+pub(crate) fn object_parent_generics<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, a: AssocDef, args: List) -> u32 {
     let parent = a.parent_generics;
     let Some(arity) = parent.checked_add(a.own_generics) else { return parent };
     if parent == 0 || args.len <= arity {
@@ -191,9 +197,11 @@ pub(crate) fn object_parent_generics<T: Tys, F: Facts>(
     }
     let TyKind::ExTrait(d, witness) = cx.kind(cx.arg(preds, 0)) else { return parent };
     let extra = args.len - arity;
-    if a.trait_ != Some(d) || witness.len != parent - 1 + extra
-        || !(0..extra).all(|i| crate::term::is_region(cx.kind(cx.arg(witness, i)))
-            && crate::term::is_region(cx.kind(cx.arg(args, i + 1))))
+    if a.trait_ != Some(d)
+        || witness.len != parent - 1 + extra
+        || !(0..extra).all(|i| {
+            crate::term::is_region(cx.kind(cx.arg(witness, i))) && crate::term::is_region(cx.kind(cx.arg(args, i + 1)))
+        })
         || (extra < witness.len && crate::term::is_region(cx.kind(cx.arg(witness, extra))))
     {
         return parent;
@@ -268,9 +276,17 @@ fn pred_self<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, p: Pred) -> Option<Ty> {
             (l.len > 0).then(|| cx.arg(l, 0))
         }
         Pred::TypeOutlives { ty, .. } => Some(ty),
-        Pred::NormalizesTo { .. } | Pred::RegionOutlives { .. } | Pred::WellFormed(_)
-        | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. } | Pred::DynCompatible(_)
-        | Pred::ConstHolds { .. } | Pred::ForFields { .. } | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => None,
+        Pred::NormalizesTo { .. }
+        | Pred::RegionOutlives { .. }
+        | Pred::WellFormed(_)
+        | Pred::ConstEvaluatable(_)
+        | Pred::Subtype { .. }
+        | Pred::Coerce { .. }
+        | Pred::DynCompatible(_)
+        | Pred::ConstHolds { .. }
+        | Pred::ForFields { .. }
+        | Pred::ConstArgHasType { .. }
+        | Pred::Eq { .. } => None,
     }
 }
 
@@ -312,11 +328,7 @@ pub fn needs_normalizing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, t: Ty) -> 
 }
 
 /// Assembles the frame's candidates for a `Projection` or `NormalizesTo` goal.
-pub fn assemble<T: Tys, F: Facts>(
-    cx: &mut Cx<'_, '_, T, F>,
-    stage: u8,
-    out: &mut CapVec<Cand>,
-) -> Result<AStep, Stop> {
+pub fn assemble<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, stage: u8, out: &mut CapVec<Cand>) -> Result<AStep, Stop> {
     match cx.goal.pred {
         // project_goals/mod.rs `compute_projection_goal`: one way to compute it.
         Pred::Projection { .. } => {
@@ -324,10 +336,19 @@ pub fn assemble<T: Tys, F: Facts>(
             Ok(AStep::Done)
         }
         Pred::NormalizesTo { alias, .. } => assemble_normalizes_to(cx, alias, stage, out),
-        Pred::Trait { .. } | Pred::HostEffect { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
-        | Pred::WellFormed(_) | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
-        | Pred::DynCompatible(_) | Pred::ConstHolds { .. } | Pred::ForFields { .. }
-        | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => Err(malformed()),
+        Pred::Trait { .. }
+        | Pred::HostEffect { .. }
+        | Pred::TypeOutlives { .. }
+        | Pred::RegionOutlives { .. }
+        | Pred::WellFormed(_)
+        | Pred::ConstEvaluatable(_)
+        | Pred::Subtype { .. }
+        | Pred::Coerce { .. }
+        | Pred::DynCompatible(_)
+        | Pred::ConstHolds { .. }
+        | Pred::ForFields { .. }
+        | Pred::ConstArgHasType { .. }
+        | Pred::Eq { .. } => Err(malformed()),
     }
 }
 
@@ -474,12 +495,19 @@ fn gat_args_unconstrained<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, args: List, t
 /// `assemble_object_bound_candidates`, the bounds written on the object type; supertrait
 /// elaboration is not done here).
 fn push_object_bounds<T: Tys, F: Facts>(
-    cx: &Cx<'_, '_, T, F>, self_ty: Ty, trait_: Def, item: Def, out: &mut CapVec<Cand>,
+    cx: &Cx<'_, '_, T, F>,
+    self_ty: Ty,
+    trait_: Def,
+    item: Def,
+    out: &mut CapVec<Cand>,
 ) -> Result<(), Stop> {
     let TyKind::Dynamic(l, _) = cx.kind(self_ty) else { return Ok(()) };
     for i in 0..l.len {
         if matches!(cx.kind(cx.arg(l, i)), TyKind::ExProj(d, ..) if d == item) {
-            cx.push_candidate(out, Cand { d: trait_, ..cand(Source::Builtin(BuiltinSource::Object), Rule::Object(i), self_ty) })?;
+            cx.push_candidate(
+                out,
+                Cand { d: trait_, ..cand(Source::Builtin(BuiltinSource::Object), Rule::Object(i), self_ty) },
+            )?;
         }
     }
     Ok(())
@@ -575,16 +603,44 @@ fn push_alias_bounds<T: Tys, F: Facts>(
                 return Ok(());
             }
             TyKind::Alias(_, AliasKind::Inherent | AliasKind::Free | AliasKind::Const, ..)
-            | TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-            | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
-            | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
-            | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..) | TyKind::Foreign(_)
-            | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
-            | TyKind::Dynamic(..) | TyKind::Param(_) | TyKind::Placeholder(..) | TyKind::Bound(..)
-            | TyKind::Canonical(_) | TyKind::Error | TyKind::ReStatic | TyKind::ReParam(_)
-            | TyKind::ReErased | TyKind::ReBound(..) | TyKind::RePlaceholder(..)
-            | TyKind::ConstValue(..) | TyKind::ConstParam(_) | TyKind::ExTrait(..)
-            | TyKind::ExProj(..) | TyKind::ExAuto(_) => return Ok(()),
+            | TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::Tuple(_)
+            | TyKind::Record(..)
+            | TyKind::Union(_)
+            | TyKind::Ref(..)
+            | TyKind::OutRef(..)
+            | TyKind::RawPtr(..)
+            | TyKind::Array(..)
+            | TyKind::Slice(_)
+            | TyKind::Pat(..)
+            | TyKind::Adt(..)
+            | TyKind::Foreign(_)
+            | TyKind::FnDef(..)
+            | TyKind::FnPtr(..)
+            | TyKind::Closure(..)
+            | TyKind::Coroutine(..)
+            | TyKind::Dynamic(..)
+            | TyKind::Param(_)
+            | TyKind::Placeholder(..)
+            | TyKind::Bound(..)
+            | TyKind::Canonical(_)
+            | TyKind::Error
+            | TyKind::ReStatic
+            | TyKind::ReParam(_)
+            | TyKind::ReErased
+            | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..)
+            | TyKind::ConstValue(..)
+            | TyKind::ConstParam(_)
+            | TyKind::ExTrait(..)
+            | TyKind::ExProj(..)
+            | TyKind::ExAuto(_) => return Ok(()),
         }
     }
     Err(Stop::Error(SolveError::Limit(Limit::Walk)))
@@ -937,9 +993,7 @@ fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty
                 }
                 break;
             }
-            if !same_head(ka, kb)
-                || (matches!(ka, TyKind::FnPtr(..)) && cx.tys.fn_binder(a) != cx.tys.fn_binder(b))
-            {
+            if !same_head(ka, kb) || (matches!(ka, TyKind::FnPtr(..)) && cx.tys.fn_binder(a) != cx.tys.fn_binder(b)) {
                 return Ok(false);
             }
             // Shared subtrees can occur exponentially often in the unfolding.
@@ -1030,11 +1084,27 @@ fn same_head(a: TyKind, b: TyKind) -> bool {
             TyKind::ExProj(d, l, _) => TyKind::ExProj(d, list(l), t),
             TyKind::FnPtr(l, h) => TyKind::FnPtr(list(l), h),
             TyKind::Alias(r, k, d, l) => TyKind::Alias(r, k, d, list(l)),
-            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-            | TyKind::Str | TyKind::Never | TyKind::Foreign(_) | TyKind::Param(_) | TyKind::Placeholder(..)
-            | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
-            | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
-            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::Foreign(_)
+            | TyKind::Param(_)
+            | TyKind::Placeholder(..)
+            | TyKind::Bound(..)
+            | TyKind::Canonical(_)
+            | TyKind::Infer(_)
+            | TyKind::Error
+            | TyKind::ReStatic
+            | TyKind::ReParam(_)
+            | TyKind::ReErased
+            | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..)
+            | TyKind::ConstValue(..)
+            | TyKind::ConstParam(_)
             | TyKind::ExAuto(_) => kind,
         }
     };
@@ -1111,10 +1181,19 @@ fn step_bound<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, self
             }
             if cx.eq(term, bt)? { Ok(Step::Done(Certainty::Yes)) } else { Ok(Step::No) }
         }
-        Pred::Projection { .. } | Pred::HostEffect { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
-        | Pred::WellFormed(_) | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
-        | Pred::DynCompatible(_) | Pred::ConstHolds { .. } | Pred::ForFields { .. }
-        | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => Err(malformed()),
+        Pred::Projection { .. }
+        | Pred::HostEffect { .. }
+        | Pred::TypeOutlives { .. }
+        | Pred::RegionOutlives { .. }
+        | Pred::WellFormed(_)
+        | Pred::ConstEvaluatable(_)
+        | Pred::Subtype { .. }
+        | Pred::Coerce { .. }
+        | Pred::DynCompatible(_)
+        | Pred::ConstHolds { .. }
+        | Pred::ForFields { .. }
+        | Pred::ConstArgHasType { .. }
+        | Pred::Eq { .. } => Err(malformed()),
     }
 }
 
@@ -1305,7 +1384,13 @@ pub fn merge(
     specializes: &mut dyn FnMut(Def, Def) -> Result<bool, Stop>,
 ) -> Result<Option<RespId>, Stop> {
     if matches!(goal, Pred::NormalizesTo { .. }) {
-        crate::assembly::filter_specialized_impls(m, mode, crate::assembly::InferenceConstraints::Allowed, cands, specializes)?;
+        crate::assembly::filter_specialized_impls(
+            m,
+            mode,
+            crate::assembly::InferenceConstraints::Allowed,
+            cands,
+            specializes,
+        )?;
         Ok(merge_normalizes_to(m, cands)?)
     } else {
         Ok(m.merge_responses(cands)?)
@@ -1336,7 +1421,8 @@ fn merge_normalizes_to(m: &mut Merger<'_, '_>, cands: &[Done]) -> Result<Option<
     let any_env = cands.iter().any(|d| is_real(d) && matches!(d.cand.source, Source::ParamEnv { .. }));
     // As in trait selection, an unconstrained object response cannot establish
     // which of two competing sources supplies the associated item.
-    if !any_env && cands.iter().any(|d| d.cand.source == Source::Builtin(BuiltinSource::Object))
+    if !any_env
+        && cands.iter().any(|d| d.cand.source == Source::Builtin(BuiltinSource::Object))
         && cands.iter().any(|d| matches!(d.cand.source, Source::Impl(_)))
     {
         return m.flounder(cands);
@@ -1379,10 +1465,9 @@ fn merge_normalizes_to(m: &mut Merger<'_, '_>, cands: &[Done]) -> Result<Option<
 #[cfg(test)]
 mod tests {
     use super::{
-        AliasKind, AssocDef, AssocKind, AssocTy, BuiltinSource, CapVec, Certainty, Cx, Def, Done,
-        List, Merger, Portable, Pred, Rigid, Rule, SolveError, Source, Stop, TraitDef, Ty, TyKind,
-        TypingMode, Tys, Via, cand, checked_member, eq_revealing, fold, guard, merge_normalizes_to,
-        projection_signature,
+        AliasKind, AssocDef, AssocKind, AssocTy, BuiltinSource, CapVec, Certainty, Cx, Def, Done, List, Merger,
+        Portable, Pred, Rigid, Rule, SolveError, Source, Stop, TraitDef, Ty, TyKind, TypingMode, Tys, Via, cand,
+        checked_member, eq_revealing, fold, guard, merge_normalizes_to, projection_signature,
     };
     use crate::testing::parse::parse_file;
     use crate::testing::run::{PRELUDE, Report, run_text};
@@ -1390,8 +1475,12 @@ mod tests {
     #[test]
     fn projection_needs_exact_parent_and_item_arguments() {
         let item = AssocDef {
-            container: Def(1), trait_: Some(Def(1)), kind: AssocKind::Type,
-            parent_generics: 2, own_generics: 1, digest: 0,
+            container: Def(1),
+            trait_: Some(Def(1)),
+            kind: AssocKind::Type,
+            parent_generics: 2,
+            own_generics: 1,
+            digest: 0,
         };
         assert_eq!(projection_signature(item, AliasKind::Projection, 3), Ok((Def(1), 2)));
         assert!(projection_signature(item, AliasKind::Projection, 2).is_err());
@@ -1404,15 +1493,24 @@ mod tests {
     #[test]
     fn member_arity_must_agree_even_if_the_total_matches() {
         let assoc = AssocDef {
-            container: Def(1), trait_: Some(Def(1)), kind: AssocKind::Type,
-            parent_generics: 2, own_generics: 1, digest: 0,
+            container: Def(1),
+            trait_: Some(Def(1)),
+            kind: AssocKind::Type,
+            parent_generics: 2,
+            own_generics: 1,
+            digest: 0,
         };
-        let members = [AssocTy {
-            def: Def(2), own_generics: 1, bounds_start: 0, bounds_len: 0, default: None,
-        }];
+        let members = [AssocTy { def: Def(2), own_generics: 1, bounds_start: 0, bounds_len: 0, default: None }];
         let td = TraitDef {
-            flags: crate::facts::TraitFlags::default(), generics: 2, lang: None, supertraits: &[],
-            where_clauses: &[], assoc: &members, item_bounds: &[], portable: Portable::EMPTY, digest: 0,
+            flags: crate::facts::TraitFlags::default(),
+            generics: 2,
+            lang: None,
+            supertraits: &[],
+            where_clauses: &[],
+            assoc: &members,
+            item_bounds: &[],
+            portable: Portable::EMPTY,
+            digest: 0,
         };
         assert!(checked_member(Def(1), Def(2), assoc, td).is_ok());
         for (parent_generics, own_generics) in [(1, 2), (1, 1), (2, 2)] {
@@ -1495,10 +1593,18 @@ goal <u32 as Example>::A == u8 => no
         }
         let mut added = guard(CapVec::new(), alloc);
         let mut cx = Cx {
-            tys: &mut tys, ask: Ask::new(&world), reads: &mut ReadLog::new_in(alloc),
-            added: &mut added.0, deferred: &mut blaze_own::Vec::new_in(alloc),
-            scratch: &mut fold::Scratch::new_in(alloc), langs: &mut Langs::new(),
-            universe: &mut 0, via: Via::None, env: &[], mode: TypingMode::PostAnalysis, alloc,
+            tys: &mut tys,
+            ask: Ask::new(&world),
+            reads: &mut ReadLog::new_in(alloc),
+            added: &mut added.0,
+            deferred: &mut blaze_own::Vec::new_in(alloc),
+            scratch: &mut fold::Scratch::new_in(alloc),
+            langs: &mut Langs::new(),
+            universe: &mut 0,
+            via: Via::None,
+            env: &[],
+            mode: TypingMode::PostAnalysis,
+            alloc,
             goal: Goal { env: EnvId(0), pred: Pred::Projection { alias, term }, bound: 0 },
         };
         assert_eq!(eq_revealing(&mut cx, term, alias, value), Ok(true));

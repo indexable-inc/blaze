@@ -202,10 +202,13 @@ impl<'a> GarmentMesh<'a> {
         n <= MAX_ELEMENTS
             && columns.triangles.len() <= MAX_ELEMENTS
             && columns.positions.iter().all(|&p| finite_point(p))
-            && (columns.weld_rep.is_empty() || (columns.weld_rep.len() == n
-                && columns.weld_rep.iter().enumerate().all(|(i, &r)| {
-                    idx(r) <= i && columns.weld_rep.get(idx(r)) == Some(&r)
-                })))
+            && (columns.weld_rep.is_empty()
+                || (columns.weld_rep.len() == n
+                    && columns
+                        .weld_rep
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &r)| idx(r) <= i && columns.weld_rep.get(idx(r)) == Some(&r))))
             && columns.triangles.iter().all(|tri| tri.iter().all(|&v| idx(v) < n))
     }
 
@@ -231,7 +234,9 @@ impl<'a> GarmentMesh<'a> {
     ) -> Result<(), AllocFailure> {
         if self.get().positions.len() >= MAX_ELEMENTS {
             return Err(AllocFailure::CapacityOverflow {
-                what: "garment vertex index", len: self.get().positions.len(), additional: 1,
+                what: "garment vertex index",
+                len: self.get().positions.len(),
+                additional: 1,
             });
         }
         self.reserve_vertices(1)?;
@@ -255,7 +260,9 @@ impl<'a> GarmentMesh<'a> {
     ) -> Result<(), AllocFailure> {
         if self.get().triangles.len() >= MAX_ELEMENTS {
             return Err(AllocFailure::CapacityOverflow {
-                what: "garment triangle index", len: self.get().triangles.len(), additional: 1,
+                what: "garment triangle index",
+                len: self.get().triangles.len(),
+                additional: 1,
             });
         }
         self.reserve_triangles(1, panel.is_some())?;
@@ -292,9 +299,10 @@ impl<'a> GarmentMesh<'a> {
         fabric_idx: u16,
         host_panel: Option<&'static str>,
     ) -> Result<u16, AllocFailure> {
-        let id = crate::checked_int::<u16, _>(self.get().panels.len(), AllocFailure::CapacityOverflow {
-            what: "garment panel index", len: self.get().panels.len(), additional: 1,
-        })?;
+        let id = crate::checked_int::<u16, _>(
+            self.get().panels.len(),
+            AllocFailure::CapacityOverflow { what: "garment panel index", len: self.get().panels.len(), additional: 1 },
+        )?;
         let alloc = self.allocator();
         push_in(&mut self.columns_mut().panels, PanelMeta { id, name, kind, layer, fabric_idx, host_panel }, alloc)?;
         Ok(id)
@@ -320,10 +328,16 @@ impl<'a> GarmentMesh<'a> {
         let v = columns.positions.len();
         let t = columns.triangles.len();
         let p = columns.panels.len();
-        if !self.valid_topology() || !self.valid_panel_assignments()
-            || columns.normals.len() != v || columns.uvs.len() != v || columns.rest_pos_m.len() != v
-            || columns.colors.len() != v || columns.rigid_anchor.len() != v || columns.weld_rep.len() != v
-            || columns.tri_fabric.len() != t || columns.tri_layer.len() != t
+        if !self.valid_topology()
+            || !self.valid_panel_assignments()
+            || columns.normals.len() != v
+            || columns.uvs.len() != v
+            || columns.rest_pos_m.len() != v
+            || columns.colors.len() != v
+            || columns.rigid_anchor.len() != v
+            || columns.weld_rep.len() != v
+            || columns.tri_fabric.len() != t
+            || columns.tri_layer.len() != t
         {
             return Err(Mesh2DError::InvalidTopology);
         }
@@ -431,7 +445,8 @@ impl<'a> GarmentMesh<'a> {
                 return Err(Mesh2DError::MissingPanel { name: pslice.name });
             };
             let grain = column(grains.as_slice(), idx)?.1;
-            if !grain.grain_angle_rad.is_finite() || !grain.uv_rotation_rad.is_finite()
+            if !grain.grain_angle_rad.is_finite()
+                || !grain.uv_rotation_rad.is_finite()
                 || !grain.uv_scale.iter().chain(grain.uv_offset.iter()).all(|x| x.is_finite())
             {
                 return Err(Mesh2DError::InvalidInput { what: "panel grain transform" });
@@ -476,21 +491,34 @@ impl<'a> GarmentMesh<'a> {
             let is_open = column(&drape.is_open_border, r)? && column(&drape.is_open_border, i)?;
             let wear_u8: u8 = if is_seam || is_open { 105 } else { 20 };
             let ao_u8: u8 = if is_seam { 175 } else { 255 };
-            let stitch_u8: u8 = if is_seam { 242 } else if is_open { 185 } else { 0 };
-            let mob_u8: u8 = if column(&drape.inv_mass, r)? <= 0.0 { 0 } else if is_open { 220 } else { 145 };
+            let stitch_u8: u8 = if is_seam {
+                242
+            } else if is_open {
+                185
+            } else {
+                0
+            };
+            let mob_u8: u8 = if column(&drape.inv_mass, r)? <= 0.0 {
+                0
+            } else if is_open {
+                220
+            } else {
+                145
+            };
 
-            self.append_vertex(
-                p, nrm,
-                (uv, rest_grain),
-                [wear_u8, ao_u8, stitch_u8, mob_u8], None, base_v + root,
-            )?;
+            self.append_vertex(p, nrm, (uv, rest_grain), [wear_u8, ao_u8, stitch_u8, mob_u8], None, base_v + root)?;
         }
 
         for (ti, &[a, b, c]) in drape.triangles.iter().enumerate() {
             let local_p = usize::from(column(&drape.tri_panel, ti)?);
             let layer = column(&drape.panels, local_p)?.layer;
             let pid = column(panel_id_map.as_slice(), local_p)?;
-            self.append_triangle([base_v + a, base_v + b, base_v + c], column(&drape.tri_fabric, ti)?, layer, Some(pid))?;
+            self.append_triangle(
+                [base_v + a, base_v + b, base_v + c],
+                column(&drape.tri_fabric, ti)?,
+                layer,
+                Some(pid),
+            )?;
         }
 
         // 2. Rim-aware solidify: build a clean physical thickness rim + shallow inner facing
@@ -507,13 +535,21 @@ impl<'a> GarmentMesh<'a> {
             if let Some(idx) = host(patch.panel)? {
                 if !valid_fabric(patch.fabric_idx)
                     || !valid_fabric(patch.flap_fabric_idx.unwrap_or(patch.fabric_idx))
-                    || ![patch.s_min, patch.s_max, patch.t_min, patch.t_max, patch.flap_fraction,
-                        patch.bottom_chamfer].iter().all(|x| (0.0..=1.0).contains(x))
-                    || patch.bottom_chamfer > 0.5 || patch.s_min >= patch.s_max || patch.t_min >= patch.t_max
+                    || ![patch.s_min, patch.s_max, patch.t_min, patch.t_max, patch.flap_fraction, patch.bottom_chamfer]
+                        .iter()
+                        .all(|x| (0.0..=1.0).contains(x))
+                    || patch.bottom_chamfer > 0.5
+                    || patch.s_min >= patch.s_max
+                    || patch.t_min >= patch.t_max
                 {
                     return Err(Mesh2DError::InvalidInput { what: "surface patch dimensions or fabric" });
                 }
-                self.append_surface_patch(cloth, drape.panels.get(idx).ok_or(Mesh2DError::InvalidTopology)?, patch, patterns)?;
+                self.append_surface_patch(
+                    cloth,
+                    drape.panels.get(idx).ok_or(Mesh2DError::InvalidTopology)?,
+                    patch,
+                    patterns,
+                )?;
             }
         }
 
@@ -679,21 +715,11 @@ impl<'a> GarmentMesh<'a> {
                 let rim_pid = if let Some(id) = *rim_slot {
                     id
                 } else {
-                    let id = s.register_panel(
-                        panel.name,
-                        PanelKind::RimLining,
-                        layer,
-                        inner_fab,
-                        Some(panel.name),
-                    )?;
+                    let id = s.register_panel(panel.name, PanelKind::RimLining, layer, inner_fab, Some(panel.name))?;
                     *rim_slot = Some(id);
                     id
                 };
-                let (oe0, oe1, ie0, ie1) = if panel.flip_normal {
-                    (ov, ou, iv, iu)
-                } else {
-                    (ou, ov, iu, iv)
-                };
+                let (oe0, oe1, ie0, ie1) = if panel.flip_normal { (ov, ou, iv, iu) } else { (ou, ov, iu, iv) };
                 s.append_triangle([oe0, ie0, ie1], fab, layer, Some(rim_pid))?;
                 s.append_triangle([oe0, ie1, oe1], fab, layer, Some(rim_pid))?;
                 Ok(())
@@ -701,7 +727,11 @@ impl<'a> GarmentMesh<'a> {
 
             for i in 0..panel.nu {
                 stitch_edge(panel.grid_vertex(i, 0), panel.grid_vertex(i + 1, 0), self)?;
-                stitch_edge(panel.grid_vertex(panel.nu - i, panel.nv), panel.grid_vertex(panel.nu - i - 1, panel.nv), self)?;
+                stitch_edge(
+                    panel.grid_vertex(panel.nu - i, panel.nv),
+                    panel.grid_vertex(panel.nu - i - 1, panel.nv),
+                    self,
+                )?;
             }
             for j in 0..panel.nv {
                 stitch_edge(panel.grid_vertex(panel.nu, j), panel.grid_vertex(panel.nu, j + 1), self)?;
@@ -819,9 +849,14 @@ impl<'a> GarmentMesh<'a> {
             flip: bool,
         }
         let empty = PatchPoint {
-            top: 0, bottom: 0,
-            top_pos: Vec3::ZERO, bottom_pos: Vec3::ZERO, normal: Vec3::ZERO,
-            uv: Vec2::new(0.0, 0.0), rest: Vec2::new(0.0, 0.0), flip: false,
+            top: 0,
+            bottom: 0,
+            top_pos: Vec3::ZERO,
+            bottom_pos: Vec3::ZERO,
+            normal: Vec3::ZERO,
+            uv: Vec2::new(0.0, 0.0),
+            rest: Vec2::new(0.0, 0.0),
+            flip: false,
         };
         let mut grid = [[empty; idx(NU) + 1]; idx(NV) + 1];
         for j in 0..=NV {
@@ -888,8 +923,22 @@ impl<'a> GarmentMesh<'a> {
                 let is_stitch_ring = i == 1 || i + 1 == NU || j == 1 || j + 1 == NV;
                 let in_pleat_trough = box_pleat && (fu - 0.5).abs() < 0.12;
                 let under_flap_shadow = !is_flap && fv > 0.68;
-                let top_wear: u8 = if is_perimeter { 155 } else if is_flap && j <= 1 { 170 } else { 45 };
-                let top_ao: u8 = if in_pleat_trough { 130 } else if under_flap_shadow { 115 } else if is_perimeter { 190 } else { 250 };
+                let top_wear: u8 = if is_perimeter {
+                    155
+                } else if is_flap && j <= 1 {
+                    170
+                } else {
+                    45
+                };
+                let top_ao: u8 = if in_pleat_trough {
+                    130
+                } else if under_flap_shadow {
+                    115
+                } else if is_perimeter {
+                    190
+                } else {
+                    250
+                };
                 let top_stitch: u8 = if is_stitch_ring { 235 } else { 0 };
 
                 let v_top = self.next_vertex()?;
@@ -906,8 +955,7 @@ impl<'a> GarmentMesh<'a> {
 
         // Top face quads (smoothly shaded across face, crisp crease at perimeter!).
         let point = |grid: &[[PatchPoint; idx(NU) + 1]; idx(NV) + 1], j: u32, i: u32| {
-            grid.get(idx(j)).and_then(|row| row.get(idx(i)))
-                .copied().ok_or(Mesh2DError::InvalidTopology)
+            grid.get(idx(j)).and_then(|row| row.get(idx(i))).copied().ok_or(Mesh2DError::InvalidTopology)
         };
         for j in 0..NV {
             for i in 0..NU {
@@ -915,11 +963,9 @@ impl<'a> GarmentMesh<'a> {
                 let b = point(&grid, j, i + 1)?;
                 let c = point(&grid, j + 1, i + 1)?;
                 let d = point(&grid, j + 1, i)?;
-                let flip = (b.top_pos - a.top_pos)
-                    .cross(c.top_pos - a.top_pos)
-                    .dot(a.normal) < 0.0;
-                grid.get_mut(idx(j)).and_then(|row| row.get_mut(idx(i)))
-                    .ok_or(Mesh2DError::InvalidTopology)?.flip = flip;
+                let flip = (b.top_pos - a.top_pos).cross(c.top_pos - a.top_pos).dot(a.normal) < 0.0;
+                grid.get_mut(idx(j)).and_then(|row| row.get_mut(idx(i))).ok_or(Mesh2DError::InvalidTopology)?.flip =
+                    flip;
                 self.append_quad([a.top, b.top, c.top, d.top], flip, fabric_idx, layer, panel_id)?;
 
                 // Detached overhanging flaps have a visible underside.
@@ -942,7 +988,9 @@ impl<'a> GarmentMesh<'a> {
             let (r0, r1) = (p0.rest, p1.rest);
             let wn = (p_b1 - p_b0).cross(p_t1 - p_b0).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
             let base = s.next_vertex()?;
-            for (k, (p, uv, rm)) in [(p_b0, uv0, r0), (p_b1, uv1, r1), (p_t1, uv1, r1), (p_t0, uv0, r0)].into_iter().enumerate() {
+            for (k, (p, uv, rm)) in
+                [(p_b0, uv0, r0), (p_b1, uv1, r1), (p_t1, uv1, r1), (p_t0, uv0, r0)].into_iter().enumerate()
+            {
                 // Darken base crease along stitch line (`k < 2`), subtle edge wear along fold top (`k >= 2`).
                 let c = if k < 2 { [40, 120, 190, 40] } else { [145, 220, 0, 40] };
                 let vi = s.next_vertex()?;
@@ -991,9 +1039,12 @@ impl<'a> GarmentMesh<'a> {
                 const SEGS: u32 = 12;
                 let center_top = self.next_vertex()?;
                 self.append_vertex(
-                    origin + nrm * (h * 1.15), nrm,
+                    origin + nrm * (h * 1.15),
+                    nrm,
                     (Vec2::new(0.5, 0.5), Vec2::new(0.0, 0.0)),
-                    [80, 255, 0, 0], anchor, center_top,
+                    [80, 255, 0, 0],
+                    anchor,
+                    center_top,
                 )?;
 
                 let ring_top_start = self.next_vertex()?;
@@ -1002,9 +1053,12 @@ impl<'a> GarmentMesh<'a> {
                     let dir = tu * cos(ang) + tv * sin(ang);
                     let vi = self.next_vertex()?;
                     self.append_vertex(
-                        origin + dir * (r * 0.88) + nrm * h, (nrm + dir * 0.3).normalized().unwrap_or(nrm),
+                        origin + dir * (r * 0.88) + nrm * h,
+                        (nrm + dir * 0.3).normalized().unwrap_or(nrm),
                         (Vec2::new(0.5 + 0.4 * cos(ang), 0.5 + 0.4 * sin(ang)), Vec2::new(0.0, 0.0)),
-                        [140, 240, 0, 0], anchor, vi,
+                        [140, 240, 0, 0],
+                        anchor,
+                        vi,
                     )?;
                 }
                 let ring_bot_start = self.next_vertex()?;
@@ -1013,9 +1067,12 @@ impl<'a> GarmentMesh<'a> {
                     let dir = tu * cos(ang) + tv * sin(ang);
                     let vi = self.next_vertex()?;
                     self.append_vertex(
-                        origin + dir * r, dir,
+                        origin + dir * r,
+                        dir,
                         (Vec2::new(0.5 + 0.5 * cos(ang), 0.5 + 0.5 * sin(ang)), Vec2::new(0.0, 0.0)),
-                        [40, 150, 0, 0], anchor, vi,
+                        [40, 150, 0, 0],
+                        anchor,
+                        vi,
                     )?;
                 }
                 let flip = tu.cross(tv).dot(nrm) < 0.0;
@@ -1109,9 +1166,12 @@ impl<'a> GarmentMesh<'a> {
             let n = (ax * x + ay * y + az * z).normalized().unwrap_or(az);
             let vi = self.next_vertex()?;
             self.append_vertex(
-                p, n,
+                p,
+                n,
                 (Vec2::new(0.5 + 0.5 * x, 0.5 + 0.5 * y), Vec2::new(0.0, 0.0)),
-                [100, 235, 0, 0], anchor, vi,
+                [100, 235, 0, 0],
+                anchor,
+                vi,
             )?;
         }
         let faces = [
@@ -1139,9 +1199,7 @@ impl<'a> GarmentMesh<'a> {
         }
         // A common scale preserves area weighting while leaving room for the squared
         // norm of up to 3 * u32::MAX accumulated cross products.
-        let extent = self.get().positions.iter().fold(0.0f64, |m, p| {
-            m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
-        });
+        let extent = self.get().positions.iter().fold(0.0f64, |m, p| m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs()));
         let scale = if extent > 1e70 { 1e70 / extent } else { 1.0 };
         let columns = &mut self.storage.0;
         for n in columns.normals.iter_mut() {
@@ -1176,8 +1234,11 @@ impl<'a> GarmentMesh<'a> {
     pub fn bake_curvature_wear_and_ao(&mut self, scratch: Alloc<'_>) -> Result<(), ClothError> {
         let columns = self.get();
         let n = columns.positions.len();
-        if !self.valid_topology() || columns.normals.len() != n || columns.colors.len() != n
-            || columns.rigid_anchor.len() != n || !columns.normals.iter().all(|&p| finite_point(p))
+        if !self.valid_topology()
+            || columns.normals.len() != n
+            || columns.colors.len() != n
+            || columns.rigid_anchor.len() != n
+            || !columns.normals.iter().all(|&p| finite_point(p))
         {
             return Err(ClothError::Invalid("garment curvature topology or vertex attributes"));
         }
@@ -1223,12 +1284,8 @@ impl<'a> GarmentMesh<'a> {
                 crate::trunc_i64((-signed_h * 520.0).clamp(0.0, 1.0) * 120.0),
                 ClothError::Invalid("trough darkness"),
             )?;
-            *color = [
-                wear.saturating_add(ridge_wear).min(240),
-                ao.saturating_sub(trough_dark).max(75),
-                stitch,
-                mobility,
-            ];
+            *color =
+                [wear.saturating_add(ridge_wear).min(240), ao.saturating_sub(trough_dark).max(75), stitch, mobility];
         }
         for (dst, src) in self.columns_mut().colors.iter_mut().zip(colors.as_slice().iter()) {
             *dst = *src;

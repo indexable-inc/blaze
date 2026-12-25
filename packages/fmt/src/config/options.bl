@@ -1,9 +1,9 @@
 // Follows `src/tools/rustfmt/src/config/options.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::collections::{HashSet, hash_set};
 use core::fmt;
-use std::path::{Path, PathBuf};
 use core::str::FromStr;
+use std::collections::{HashSet, hash_set};
+use std::path::{Path, PathBuf};
 
 use crate::config::config_type_macro::ConfigEnum;
 use crate::iter::IterExt;
@@ -24,12 +24,7 @@ pub enum NewlineStyle {
 }
 
 impl ConfigEnum for NewlineStyle {
-    const INPUTS: &'static [Self] = &[
-        Self::Auto,
-        Self::Windows,
-        Self::Unix,
-        Self::Native,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Auto, Self::Windows, Self::Unix, Self::Native];
     const HINT: &'static str = "[Auto|Windows|Unix|Native]";
 
     fn spelling(self) -> &'static str {
@@ -52,9 +47,7 @@ impl FromStr for NewlineStyle {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Auto` `Windows` `Unix` `Native`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Auto` `Windows` `Unix` `Native`")
     }
 }
 
@@ -71,11 +64,7 @@ pub enum BraceStyle {
 }
 
 impl ConfigEnum for BraceStyle {
-    const INPUTS: &'static [Self] = &[
-        Self::AlwaysNextLine,
-        Self::PreferSameLine,
-        Self::SameLineWhere,
-    ];
+    const INPUTS: &'static [Self] = &[Self::AlwaysNextLine, Self::PreferSameLine, Self::SameLineWhere];
     const HINT: &'static str = "[AlwaysNextLine|PreferSameLine|SameLineWhere]";
 
     fn spelling(self) -> &'static str {
@@ -97,9 +86,7 @@ impl FromStr for BraceStyle {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `AlwaysNextLine` `PreferSameLine` `SameLineWhere`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `AlwaysNextLine` `PreferSameLine` `SameLineWhere`")
     }
 }
 
@@ -115,11 +102,7 @@ pub enum ControlBraceStyle {
 }
 
 impl ConfigEnum for ControlBraceStyle {
-    const INPUTS: &'static [Self] = &[
-        Self::AlwaysSameLine,
-        Self::ClosingNextLine,
-        Self::AlwaysNextLine,
-    ];
+    const INPUTS: &'static [Self] = &[Self::AlwaysSameLine, Self::ClosingNextLine, Self::AlwaysNextLine];
     const HINT: &'static str = "[AlwaysSameLine|ClosingNextLine|AlwaysNextLine]";
 
     fn spelling(self) -> &'static str {
@@ -141,9 +124,7 @@ impl FromStr for ControlBraceStyle {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `AlwaysSameLine` `ClosingNextLine` `AlwaysNextLine`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `AlwaysSameLine` `ClosingNextLine` `AlwaysNextLine`")
     }
 }
 
@@ -158,10 +139,7 @@ pub enum IndentStyle {
 }
 
 impl ConfigEnum for IndentStyle {
-    const INPUTS: &'static [Self] = &[
-        Self::Visual,
-        Self::Block,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Visual, Self::Block];
     const HINT: &'static str = "[Visual|Block]";
 
     fn spelling(self) -> &'static str {
@@ -182,9 +160,7 @@ impl FromStr for IndentStyle {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Visual` `Block`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Visual` `Block`")
     }
 }
 
@@ -201,11 +177,7 @@ pub enum Density {
 }
 
 impl ConfigEnum for Density {
-    const INPUTS: &'static [Self] = &[
-        Self::Compressed,
-        Self::Tall,
-        Self::Vertical,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Compressed, Self::Tall, Self::Vertical];
     const HINT: &'static str = "[Compressed|Tall|Vertical]";
 
     fn spelling(self) -> &'static str {
@@ -227,9 +199,7 @@ impl FromStr for Density {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Compressed` `Tall` `Vertical`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Compressed` `Tall` `Vertical`")
     }
 }
 
@@ -243,10 +213,7 @@ pub enum TypeDensity {
 }
 
 impl ConfigEnum for TypeDensity {
-    const INPUTS: &'static [Self] = &[
-        Self::Compressed,
-        Self::Wide,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Compressed, Self::Wide];
     const HINT: &'static str = "[Compressed|Wide]";
 
     fn spelling(self) -> &'static str {
@@ -267,9 +234,7 @@ impl FromStr for TypeDensity {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Compressed` `Wide`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Compressed` `Wide`")
     }
 }
 
@@ -287,11 +252,7 @@ pub enum Heuristics {
 }
 
 impl ConfigEnum for Heuristics {
-    const INPUTS: &'static [Self] = &[
-        Self::Off,
-        Self::Max,
-        Self::Default,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Off, Self::Max, Self::Default];
     const HINT: &'static str = "[Off|Max|Default]";
 
     fn spelling(self) -> &'static str {
@@ -313,9 +274,7 @@ impl FromStr for Heuristics {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Off` `Max` `Default`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Off` `Max` `Default`")
     }
 }
 
@@ -334,12 +293,7 @@ pub enum DocCodeHeuristics {
 }
 
 impl ConfigEnum for DocCodeHeuristics {
-    const INPUTS: &'static [Self] = &[
-        Self::Inherit,
-        Self::Off,
-        Self::Max,
-        Self::Default,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Inherit, Self::Off, Self::Max, Self::Default];
     const HINT: &'static str = "[Inherit|Off|Max|Default]";
 
     fn spelling(self) -> &'static str {
@@ -362,9 +316,7 @@ impl FromStr for DocCodeHeuristics {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Inherit` `Off` `Max` `Default`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Inherit` `Off` `Max` `Default`")
     }
 }
 
@@ -411,11 +363,7 @@ pub enum GroupImportsTactic {
 }
 
 impl ConfigEnum for GroupImportsTactic {
-    const INPUTS: &'static [Self] = &[
-        Self::Preserve,
-        Self::StdExternalCrate,
-        Self::One,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Preserve, Self::StdExternalCrate, Self::One];
     const HINT: &'static str = "[Preserve|StdExternalCrate|One]";
 
     fn spelling(self) -> &'static str {
@@ -437,9 +385,7 @@ impl FromStr for GroupImportsTactic {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Preserve` `StdExternalCrate` `One`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Preserve` `StdExternalCrate` `One`")
     }
 }
 
@@ -459,13 +405,7 @@ pub enum ImportGranularity {
 }
 
 impl ConfigEnum for ImportGranularity {
-    const INPUTS: &'static [Self] = &[
-        Self::Preserve,
-        Self::Crate,
-        Self::Module,
-        Self::Item,
-        Self::One,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Preserve, Self::Crate, Self::Module, Self::Item, Self::One];
     const HINT: &'static str = "[Preserve|Crate|Module|Item|One]";
 
     fn spelling(self) -> &'static str {
@@ -489,9 +429,7 @@ impl FromStr for ImportGranularity {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Preserve` `Crate` `Module` `Item` `One`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Preserve` `Crate` `Module` `Item` `One`")
     }
 }
 
@@ -507,11 +445,7 @@ pub enum HexLiteralCase {
 }
 
 impl ConfigEnum for HexLiteralCase {
-    const INPUTS: &'static [Self] = &[
-        Self::Preserve,
-        Self::Upper,
-        Self::Lower,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Preserve, Self::Upper, Self::Lower];
     const HINT: &'static str = "[Preserve|Upper|Lower]";
 
     fn spelling(self) -> &'static str {
@@ -533,9 +467,7 @@ impl FromStr for HexLiteralCase {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Preserve` `Upper` `Lower`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Preserve` `Upper` `Lower`")
     }
 }
 
@@ -555,12 +487,7 @@ pub enum FloatLiteralTrailingZero {
 }
 
 impl ConfigEnum for FloatLiteralTrailingZero {
-    const INPUTS: &'static [Self] = &[
-        Self::Preserve,
-        Self::Always,
-        Self::IfNoPostfix,
-        Self::Never,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Preserve, Self::Always, Self::IfNoPostfix, Self::Never];
     const HINT: &'static str = "[Preserve|Always|IfNoPostfix|Never]";
 
     fn spelling(self) -> &'static str {
@@ -583,9 +510,7 @@ impl FromStr for FloatLiteralTrailingZero {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Preserve` `Always` `IfNoPostfix` `Never`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Preserve` `Always` `IfNoPostfix` `Never`")
     }
 }
 
@@ -614,15 +539,8 @@ pub enum EmitMode {
 }
 
 impl ConfigEnum for EmitMode {
-    const INPUTS: &'static [Self] = &[
-        Self::Files,
-        Self::Stdout,
-        Self::Coverage,
-        Self::Checkstyle,
-        Self::Json,
-        Self::ModifiedLines,
-        Self::Diff,
-    ];
+    const INPUTS: &'static [Self] =
+        &[Self::Files, Self::Stdout, Self::Coverage, Self::Checkstyle, Self::Json, Self::ModifiedLines, Self::Diff];
     const HINT: &'static str = "[Files|Stdout|Coverage|Checkstyle|Json|ModifiedLines|Diff]";
 
     fn spelling(self) -> &'static str {
@@ -666,11 +584,7 @@ pub enum Color {
 }
 
 impl ConfigEnum for Color {
-    const INPUTS: &'static [Self] = &[
-        Self::Always,
-        Self::Never,
-        Self::Auto,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Always, Self::Never, Self::Auto];
     const HINT: &'static str = "[Always|Never|Auto]";
 
     fn spelling(self) -> &'static str {
@@ -698,9 +612,7 @@ impl FromStr for Color {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Always` `Never` `Auto`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Always` `Never` `Auto`")
     }
 }
 
@@ -714,10 +626,7 @@ pub enum Version {
 }
 
 impl ConfigEnum for Version {
-    const INPUTS: &'static [Self] = &[
-        Self::One,
-        Self::Two,
-    ];
+    const INPUTS: &'static [Self] = &[Self::One, Self::Two];
     const HINT: &'static str = "[One|Two]";
 
     fn spelling(self) -> &'static str {
@@ -744,9 +653,7 @@ impl FromStr for Version {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `One` `Two`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `One` `Two`")
     }
 }
 
@@ -772,11 +679,7 @@ pub enum Verbosity {
 }
 
 impl ConfigEnum for Verbosity {
-    const INPUTS: &'static [Self] = &[
-        Self::Verbose,
-        Self::Normal,
-        Self::Quiet,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Verbose, Self::Normal, Self::Quiet];
     const HINT: &'static str = "[Verbose|Normal|Quiet]";
 
     fn spelling(self) -> &'static str {
@@ -798,9 +701,7 @@ impl FromStr for Verbosity {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Verbose` `Normal` `Quiet`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Verbose` `Normal` `Quiet`")
     }
 }
 
@@ -871,9 +772,7 @@ impl WidthHeuristics {
         // Split off whole units before multiplying so even usize::MAX fits.
         let width = max_width.max(100);
         let tenths = width / 10 + usize::from(width % 10 >= 5);
-        let scaled = |base: usize| {
-            (tenths / 10) * base + ((tenths % 10) * base + 5) / 10
-        };
+        let scaled = |base: usize| (tenths / 10) * base + ((tenths % 10) * base + 5) / 10;
         WidthHeuristics {
             fn_call_width: scaled(60),
             attr_fn_like_width: scaled(70),
@@ -924,12 +823,7 @@ impl fmt::Display for IgnoreList {
         write!(
             f,
             "[{}]",
-            self.sorted_paths()
-                .into_iter()
-                .format_with(", ", |path, f| f(&format_args!(
-                    "{}",
-                    path.to_string_lossy()
-                )))
+            self.sorted_paths().into_iter().format_with(", ", |path, f| f(&format_args!("{}", path.to_string_lossy())))
         )
     }
 }
@@ -952,10 +846,7 @@ impl IgnoreList {
 
     /// The list a rustfmt.toml's `ignore` names, before `add_prefix` gives it the file's directory.
     pub(crate) fn from_paths(path_set: HashSet<PathBuf>) -> IgnoreList {
-        IgnoreList {
-            path_set,
-            rustfmt_toml_path: PathBuf::new(),
-        }
+        IgnoreList { path_set, rustfmt_toml_path: PathBuf::new() }
     }
 
     pub fn add_prefix(&mut self, dir: &Path) {
@@ -1002,12 +893,7 @@ pub enum Edition {
 }
 
 impl ConfigEnum for Edition {
-    const INPUTS: &'static [Self] = &[
-        Self::Edition2015,
-        Self::Edition2018,
-        Self::Edition2021,
-        Self::Edition2024,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Edition2015, Self::Edition2018, Self::Edition2021, Self::Edition2024];
     const HINT: &'static str = "[2015|2018|2021|2024]";
 
     fn spelling(self) -> &'static str {
@@ -1036,9 +922,7 @@ impl FromStr for Edition {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Edition2015` `Edition2018` `Edition2021` `Edition2024`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Edition2015` `Edition2018` `Edition2021` `Edition2024`")
     }
 }
 
@@ -1083,11 +967,7 @@ pub enum MatchArmLeadingPipe {
 }
 
 impl ConfigEnum for MatchArmLeadingPipe {
-    const INPUTS: &'static [Self] = &[
-        Self::Always,
-        Self::Never,
-        Self::Preserve,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Always, Self::Never, Self::Preserve];
     const HINT: &'static str = "[Always|Never|Preserve]";
 
     fn spelling(self) -> &'static str {
@@ -1109,9 +989,7 @@ impl FromStr for MatchArmLeadingPipe {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Always` `Never` `Preserve`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Always` `Never` `Preserve`")
     }
 }
 
@@ -1135,13 +1013,8 @@ pub enum StyleEdition {
 }
 
 impl ConfigEnum for StyleEdition {
-    const INPUTS: &'static [Self] = &[
-        Self::Edition2015,
-        Self::Edition2018,
-        Self::Edition2021,
-        Self::Edition2024,
-        Self::Edition2027,
-    ];
+    const INPUTS: &'static [Self] =
+        &[Self::Edition2015, Self::Edition2018, Self::Edition2021, Self::Edition2024, Self::Edition2027];
     const HINT: &'static str = "[2015|2018|2021|2024|2027 (unstable)]";
 
     fn spelling(self) -> &'static str {

@@ -1,10 +1,10 @@
 //! refused: a `OneOf` with two alternatives of one kind is refused
 // Two alternatives no grant tells apart (blaze_grant::grant::compose `one_of_form`).
 
-use blaze_runtime::Cx;
-use blaze_net::Net;
-use blaze_grant::{grant::OneOf, };
 use blaze_file_system::{Dir, ReadOnly};
+use blaze_grant::grant::OneOf;
+use blaze_net::Net;
+use blaze_runtime::Cx;
 
 #[blaze_entry::main]
 pub fn main(_cx: &Cx, store: OneOf<(Dir<ReadOnly>, Net, Dir<ReadOnly>)>) {

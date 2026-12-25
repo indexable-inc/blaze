@@ -31,10 +31,7 @@
 #![deny(unsafe_code)]
 
 // Used only by wire types for which every bit pattern of the right length is valid.
-fn wire_bytes<const N: usize, E>(
-    bytes: &[u8],
-    invalid_length: impl FnOnce(usize, usize) -> E,
-) -> Result<[u8; N], E> {
+fn wire_bytes<const N: usize, E>(bytes: &[u8], invalid_length: impl FnOnce(usize, usize) -> E) -> Result<[u8; N], E> {
     bytes.try_into().map_err(|_| invalid_length(N, bytes.len()))
 }
 

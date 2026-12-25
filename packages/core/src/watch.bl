@@ -410,7 +410,8 @@ impl Grow {
                                  fanotify (CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH)"
                             )));
                         }
-                        let wd = match crate::raw::retry_intr(|| linux::inotify_add_watch(fd, SysPath::new(path), MASK)) {
+                        let wd = match crate::raw::retry_intr(|| linux::inotify_add_watch(fd, SysPath::new(path), MASK))
+                        {
                             Ok(wd) => wd.0,
                             Err(Errno::NoEnt) => return Ok(Visit::Skip),
                             Err(errno) => {
@@ -456,12 +457,7 @@ impl Tree {
     /// kept when there are any. Missing privileges or file handles fall back to an
     /// inotify [`Walk`] of the whole tree. Reuse an inotify spare directly even if
     /// the next mount supports handles, avoiding another allocation of fanotify tables.
-    pub(crate) fn begin(
-        spare: Option<Spare>,
-        root: &Path,
-        dir: &FileName,
-        nonblocking: bool,
-    ) -> io::Result<Begun> {
+    pub(crate) fn begin(spare: Option<Spare>, root: &Path, dir: &FileName, nonblocking: bool) -> io::Result<Begun> {
         let fanotify = match spare {
             Some(Spare::Fanotify(room)) => Some(room),
             Some(Spare::Inotify(room)) => return Ok(Begun::Walk(Walk::of(room, dir, nonblocking))),
@@ -494,12 +490,7 @@ impl Tree {
 
     /// [`Tree::begin`] with its walk, if it has one, run here: for a caller on a thread of its
     /// own (the threads driver's errand).
-    pub(crate) fn reusing(
-        spare: Option<Spare>,
-        root: &Path,
-        dir: &FileName,
-        nonblocking: bool,
-    ) -> io::Result<Tree> {
+    pub(crate) fn reusing(spare: Option<Spare>, root: &Path, dir: &FileName, nonblocking: bool) -> io::Result<Tree> {
         match Tree::begin(spare, root, dir, nonblocking)? {
             Begun::Watching(tree) => Ok(tree),
             Begun::Walk(walk) => walk.run(root),
@@ -583,11 +574,7 @@ impl Tree {
     /// has been read. Nothing else may read the descriptor meanwhile; the caller holds every
     /// other reader off (the threads driver reads it on this thread only; the ring driver
     /// only once the ring's read of it has completed).
-    pub(crate) fn drain(
-        &mut self,
-        buffer: &mut [u8],
-        mut each: impl FnMut(Done),
-    ) -> io::Result<()> {
+    pub(crate) fn drain(&mut self, buffer: &mut [u8], mut each: impl FnMut(Done)) -> io::Result<()> {
         loop {
             let mut fds = [PollFd::new(Fd::new(self.raw()), PollEvents::IN)];
             let ready = match linux::ppoll(&mut fds, Some(Timespec::ZERO), None) {
@@ -602,9 +589,9 @@ impl Tree {
             match self.read(buffer) {
                 Ok(0) => return Ok(()),
                 Ok(n) => {
-                    let events = buffer.get(..n).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "watch read exceeded buffer")
-                    })?;
+                    let events = buffer
+                        .get(..n)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "watch read exceeded buffer"))?;
                     each(self.take(events));
                 }
                 Err(error) => match error.raw_os_error() {
@@ -658,9 +645,10 @@ impl Strings {
 
     /// Reserve a whole record before appending either part. Inotify has no key.
     pub(crate) fn push(&mut self, key: &[u8], name: &[u8]) -> io::Result<Span> {
-        let bytes = key.len().checked_add(name.len()).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "watch key and path too long")
-        })?;
+        let bytes = key
+            .len()
+            .checked_add(name.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "watch key and path too long"))?;
         let start = u32::try_from(self.bytes.len()).map_err(io::Error::other)?;
         let len = u32::try_from(bytes).map_err(io::Error::other)?;
         if !key.is_empty() {
@@ -793,10 +781,7 @@ impl Batch {
         let names = names.as_str();
         spans.sort_unstable_by(|a, b| at(names, a).cmp(&at(names, b)));
         spans.dedup_by(|a, b| at(names, a) == at(names, b));
-        let files = spans
-            .iter()
-            .map(|it| at(names, it).and_then(FileName::new))
-            .collect::<Option<Vec<_>>>(); // alloc: the completion's payload, one per name changed.
+        let files = spans.iter().map(|it| at(names, it).and_then(FileName::new)).collect::<Option<Vec<_>>>(); // alloc: the completion's payload, one per name changed.
         self.names.clear();
         self.spans.clear();
         match files {
@@ -1049,10 +1034,8 @@ impl Inotify {
     /// Watches `room.top` under `root` and every directory under it, into `room`'s tables: a
     /// walk of the whole tree, under a span naming the directory.
     fn new(root: &Path, nonblocking: bool, room: Room) -> io::Result<Inotify> {
-        let flags = InotifyFlags::CLOSE_ON_EXEC
-            | if nonblocking { InotifyFlags::NONBLOCK } else { InotifyFlags::NONE };
-        let fd = linux::inotify_init1(flags)
-            .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+        let flags = InotifyFlags::CLOSE_ON_EXEC | if nonblocking { InotifyFlags::NONBLOCK } else { InotifyFlags::NONE };
+        let fd = linux::inotify_init1(flags).map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
         // SAFETY: into_raw transfers the new descriptor's sole ownership.
         let fd = unsafe { OwnedFd::from_raw_fd(fd.into_raw()) };
         let mut room = room;
@@ -1285,9 +1268,7 @@ impl Inotify {
             }
             let Some(&span) = self.room.dirs.get(&wd) else { continue };
             let dir = self.room.names.str(span);
-            if mask & (InotifyMask::DELETE_SELF | InotifyMask::MOVE_SELF).bits() != 0
-                && dir == self.room.top
-            {
+            if mask & (InotifyMask::DELETE_SELF | InotifyMask::MOVE_SELF).bits() != 0 && dir == self.room.top {
                 *lost = true;
             }
             rel.clear();
@@ -1330,8 +1311,7 @@ mod tests {
     use std::os::unix::ffi::OsStrExt as _;
 
     use super::{
-        Batch, Begun, Done, FileName, FixedState, Global, Map, MapOpts, Room, Span, Spare, Strings, Tree,
-        Visit, Walker,
+        Batch, Begun, Done, FileName, FixedState, Global, Map, MapOpts, Room, Span, Spare, Strings, Tree, Visit, Walker,
     };
     use crate::{ok, some};
 
@@ -1342,8 +1322,10 @@ mod tests {
         for seed in 0..32 {
             let mut rng = crate::sim::Rng::new(seed);
             let mut strings = ok(Strings::new());
-            let mut ours: Map<u32, Span, FixedState, Global> = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
-            let mut theirs: Map<u32, String, FixedState, Global> = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
+            let mut ours: Map<u32, Span, FixedState, Global> =
+                Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
+            let mut theirs: Map<u32, String, FixedState, Global> =
+                Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
             for step in 0..4_000u32 {
                 let key = ok(u32::try_from(rng.below(64)));
                 if rng.below(3) == 0 {

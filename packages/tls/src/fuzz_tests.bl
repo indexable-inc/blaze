@@ -20,19 +20,19 @@ use blaze_pqc::x25519::{x25519_checked, x25519_public_key};
 
 use crate::error::{HandshakeError, RecordError, TlsError, X509Error};
 use crate::handshake::{
-    AlpnList, ClientEntropy, HELLO_RETRY_REQUEST_RANDOM, HandshakeMachine, NamedGroup, Phase,
-    SignatureScheme, TLS_VERSION_13, TlsPolicy, u24_bytes, verify_certificate_verify_sig,
+    AlpnList, ClientEntropy, HELLO_RETRY_REQUEST_RANDOM, HandshakeMachine, NamedGroup, Phase, SignatureScheme,
+    TLS_VERSION_13, TlsPolicy, u24_bytes, verify_certificate_verify_sig,
 };
 use crate::key_schedule::{
     Digest, HashAlgorithm, KeySchedule, SecretBytes, TranscriptHash, compute_finished_verify_data,
 };
 use crate::record::{
-    AEAD_TAG_LEN, CipherSuite, ContentType, LEGACY_VERSION_TLS12, MAX_CIPHERTEXT_LEN,
-    MAX_PLAINTEXT_LEN, RECORD_HEADER_LEN, RecordCipher, inspect_record, write_plaintext_record,
+    AEAD_TAG_LEN, CipherSuite, ContentType, LEGACY_VERSION_TLS12, MAX_CIPHERTEXT_LEN, MAX_PLAINTEXT_LEN,
+    RECORD_HEADER_LEN, RecordCipher, inspect_record, write_plaintext_record,
 };
 use crate::x509::{
-    DerCursor, OwnedPublicKey, RootCertStore, ServerName, check_san_matches, dns_pattern_matches,
-    parse_certificate, parse_trust_anchor, verify_server_chain,
+    DerCursor, OwnedPublicKey, RootCertStore, ServerName, check_san_matches, dns_pattern_matches, parse_certificate,
+    parse_trust_anchor, verify_server_chain,
 };
 use crate::{TlsClientConfig, TlsClientConnection, must_ok, must_some};
 
@@ -116,8 +116,8 @@ impl<const N: usize> StackBuf<N> {
 
 /// Interesting protocol/DER boundary bytes that frequently trigger parser edge cases.
 const INTERESTING_BYTES: [u8; 20] = [
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x16, 0x17, 0x18, 0x30, 0x7F, 0x80, 0x81, 0x82, 0x83, 0x84,
-    0x85, 0xA0, 0xA3, 0xFE, 0xFF,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x16, 0x17, 0x18, 0x30, 0x7F, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0xA0, 0xA3, 0xFE,
+    0xFF,
 ];
 
 /// Applies deterministic adversarial mutations (bit-flips, truncation, length-extension,
@@ -410,8 +410,7 @@ fn fuzz_der_cursor_and_x509_regression_seeds() {
         let mut c = DerCursor::new(seed);
         assert!(matches!(c.read_integer(), Err(X509Error::InvalidDerLength)));
     }
-    for &neg in &[&[0x02, 0x01, 0x80][..], &[0x02, 0x01, 0xFF][..], &[0x02, 0x02, 0x01, 0x00][..]]
-    {
+    for &neg in &[&[0x02, 0x01, 0x80][..], &[0x02, 0x01, 0xFF][..], &[0x02, 0x02, 0x01, 0x00][..]] {
         let mut c = DerCursor::new(neg);
         assert!(c.read_small_uint_u8().is_err(), "negative or >u8 integer must fail");
     }
@@ -450,44 +449,35 @@ fn fuzz_der_cursor_and_x509_regression_seeds() {
     // Malformed validity times inside an otherwise structured certificate template.
     let bad_times: &[(u8, &[u8])] = &[
         (0x17, b""),
-        (0x17, b"260001000000Z"), // month 00
-        (0x17, b"261301000000Z"), // month 13
-        (0x17, b"250229000000Z"), // non-leap Feb 29
-        (0x17, b"240230000000Z"), // Feb 30
-        (0x17, b"260601240000Z"), // hour 24
-        (0x17, b"260601006000Z"), // min 60
-        (0x17, b"260601000060Z"), // sec 60
-        (0x17, b"26ab01000000Z"), // non-digit
-        (0x17, b"260601000000X"), // missing trailing Z
+        (0x17, b"260001000000Z"),  // month 00
+        (0x17, b"261301000000Z"),  // month 13
+        (0x17, b"250229000000Z"),  // non-leap Feb 29
+        (0x17, b"240230000000Z"),  // Feb 30
+        (0x17, b"260601240000Z"),  // hour 24
+        (0x17, b"260601006000Z"),  // min 60
+        (0x17, b"260601000060Z"),  // sec 60
+        (0x17, b"26ab01000000Z"),  // non-digit
+        (0x17, b"260601000000X"),  // missing trailing Z
         (0x18, b"2026060100000Z"), // wrong GeneralizedTime length
         (0x18, b"20260001000000Z"),
         (0x18, b"20250229000000Z"),
         (0x13, b"260601000000Z"), // wrong tag (PrintableString)
     ];
     let key = Ed25519SigningKey::from_seed(&[0x11; 32]);
-    let base_cert =
-        build_ed25519_cert_der(&key, &key, 1, b"leaf.test", b"leaf.test", false, Some(b"leaf.test"));
+    let base_cert = build_ed25519_cert_der(&key, &key, 1, b"leaf.test", b"leaf.test", false, Some(b"leaf.test"));
     assert!(parse_certificate(base_cert.as_slice()).is_ok(), "base fixture must parse");
 
     // Splice each malformed time tag/value into the base cert's UTCTime marker `"250101000000Z"`.
     let marker = b"250101000000Z";
-    let marker_pos = must_some(
-        base_cert
-            .as_slice()
-            .windows(marker.len())
-            .position(|w| w == marker),
-        "UTCTime marker in fixture",
-    );
+    let marker_pos =
+        must_some(base_cert.as_slice().windows(marker.len()).position(|w| w == marker), "UTCTime marker in fixture");
     for &(tag, val) in bad_times {
         if val.len() == marker.len() {
             let mut mutated = [0u8; 1024];
             mutated[..base_cert.len].copy_from_slice(base_cert.as_slice());
             mutated[marker_pos - 2] = tag;
             mutated[marker_pos..marker_pos + val.len()].copy_from_slice(val);
-            assert!(
-                parse_certificate(&mutated[..base_cert.len]).is_err(),
-                "malformed validity time must be rejected"
-            );
+            assert!(parse_certificate(&mutated[..base_cert.len]).is_err(), "malformed validity time must be rejected");
         }
     }
 
@@ -495,16 +485,8 @@ fn fuzz_der_cursor_and_x509_regression_seeds() {
     let target = must_ok(ServerName::try_from_str("api.example.com"), "valid host");
     let ip_target = must_ok(ServerName::try_from_str("192.0.2.10"), "valid ipv4");
     let bad_patterns: &[&[u8]] = &[
-        b"",
-        b"*",
-        b"*.com",
-        b"*.*.example.com",
-        b"a*.example.com",
-        b"api.*.com",
-        b"*.example..com",
-        b"*..example.com",
-        b"\x00api.example.com",
-        b"\xFF\xFE.example.com",
+        b"", b"*", b"*.com", b"*.*.example.com", b"a*.example.com", b"api.*.com", b"*.example..com", b"*..example.com",
+        b"\x00api.example.com", b"\xFF\xFE.example.com",
     ];
     for &pat in bad_patterns {
         assert!(!dns_pattern_matches(pat, "api.example.com"));
@@ -715,10 +697,7 @@ fn fuzz_tls13_record_framing_and_aead_open() {
         [23, 0x03, 0x01, 0x00, 0x20],
         [23, 0x03, 0x02, 0x00, 0x20],
     ] {
-        assert!(matches!(
-            inspect_record(&bad_hdr, true, MAX_PLAINTEXT_LEN),
-            Err(RecordError::BadRecordVersion(_))
-        ));
+        assert!(matches!(inspect_record(&bad_hdr, true, MAX_PLAINTEXT_LEN), Err(RecordError::BadRecordVersion(_))));
     }
     // Invalid content types.
     for bad_ct in [0u8, 19, 24, 25, 255] {
@@ -729,11 +708,8 @@ fn fuzz_tls13_record_framing_and_aead_open() {
     }
 
     // Exercise AEAD `open_record` across all 3 TLS 1.3 cipher suites with valid + mutated records.
-    let suites = [
-        CipherSuite::TlsAes128GcmSha256,
-        CipherSuite::TlsAes256GcmSha384,
-        CipherSuite::TlsChacha20Poly1305Sha256,
-    ];
+    let suites =
+        [CipherSuite::TlsAes128GcmSha256, CipherSuite::TlsAes256GcmSha384, CipherSuite::TlsChacha20Poly1305Sha256];
     let key = [0x4Au8; 32];
     let iv = [0x7Bu8; 12];
 
@@ -799,8 +775,7 @@ fn fuzz_tls13_record_framing_and_aead_open() {
                 let mut opener = RecordCipher::from_raw(suite, &key[..suite.key_len()], iv);
                 let mut work = [0u8; 512];
                 if payload_len <= work.len() {
-                    work[..payload_len]
-                        .copy_from_slice(&buf[RECORD_HEADER_LEN..RECORD_HEADER_LEN + payload_len]);
+                    work[..payload_len].copy_from_slice(&buf[RECORD_HEADER_LEN..RECORD_HEADER_LEN + payload_len]);
                     if opener.open_record(header, &mut work[..payload_len], max_pt).is_err() {
                         aead_errs += 1;
                     }
@@ -959,15 +934,10 @@ fn fuzz_tls13_server_hello_and_downgrade_sentinels() {
 
     let run_server_hello_wire = |policy: TlsPolicy, sh_msg: &[u8]| -> Result<(), TlsError> {
         let cfg = TlsClientConfig::with_policy(policy);
-        let mut conn = TlsClientConnection::new(
-            &cfg,
-            host.clone(),
-            ClientEntropy::from_seed([0x21; 64]),
-            TEST_NOW_UNIX_SECS,
-        )?;
+        let mut conn =
+            TlsClientConnection::new(&cfg, host.clone(), ClientEntropy::from_seed([0x21; 64]), TEST_NOW_UNIX_SECS)?;
         let mut rec = [0u8; 1_024];
-        let rec_len =
-            write_plaintext_record(ContentType::Handshake, LEGACY_VERSION_TLS12, sh_msg, &mut rec)?;
+        let rec_len = write_plaintext_record(ContentType::Handshake, LEGACY_VERSION_TLS12, sh_msg, &mut rec)?;
         let accepted = conn.read_tls(&rec[..rec_len])?;
         assert_eq!(accepted, rec_len);
         conn.process_new_packets(&roots).map(|_| ())
@@ -1129,20 +1099,11 @@ fn fuzz_tls13_server_hello_and_downgrade_sentinels() {
     );
     let mut valid_sh_rec = [0u8; 512];
     let valid_sh_rec_len = must_ok(
-        write_plaintext_record(
-            ContentType::Handshake,
-            LEGACY_VERSION_TLS12,
-            valid_sh.as_slice(),
-            &mut valid_sh_rec,
-        ),
+        write_plaintext_record(ContentType::Handshake, LEGACY_VERSION_TLS12, valid_sh.as_slice(), &mut valid_sh_rec),
         "frame valid sh",
     );
 
-    let policies = [
-        TlsPolicy::ClassicalOnly,
-        TlsPolicy::HybridPostQuantumPreferred,
-        TlsPolicy::PostQuantumRequired,
-    ];
+    let policies = [TlsPolicy::ClassicalOnly, TlsPolicy::HybridPostQuantumPreferred, TlsPolicy::PostQuantumRequired];
     let mut rng = SplitMix64::new(0xB1A2_E540_D046_0003);
     let mut wire = [0u8; 640];
     let mut rejected = 0usize;
@@ -1151,12 +1112,7 @@ fn fuzz_tls13_server_hello_and_downgrade_sentinels() {
         let policy = policies[iter % policies.len()];
         let cfg = TlsClientConfig::with_policy(policy);
         let mut conn = must_ok(
-            TlsClientConnection::new(
-                &cfg,
-                host.clone(),
-                ClientEntropy::from_seed([0x21; 64]),
-                TEST_NOW_UNIX_SECS,
-            ),
+            TlsClientConnection::new(&cfg, host.clone(), ClientEntropy::from_seed([0x21; 64]), TEST_NOW_UNIX_SECS),
             "init",
         );
 
@@ -1353,14 +1309,7 @@ fn advance_machine_to_phase(
     }
     let verifier = crate::RootStoreVerifier(&fx.roots);
     let _s1 = must_ok(
-        m.handle_message(
-            fx.valid_sh.as_slice(),
-            &verifier,
-            &mut send_c,
-            &mut recv_c,
-            MAX_PLAINTEXT_LEN,
-            &mut scratch,
-        ),
+        m.handle_message(fx.valid_sh.as_slice(), &verifier, &mut send_c, &mut recv_c, MAX_PLAINTEXT_LEN, &mut scratch),
         "advance SH",
     );
     assert_eq!(m.phase, Phase::ExpectEncryptedExtensions);
@@ -1369,14 +1318,7 @@ fn advance_machine_to_phase(
     }
 
     let _s2 = must_ok(
-        m.handle_message(
-            fx.valid_ee.as_slice(),
-            &verifier,
-            &mut send_c,
-            &mut recv_c,
-            MAX_PLAINTEXT_LEN,
-            &mut scratch,
-        ),
+        m.handle_message(fx.valid_ee.as_slice(), &verifier, &mut send_c, &mut recv_c, MAX_PLAINTEXT_LEN, &mut scratch),
         "advance EE",
     );
     assert_eq!(m.phase, Phase::ExpectCertificateOrRequest);
@@ -1417,14 +1359,7 @@ fn advance_machine_to_phase(
     }
 
     let _s4 = must_ok(
-        m.handle_message(
-            fx.valid_cv.as_slice(),
-            &verifier,
-            &mut send_c,
-            &mut recv_c,
-            MAX_PLAINTEXT_LEN,
-            &mut scratch,
-        ),
+        m.handle_message(fx.valid_cv.as_slice(), &verifier, &mut send_c, &mut recv_c, MAX_PLAINTEXT_LEN, &mut scratch),
         "advance CV",
     );
     assert_eq!(m.phase, Phase::ExpectServerFinished);
@@ -1433,14 +1368,7 @@ fn advance_machine_to_phase(
     }
 
     let _s5 = must_ok(
-        m.handle_message(
-            fx.valid_fin.as_slice(),
-            &verifier,
-            &mut send_c,
-            &mut recv_c,
-            MAX_PLAINTEXT_LEN,
-            &mut scratch,
-        ),
+        m.handle_message(fx.valid_fin.as_slice(), &verifier, &mut send_c, &mut recv_c, MAX_PLAINTEXT_LEN, &mut scratch),
         "advance Fin",
     );
     assert_eq!(m.phase, Phase::Connected);
@@ -1484,8 +1412,7 @@ fn fuzz_tls13_all_handshake_phases_direct() {
                     mutate_buffer(&mut rng, &mut msg_buf, &mut n);
                     if n >= 4 {
                         msg_buf[0] = expected_type;
-                        msg_buf[1..4]
-                            .copy_from_slice(&must_ok(u24_bytes(n - 4), "mutated length"));
+                        msg_buf[1..4].copy_from_slice(&must_ok(u24_bytes(n - 4), "mutated length"));
                     }
                     n
                 }
@@ -1506,8 +1433,7 @@ fn fuzz_tls13_all_handshake_phases_direct() {
                         expected_type
                     };
                     msg_buf[0] = mt;
-                    msg_buf[1..4]
-                        .copy_from_slice(&must_ok(u24_bytes(body_len), "random body length"));
+                    msg_buf[1..4].copy_from_slice(&must_ok(u24_bytes(body_len), "random body length"));
                     rng.fill_bytes(&mut msg_buf[4..4 + body_len]);
                     4 + body_len
                 }
@@ -1524,14 +1450,8 @@ fn fuzz_tls13_all_handshake_phases_direct() {
             assert!(len <= msg_buf.len());
 
             let verifier = crate::RootStoreVerifier(&fx.roots);
-            let res = m.handle_message(
-                &msg_buf[..len],
-                &verifier,
-                &mut send_c,
-                &mut recv_c,
-                MAX_PLAINTEXT_LEN,
-                &mut scratch,
-            );
+            let res =
+                m.handle_message(&msg_buf[..len], &verifier, &mut send_c, &mut recv_c, MAX_PLAINTEXT_LEN, &mut scratch);
             if res.is_err() {
                 total_errs += 1;
             }
@@ -1557,8 +1477,7 @@ fn fuzz_tls13_all_handshake_phases_direct() {
         let slen = rng.range(sig_buf.len() + 1);
         rng.fill_bytes(&mut sig_buf[..slen]);
         let scheme = schemes[iter % schemes.len()];
-        if !verify_certificate_verify_sig(&fx.leaf_owned_pk, scheme, &fx.cv_hash, &sig_buf[..slen])
-        {
+        if !verify_certificate_verify_sig(&fx.leaf_owned_pk, scheme, &fx.cv_hash, &sig_buf[..slen]) {
             sig_rejects += 1;
         }
     }

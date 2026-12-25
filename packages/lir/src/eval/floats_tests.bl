@@ -8,7 +8,7 @@ use super::{Outcome, Val, agree, run_in};
 use crate::tests::{must_ok_msg, must_some_msg};
 use crate::{
     builder::{Builder, Full, Param, Variadic},
-    flags::{FloatCond, Flags},
+    flags::{Flags, FloatCond},
     func::{BlockKind, Conv, Func},
     op::Op,
     ty::Ty,

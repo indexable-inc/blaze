@@ -1,7 +1,7 @@
-use core::fmt::{self, Display};
+use crate::out::{Out, OutError};
 use blaze_format_text::{FmtArgs, FmtInput, FmtSpecError};
 use blaze_runtime::cx::Cx;
-use crate::out::{Out, OutError};
+use core::fmt::{self, Display};
 
 /// A template error, a rejected stream write, or a failed formatter.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -44,27 +44,25 @@ impl core::error::Error for PrintError {
 }
 
 /// Print to the supplied output capability.
-pub fn print<A: FmtArgs, F: FmtInput<A>>(fmt: F, args: A) -> Result<(), PrintError>
-using out: &Out, cx: &Cx {
+pub fn print<A: FmtArgs, F: FmtInput<A>>(fmt: F, args: A) -> Result<(), PrintError> using out: &Out, cx: &Cx {
     out.print(cx, fmt, args)
 }
 
 /// Print to the supplied output capability and append a line feed.
-pub fn println<A: FmtArgs, F: FmtInput<A>>(fmt: F, args: A) -> Result<(), PrintError>
-using out: &Out, cx: &Cx {
+pub fn println<A: FmtArgs, F: FmtInput<A>>(fmt: F, args: A) -> Result<(), PrintError> using out: &Out, cx: &Cx {
     out.println(cx, fmt, args)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{PrintError, print, println};
+    use crate::out::{Out, OutError, OutSink, OutWhy, Stream};
+    use crate::term::Tty;
     use blaze_format_text::{FmtSpec, FmtSpecError};
     use blaze_own::testing::heap;
     use blaze_runtime::cx::Cx;
     use blaze_runtime::io::Io;
     use blaze_runtime::mem::TASK_FRAME;
-    use crate::out::{Out, OutError, OutSink, OutWhy, Stream};
-    use crate::term::Tty;
     use core::time::Duration;
 
     const SPEC_0: FmtSpec<0> = FmtSpec::new("λ={{}}");
@@ -93,17 +91,17 @@ mod tests {
             with cx = &cx {
                 expect_ok(print(ESCAPED, ("λ",)));
                 expect_ok(println("{}", (true,)));
-                assert!(matches!(println("prefix {} }", (0,)), Err(PrintError::Spec(
-                    FmtSpecError::UnmatchedCloseBrace { byte_offset: 10 }
-                ))));
+                assert!(matches!(
+                    println("prefix {} }", (0,)),
+                    Err(PrintError::Spec(FmtSpecError::UnmatchedCloseBrace { byte_offset: 10 }))
+                ));
             }
         }
-        assert!(matches!(out.print(&cx, "prefix {}", ()), Err(PrintError::Spec(
-            FmtSpecError::ArityMismatch { expected: 0, found: 1 }
-        ))));
-        let Some(actual) = io.script(|host| host.out.clone()) else {
-            panic!("expected a simulated world")
-        };
+        assert!(matches!(
+            out.print(&cx, "prefix {}", ()),
+            Err(PrintError::Spec(FmtSpecError::ArityMismatch { expected: 0, found: 1 }))
+        ));
+        let Some(actual) = io.script(|host| host.out.clone()) else { panic!("expected a simulated world") };
         assert_eq!(actual.as_slice(), "λ={}x=3, y=\"a\"\n{ λ }true\n".as_bytes());
     }
 

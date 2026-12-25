@@ -61,8 +61,7 @@ mod text {
     /// The symbol table's shape: the compiled-in texts first, every value text.
     fn shape() -> Shape {
         Shape {
-            statics: u32::try_from(symbols::STATIC)
-                .unwrap_or_else(|error| crate::space::capacity_exhausted(error)),
+            statics: u32::try_from(symbols::STATIC).unwrap_or_else(|error| crate::space::capacity_exhausted(error)),
             static_bytes: |id| {
                 let text = id.checked_sub(1).and_then(|i| symbols::TEXTS.get(crate::space::index(i)));
                 match text {
@@ -419,19 +418,11 @@ mod tests {
         for (at, text) in symbols::TEXTS.iter().enumerate() {
             let bytes = text.str.as_bytes();
             assert_eq!(symbols::COMPILED.get(text.str), Some(at), "{:?}", text.str);
-            assert_eq!(
-                symbols::COMPILED.index_by_name_hash(blaze_phf::name_hash(bytes), bytes),
-                Some(at)
-            );
+            assert_eq!(symbols::COMPILED.index_by_name_hash(blaze_phf::name_hash(bytes), bytes), Some(at));
         }
-        for other in ["selff", "Self_", "a new symbol", "ünïcödé", "256", "<ra@gennew>", "c_int "]
-        {
+        for other in ["selff", "Self_", "a new symbol", "ünïcödé", "256", "<ra@gennew>", "c_int "] {
             let bytes = other.as_bytes();
-            assert_eq!(
-                symbols::COMPILED.index_by_name_hash(blaze_phf::name_hash(bytes), bytes),
-                None,
-                "{other:?}"
-            );
+            assert_eq!(symbols::COMPILED.index_by_name_hash(blaze_phf::name_hash(bytes), bytes), None, "{other:?}");
         }
     }
 
@@ -439,9 +430,7 @@ mod tests {
     /// are fixed symbols.
     #[test]
     fn common_names_are_compiled_in() {
-        for name in
-            ["self", "Some", "Ok", "new", "iter", "std", "None", "Err", "a", "T", "unwrap", "len"]
-        {
+        for name in ["self", "Some", "Ok", "new", "iter", "std", "None", "Err", "a", "T", "unwrap", "len"] {
             let symbol = Symbol::intern(name);
             assert!(symbol.static_index().is_some(), "{name} is not compiled in");
             assert!(symbol.declared_index().is_some(), "{name} is not declared");
@@ -466,8 +455,7 @@ mod tests {
 
     #[test]
     fn a_hash_handed_over_is_the_same_as_hashing() {
-        let mut names: Vec<String> =
-            symbols::TEXTS.iter().map(|text| text.str.to_owned()).collect();
+        let mut names: Vec<String> = symbols::TEXTS.iter().map(|text| text.str.to_owned()).collect();
         names.extend((0..500).map(|n| format!("hashed name {n}")));
         names.extend(["", "x_", "ünïcödé", "a much longer name than one word"].map(String::from));
         for name in &names {
@@ -477,10 +465,7 @@ mod tests {
             assert_eq!(Symbol::find_hashed(name, hash), Some(Symbol::intern(name)), "{name:?}");
         }
         assert_eq!(
-            Symbol::find_hashed(
-                "never interned by any test",
-                blaze_phf::name_hash(b"never interned by any test")
-            ),
+            Symbol::find_hashed("never interned by any test", blaze_phf::name_hash(b"never interned by any test")),
             None
         );
     }
@@ -488,8 +473,7 @@ mod tests {
     #[test]
     fn known_names() {
         use crate::sym::Declared;
-        static SET: Option<KnownNames> =
-            KnownNames::new(&[Declared::fn_, Declared::self_, Declared::fn_]);
+        static SET: Option<KnownNames> = KnownNames::new(&[Declared::fn_, Declared::self_, Declared::fn_]);
         let set = SET.as_ref().expect("three members fit");
         assert_eq!(set.get(&sym::fn_), Some(0));
         assert_eq!(set.get(&Symbol::intern("fn")), Some(0));
@@ -579,29 +563,8 @@ mod tests {
     #[test]
     fn cmp_order_is_str_order() {
         check_order(&[
-            "",
-            "\0",
-            "a",
-            "a\0",
-            "a\0b",
-            "a\u{1}",
-            "ab",
-            "abcdefgh",
-            "abcdefgh\0",
-            "abcdefgha",
-            "abcdefghb",
-            "abcdefgi",
-            "self",
-            "Self",
-            "_",
-            "~",
-            "\u{7f}",
-            "ünïcödé",
-            "ü",
-            "0",
-            "255",
-            "256",
-            "<ra@gennew>3",
+            "", "\0", "a", "a\0", "a\0b", "a\u{1}", "ab", "abcdefgh", "abcdefgh\0", "abcdefgha", "abcdefghb",
+            "abcdefgi", "self", "Self", "_", "~", "\u{7f}", "ünïcödé", "ü", "0", "255", "256", "<ra@gennew>3",
             "<ra@gennew>30",
         ]);
     }

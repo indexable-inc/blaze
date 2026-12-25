@@ -307,8 +307,7 @@ impl Crackle {
         gap_ms: f64,
         lvl: f64,
     ) {
-        (self.active, self.t, self.env, self.amp, self.lvl, self.raw, self.out) =
-            (true, 0, 0.0, amp, lvl, raw, out);
+        (self.active, self.t, self.env, self.amp, self.lvl, self.raw, self.out) = (true, 0, 0.0, amp, lvl, raw, out);
         self.d = (-1000.0 / (tau_ms * fs)).exp();
         self.svf = Svf::new(fc, q, fs);
         (self.n_sub, self.si) = (n_sub.min(self.sub_t.len()), 0);
@@ -401,17 +400,7 @@ struct Noise {
 }
 
 impl Noise {
-    fn start(
-        &mut self,
-        fs: f64,
-        amp: f64,
-        f: f64,
-        q: f64,
-        attack_ms: f64,
-        tau_ms: f64,
-        jitter: f64,
-        out: Out,
-    ) {
+    fn start(&mut self, fs: f64, amp: f64, f: f64, q: f64, attack_ms: f64, tau_ms: f64, jitter: f64, out: Out) {
         (self.active, self.t, self.amp, self.out, self.env) = (true, 0, amp, out, 0.0);
         self.svf = Svf::new(f, q, fs);
         self.att = to_u32((attack_ms * fs / 1000.0).round()).max(1);
@@ -605,18 +594,10 @@ impl<I: Fn(f64) -> f64> Fire<I> {
             breath: Biquad::peak(420.0, 1.0, 2.0, fs),
             ms: 1e-4,
         };
-        let tick_ch = || Tick {
-            hp: Biquad::hp(2500.0, 0.7, fs),
-            bp: Biquad::bp(5500.0, 0.9, fs),
-            env: 0.0,
-            d: 0.0,
-            route: 0.0,
-        };
-        let breath_ch = || BreathCh {
-            pink: Pink::default(),
-            svf: Svf::new(750.0, 0.55, fs),
-            hp: Biquad::hp(220.0, 0.7, fs),
-        };
+        let tick_ch =
+            || Tick { hp: Biquad::hp(2500.0, 0.7, fs), bp: Biquad::bp(5500.0, 0.9, fs), env: 0.0, d: 0.0, route: 0.0 };
+        let breath_ch =
+            || BreathCh { pink: Pink::default(), svf: Svf::new(750.0, 0.55, fs), hp: Biquad::hp(220.0, 0.7, fs) };
         let hiss_ch = || (Biquad::hp(1200.0, 0.6, fs), Biquad::high_shelf(9000.0, 0.8, -4.0, fs));
         Self {
             fs,
@@ -737,12 +718,8 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         let ie = (self.i * (1.0 + self.flare)).max(0.0);
         self.ie = ie;
         let rm = &mut self.r_mod;
-        let (up, uf, ufl, us) = (
-            self.m_puff.tick(rm),
-            self.m_flut.tick(rm),
-            self.m_flap.tick(rm),
-            self.m_slow.tick(rm),
-        );
+        let (up, uf, ufl, us) =
+            (self.m_puff.tick(rm), self.m_flut.tick(rm), self.m_flap.tick(rm), self.m_slow.tick(rm));
         let (zh, ud) = (self.m_hiss.tick(rm), self.m_dens.tick(rm));
         let flap = 0.12 + 0.35 * self.gust;
         let sd = (0.32f64.powi(2) + 0.16f64.powi(2) + flap * flap + 0.22f64.powi(2)).sqrt();
@@ -763,17 +740,12 @@ impl<I: Fn(f64) -> f64> Fire<I> {
             }
         }
         // Farnell's hiss surges, z^4, over a steady floor.
-        self.hiss_amp =
-            ie * (0.4 + 0.6 * (zh * zh * zh * zh).min(16.0) / 3.0) * (1.0 + 0.8 * self.gust);
+        self.hiss_amp = ie * (0.4 + 0.6 * (zh * zh * zh * zh).min(16.0) / 3.0) * (1.0 + 0.8 * self.gust);
         let dens = (0.35 * ud - 0.06).exp() * (1.0 + 0.25 * up);
-        self.p_tick = ((260.0 * ie.powf(1.2) * dens * (1.0 + 0.8 * self.gust_lag)
-            + self.tick_burst)
-            / self.fs)
-            .min(0.2);
-        self.p_crk = ((16.0 * ie.powf(1.3) * (1.0 + 0.2 * up) * (1.0 + 1.5 * self.gust_lag)
-            + self.hawkes)
-            / self.fs)
-            .min(0.2);
+        self.p_tick =
+            ((260.0 * ie.powf(1.2) * dens * (1.0 + 0.8 * self.gust_lag) + self.tick_burst) / self.fs).min(0.2);
+        self.p_crk =
+            ((16.0 * ie.powf(1.3) * (1.0 + 0.2 * up) * (1.0 + 1.5 * self.gust_lag) + self.hawkes) / self.fs).min(0.2);
         self.p_pop = 0.12 * ie.powf(1.5) * (1.0 + self.gust_lag) / self.fs;
         self.whoosh_amp = self.gust.min(1.5).powf(1.5);
         if self.whoosh_amp > 1e-4 {
@@ -806,19 +778,7 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         let [rr, _, _] = &mut self.rr;
         let Some(voice) = take(&mut self.crackles, rr, |v| v.active) else { return };
         let out = Out { g: pan_gains(pan), send: SEND_CRACKLES };
-        voice.start(
-            &mut self.r_voice,
-            self.fs,
-            amp,
-            tau,
-            fc,
-            q,
-            raw,
-            out,
-            n_sub,
-            1.6 + 2.0 * sz,
-            self.mix.crackles,
-        );
+        voice.start(&mut self.r_voice, self.fs, amp, tau, fc, q, raw, out, n_sub, 1.6 + 2.0 * sz, self.mix.crackles);
         // Bigger crackles set off more.
         self.hawkes += (0.45 * (0.6 + 0.8 * sz)).min(0.85) / 0.07;
     }
@@ -829,29 +789,10 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         voice.start(self.fs, modes, Out { g: pan_gains(pan), send });
     }
 
-    fn noise(
-        &mut self,
-        amp: f64,
-        f: f64,
-        q: f64,
-        attack_ms: f64,
-        tau_ms: f64,
-        jitter: f64,
-        pan: f64,
-        send: f64,
-    ) {
+    fn noise(&mut self, amp: f64, f: f64, q: f64, attack_ms: f64, tau_ms: f64, jitter: f64, pan: f64, send: f64) {
         let [_, _, rr] = &mut self.rr;
         let Some(voice) = take(&mut self.noises, rr, |v| v.active) else { return };
-        voice.start(
-            self.fs,
-            amp,
-            f,
-            q,
-            attack_ms,
-            tau_ms,
-            jitter,
-            Out { g: pan_gains(pan), send },
-        );
+        voice.start(self.fs, amp, f, q, attack_ms, tau_ms, jitter, Out { g: pan_gains(pan), send });
     }
 
     fn fire_pop(&mut self) {

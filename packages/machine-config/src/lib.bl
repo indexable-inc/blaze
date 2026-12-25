@@ -14,19 +14,13 @@ pub type Item<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub type Key<'a> {
-    User(&'a str) |
-    Path(&'a str) |
-    Setting(&'a str, &'a str) |
-    Service(&'a str)
-}
+pub type Key<'a> { User(&'a str) | Path(&'a str) | Setting(&'a str, &'a str) | Service(&'a str) }
 
 impl<'a> Item<'a> {
     pub fn key(self) -> Key<'a> {
         match self {
             Item::User { name, .. } => Key::User(name),
-            Item::Program { path, .. } | Item::File { path, .. }
-            | Item::Link { path, .. } => Key::Path(path),
+            Item::Program { path, .. } | Item::File { path, .. } | Item::Link { path, .. } => Key::Path(path),
             Item::Setting { domain, key, .. } => Key::Setting(domain, key),
             Item::Service { name, .. } => Key::Service(name),
         }
@@ -34,10 +28,7 @@ impl<'a> Item<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Definition<'a>(
-    pub place: &'a str,
-    pub item: Item<'a>,
-)
+pub type Definition<'a>(pub place: &'a str, pub item: Item<'a>)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub type Error<'a> {
@@ -48,8 +39,7 @@ pub type Error<'a> {
 }
 
 fn name(s: &str) -> bool {
-    !s.is_empty() && s != "." && s != ".."
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    !s.is_empty() && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 fn path(s: &str) -> bool {
@@ -58,22 +48,24 @@ fn path(s: &str) -> bool {
 
 fn valid(item: Item<'_>) -> bool {
     match item {
-        Item::User { name: n, uid } => uid > 0 && uid < u32::MAX && n != "root"
-            && n.len() <= 31 && n.starts_with(|c: char| c.is_ascii_lowercase())
-            && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+        Item::User { name: n, uid } => {
+            uid > 0
+                && uid < u32::MAX
+                && n != "root"
+                && n.len() <= 31
+                && n.starts_with(|c: char| c.is_ascii_lowercase())
+                && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        }
         Item::Program { path: p, .. } | Item::File { path: p, .. } => path(p),
         Item::Link { path: p, target } => path(p) && path(target),
-        Item::Setting { domain, key, value } => name(domain) && !domain.starts_with('-')
-            && name(key) && !value.contains(['\0', '\r', '\n']),
-        Item::Service { name: n, program, user } => name(n) && !n.starts_with('-')
-            && path(program) && name(user),
+        Item::Setting { domain, key, value } => {
+            name(domain) && !domain.starts_with('-') && name(key) && !value.contains(['\0', '\r', '\n'])
+        }
+        Item::Service { name: n, program, user } => name(n) && !n.starts_with('-') && path(program) && name(user),
     }
 }
 
-
-pub type Machine<'a, const N: usize>(
-    entries: blaze_fixed::FixedVec<Definition<'a>, N>,
-)
+pub type Machine<'a, const N: usize>(entries: blaze_fixed::FixedVec<Definition<'a>, N>)
 
 impl<'a, const N: usize> Machine<'a, N> {
     pub fn new() -> Self {
@@ -90,19 +82,26 @@ impl<'a, const N: usize> Machine<'a, N> {
 
     pub fn set(mut self, place: &'a str, item: Item<'a>) -> Result<(), Error<'a>> {
         let next = Definition { place, item };
-        if !valid(item) { return Err(Error::Invalid(next)); }
+        if !valid(item) {
+            return Err(Error::Invalid(next));
+        }
         let mut index = 0;
         for old in self.entries() {
-            if old.item == item { return Ok(()); }
+            if old.item == item {
+                return Ok(());
+            }
             let a = old.item.key();
             let b = item.key();
-            if a == b || matches!((a, b), (Key::Path(x), Key::Path(y))
+            if a == b
+                || matches!((a, b), (Key::Path(x), Key::Path(y))
                 if overlaps(x, y))
                 || matches!((old.item, item), (Item::User { uid: x, .. }, Item::User { uid: y, .. }) if x == y)
             {
                 return Err(Error::Conflict(*old, next));
             }
-            if a < b { index += 1; }
+            if a < b {
+                index += 1;
+            }
         }
         self.entries.insert_shift(index, next).map_err(|_| Error::Full(next))
     }
@@ -120,13 +119,13 @@ impl<'a, const N: usize> Machine<'a, N> {
             for other in self.entries() {
                 if let Key::Path(p) = other.item.key() {
                     for root in roots {
-                        if overlaps(p, root) { return Err(Error::Conflict(*d, *other)); }
+                        if overlaps(p, root) {
+                            return Err(Error::Conflict(*d, *other));
+                        }
                     }
                 }
                 if let (Key::Setting(a, x), Key::Setting(b, y)) = (d.item.key(), other.item.key()) {
-                    if a != b && a.bytes().chain([b'.']).chain(x.bytes())
-                        .eq(b.bytes().chain([b'.']).chain(y.bytes()))
-                    {
+                    if a != b && a.bytes().chain([b'.']).chain(x.bytes()).eq(b.bytes().chain([b'.']).chain(y.bytes())) {
                         return Err(Error::Conflict(*d, *other));
                     }
                 }
@@ -148,31 +147,30 @@ fn overlaps(a: &str, b: &str) -> bool {
     let mut left = a.split('/');
     let mut right = b.split('/');
     while let (Some(x), Some(y)) = (left.next(), right.next()) {
-        if !x.eq_ignore_ascii_case(y) { return false; }
+        if !x.eq_ignore_ascii_case(y) {
+            return false;
+        }
     }
     true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Row<'a> {
-    Remove(Item<'a>) |
-    Make(Item<'a>) |
-    Change(Item<'a>, Item<'a>)
-}
+pub type Row<'a> { Remove(Item<'a>) | Make(Item<'a>) | Change(Item<'a>, Item<'a>) }
 
 /// Remove dependants first. Report a replacement at one path as one change.
-pub fn plan<'m, 'a: 'm, const N: usize>(now: &'m Machine<'a, N>, wanted: &'m Machine<'a, N>)
-    -> impl Iterator<Item = Row<'a>> + 'm
-{
-    let removed = now.entries().iter().rev().filter_map(move |d| {
-        wanted.get(d.item.key()).is_none().then_some(Row::Remove(d.item))
-    });
-    removed.chain(wanted.entries().iter().filter_map(move |d| {
-        match now.get(d.item.key()) {
-            None => Some(Row::Make(d.item)),
-            Some(old) if old == d.item => None,
-            Some(old) => Some(Row::Change(old, d.item)),
-        }
+pub fn plan<'m, 'a: 'm, const N: usize>(
+    now: &'m Machine<'a, N>,
+    wanted: &'m Machine<'a, N>,
+) -> impl Iterator<Item = Row<'a>> + 'm {
+    let removed = now
+        .entries()
+        .iter()
+        .rev()
+        .filter_map(move |d| wanted.get(d.item.key()).is_none().then_some(Row::Remove(d.item)));
+    removed.chain(wanted.entries().iter().filter_map(move |d| match now.get(d.item.key()) {
+        None => Some(Row::Make(d.item)),
+        Some(old) if old == d.item => None,
+        Some(old) => Some(Row::Change(old, d.item)),
     }))
 }
 

@@ -9,9 +9,9 @@ use std::{
 use blaze_rng::SplitMix64 as Rng;
 
 use super::{
-    Key, MAX_DIGITS, PARALLEL, Plan, Radix, RadixError, SMALL, STACK_COUNTERS, Serial, WIDE,
-    Workers, chunk_range, low_word, next_shift, on, pack_32, pack_64, plan, set_ambient,
-    signed_32, signed_64, sort, sort_by_key, sort_copy_by_key, sort_copy_by_key_in, sort_pairs,
+    Key, MAX_DIGITS, PARALLEL, Plan, Radix, RadixError, SMALL, STACK_COUNTERS, Serial, WIDE, Workers, chunk_range,
+    low_word, next_shift, on, pack_32, pack_64, plan, set_ambient, signed_32, signed_64, sort, sort_by_key,
+    sort_copy_by_key, sort_copy_by_key_in, sort_pairs,
 };
 
 /// Says it has `self.0` threads and runs the jobs in turn: the parallel path on one thread.
@@ -75,9 +75,7 @@ fn keys(rng: &mut Rng, n: usize, shape: u64) -> Vec<u64> {
         _ => {
             let mut it: Vec<u64> = (0..limit).collect();
             for _ in 0..(n / 50 + 1).min(n) {
-                let (Ok(a), Ok(b)) =
-                    (usize::try_from(rng.below(limit)), usize::try_from(rng.below(limit)))
-                else {
+                let (Ok(a), Ok(b)) = (usize::try_from(rng.below(limit)), usize::try_from(rng.below(limit))) else {
                     panic!("swap index exceeds usize");
                 };
                 it.swap(a, b);
@@ -141,11 +139,7 @@ fn digits_zero_extend_and_keep_the_low_word_after_shifting() {
 
 #[test]
 fn keys_of_every_width_sort_as_the_standard_sort() {
-    fn check<T: Key + core::fmt::Debug>(
-        wide: &[u64],
-        shape: u64,
-        convert: impl Fn(u64) -> T,
-    ) {
+    fn check<T: Key + core::fmt::Debug>(wide: &[u64], shape: u64, convert: impl Fn(u64) -> T) {
         let mut got: Vec<T> = wide.iter().copied().map(convert).collect();
         let mut want = got.clone();
         want.sort_unstable();
@@ -180,11 +174,8 @@ fn sort_by_key_moves_owned_items_stably_and_keys_each_once() {
     let mut rng = Rng::new(3);
     for n in [0, 1, 2, 5, SMALL, SMALL + 1, 1000, WIDE + 3] {
         for shape in 0..SHAPES {
-            let items: Vec<(u64, String)> = keys(&mut rng, n, shape)
-                .into_iter()
-                .enumerate()
-                .map(|(at, key)| (key, format!("item {at}")))
-                .collect();
+            let items: Vec<(u64, String)> =
+                keys(&mut rng, n, shape).into_iter().enumerate().map(|(at, key)| (key, format!("item {at}"))).collect();
             let mut want = items.clone();
             want.sort_by_key(|it| it.0);
             let mut got = items;
@@ -251,8 +242,7 @@ fn the_parallel_path_is_the_same_on_any_thread_count() {
         for shape in [0, 1, 2, 5, 6, 7] {
             let pairs = pairs_of(&keys(&mut rng, n, shape));
             let want = stable(&pairs);
-            let pools: [&dyn Workers; 5] =
-                [&Pretend(2), &Pretend(7), &Pretend(64), &Threads(3), &Threads(8)];
+            let pools: [&dyn Workers; 5] = [&Pretend(2), &Pretend(7), &Pretend(64), &Threads(3), &Threads(8)];
             for workers in pools {
                 let mut got = pairs.clone();
                 if let Err(error) = on(workers).sort_pairs(&mut got) {
@@ -264,10 +254,7 @@ fn the_parallel_path_is_the_same_on_any_thread_count() {
             if let Err(error) = on(&Threads(4)).sort(&mut got) {
                 panic!("radix sort: {error:?}");
             }
-            assert!(
-                got.iter().copied().eq(want.iter().map(|it| it.0)),
-                "keys, n {n}, shape {shape}"
-            );
+            assert!(got.iter().copied().eq(want.iter().map(|it| it.0)), "keys, n {n}, shape {shape}");
         }
     }
     let mut got = vec![7u32; PARALLEL];
@@ -478,9 +465,7 @@ fn sorting_in_a_given_scratch_is_the_same_sort() {
     let Ok(width) = u32::try_from(WIDE) else {
         panic!("test width exceeds u32");
     };
-    let wide: Vec<(u128, u32)> = (0..width + 7)
-        .map(|at| (pack_64(rng.next_u64(), rng.next_u64()), at))
-        .collect();
+    let wide: Vec<(u128, u32)> = (0..width + 7).map(|at| (pack_64(rng.next_u64(), rng.next_u64()), at)).collect();
     let mut want = wide.clone();
     want.sort_by_key(|it| it.0);
     let mut got = wide;
@@ -502,9 +487,7 @@ fn a_reused_scratch_sorts_the_same_on_workers() {
             let pools: [&dyn Workers; 3] = [&Serial, &Pretend(5), &Threads(4)];
             for workers in pools {
                 let mut got = pairs.clone();
-                if let Err(error) =
-                    on(workers).sort_copy_by_key_in(&mut got, |it| it.0, &mut scratch)
-                {
+                if let Err(error) = on(workers).sort_copy_by_key_in(&mut got, |it| it.0, &mut scratch) {
                     panic!("radix sort: {error:?}");
                 }
                 assert_eq!(got, want, "n {n}, shape {shape}, {} threads", workers.threads());
@@ -523,8 +506,7 @@ fn a_sort_in_a_scratch_with_room_allocates_nothing() {
         let items: Vec<u64> = keys(&mut rng, n, 0);
         let mut scratch = Vec::with_capacity(n);
         let mut got = items.clone();
-        let ((), used) =
-            blaze_alloc_count::measure(|| sort_copy_by_key_in(&mut got, |it| *it, &mut scratch));
+        let ((), used) = blaze_alloc_count::measure(|| sort_copy_by_key_in(&mut got, |it| *it, &mut scratch));
         assert_eq!(used.allocations, 0, "n {n}");
         let mut want = items;
         want.sort();
@@ -562,8 +544,7 @@ fn order_helpers_keep_order() {
 /// must remain a permutation.
 #[test]
 fn a_key_that_changes_between_reads_preserves_the_permutation() {
-    let cases: [(usize, &dyn Workers); 3] =
-        [(5000, &Serial), (PARALLEL + 1, &Serial), (PARALLEL + 1, &Pretend(4))];
+    let cases: [(usize, &dyn Workers); 3] = [(5000, &Serial), (PARALLEL + 1, &Serial), (PARALLEL + 1, &Pretend(4))];
     for (n, workers) in cases {
         let Ok(limit) = u64::try_from(n) else {
             panic!("test length exceeds u64");
@@ -571,9 +552,8 @@ fn a_key_that_changes_between_reads_preserves_the_permutation() {
         let items: Vec<u64> = (0..limit).rev().collect();
         let calls = AtomicU64::new(0);
         let mut got = items.clone();
-        let result = on(workers).sort_copy_by_key(&mut got, |it| {
-            *it ^ (calls.fetch_add(1, Ordering::Relaxed) & 0x0F0F)
-        });
+        let result =
+            on(workers).sort_copy_by_key(&mut got, |it| *it ^ (calls.fetch_add(1, Ordering::Relaxed) & 0x0F0F));
         assert!(matches!(result, Ok(()) | Err(RadixError::IncompleteScatter)));
         got.sort_unstable();
         let mut want = items;

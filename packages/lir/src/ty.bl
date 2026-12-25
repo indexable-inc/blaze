@@ -146,7 +146,10 @@ const RESERVED_MASK: u16 = 0x3 << 13;
 const _: () = assert!(core::mem::size_of::<Ty>() == 2);
 const _: () = assert!(Ty::PTR.0 == 11);
 const _: () = assert!(Ty::ptr_in(AddrSpace::Generic).0 == Ty::PTR.0);
-const _: () = assert!((ELEM_MASK | (FORM_MASK << FORM_SHIFT) | (LANES_MASK << LANES_SHIFT) | ADDR_SPACE_FIELD | RESERVED_MASK | COMPOUND) == u16::MAX);
+const _: () = assert!(
+    (ELEM_MASK | (FORM_MASK << FORM_SHIFT) | (LANES_MASK << LANES_SHIFT) | ADDR_SPACE_FIELD | RESERVED_MASK | COMPOUND)
+        == u16::MAX
+);
 
 /// The most bits a vector holds (per `vscale` for a scalable one): AVX-512's.
 pub const VECTOR_BITS: u32 = 512;
@@ -271,9 +274,7 @@ impl Scalar {
     pub(crate) const fn kind(self) -> ScalarKind {
         match self {
             Scalar::None => ScalarKind::None,
-            Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128 => {
-                ScalarKind::Integer
-            }
+            Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128 => ScalarKind::Integer,
             Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 => ScalarKind::Float,
             Scalar::Ptr => ScalarKind::Pointer,
             Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => ScalarKind::Handle,
@@ -286,8 +287,8 @@ impl Scalar {
             Scalar::F32 => Some(FloatFormat { bits: 32, exp_bits: 8, frac_bits: 23 }),
             Scalar::F64 => Some(FloatFormat { bits: 64, exp_bits: 11, frac_bits: 52 }),
             Scalar::F128 => Some(FloatFormat { bits: 128, exp_bits: 15, frac_bits: 112 }),
-            Scalar::None | Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64
-            | Scalar::I128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
+            Scalar::None | Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128
+            | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
         }
     }
 
@@ -422,9 +423,7 @@ impl Ty {
         match (self.0 >> FORM_SHIFT) & FORM_MASK {
             0 => log2 == 0 && (!matches!(elem, Scalar::None) || self.0 == 0),
             1 | 2 => {
-                !matches!(elem, Scalar::None)
-                    && !elem.is_handle()
-                    && (1u32 << log2) * elem.bits(64) <= VECTOR_BITS
+                !matches!(elem, Scalar::None) && !elem.is_handle() && (1u32 << log2) * elem.bits(64) <= VECTOR_BITS
             }
             _ => false,
         }
@@ -502,11 +501,7 @@ impl Ty {
 
     /// The type of one lane (the type itself for a scalar), preserving pointer address space.
     pub const fn lane(self) -> Ty {
-        if matches!(self.elem(), Scalar::Ptr) {
-            Ty::ptr_in(self.addr_space())
-        } else {
-            Ty::scalar(self.elem())
-        }
+        if matches!(self.elem(), Scalar::Ptr) { Ty::ptr_in(self.addr_space()) } else { Ty::scalar(self.elem()) }
     }
 
     /// This shape with lanes of `elem`: a comparison's `<n x i1>` of `<n x f32>` or
@@ -515,9 +510,7 @@ impl Ty {
         let keep_as = if matches!(elem, Scalar::Ptr) { self.0 & ADDR_SPACE_FIELD } else { 0 };
         match self.form() {
             Form::Scalar => Ty(elem.to_bits() | keep_as),
-            Form::Vector | Form::Scalable => {
-                Ty((self.0 & !(ELEM_MASK | ADDR_SPACE_FIELD)) | elem.to_bits() | keep_as)
-            }
+            Form::Vector | Form::Scalable => Ty((self.0 & !(ELEM_MASK | ADDR_SPACE_FIELD)) | elem.to_bits() | keep_as),
             Form::Compound => self,
         }
     }

@@ -127,13 +127,13 @@ impl Source {
             match move opened {
                 Ok(file) if file.metadata().is_ok_and(|data| data.is_dir()) => {
                     self.faults.push(format!("{name} is a directory"));
-                },
+                }
                 Ok(file) => {
                     self.whole = file.metadata().is_ok_and(|data| data.is_file());
                     self.rest_from = self.opened - 1;
                     self.file = Some(file);
                     return true;
-                },
+                }
                 Err(error) => self.faults.push(format!("{name}: {}", tool::why(&error))),
             }
         }
@@ -145,14 +145,15 @@ impl Source {
         let Some(file) = &mut self.file else { return };
         let mut room = [0; 4096];
         let got = loop {
-            let read = if self.whole { file.take(SIZE as u64).read_to_end(&mut self.rest) } else { file.read(&mut room) };
+            let read =
+                if self.whole { file.take(SIZE as u64).read_to_end(&mut self.rest) } else { file.read(&mut room) };
             match move read {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
                     let name = self.names.get(self.rest_from).map_or("-", String::as_str);
                     self.faults.push(format!("{name}: {}", tool::why(&error)));
                     break 0;
-                },
+                }
                 Ok(got) => break got,
             }
         };

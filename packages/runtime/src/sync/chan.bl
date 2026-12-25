@@ -40,29 +40,23 @@
 //! - Cost: one allocation of `capacity` slots when made; an uncontended send or receive is one
 //!   CAS, a copy/move of the value into or out of its slot, and an atomic load of the waiter count.
 
-use core::alloc::Allocator;
-use core::{
-    cell::UnsafeCell,
-    fmt,
-    marker::PhantomData,
-    mem::MaybeUninit,
-    num::NonZeroUsize,
-};
 #[cfg(blaze_check)]
 use blaze_check::sync::atomic::{AtomicUsize, Ordering, fence};
+use core::alloc::Allocator;
 #[cfg(not(blaze_check))]
 use core::sync::atomic::{AtomicUsize, Ordering, fence};
+use core::{cell::UnsafeCell, fmt, marker::PhantomData, mem::MaybeUninit, num::NonZeroUsize};
 
 use blaze_own::Vec;
 
-use blaze_flat::Flat;
-use blaze_stop::Stopped;
-use blaze_work_queue::CachePadded;
 use crate::{
     Plant,
     cx::Cx,
     sync::{Lock, Signal, SpinWait, wait_ready},
 };
+use blaze_flat::Flat;
+use blaze_stop::Stopped;
+use blaze_work_queue::CachePadded;
 
 /// What a channel's messages may be: [`Copies`] (flat values, from [`bounded`]) or [`Moves`]
 /// (owned values, from [`owned`]).
@@ -248,14 +242,15 @@ impl<T, A: Allocator> Queue<T, A> {
     pub(crate) fn slipped(capacity: NonZeroUsize, alloc: A, plant: Plant, slip: Slip) -> Queue<T, A> {
         let cap = match plant {
             Plant::ChanPassesCapacity => capacity.get().saturating_add(1),
-            Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::OrderTokenTwice | Plant::TaskMigrates => capacity.get(),
+            Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel
+            | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored
+            | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::OrderTokenTwice | Plant::TaskMigrates => {
+                capacity.get()
+            }
         };
         let mut slots = Vec::with_capacity_in(cap, alloc);
         for i in 0..cap {
-            slots.push(Slot {
-                seq: AtomicUsize::new(i.wrapping_mul(2)),
-                val: UnsafeCell::new(MaybeUninit::uninit()),
-            });
+            slots.push(Slot { seq: AtomicUsize::new(i.wrapping_mul(2)), val: UnsafeCell::new(MaybeUninit::uninit()) });
         }
         let mask = if cap.is_power_of_two() { cap - 1 } else { usize::MAX };
         #[cfg(not(test))]
@@ -272,11 +267,7 @@ impl<T, A: Allocator> Queue<T, A> {
 
     #[inline]
     fn slot_index(&self, pos: usize) -> usize {
-        if self.mask != usize::MAX {
-            pos & self.mask
-        } else {
-            pos % self.slots.len()
-        }
+        if self.mask != usize::MAX { pos & self.mask } else { pos % self.slots.len() }
     }
 
     #[inline]
@@ -310,12 +301,7 @@ impl<T, A: Allocator> Queue<T, A> {
                 // Reusing a ticket could let a suspended producer claim a stale slot,
                 // and a wrapped tail would no longer agree with head on drain.
                 let next_raw = if raw_tail >= usize::MAX - 3 { usize::MAX } else { raw_tail + 2 };
-                match self.tail.compare_exchange(
-                    raw_tail,
-                    next_raw,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
+                match self.tail.compare_exchange(raw_tail, next_raw, Ordering::AcqRel, Ordering::Relaxed) {
                     Ok(_) => {
                         // SAFETY: winning `tail` CAS grants exclusive write access to `slot` for
                         // ticket `pos`; `Acquire` on `slot.seq` synchronized with the prior
@@ -371,12 +357,7 @@ impl<T, A: Allocator> Queue<T, A> {
             let want = pos.wrapping_mul(2).wrapping_add(1);
             if seq == want {
                 let next_pos = pos.wrapping_add(1);
-                match self.head.compare_exchange(
-                    pos,
-                    next_pos,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
+                match self.head.compare_exchange(pos, next_pos, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => {
                         // SAFETY: winning `head` CAS grants exclusive read access to `slot` for
                         // ticket `pos`; `Acquire` on `slot.seq` synchronized with the producer's
@@ -538,7 +519,9 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
                 }
                 (Ok(Err(value)), _) => Err(SendError::Closed(Closed { chan, value })),
                 (Err(stopped), Some(value)) => Err(SendError::Stopped { value, stopped }),
-                (Err(stopped), None) => unreachable!("blaze_runtime::sync::chan {chan}: a stopped send kept its value ({stopped})"),
+                (Err(stopped), None) => {
+                    unreachable!("blaze_runtime::sync::chan {chan}: a stopped send kept its value ({stopped})")
+                }
             };
         }
         // Brief bounded spin before parking to catch tight producer/consumer handoffs lock-free.
@@ -585,7 +568,9 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
             }
             (Ok(Err(value)), _) => Err(SendError::Closed(Closed { chan, value })),
             (Err(stopped), Some(value)) => Err(SendError::Stopped { value, stopped }),
-            (Err(stopped), None) => unreachable!("blaze_runtime::sync::chan {chan}: a stopped send kept its value ({stopped})"),
+            (Err(stopped), None) => {
+                unreachable!("blaze_runtime::sync::chan {chan}: a stopped send kept its value ({stopped})")
+            }
         }
     }
 
@@ -700,9 +685,13 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
 impl<T> fmt::Display for SendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SendError::Closed(Closed { chan, .. }) => write!(f, "blaze_runtime::sync::chan {chan}: closed, the value given back"),
+            SendError::Closed(Closed { chan, .. }) => {
+                write!(f, "blaze_runtime::sync::chan {chan}: closed, the value given back")
+            }
             SendError::Full { chan, .. } => write!(f, "blaze_runtime::sync::chan {chan}: full, the value given back"),
-            SendError::Stopped { stopped, .. } => write!(f, "blaze_runtime::sync::chan: a send stopped waiting for room: {stopped}"),
+            SendError::Stopped { stopped, .. } => {
+                write!(f, "blaze_runtime::sync::chan: a send stopped waiting for room: {stopped}")
+            }
         }
     }
 }
@@ -789,9 +778,11 @@ mod vyukov_tests {
         all_parked(running.pool());
         let cancel = CancelSource::new();
         let scope = cx.scope();
-        let task = scope.must_overlap("pending.recv", TASK_FRAME, |worker| {
-            Ok::<_, &'static str>(chan.recv(&worker.with_cancel_token(&cancel.token())))
-        }).expect("receiver");
+        let task = scope
+            .must_overlap("pending.recv", TASK_FRAME, |worker| {
+                Ok::<_, &'static str>(chan.recv(&worker.with_cancel_token(&cancel.token())))
+            })
+            .expect("receiver");
         while chan.recv_waiters.load(Ordering::Acquire) == 0 {
             cx.stopped(cx.io()).expect("receiver registers before the root deadline");
             std::thread::yield_now();
@@ -834,11 +825,8 @@ mod vyukov_tests {
 
         for cap in [1usize, 2, 3, 7, 16, 64] {
             all_parked(running.pool());
-            let chan = bounded::<Tagged, TestHeap>(
-                "test.vyukov.mpmc",
-                NonZeroUsize::new(cap).expect("nonzero"),
-                TestHeap,
-            );
+            let chan =
+                bounded::<Tagged, TestHeap>("test.vyukov.mpmc", NonZeroUsize::new(cap).expect("nonzero"), TestHeap);
             let producers_done = CoreAtomicUsize::new(0);
             let scope = cx.scope();
 
@@ -892,11 +880,7 @@ mod vyukov_tests {
                 for msg in items {
                     let p = usize::from(msg.producer);
                     if let Some(prev) = last_seq[p] {
-                        assert!(
-                            msg.seq > prev,
-                            "cap={cap}: FIFO violation for producer {p}: {} after {prev}",
-                            msg.seq
-                        );
+                        assert!(msg.seq > prev, "cap={cap}: FIFO violation for producer {p}: {} after {prev}", msg.seq);
                     }
                     last_seq[p] = Some(msg.seq);
                     let seq_idx = usize::try_from(msg.seq).expect("seq");
@@ -971,11 +955,7 @@ mod vyukov_tests {
                             let id = pid * 1000 + seq;
                             created_ref.fetch_add(1, CoreOrd::Relaxed);
                             let item = DropTrack { id, drops: drops_ref };
-                            let res = if seq % 3 == 0 {
-                                chan_ref.try_send(item)
-                            } else {
-                                chan_ref.send(cx, item)
-                            };
+                            let res = if seq % 3 == 0 { chan_ref.try_send(item) } else { chan_ref.send(cx, item) };
                             match res {
                                 Ok(()) => {
                                     sent_ref.fetch_add(1, CoreOrd::Relaxed);
@@ -1098,11 +1078,7 @@ mod vyukov_tests {
         use blaze_check::thread::{spawn as model_spawn, yield_now as model_yield};
         blaze_check::model(|| {
             let q = blaze_own::Arc::new_in(
-                Queue::<u32, TestHeap>::new_in(
-                    NonZeroUsize::new(1).expect("1"),
-                    TestHeap,
-                    Plant::None,
-                ),
+                Queue::<u32, TestHeap>::new_in(NonZeroUsize::new(1).expect("1"), TestHeap, Plant::None),
                 TestHeap,
             );
             let q1 = blaze_own::Arc::clone(&q);

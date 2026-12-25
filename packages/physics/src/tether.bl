@@ -24,18 +24,10 @@ impl Tether {
         let spring = k * extension;
         let free = math::sqrt(slack * (length + distance));
         let load = self.weight.max(0.0) * length * 0.25;
-        let drop = if load > 0.0 && k > 0.0 {
-            twice_sag(length, distance, free, load / k)
-        } else {
-            free
-        };
+        let drop = if load > 0.0 && k > 0.0 { twice_sag(length, distance, free, load / k) } else { free };
         // Resolve the hanging leg's load along the chord. Subtracting
         // nearly equal stretched and paid lengths loses a stiff line's pull.
-        let pull = if drop > 0.0 && k > 0.0 {
-            spring.max(load * distance / drop)
-        } else {
-            spring
-        };
+        let pull = if drop > 0.0 && k > 0.0 { spring.max(load * distance / drop) } else { spring };
         // Limit the damper to the spring load so it engages continuously
         // at take-up and cannot push when the endpoints move together.
         let drag = (self.damping.max(0.0) * rate).clamp(-spring, spring);
@@ -56,7 +48,11 @@ fn twice_sag(length: f64, distance: f64, free: f64, b: f64) -> f64 {
     for _ in 0..44 {
         let q = (lo + hi) * 0.5;
         let s2 = distance * distance + q * q;
-        if (q - b) * (q - b) * s2 < length * length * q * q { lo = q; } else { hi = q; }
+        if (q - b) * (q - b) * s2 < length * length * q * q {
+            lo = q;
+        } else {
+            hi = q;
+        }
     }
     hi
 }

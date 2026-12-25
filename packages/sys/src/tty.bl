@@ -127,10 +127,7 @@ pub struct Termios {
 
 /// Saved console mode snapshot on Windows (`GetConsoleMode`/`SetConsoleMode`), or placeholder on
 /// other unsupported targets.
-#[cfg(not(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-)))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Termios {
     #[cfg(target_os = "windows")]
@@ -159,14 +156,7 @@ impl Termios {
     };
 
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-    const ZEROED: Termios = Termios {
-        c_iflag: 0,
-        c_oflag: 0,
-        c_cflag: 0,
-        c_lflag: 0,
-        c_line: 0,
-        c_cc: [0; 19],
-    };
+    const ZEROED: Termios = Termios { c_iflag: 0, c_oflag: 0, c_cflag: 0, c_lflag: 0, c_line: 0, c_cc: [0; 19] };
 
     /// Produces a raw-input copy of `self` according to `mode`, preserving `c_oflag` so host
     /// output newlines and escape rendering remain intact.
@@ -184,9 +174,7 @@ impl Termios {
             const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
 
             let clear = match mode {
-                RawMode::PassThrough => {
-                    ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
-                }
+                RawMode::PassThrough => ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT,
                 RawMode::KeepSignals => ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT,
             };
             Termios { mode: (self.mode & !clear) | ENABLE_VIRTUAL_TERMINAL_INPUT }
@@ -330,10 +318,7 @@ impl Drop for TermiosGuard {
     }
 }
 
-#[cfg(not(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-)))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))))]
 const fn unsupported(operation: &'static str) -> TtyError {
     TtyError::Unsupported(Unbuilt { operation, target: "non-unix" })
 }
@@ -394,12 +379,7 @@ pub fn get_winsize(fd: Fd) -> Result<WindowSize, TtyError> {
 pub fn set_winsize(fd: Fd, size: WindowSize) -> Result<(), TtyError> {
     #[cfg(target_os = "macos")]
     {
-        let mut ws = crate::types::Winsize {
-            rows: size.rows,
-            cols: size.cols,
-            x_pixels: 0,
-            y_pixels: 0,
-        };
+        let mut ws = crate::types::Winsize { rows: size.rows, cols: size.cols, x_pixels: 0, y_pixels: 0 };
         // SAFETY: `TIOCSWINSZ` reads one live `struct winsize` and retains no pointer.
         let said = unsafe { crate::macos::cold::ioctl_ptr(fd.raw(), TIOCSWINSZ, core::ptr::addr_of_mut!(ws).cast()) };
         if said != 0 {
@@ -411,12 +391,7 @@ pub fn set_winsize(fd: Fd, size: WindowSize) -> Result<(), TtyError> {
     {
         /// `TIOCSWINSZ` (asm-generic/ioctls.h).
         const TIOCSWINSZ: core::ffi::c_ulong = 0x5414;
-        let mut ws = crate::types::Winsize {
-            rows: size.rows,
-            cols: size.cols,
-            x_pixels: 0,
-            y_pixels: 0,
-        };
+        let mut ws = crate::types::Winsize { rows: size.rows, cols: size.cols, x_pixels: 0, y_pixels: 0 };
         // SAFETY: `TIOCSWINSZ` reads one live `struct winsize` and retains no pointer.
         unsafe { crate::linux::fdctl::ioctl(fd, TIOCSWINSZ, core::ptr::addr_of_mut!(ws).cast()) }
             .map(|_| ())
@@ -512,10 +487,7 @@ pub fn set_termios(fd: Fd, termios: &Termios) -> Result<(), TtyError> {
         let handle = win_std_handle(fd)?;
         // SAFETY: `handle` is a standard handle and `termios.mode` is a plain `CONSOLE_MODE` mask.
         if !unsafe { crate::windows::console::SetConsoleMode(handle, termios.mode) }.is_true() {
-            return Err(TtyError::Os {
-                op: "SetConsoleMode",
-                errno: crate::windows::WinError::last().to_errno(),
-            });
+            return Err(TtyError::Os { op: "SetConsoleMode", errno: crate::windows::WinError::last().to_errno() });
         }
         Ok(())
     }
@@ -537,9 +509,7 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
     {
         use crate::posix::io::{CWD, OpenFlags, openat, set_nonblocking};
 
-        let open_flags = OpenFlags::READ_WRITE
-            .with(OpenFlags::NO_CONTROLLING_TTY)
-            .with(OpenFlags::CLOSE_ON_EXEC);
+        let open_flags = OpenFlags::READ_WRITE.with(OpenFlags::NO_CONTROLLING_TTY).with(OpenFlags::CLOSE_ON_EXEC);
         let master = openat(CWD, crate::Path::new(const { crate::cstr_from_nul(b"/dev/ptmx\0") }), open_flags, 0)
             .map_err(|errno| TtyError::Os { op: "open(/dev/ptmx)", errno })?;
 
@@ -553,7 +523,8 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
         }
         let mut raw_name = [0u8; 128];
         // SAFETY: `TIOCPTYGNAME` writes at most 128 bytes (NUL-terminated slave path) into `raw_name`.
-        if unsafe { crate::macos::cold::ioctl_ptr(master.fd().raw(), TIOCPTYGNAME, raw_name.as_mut_ptr().cast()) } != 0 {
+        if unsafe { crate::macos::cold::ioctl_ptr(master.fd().raw(), TIOCPTYGNAME, raw_name.as_mut_ptr().cast()) } != 0
+        {
             return Err(TtyError::Os { op: "TIOCPTYGNAME", errno: crate::posix::signal::errno() });
         }
         let mut nul_at = 0usize;
@@ -572,12 +543,11 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
         let mut path_buf = [0u8; 128];
         let slave_path = crate::Path::in_buffer(name_bytes, &mut path_buf)
             .map_err(|errno| TtyError::Os { op: "pty-slave-path", errno })?;
-        let slave = openat(CWD, slave_path, open_flags, 0)
-            .map_err(|errno| TtyError::Os { op: "open(pty-slave)", errno })?;
+        let slave =
+            openat(CWD, slave_path, open_flags, 0).map_err(|errno| TtyError::Os { op: "open(pty-slave)", errno })?;
 
         set_winsize(master.fd(), initial)?;
-        set_nonblocking(master.fd(), true)
-            .map_err(|errno| TtyError::Os { op: "set_nonblocking(pty-master)", errno })?;
+        set_nonblocking(master.fd(), true).map_err(|errno| TtyError::Os { op: "set_nonblocking(pty-master)", errno })?;
         Ok(PtyPair { master, slave })
     }
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -588,9 +558,7 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
         /// `TIOCGPTPEER` (asm-generic/ioctls.h, Linux >= 4.13): `_IO('T', 0x41)`.
         const TIOCGPTPEER: core::ffi::c_ulong = 0x5441;
 
-        let open_flags = OpenFlags::READ_WRITE
-            .with(OpenFlags::NO_CONTROLLING_TTY)
-            .with(OpenFlags::CLOSE_ON_EXEC);
+        let open_flags = OpenFlags::READ_WRITE.with(OpenFlags::NO_CONTROLLING_TTY).with(OpenFlags::CLOSE_ON_EXEC);
         let master = openat(CWD, crate::Path::new(const { crate::cstr_from_nul(b"/dev/ptmx\0") }), open_flags, 0)
             .map_err(|errno| TtyError::Os { op: "open(/dev/ptmx)", errno })?;
 
@@ -649,9 +617,7 @@ mod tests {
     /// test profile; using the canonical `blaze_sim::Kind::Process` leaf (`kind_process`) runs
     /// this OS-level round-trip test without widening the sandbox for normal unit tests (Rule 9).
     mod openpty_and_set_winsize_round_trip {
-        use super::super::{
-            Errno, RawMode, TermiosGuard, WindowSize, get_termios, get_winsize, openpty, set_winsize,
-        };
+        use super::super::{Errno, RawMode, TermiosGuard, WindowSize, get_termios, get_winsize, openpty, set_winsize};
         use crate::posix::io::{OpenFlags, close_on_exec, read, status_flags, write};
         use crate::test_support::ok;
 

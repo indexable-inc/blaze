@@ -12,7 +12,11 @@ type Side = own::FixedVec<usize, 8>;
 
 fn side(move corners: impl Iterator<Item = usize>) -> Side {
     let mut side = Side::new();
-    for corner in corners.into_iter() { if side.push(corner).is_err() { break; } }
+    for corner in corners.into_iter() {
+        if side.push(corner).is_err() {
+            break;
+        }
+    }
     side
 }
 
@@ -27,8 +31,14 @@ impl<'a> Around<'a> {
     }
 
     fn find(mut self, all: [[usize; 3]]) {
-        for n in self.first.iter_mut() { *n = 0; }
-        for c in all { for point in c { self.first[*point] += 1; } }
+        for n in self.first.iter_mut() {
+            *n = 0;
+        }
+        for c in all {
+            for point in c {
+                self.first[*point] += 1;
+            }
+        }
         let mut sum = 0;
         for n in self.first.iter_mut() {
             sum += *n;
@@ -56,8 +66,12 @@ impl Sheet<'_> {
             let t = self.threads[i];
             let long = (self.at[t.b] - self.at[t.a]).length() / t.long;
             let along = t.stiff > 0.5;
-            if along { self.stretch = self.stretch.max(long); }
-            if long < 1.2 { continue; }
+            if along {
+                self.stretch = self.stretch.max(long);
+            }
+            if long < 1.2 {
+                continue;
+            }
             let raw = self.raw[t.a] || self.raw[t.b];
             let strong = 0.92 + 0.2 * dice(self.from[t.a], self.from[t.b]);
             let over = long / (LIMIT * strong * if along { 1.0 } else { 1.3 } * if raw { 0.84 } else { 1.0 });
@@ -66,10 +80,14 @@ impl Sheet<'_> {
             } else {
                 // A whole thread holds a pull for a moment. One at a tear breaks at once, so that a tear runs on.
                 self.threads[i].tired += 1;
-                if raw || self.threads[i].tired > 7 { self.around.worst.push((over, i)); }
+                if raw || self.threads[i].tired > 7 {
+                    self.around.worst.push((over, i));
+                }
             }
         }
-        if self.around.worst.is_empty() || self.grip.is_empty() || !self.far { return; }
+        if self.around.worst.is_empty() || self.grip.is_empty() || !self.far {
+            return;
+        }
         self.around.worst.sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
         self.open();
         let mut broken = 0;
@@ -77,8 +95,12 @@ impl Sheet<'_> {
             let t = self.threads[self.around.worst[k].1];
             let first = self.raw[t.a] && !self.raw[t.b] || self.raw[t.a] == self.raw[t.b] && self.loose[t.a] > 0.0;
             let (v, u) = if first { (t.a, t.b) } else { (t.b, t.a) };
-            if self.split(v, u) || self.split(u, v) { broken += 1; }
-            if broken == 3 { break; }
+            if self.split(v, u) || self.split(u, v) {
+                broken += 1;
+            }
+            if broken == 3 {
+                break;
+            }
         }
         if broken > 0 {
             self.close();
@@ -93,25 +115,36 @@ impl Sheet<'_> {
         for v in 0..self.at.len() {
             let along = (self.at[v].seen() - from).dot(way) / way.dot(way);
             // At the end of a cut the two sides still hold together.
-            if !(0.0..=1.0).contains(&along) { continue; }
+            if !(0.0..=1.0).contains(&along) {
+                continue;
+            }
             let part = side(self.around.at(v).iter().copied().filter(|corner| {
-                let middle = self.corners[corner / 3].iter().fold(math::Vec2::ZERO, |sum, i| sum + self.at[*i].seen()) * (1.0 / 3.0);
+                let middle = self.corners[corner / 3].iter().fold(math::Vec2::ZERO, |sum, i| sum + self.at[*i].seen())
+                    * (1.0 / 3.0);
                 way.cross(middle - from) > 0.0
             }));
-            if !part.is_empty() && part.len() < self.around.at(v).len() { self.twin(v, part); }
+            if !part.is_empty() && part.len() < self.around.at(v).len() {
+                self.twin(v, part);
+            }
         }
         self.close();
     }
 
     fn open(mut self) {
         self.around.find(self.corners.as_slice());
-        for done in self.around.done.iter_mut() { *done = false; }
+        for done in self.around.done.iter_mut() {
+            *done = false;
+        }
     }
 
     /// After points became two: what only shares a point comes apart there, and the threads are counted again.
     fn close(mut self) {
         self.around.find(self.corners.as_slice());
-        for v in 0..self.at.len() { if self.around.done[v] { self.unjoin(v); } }
+        for v in 0..self.at.len() {
+            if self.around.done[v] {
+                self.unjoin(v);
+            }
+        }
         self.torn = true;
         self.weave();
     }
@@ -123,19 +156,30 @@ impl Sheet<'_> {
         let part = side(all.iter().copied().filter(|corner| {
             self.corners[corner / 3].iter().map(|i| (self.at[*i] - self.at[v]).dot(way)).sum::<f64>() > 0.0
         }));
-        if self.around.done[v] || part.is_empty() || part.len() == all.len() { return false; }
-        for corner in all.iter() { for i in self.corners[corner / 3].iter() { self.around.done[*i] = true; } }
+        if self.around.done[v] || part.is_empty() || part.len() == all.len() {
+            return false;
+        }
+        for corner in all.iter() {
+            for i in self.corners[corner / 3].iter() {
+                self.around.done[*i] = true;
+            }
+        }
         self.twin(v, part)
     }
 
     /// Give `corners` a point of their own at the place of `v`. There is a limit to how torn a sheet can be.
     fn twin(mut self, v: usize, corners: Side) -> bool {
         let new = self.at.len();
-        if new == self.at.capacity() { return false; }
-        let (at, was, flat, rim, from) = (self.at[v], self.was[v], self.flat[v], self.rim[v], self.from[v]);        self.add(at, was, flat, rim, from);
+        if new == self.at.capacity() {
+            return false;
+        }
+        let (at, was, flat, rim, from) = (self.at[v], self.was[v], self.flat[v], self.rim[v], self.from[v]);
+        self.add(at, was, flat, rim, from);
         self.push[new] = self.push[v];
         self.speed[new] = self.speed[v];
-        for corner in corners.iter().copied() { self.corners[corner / 3][corner % 3] = new; }
+        for corner in corners.iter().copied() {
+            self.corners[corner / 3][corner % 3] = new;
+        }
         self.around.done[v] = true;
         self.around.done[new] = true;
         true
@@ -147,16 +191,24 @@ impl Sheet<'_> {
             [c[(corner + 1) % 3], c[(corner + 2) % 3]]
         };
         let mut rest = self.around.at(v);
-        let Some(one) = rest.pop() else { return; };
+        let Some(one) = rest.pop() else {
+            return;
+        };
         let mut piece = side([one].into_iter());
         let mut k = 0;
         while let Some(next) = piece.get(k).copied() {
             let mine = ends(next);
-            for other in rest.iter().copied().filter(|other| ends(*other).iter().any(|i| mine.contains(i))) { if piece.push(other).is_err() { break; } }
+            for other in rest.iter().copied().filter(|other| ends(*other).iter().any(|i| mine.contains(i))) {
+                if piece.push(other).is_err() {
+                    break;
+                }
+            }
             rest.retain(|other| !ends(*other).iter().any(|i| mine.contains(i)));
             k += 1;
         }
-        let Some(other) = rest.first() else { return; };
+        let Some(other) = rest.first() else {
+            return;
+        };
         // Of two pieces at a pin the lower one falls.
         let lower = self.at[ends(*other)[0]].y < self.at[v].y;
         self.twin(v, if self.loose[v] > 0.0 || lower { rest } else { piece });

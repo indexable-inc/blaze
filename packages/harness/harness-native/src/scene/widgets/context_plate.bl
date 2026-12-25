@@ -22,7 +22,13 @@ pub fn build(w: WorldRef<'_>) {
     w.prefab("hn::ChatContextPop")
         .is_a(w.lookup("ui::Menu"))
         .set(Side { edge: Opens::Right, dx: menu_gap, dy: 0.0, align: Align::Start })
-        .set(Flex { axis: FlexAxis::Column, gap: chat_ctx_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: chat_ctx_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::fixed(chat_ctx_w), h: Sizing::FIT })
         .set(Padding { l: chat_ctx_pad, r: chat_ctx_pad, t: chat_ctx_pad, b: chat_ctx_pad });
 
@@ -39,28 +45,25 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Z, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::fixed(chat_ctx_pie), h: Sizing::fixed(chat_ctx_pie) });
 
-    chart
-        .child("track")
-        .is_a(w.lookup("ui::Node"))
-        .add(Overlay::id())
-        .set(tone_line)
-        .set(Vector {
-            d: ScriptString::from(
-                "M50 2 A48 48 0 1 1 50 98 A48 48 0 1 1 50 2 Z M50 16 A34 34 0 1 0 50 84 A34 34 0 1 0 50 16 Z",
-            ),
-            view_x: 0.0,
-            view_y: 0.0,
-            view_w: 100.0,
-            view_h: 100.0,
-            stroke_w: 0.0,
-            ..Vector::default()
-        });
+    chart.child("track").is_a(w.lookup("ui::Node")).add(Overlay::id()).set(tone_line).set(Vector {
+        d: ScriptString::from(
+            "M50 2 A48 48 0 1 1 50 98 A48 48 0 1 1 50 2 Z M50 16 A34 34 0 1 0 50 84 A34 34 0 1 0 50 16 Z",
+        ),
+        view_x: 0.0,
+        view_y: 0.0,
+        view_w: 100.0,
+        view_h: 100.0,
+        stroke_w: 0.0,
+        ..Vector::default()
+    });
 
-    chart
-        .child("slices")
-        .is_a(w.lookup("ui::ZStack"))
-        .add(Overlay::id())
-        .set(Flex { axis: FlexAxis::Z, gap: 0.0, align: Align::Start, justify: Justify::Start, wrap: false });
+    chart.child("slices").is_a(w.lookup("ui::ZStack")).add(Overlay::id()).set(Flex {
+        axis: FlexAxis::Z,
+        gap: 0.0,
+        align: Align::Start,
+        justify: Justify::Start,
+        wrap: false,
+    });
 
     let mid = chart
         .child("mid")

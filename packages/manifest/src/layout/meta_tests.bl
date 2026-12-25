@@ -9,7 +9,7 @@
 
 use blaze_mem::{Root, RootOpts};
 
-use super::{Layout, LayoutError, Need, Pass, PackageMetaVars, Units};
+use super::{Layout, LayoutError, Need, PackageMetaVars, Pass, Units};
 
 /// The test's root heap, made at its top; every table read borrows it.
 fn root() -> Root {
@@ -111,14 +111,20 @@ fn an_authors_edit_moves_only_the_authors_value() {
     let files = workspace();
     let before = read(&root, &files, "crates/a").unwrap_or_else(|e| panic!("{e}"));
     let mut edited = workspace();
-    edited[2] = ("crates/a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"1.2.3-rc.1\"\nauthors = [\"A <a@x>\"]\nreadme = false\n");
+    edited[2] = (
+        "crates/a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"1.2.3-rc.1\"\nauthors = [\"A <a@x>\"]\nreadme = false\n",
+    );
     let after = read(&root, &edited, "crates/a").unwrap_or_else(|e| panic!("{e}"));
     let (was, now) = (vars_of(&before, "a"), vars_of(&after, "a"));
     assert_ne!(was.authors, now.authors);
     assert_eq!(now.authors, "A <a@x>");
     assert_eq!((was.description, was.homepage, was.readme), (now.description, now.homepage, now.readme));
     let mut other = workspace();
-    other[2] = ("crates/a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"1.2.3-rc.1\"\nauthors = [\"A <a@x>\", \"B\"]\nreadme = false\ndescription = \"new\"\n");
+    other[2] = (
+        "crates/a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"1.2.3-rc.1\"\nauthors = [\"A <a@x>\", \"B\"]\nreadme = false\ndescription = \"new\"\n",
+    );
     let described = read(&root, &other, "crates/a").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(vars_of(&described, "a").authors, was.authors, "a description edit leaves the authors' value");
 }
@@ -142,12 +148,21 @@ fn metadata_paths_normalize_from_the_declaring_directory() {
     }
     let mut files = workspace();
     for (manifest, key) in [
-        ("[workspace]\nmembers = ['crates/b']\n[workspace.package]\nreadme = 'crates/b'\nlicense-file = 'LICENSE'", "readme"),
-        ("[workspace]\nmembers = ['crates/b']\n[workspace.package]\nreadme = false\nlicense-file = 'crates'", "license-file"),
+        (
+            "[workspace]\nmembers = ['crates/b']\n[workspace.package]\nreadme = 'crates/b'\nlicense-file = 'LICENSE'",
+            "readme",
+        ),
+        (
+            "[workspace]\nmembers = ['crates/b']\n[workspace.package]\nreadme = false\nlicense-file = 'crates'",
+            "license-file",
+        ),
     ] {
         files[0] = ("Cargo.toml", manifest);
-        files[4] = ("crates/b/Cargo.toml", "[package]\nname = 'b'\nreadme.workspace = true\nlicense-file.workspace = true\n");
-        assert!(matches!(read(&root, &files, "crates/b"), Err(LayoutError::Expected { key: actual, .. }) if actual == key));
+        files[4] =
+            ("crates/b/Cargo.toml", "[package]\nname = 'b'\nreadme.workspace = true\nlicense-file.workspace = true\n");
+        assert!(
+            matches!(read(&root, &files, "crates/b"), Err(LayoutError::Expected { key: actual, .. }) if actual == key)
+        );
     }
 }
 

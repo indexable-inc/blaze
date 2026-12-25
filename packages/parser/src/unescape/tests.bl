@@ -9,17 +9,16 @@ use core::{num::NonZero, ops::Range};
 
 use blaze_sim::{Broke, Config, Tape};
 
+use super::EscapeError::{
+    BareCarriageReturn, BareCarriageReturnInRawString, EmptyUnicodeEscape, EscapeOnlyChar, InvalidCharInHexEscape,
+    InvalidCharInUnicodeEscape, InvalidEscape, LeadingUnderscoreUnicodeEscape, LoneSlash, LoneSurrogateUnicodeEscape,
+    MoreThanOneChar, MultipleSkippedLinesWarning, NoBraceInUnicodeEscape, NonAsciiCharInByte, NulInCStr,
+    OutOfRangeHexEscape, OutOfRangeUnicodeEscape, OverlongUnicodeEscape, TooShortHexEscape, UnclosedUnicodeEscape,
+    UnicodeEscapeInByte, UnskippedWhitespaceWarning, ZeroChars,
+};
 use super::{
     EscapeError, MixedUnit, Mode, check_for_errors, check_raw_byte_str, check_raw_str, unescape_byte,
     unescape_byte_str, unescape_c_str, unescape_char, unescape_str,
-};
-use super::EscapeError::{
-    BareCarriageReturn, BareCarriageReturnInRawString, EmptyUnicodeEscape, EscapeOnlyChar,
-    InvalidCharInHexEscape, InvalidCharInUnicodeEscape, InvalidEscape, LeadingUnderscoreUnicodeEscape,
-    LoneSlash, LoneSurrogateUnicodeEscape, MoreThanOneChar, MultipleSkippedLinesWarning,
-    NoBraceInUnicodeEscape, NonAsciiCharInByte, NulInCStr, OutOfRangeHexEscape,
-    OutOfRangeUnicodeEscape, OverlongUnicodeEscape, TooShortHexEscape, UnclosedUnicodeEscape,
-    UnicodeEscapeInByte, UnskippedWhitespaceWarning, ZeroChars,
 };
 
 #[test]
@@ -74,7 +73,11 @@ fn char_and_byte_errors_are_rustcs() {
     for (text, error) in chars {
         assert_eq!(unescape_char(text), Err(error), "char {text:?}");
     }
-    for (text, error) in [("ы", NonAsciiCharInByte), (r"\u{41}", UnicodeEscapeInByte), (r"\u{D800}", UnicodeEscapeInByte)] {
+    for (text, error) in [
+        ("ы", NonAsciiCharInByte),
+        (r"\u{41}", UnicodeEscapeInByte),
+        (r"\u{D800}", UnicodeEscapeInByte),
+    ] {
         assert_eq!(unescape_byte(text), Err(error), "byte {text:?}");
     }
 }
@@ -99,7 +102,9 @@ fn char_and_byte_values_are_rustcs() {
     }
 }
 
-fn all<T>(read: impl FnOnce(&mut dyn FnMut(Range<usize>, Result<T, EscapeError>))) -> Vec<(Range<usize>, Result<T, EscapeError>)> {
+fn all<T>(
+    read: impl FnOnce(&mut dyn FnMut(Range<usize>, Result<T, EscapeError>)),
+) -> Vec<(Range<usize>, Result<T, EscapeError>)> {
     let mut out = Vec::new();
     read(&mut |range, value| out.push((range, value)));
     out
@@ -126,7 +131,12 @@ fn raw_and_c_strings_are_rustcs() {
     let Some(a) = NonZero::new('a') else { panic!("expected a nonzero character") };
     assert_eq!(
         all(|f| unescape_c_str(r"\xFFa\0\x00", f)),
-        [(0..4, Ok(MixedUnit::HighByte(high))), (4..5, Ok(MixedUnit::Char(a))), (5..7, Err(NulInCStr)), (7..11, Err(NulInCStr))]
+        [
+            (0..4, Ok(MixedUnit::HighByte(high))),
+            (4..5, Ok(MixedUnit::Char(a))),
+            (5..7, Err(NulInCStr)),
+            (7..11, Err(NulInCStr))
+        ]
     );
     let mut errors = Vec::new();
     check_for_errors(r"\x80", Mode::ByteStr, |range, e| errors.push((range, e)));

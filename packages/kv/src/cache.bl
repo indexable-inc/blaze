@@ -11,11 +11,14 @@
 use core::{convert::Infallible, fmt};
 
 use blaze_ids::b3;
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::{String, Vec}};
+use blaze_own::{
+    Alloc, AllocFailure, DropWith, LinearGuard,
+    cap::{String, Vec},
+};
 
 use crate::{Key, KeyError, Kv, KvError};
-use blaze_runtime::cx::Cx;
 use blaze_file_system::{Dir, Durable, ReadWrite, Rights};
+use blaze_runtime::cx::Cx;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheTtl {
@@ -233,7 +236,8 @@ pub fn decode_and_verify_envelope(
     if header[124..] != b3::hash(payload) {
         return Err(MissReason::Corrupt(EnvelopeError::PayloadHash));
     }
-    if header[8..40] != expected_code_hash || header[40..72] != expected_key_schema_hash
+    if header[8..40] != expected_code_hash
+        || header[40..72] != expected_key_schema_hash
         || header[72..104] != expected_val_schema_hash
     {
         return Err(MissReason::SchemaOrCodeChanged);
@@ -277,7 +281,12 @@ impl<#[blaze::linear] R: Rights> Cache<R> {
     }
 
     pub fn get_bytes(
-        &mut self, cx: &Cx, hashes: CacheIdentity, key_bytes: &[u8], now_unix_s: u64, policy: CachePolicy,
+        &mut self,
+        cx: &Cx,
+        hashes: CacheIdentity,
+        key_bytes: &[u8],
+        now_unix_s: u64,
+        policy: CachePolicy,
     ) -> Result<CacheLookup<Vec<u8>>, CacheError> using alloc: Alloc<'_> {
         let key = CacheKey::key(hashes, key_bytes)?;
         self.read(cx, hashes, &key, now_unix_s, policy, |bytes| with alloc = alloc { copy_bytes(bytes) })
@@ -285,7 +294,12 @@ impl<#[blaze::linear] R: Rights> Cache<R> {
 
     // Decode directly from Kv's read buffer. Only get_bytes needs a second owned copy.
     fn read<V, E>(
-        &mut self, cx: &Cx, hashes: CacheIdentity, key: &Key, now_unix_s: u64, policy: CachePolicy,
+        &mut self,
+        cx: &Cx,
+        hashes: CacheIdentity,
+        key: &Key,
+        now_unix_s: u64,
+        policy: CachePolicy,
         decode: impl FnOnce(&[u8]) -> Result<V, CodecError>,
     ) -> Result<CacheLookup<V>, CacheError<E>> {
         if policy.refresh {
@@ -296,7 +310,11 @@ impl<#[blaze::linear] R: Rights> Cache<R> {
             return Ok(self.stats.miss(MissReason::Absent));
         }
         match decode_and_verify_envelope(
-            raw.as_slice(), hashes.code_hash, hashes.key_schema_hash, hashes.val_schema_hash, now_unix_s,
+            raw.as_slice(),
+            hashes.code_hash,
+            hashes.key_schema_hash,
+            hashes.val_schema_hash,
+            now_unix_s,
         ) {
             Ok(payload) => {
                 let value = decode(payload).map_err(CacheError::DecodeValue)?;
@@ -310,19 +328,31 @@ impl<#[blaze::linear] R: Rights> Cache<R> {
 
 impl Cache<ReadWrite> {
     pub fn put_bytes(
-        &mut self, cx: &Cx, hashes: CacheIdentity, key_bytes: &[u8], val_bytes: &[u8],
-        now_unix_s: u64, policy: CachePolicy,
+        &mut self,
+        cx: &Cx,
+        hashes: CacheIdentity,
+        key_bytes: &[u8],
+        val_bytes: &[u8],
+        now_unix_s: u64,
+        policy: CachePolicy,
     ) -> Result<(), CacheError> using alloc: Alloc<'_> {
         let key = CacheKey::key(hashes, key_bytes)?;
         self.write(cx, hashes, &key, val_bytes, now_unix_s, policy)
     }
 
     fn write<E>(
-        &mut self, cx: &Cx, hashes: CacheIdentity, key: &Key, payload: &[u8], stored_at_s: u64, policy: CachePolicy,
+        &mut self,
+        cx: &Cx,
+        hashes: CacheIdentity,
+        key: &Key,
+        payload: &[u8],
+        stored_at_s: u64,
+        policy: CachePolicy,
     ) -> Result<(), CacheError<E>> using alloc: Alloc<'_> {
         let expires_at_s = match policy.ttl {
             CacheTtl::Forever => 0,
-            CacheTtl::Seconds(seconds) => stored_at_s.checked_add(seconds)
+            CacheTtl::Seconds(seconds) => stored_at_s
+                .checked_add(seconds)
                 .filter(|expiry| *expiry != 0)
                 .ok_or(CacheError::Envelope(EnvelopeError::UnrepresentableExpiry { stored_at_s, seconds }))?,
         };
@@ -339,8 +369,16 @@ impl Cache<ReadWrite> {
     /// Both encoders must return vectors owned by the active allocator.
     /// Computation errors and codec errors leave the previous record untouched.
     pub fn get_or_try_with_hashes<K, V, E, EncK, EncV, DecV, Compute>(
-        &mut self, cx: &Cx, hashes: CacheIdentity, key: &K, now_unix_s: u64, policy: CachePolicy,
-        encode_key: EncK, encode_value: EncV, decode_value: DecV, compute: Compute,
+        &mut self,
+        cx: &Cx,
+        hashes: CacheIdentity,
+        key: &K,
+        now_unix_s: u64,
+        policy: CachePolicy,
+        encode_key: EncK,
+        encode_value: EncV,
+        decode_value: DecV,
+        compute: Compute,
     ) -> Result<V, CacheError<E>>
     using alloc: Alloc<'_>
     where
@@ -369,10 +407,19 @@ impl Cache<ReadWrite> {
     /// Use a function item or zero-sized closure and encode all inputs in the key.
     #[cfg(blaze)]
     pub fn get_or_try<K: CacheCodec + 'static, V: CacheCodec + 'static, E, F: FnOnce(&K) -> Result<V, E>>(
-        &mut self, cx: &Cx, key: &K, now_unix_s: u64, policy: CachePolicy, compute: F,
+        &mut self,
+        cx: &Cx,
+        key: &K,
+        now_unix_s: u64,
+        policy: CachePolicy,
+        compute: F,
     ) -> Result<V, CacheError<E>> using alloc: Alloc<'_> {
         self.get_or_try_with_hashes(
-            cx, CacheIdentity::of::<K, V, F>(), key, now_unix_s, policy,
+            cx,
+            CacheIdentity::of::<K, V, F>(),
+            key,
+            now_unix_s,
+            policy,
             |k| with alloc = alloc { k.encode_cache_bytes() },
             |v: &V| with alloc = alloc { v.encode_cache_bytes() },
             |raw| with alloc = alloc { V::decode_cache_bytes(raw) },
@@ -384,10 +431,17 @@ impl Cache<ReadWrite> {
     /// never the adapter that wraps its result in Ok.
     #[cfg(blaze)]
     pub fn memo<K: CacheCodec + 'static, V: CacheCodec + 'static, F: FnOnce(&K) -> V>(
-        &mut self, cx: &Cx, key: &K, compute: F,
+        &mut self,
+        cx: &Cx,
+        key: &K,
+        compute: F,
     ) -> Result<V, CacheError> using alloc: Alloc<'_> {
         self.get_or_try_with_hashes(
-            cx, CacheIdentity::of::<K, V, F>(), key, 0, CachePolicy::forever(),
+            cx,
+            CacheIdentity::of::<K, V, F>(),
+            key,
+            0,
+            CachePolicy::forever(),
             |k| with alloc = alloc { k.encode_cache_bytes() },
             |v: &V| with alloc = alloc { v.encode_cache_bytes() },
             |raw| with alloc = alloc { V::decode_cache_bytes(raw) },
@@ -592,8 +646,7 @@ impl CacheCodec for () {
 
 // Prefix every field with its byte length so ("a", "bc") and ("ab", "c") never alias.
 fn take_field<'a>(raw: &mut &'a [u8]) -> Result<&'a [u8], CodecError> {
-    let (&prefix, rest) = raw.split_first_chunk::<4>()
-        .ok_or(CodecError::Length { expected: 4, actual: raw.len() })?;
+    let (&prefix, rest) = raw.split_first_chunk::<4>().ok_or(CodecError::Length { expected: 4, actual: raw.len() })?;
     let len = usize::try_from(u32::from_le_bytes(prefix))
         .map_err(|_| CodecError::Invalid("cache field length exceeds host capacity"))?;
     if len > rest.len() {
@@ -604,9 +657,7 @@ fn take_field<'a>(raw: &mut &'a [u8]) -> Result<&'a [u8], CodecError> {
     Ok(field)
 }
 
-fn append_field<T: CacheCodec>(
-    out: &mut Vec<u8>, value: &T,
-) -> Result<(), CodecError> using alloc: Alloc<'_> {
+fn append_field<T: CacheCodec>(out: &mut Vec<u8>, value: &T) -> Result<(), CodecError> using alloc: Alloc<'_> {
     let body = LinearGuard::new(value.encode_cache_bytes()?, move |v| v.drop_with(alloc));
     let Ok(len) = u32::try_from(body.len()) else {
         return Err(CodecError::TooLong(body.len()));
@@ -627,9 +678,7 @@ impl<A: CacheCodec> CacheCodec for (A,) {
     }
 
     fn decode_cache_bytes(mut raw: &[u8]) -> Result<Self, CodecError> using alloc: Alloc<'_> {
-        let value = (
-            decode_field::<A>(&mut raw)?,
-        );
+        let value = (decode_field::<A>(&mut raw)?,);
         <()>::decode_cache_bytes(raw)?;
         Ok(value)
     }
@@ -644,10 +693,7 @@ impl<A: CacheCodec, B: CacheCodec> CacheCodec for (A, B) {
     }
 
     fn decode_cache_bytes(mut raw: &[u8]) -> Result<Self, CodecError> using alloc: Alloc<'_> {
-        let value = (
-            decode_field::<A>(&mut raw)?,
-            decode_field::<B>(&mut raw)?,
-        );
+        let value = (decode_field::<A>(&mut raw)?, decode_field::<B>(&mut raw)?);
         <()>::decode_cache_bytes(raw)?;
         Ok(value)
     }
@@ -663,11 +709,7 @@ impl<A: CacheCodec, B: CacheCodec, C: CacheCodec> CacheCodec for (A, B, C) {
     }
 
     fn decode_cache_bytes(mut raw: &[u8]) -> Result<Self, CodecError> using alloc: Alloc<'_> {
-        let value = (
-            decode_field::<A>(&mut raw)?,
-            decode_field::<B>(&mut raw)?,
-            decode_field::<C>(&mut raw)?,
-        );
+        let value = (decode_field::<A>(&mut raw)?, decode_field::<B>(&mut raw)?, decode_field::<C>(&mut raw)?);
         <()>::decode_cache_bytes(raw)?;
         Ok(value)
     }
@@ -719,7 +761,9 @@ impl<A: CacheCodec, B: CacheCodec, C: CacheCodec, D: CacheCodec, E: CacheCodec> 
     }
 }
 
-impl<A: CacheCodec, B: CacheCodec, C: CacheCodec, D: CacheCodec, E: CacheCodec, F: CacheCodec> CacheCodec for (A, B, C, D, E, F) {
+impl<A: CacheCodec, B: CacheCodec, C: CacheCodec, D: CacheCodec, E: CacheCodec, F: CacheCodec> CacheCodec
+    for (A, B, C, D, E, F)
+{
     fn encode_cache_bytes(&self) -> Result<Vec<u8>, CodecError> using alloc: Alloc<'_> {
         let mut out = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
         append_field(&mut out, &self.0)?;
@@ -752,16 +796,12 @@ mod tests {
     use blaze_own::testing::heap;
 
     use super::*;
-    use blaze_path::Path;
-    use blaze_file_system::test::disk;
     use blaze_file_system::Fs;
+    use blaze_file_system::test::disk;
+    use blaze_path::Path;
     use blaze_runtime::{io::Io, mem::TASK_FRAME};
 
-    const ID: CacheIdentity = CacheIdentity {
-        code_hash: [1; 32],
-        key_schema_hash: [2; 32],
-        val_schema_hash: [3; 32],
-    };
+    const ID: CacheIdentity = CacheIdentity { code_hash: [1; 32], key_schema_hash: [2; 32], val_schema_hash: [3; 32] };
 
     fn open(io: &Io) -> (Cx, Cache<ReadWrite>) using fs: &Fs {
         let cx = io.cx(Duration::from_secs(3600), TASK_FRAME).expect("root frame");
@@ -777,7 +817,11 @@ mod tests {
     }
 
     fn read(
-        cache: &mut Cache<ReadWrite>, cx: &Cx, id: CacheIdentity, now: u64, policy: CachePolicy,
+        cache: &mut Cache<ReadWrite>,
+        cx: &Cx,
+        id: CacheIdentity,
+        now: u64,
+        policy: CachePolicy,
     ) -> CacheLookup<[u8; 4]> using alloc: Alloc<'_> {
         match cache.get_bytes(cx, id, b"k", now, policy).expect("lookup") {
             CacheLookup::Hit(bytes) => {
@@ -790,10 +834,14 @@ mod tests {
     }
 
     #[cfg(blaze)]
-    fn plus_one(k: &u32) -> u32 { *k + 1 }
+    fn plus_one(k: &u32) -> u32 {
+        *k + 1
+    }
 
     #[cfg(blaze)]
-    fn plus_two(k: &u32) -> u32 { *k + 2 }
+    fn plus_two(k: &u32) -> u32 {
+        *k + 2
+    }
 
     #[cfg(blaze)]
     #[test]
@@ -947,7 +995,11 @@ mod tests {
         with alloc = alloc {
             let mut call = |policy, result: Result<u32, u8>| {
                 cache.get_or_try_with_hashes(
-                    &cx, ID, &42u32, 0, policy,
+                    &cx,
+                    ID,
+                    &42u32,
+                    0,
+                    policy,
                     |k| with alloc = alloc { k.encode_cache_bytes() },
                     |v: &u32| with alloc = alloc { v.encode_cache_bytes() },
                     |raw| with alloc = alloc { u32::decode_cache_bytes(raw) },
@@ -981,7 +1033,10 @@ mod tests {
                 assert!(io.crash());
                 let (cx, mut cache) = with fs = &fs { open(&io) };
                 let observed = read(&mut cache, &cx, ID, 3, synced);
-                assert!(observed == CacheLookup::Hit(*b"safe") || observed == CacheLookup::Hit(*b"next"), "seed {seed}");
+                assert!(
+                    observed == CacheLookup::Hit(*b"safe") || observed == CacheLookup::Hit(*b"next"),
+                    "seed {seed}"
+                );
             }
         }
     }

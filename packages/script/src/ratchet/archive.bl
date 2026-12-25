@@ -50,7 +50,8 @@ pub fn base_tree(root: &Path, base: &str) -> Result<BaseTree, BaseError> {
         .map_err(failed("list its tree"))?
         .trim()
         .is_empty();
-    let with_apps = ["archive", "--format=tar", "-o", tar_arg, id.as_str(), "--", "Cargo.toml", APPS_MANIFEST, "crates", "tools"];
+    let with_apps =
+        ["archive", "--format=tar", "-o", tar_arg, id.as_str(), "--", "Cargo.toml", APPS_MANIFEST, "crates", "tools"];
     let without_apps = ["archive", "--format=tar", "-o", tar_arg, id.as_str(), "--", "Cargo.toml", "crates", "tools"];
     let args: &[&str] = if has_apps { &with_apps } else { &without_apps };
     git(root, args).map_err(failed("archive its tree"))?;
@@ -80,7 +81,8 @@ pub(super) fn untar(tar: &Path, into: &Path) -> Result<(), String> {
             std::str::from_utf8(&raw[..end]).map(str::to_owned).map_err(|e| format!("tar field at {from}: {e}"))
         };
         let name = field(0, 100)?;
-        let size = u64::from_str_radix(field(124, 12)?.trim(), 8).map_err(|err| format!("{name:?}: its size is not octal: {err}"))?;
+        let size = u64::from_str_radix(field(124, 12)?.trim(), 8)
+            .map_err(|err| format!("{name:?}: its size is not octal: {err}"))?;
         let kind = header[156];
         let mut payload = (&mut reader).take(size);
         let mut data = Vec::new();
@@ -101,7 +103,9 @@ pub(super) fn untar(tar: &Path, into: &Path) -> Result<(), String> {
             if kind == b'5' {
                 std::fs::create_dir_all(&full).map_err(|e| format!("{}: {e}", full.display()))?;
             } else {
-                let made = full.parent().map_or(Ok(()), std::fs::create_dir_all)
+                let made = full
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
                     .and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(&full));
                 file = Some(made.map_err(|e| format!("{}: {e}", full.display()))?);
             }
@@ -113,7 +117,8 @@ pub(super) fn untar(tar: &Path, into: &Path) -> Result<(), String> {
             Some(mut out) => std::io::copy(&mut payload, &mut out),
             None if kind == b'x' => std::io::copy(&mut payload, &mut data),
             None => std::io::copy(&mut payload, &mut std::io::sink()),
-        }.map_err(|e| format!("{name:?}: {e}"))?;
+        }
+        .map_err(|e| format!("{name:?}: {e}"))?;
         if copied != size {
             return Err(format!("{name:?}: expected {size} bytes, read {copied}"));
         }
@@ -132,7 +137,10 @@ fn pax_path(data: &[u8]) -> Result<Option<String>, String> {
     // Bounded: every turn moves `at` forward by a record's length, at least 1.
     while at < data.len() {
         let space = data[at..].iter().position(|b| *b == b' ').ok_or("a pax record with no length")?;
-        let len: usize = std::str::from_utf8(&data[at..at + space]).ok().and_then(|it| it.parse().ok()).ok_or("a pax record's length")?;
+        let len: usize = std::str::from_utf8(&data[at..at + space])
+            .ok()
+            .and_then(|it| it.parse().ok())
+            .ok_or("a pax record's length")?;
         if len <= space || len > data.len() - at {
             return Err("a pax record's length runs past its header".to_owned());
         }

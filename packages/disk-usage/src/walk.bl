@@ -124,7 +124,9 @@ impl Walk {
         let mut stack = Stack { levels: Vec::new(), waiting: Vec::new(), names: Vec::new(), path: root.to_vec() };
         self.enter(mut stack, root, known, follow, mut tell)?;
         while let Some(level) = stack.levels.last() {
-            if stack.waiting.len() > level.waiting && let Some(next) = stack.waiting.pop() {
+            if stack.waiting.len() > level.waiting
+                && let Some(next) = stack.waiting.pop()
+            {
                 // A link, or a second mount of a directory in itself, may lead back up. There is no end that way.
                 let above = stack.levels.iter().any(|level| level.facts.is(&next.facts));
                 if above || !self.first(&next.facts) {
@@ -155,7 +157,12 @@ impl Walk {
 
     /// Opens the directory that the path names, and counts the files directly in it that need no turn.
     fn enter(
-        mut self, stack: &mut Stack, name: &[u8], known: Facts, follow: bool, mut tell: impl FnMut(Found<'_>) -> Result<()>,
+        mut self,
+        stack: &mut Stack,
+        name: &[u8],
+        known: Facts,
+        follow: bool,
+        mut tell: impl FnMut(Found<'_>) -> Result<()>,
     ) -> Result<()> {
         let parent = stack.levels.last();
         let folder = match Folder::open(parent.and_then(|level| level.folder.as_ref()), name, follow) {
@@ -174,37 +181,41 @@ impl Walk {
         let filter = !self.rules.without.is_empty();
         let report = self.report_files;
         let mut room = std::mem::take(&mut self.room);
-        let read = folder.as_ref().map_or(Ok(()), |folder| folder.each(clock, mut room, mut |name: &[u8], found: Result<Facts>| {
-            let found = match found {
-                Ok(link) if link.kind == .Link && self.rules.follow == .All => facts(Some(folder), name, true, clock),
-                Ok(_) | Err(_) => found,
-            };
-            // A directory gets its path when entered. A file may only contribute to the sum.
-            if filter || report || found.is_err() {
-                stack.path.truncate(path);
-                join(mut stack.path, name);
-            }
-            let told = match move found {
-                Ok(_) | Err(_) if filter && self.left_out(&stack.path) => Ok(()),
-                Err(error) => tell(.Unknown(&stack.path, error)),
-                Ok(found) if self.rules.one_device && found.device != device => Ok(()),
-                Ok(found) if found.kind == .Directory || self.looked_for(&found) => {
-                    let start = stack.names.len();
-                    stack.names.extend_from_slice(name);
-                    stack.waiting.push(Waiting { name: start..stack.names.len(), facts: found });
-                    Ok(())
-                },
-                Ok(found) => {
-                    let usage = self.usage(&found);
-                    own = own.plus(usage);
-                    if report { tell(.Entry { path: &stack.path, depth, kind: found.kind, usage }) } else { Ok(()) }
-                },
-            };
-            told.map_err(|error| {
-                stopped = Some(error);
-                Error::other("stopped")
+        let read = folder.as_ref().map_or(Ok(()), |folder| {
+            folder.each(clock, mut room, mut |name: &[u8], found: Result<Facts>| {
+                let found = match found {
+                    Ok(link) if link.kind == .Link && self.rules.follow == .All => {
+                        facts(Some(folder), name, true, clock)
+                    }
+                    Ok(_) | Err(_) => found,
+                };
+                // A directory gets its path when entered. A file may only contribute to the sum.
+                if filter || report || found.is_err() {
+                    stack.path.truncate(path);
+                    join(mut stack.path, name);
+                }
+                let told = match move found {
+                    Ok(_) | Err(_) if filter && self.left_out(&stack.path) => Ok(()),
+                    Err(error) => tell(.Unknown(&stack.path, error)),
+                    Ok(found) if self.rules.one_device && found.device != device => Ok(()),
+                    Ok(found) if found.kind == .Directory || self.looked_for(&found) => {
+                        let start = stack.names.len();
+                        stack.names.extend_from_slice(name);
+                        stack.waiting.push(Waiting { name: start..stack.names.len(), facts: found });
+                        Ok(())
+                    }
+                    Ok(found) => {
+                        let usage = self.usage(&found);
+                        own = own.plus(usage);
+                        if report { tell(.Entry { path: &stack.path, depth, kind: found.kind, usage }) } else { Ok(()) }
+                    }
+                };
+                told.map_err(|error| {
+                    stopped = Some(error);
+                    Error::other("stopped")
+                })
             })
-        }));
+        });
         self.room = room;
         if let Some(error) = move stopped {
             return Err(error);
@@ -218,7 +229,9 @@ impl Walk {
             tell(.Unread(&stack.path, error))?;
         }
         // Each directory that is walked needs only the one above it.
-        if let Some(far) = stack.levels.len().checked_sub(OPEN) && let Some(level) = stack.levels.get_mut(far) {
+        if let Some(far) = stack.levels.len().checked_sub(OPEN)
+            && let Some(level) = stack.levels.get_mut(far)
+        {
             level.folder = None;
         }
         stack.levels.push(Level { folder, facts: known, path, waiting, names, own, below: Usage { .. } });
@@ -241,13 +254,10 @@ impl Walk {
         if above.folder.is_none() {
             // The way up is short, but not the way of a link, and the tree may have changed. Then the whole path
             // is the way, if it still leads to the same directory.
-            let same = |folder: &Folder| {
-                folder.facts(self.rules.clock).is_ok_and(|now| now.is(&above.facts))
-            };
+            let same = |folder: &Folder| folder.facts(self.rules.clock).is_ok_and(|now| now.is(&above.facts));
             let up = level.folder.as_ref().and_then(|folder| Folder::open(Some(folder), b"..", false).ok());
-            above.folder = up.filter(same).or_else(|| {
-                Folder::open(None, stack.path.get(..above.path)?, true).ok().filter(same)
-            });
+            above.folder =
+                up.filter(same).or_else(|| Folder::open(None, stack.path.get(..above.path)?, true).ok().filter(same));
         }
         Ok(())
     }

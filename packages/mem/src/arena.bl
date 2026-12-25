@@ -207,12 +207,7 @@ impl Arena {
                 self.taken(crate::index(n) * BLOCK);
                 return Ok(fresh.ptr());
             }
-            match self.current.0.compare_exchange(
-                latest,
-                pack(fresh.index(), n),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self.current.0.compare_exchange(latest, pack(fresh.index(), n), Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     self.held.push(fresh.index(), &ChunkLinks);
                     self.held_bytes.fetch_add(CHUNK, Ordering::Relaxed);
@@ -245,11 +240,7 @@ impl Arena {
         }
         let header = Layout::new::<Large>();
         let start = crate::align::checked_align_up(header.size(), layout.align().max(header.align()))
-            .ok_or(MemError::TooLarge {
-                tag: self.tag,
-                what: "an aligned arena header",
-                wanted: layout.align(),
-            })?;
+            .ok_or(MemError::TooLarge { tag: self.tag, what: "an aligned arena header", wanted: layout.align() })?;
         let bytes = start.checked_add(layout.size()).ok_or(MemError::TooLarge {
             tag: self.tag,
             what: "an arena allocation",
@@ -267,12 +258,7 @@ impl Arena {
         loop {
             // SAFETY: `node` is ours until the swap below publishes it.
             unsafe { (*node.as_ptr()).next = head };
-            match self.large.compare_exchange_weak(
-                head,
-                node.as_ptr(),
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
+            match self.large.compare_exchange_weak(head, node.as_ptr(), Ordering::Release, Ordering::Relaxed) {
                 Ok(_) => break,
                 Err(now) => head = now,
             }
@@ -388,7 +374,8 @@ impl<'a> ArenaLocal<'a> {
         if let Some(block) = NonNull::new(self.block.get()) {
             let used = self.used.get();
             let base = block.as_ptr().addr();
-            let from = base.checked_add(used)
+            let from = base
+                .checked_add(used)
                 .and_then(|at| crate::align::checked_align_up(at, layout.align()))
                 .and_then(|at| at.checked_sub(base));
             if let Some(from) = from {
@@ -441,11 +428,7 @@ impl<'a> ArenaLocal<'a> {
     #[track_caller]
     pub fn alloc<T>(&self, value: T) -> &'a mut T {
         let [slot] = self.alloc_uninit_slice::<T>(1) else {
-            fail(&MemError::Exhausted {
-                tag: self.arena.tag,
-                reserved: 0,
-                wanted: core::mem::size_of::<T>(),
-            })
+            fail(&MemError::Exhausted { tag: self.arena.tag, reserved: 0, wanted: core::mem::size_of::<T>() })
         };
         slot.write(value)
     }
@@ -455,11 +438,7 @@ impl<'a> ArenaLocal<'a> {
     pub fn alloc_uninit_slice<T>(&self, len: usize) -> &'a mut [MaybeUninit<T>] {
         let layout = match Layout::array::<T>(len) {
             Ok(layout) => layout,
-            Err(_) => fail(&MemError::TooLarge {
-                tag: self.arena.tag,
-                what: "an arena slice",
-                wanted: len,
-            }),
+            Err(_) => fail(&MemError::TooLarge { tag: self.arena.tag, what: "an arena slice", wanted: len }),
         };
         let ptr = self.alloc_layout(layout).cast::<MaybeUninit<T>>();
         // SAFETY: Layout::array bounds the exclusive storage by isize::MAX. Even for
@@ -475,11 +454,7 @@ impl<'a> ArenaLocal<'a> {
 
     #[inline]
     #[track_caller]
-    pub fn alloc_slice_fill_with<T>(
-        &self,
-        len: usize,
-        mut f: impl FnMut(usize) -> T,
-    ) -> &'a mut [T] {
+    pub fn alloc_slice_fill_with<T>(&self, len: usize, mut f: impl FnMut(usize) -> T) -> &'a mut [T] {
         let slots = self.alloc_uninit_slice::<T>(len);
         for (i, slot) in slots.iter_mut().enumerate() {
             slot.write(f(i));
@@ -511,10 +486,7 @@ impl<'a> ArenaLocal<'a> {
     fn is_top(&self, ptr: NonNull<u8>, size: usize) -> bool {
         let block = self.block.get().addr();
         let at = ptr.as_ptr().addr();
-        size != 0
-            && block != 0
-            && at >= block
-            && (block + self.used.get()).checked_sub(size) == Some(at)
+        size != 0 && block != 0 && at >= block && (block + self.used.get()).checked_sub(size) == Some(at)
     }
 
     /// The offset of `ptr`, the top allocation, in the local block.
@@ -606,12 +578,7 @@ unsafe impl Allocator for ArenaLocal<'_> {
     }
 
     #[inline]
-    unsafe fn grow(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if old.size() != 0 && old.align() == new.align() {
             // SAFETY: grow owns this live allocation and cannot reduce its size. Use the
             // block's provenance for the new tail, even if ptr came from a narrower borrow.
@@ -627,12 +594,7 @@ unsafe impl Allocator for ArenaLocal<'_> {
     }
 
     #[inline]
-    unsafe fn grow_zeroed(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: the caller's guarantees for `grow_zeroed` are those of `grow`.
         let block = unsafe { self.grow(ptr, old, new) }?;
         let tail = block.cast::<u8>().as_ptr().wrapping_add(old.size());
@@ -643,12 +605,7 @@ unsafe impl Allocator for ArenaLocal<'_> {
     }
 
     #[inline]
-    unsafe fn shrink(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if ptr.as_ptr().align_offset(new.align()) != 0 {
             let to = self.try_alloc_layout(new).map_err(crate::error::alloc_error)?;
             // SAFETY: `ptr` is a live block of at least `new.size()` bytes, `to` a fresh one.

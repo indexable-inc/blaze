@@ -216,27 +216,26 @@ impl LineInst {
             last = Some(*p);
             keep
         });
-        let piece =
-            |a: [f32; 2], b: [f32; 2], before: Option<[f32; 2]>, after: Option<[f32; 2]>| {
-                let [px, py] = before.unwrap_or(a);
-                let [nx, ny] = after.unwrap_or(b);
-                let [ax, ay] = a;
-                let [bx, by] = b;
-                Self {
-                    seg: [ax, ay, bx, by],
-                    around: [px, py, nx, ny],
-                    col_d: ink.0,
-                    col_l: ink.1,
-                    shape: [
-                        width * 0.5,
-                        f32::from(u8::from(before.is_some())),
-                        f32::from(u8::from(after.is_some())),
-                        alpha,
-                    ],
-                    clip: [0.0; 4],
-                    clipx: [0.0; 4],
-                }
-            };
+        let piece = |a: [f32; 2], b: [f32; 2], before: Option<[f32; 2]>, after: Option<[f32; 2]>| {
+            let [px, py] = before.unwrap_or(a);
+            let [nx, ny] = after.unwrap_or(b);
+            let [ax, ay] = a;
+            let [bx, by] = b;
+            Self {
+                seg: [ax, ay, bx, by],
+                around: [px, py, nx, ny],
+                col_d: ink.0,
+                col_l: ink.1,
+                shape: [
+                    width * 0.5,
+                    f32::from(u8::from(before.is_some())),
+                    f32::from(u8::from(after.is_some())),
+                    alpha,
+                ],
+                clip: [0.0; 4],
+                clipx: [0.0; 4],
+            }
+        };
         let Some(mut a) = pts.next() else { return };
         let Some(mut b) = pts.next() else {
             out(piece(a, a, None, None));
@@ -269,12 +268,7 @@ pub struct SpriteInst {
     pub bg: [f32; 4],
 }
 
-blaze_own::impl_pod!(SpriteInst {
-    rect: [i32; 4],
-    shape: [u32; 4],
-    fg: [f32; 4],
-    bg: [f32; 4],
-});
+blaze_own::impl_pod!(SpriteInst { rect: [i32; 4], shape: [u32; 4], fg: [f32; 4], bg: [f32; 4] });
 
 /// A picture drawn as pixel art: its own texture (bound per draw, not an atlas) stretched over `rect`, each texel a crisp
 /// block, never smoothed.

@@ -19,14 +19,14 @@ use crate::proto::{
     self, Bytes, Down, GhChecks, GhItem, GhRef, H, List, ModelChoice, PageMeta, Reply, Request, RunReq, Up, Value,
     describe, opt_text, owned, text, texts,
 };
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, PoisonError};
-use core::time::Duration;
 
 const POLL: Duration = Duration::from_millis(400);
 
@@ -45,9 +45,9 @@ const RUN_WAIT_MS: u64 = 1000;
 /// hand. The end state is a `sock: Arc<Path>` field on [`Link`] made from `Config::harness_home` and handed to
 /// `open`/`request`/`record`/`runs`/`watch_feed`/`follow`, with this function deleted (W5's report lists it).
 pub fn home() -> PathBuf {
-    std::env::var_os("HARNESS_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".harness")
-    })
+    std::env::var_os("HARNESS_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".harness"))
 }
 
 pub fn sock() -> PathBuf {
@@ -75,7 +75,9 @@ fn said(got: &std::io::Result<Down>, a: H) -> String {
 fn recv(r: &mut impl Read, a: H) -> std::io::Result<Down> {
     match frame_io::read(r, a)? {
         Some((T_CBOR, body)) => decode_down(&body, a),
-        Some((t, _)) => Err(std::io::Error::other(format!("harnessd sent a frame of type {t} where a message belongs"))),
+        Some((t, _)) => {
+            Err(std::io::Error::other(format!("harnessd sent a frame of type {t} where a message belongs")))
+        }
         None => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "harnessd closed the connection")),
     }
 }
@@ -152,11 +154,22 @@ fn open(first: &Up, a: H) -> std::io::Result<UnixStream> {
                 harness_proto::SCHEMA
             )));
         }
-        Err(e) if matches!(
-            e.kind(),
-            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
-        ) => return Err(e),
-        Err(e) => return Err(refused(format!("{} answered the hello with something this app cannot read ({e}); run `harness stop`", who()))),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            return Err(e)
+        }
+        Err(e) => {
+            return Err(refused(format!(
+                "{} answered the hello with something this app cannot read ({e}); run `harness stop`",
+                who()
+            )))
+        }
     };
     match hello {
         Down::Hello { schema, .. } if schema == harness_proto::SCHEMA => {
@@ -194,21 +207,18 @@ fn request_within(r: Request, wait: Duration, a: H) -> std::io::Result<Result<Re
 /// slider's values while it is dragged), and the sender that feeds it.
 fn ui_sender(a: H) -> SyncSender<UiEvent> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<UiEvent>(256);
-    if let Err(e) = std::thread::Builder::new()
-        .name("harness-ui-events".into())
-        .spawn(move || {
-            for UiEvent { cell, handler, value } in rx {
-                let shown: String = describe(&value, a).chars().take(80).collect();
-                let said = format!("harness-native: ui event {cell} {handler} {shown}");
-                let r = Request::UiEvent { cell: text(&cell, a), handler: text(&handler, a), value };
-                match request(r, a) {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => eprintln!("{said}: the daemon refused it: {e}"),
-                    Err(e) => eprintln!("{said}: {e}"),
-                }
+    if let Err(e) = std::thread::Builder::new().name("harness-ui-events".into()).spawn(move || {
+        for UiEvent { cell, handler, value } in rx {
+            let shown: String = describe(&value, a).chars().take(80).collect();
+            let said = format!("harness-native: ui event {cell} {handler} {shown}");
+            let r = Request::UiEvent { cell: text(&cell, a), handler: text(&handler, a), value };
+            match request(r, a) {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => eprintln!("{said}: the daemon refused it: {e}"),
+                Err(e) => eprintln!("{said}: {e}"),
             }
-        })
-    {
+        }
+    }) {
         eprintln!("harness-native: starting the UI events thread: {e}");
     }
     tx
@@ -232,16 +242,16 @@ fn text_of<'v>(v: &'v proto::Value, k: &str) -> &'v str {
 fn runs(limit: usize, before: Option<u64>, q: Option<&str>, a: H) -> Result<Msg, String> {
     let request = Request::Runs(RunReq::Runs { session: None, limit: Some(limit), before, q: opt_text(q, a) });
     let reply = record(request, a).map_err(|e| e.to_string())??;
-    let rows = reply.into_map().and_then(|mut m| m.remove("runs"))
-        .ok_or_else(|| "harnessd reply is missing runs".to_owned())?;
+    let rows =
+        reply.into_map().and_then(|mut m| m.remove("runs")).ok_or_else(|| "harnessd reply is missing runs".to_owned())?;
     let list = rows.as_list().ok_or_else(|| "harnessd runs is not a list".to_owned())?;
     if list.len() > limit {
         return Err(format!("harnessd returned {} runs for limit {limit}", list.len()));
     }
     let mut cursor = before;
     for (i, row) in list.iter().enumerate() {
-        let n = harness_native_model::run_number(row)
-            .ok_or_else(|| format!("harnessd runs[{i}] has an invalid run id"))?;
+        let n =
+            harness_native_model::run_number(row).ok_or_else(|| format!("harnessd runs[{i}] has an invalid run id"))?;
         if cursor.is_some_and(|b| n >= b) {
             return Err(format!("harnessd runs[{i}] r{n} did not advance the cursor"));
         }
@@ -270,7 +280,10 @@ fn harness_bin(config: &crate::config::Config) -> Result<PathBuf, String> {
     if bin.is_file() {
         Ok(bin)
     } else {
-        Err(format!("no harness binary next to {}: build it with this app (cargo build -p harness -p harness-native) or set HARNESS_BIN", exe.display()))
+        Err(format!(
+            "no harness binary next to {}: build it with this app (cargo build -p harness -p harness-native) or set HARNESS_BIN",
+            exe.display()
+        ))
     }
 }
 
@@ -481,119 +494,123 @@ impl Link {
             alloc,
         };
         let (rtt_us, pid, agent_models) = (link.rtt_us.clone(), link.pid.clone(), link.models.clone());
-        if let Err(e) = std::thread::Builder::new()
-            .name("harness-list".into())
-            .spawn(move || {
-                let mut up = None;
-                // The daemon's change feed (`watch`), while it is open; None against a daemon without one (it is polled).
-                let mut feed: Option<UnixStream> = None;
-                let mut polled = false;
-                // The last refusal shown (Msg::Refused), so an unchanged one is not sent again.
-                let mut refused_why: Option<String> = None;
-                loop {
-                    let asked = std::time::Instant::now();
-                    // Every chat too, from before the daemon's restarts (the Archive files them; opening one asks the
-                    // daemon for its log's events, resuming one sends it a message).
-                    let listed = match request(Request::List { all: false, chats: true }, a) {
-                        Ok(Ok(Reply::Sessions { sessions, models })) => {
-                            let models: BTreeMap<String, Vec<ModelChoice>> =
-                                models.iter().map(|(k, v)| (owned(k), v.iter().cloned().collect())).collect();
-                            let mut kept = agent_models.lock().unwrap_or_else(PoisonError::into_inner);
-                            if **kept != models {
-                                *kept = Arc::new(models);
-                            }
-                            Ok(sessions)
+        if let Err(e) = std::thread::Builder::new().name("harness-list".into()).spawn(move || {
+            let mut up = None;
+            // The daemon's change feed (`watch`), while it is open; None against a daemon without one (it is polled).
+            let mut feed: Option<UnixStream> = None;
+            let mut polled = false;
+            // The last refusal shown (Msg::Refused), so an unchanged one is not sent again.
+            let mut refused_why: Option<String> = None;
+            loop {
+                let asked = std::time::Instant::now();
+                // Every chat too, from before the daemon's restarts (the Archive files them; opening one asks the
+                // daemon for its log's events, resuming one sends it a message).
+                let listed = match request(Request::List { all: false, chats: true }, a) {
+                    Ok(Ok(Reply::Sessions { sessions, models })) => {
+                        let models: BTreeMap<String, Vec<ModelChoice>> =
+                            models.iter().map(|(k, v)| (owned(k), v.iter().cloned().collect())).collect();
+                        let mut kept = agent_models.lock().unwrap_or_else(PoisonError::into_inner);
+                        if **kept != models {
+                            *kept = Arc::new(models);
                         }
-                        Ok(Ok(r)) => Err((format!("list answered {}", describe(&r, a)), None)),
-                        Ok(Err(e)) => Err((e, None)),
-                        Err(e) => Err((e.to_string(), refusal(&e).map(str::to_owned))),
-                    };
-                    let state = match listed {
-                        Ok(sessions) => {
-                            rtt_us.store(u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
-                            if up != Some(LinkState::Up) {
-                                let p = if let Ok(Ok(Reply::Daemon { pid, .. })) = request(Request::Info, a) { pid } else { 0 };
-                                pid.store(p, Ordering::Relaxed);
-                            }
-                            // The model reads each row by its fields' names (the schema's SessionInfo).
-                            let records = sessions.iter().map(|session| Value::from_in(session, a));
-                            match Msg::from_records(Answer::List, records, a) {
-                                Ok(m) => tx.send(m),
-                                Err(e) => eprintln!("harness-native: list: {}", blaze_text::Shown(&e)),
-                            }
-                            // The recent shell runs, beside the sessions they ran in.
-                            match runs(RUNS, None, None, a) {
-                                Ok(m) => tx.send(m),
-                                Err(e) => eprintln!("harness-native: runs: {e}"),
-                            }
-                            LinkState::Up
-                        }
-                        // A daemon is there but cannot be spoken to: say so in the window (asked again each POLL, so
-                        // a `harness stop` and a fresh daemon bring the link up), never "connecting" forever.
-                        Err((_, Some(why))) => {
-                            if refused_why.as_deref() != Some(why.as_str()) {
-                                eprintln!("harness-native: {why}");
-                                tx.send(Msg::Refused(why.clone()));
-                                refused_why = Some(why);
-                            }
-                            LinkState::Refused
-                        }
-                        Err((e, None)) => {
-                            if up == Some(LinkState::Up) {
-                                eprintln!("harness-native: list: {e}");
-                            }
-                            if up != Some(LinkState::Connecting) {
-                                tx.send(Msg::Link(LinkState::Connecting));
-                                wake();
-                            }
-                            match ensure_daemon(&config) {
-                                Ok(()) => LinkState::Connecting,
-                                Err(e) => {
-                                    eprintln!("harness-native: {e}");
-                                    LinkState::Down
-                                }
-                            }
-                        }
-                    };
-                    if state != LinkState::Refused {
-                        refused_why = None;
+                        Ok(sessions)
                     }
-                    if up != Some(state) {
-                        tx.send(Msg::Link(state));
-                        up = Some(state);
+                    Ok(Ok(r)) => Err((format!("list answered {}", describe(&r, a)), None)),
+                    Ok(Err(e)) => Err((e, None)),
+                    Err(e) => Err((e.to_string(), refusal(&e).map(str::to_owned))),
+                };
+                let state = match listed {
+                    Ok(sessions) => {
+                        rtt_us.store(u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+                        if up != Some(LinkState::Up) {
+                            let p =
+                                if let Ok(Ok(Reply::Daemon { pid, .. })) = request(Request::Info, a) { pid } else { 0 };
+                            pid.store(p, Ordering::Relaxed);
+                        }
+                        // The model reads each row by its fields' names (the schema's SessionInfo).
+                        let records = sessions.iter().map(|session| Value::from_in(session, a));
+                        match Msg::from_records(Answer::List, records, a) {
+                            Ok(m) => tx.send(m),
+                            Err(e) => eprintln!("harness-native: list: {}", blaze_text::Shown(&e)),
+                        }
+                        // The recent shell runs, beside the sessions they ran in.
+                        match runs(RUNS, None, None, a) {
+                            Ok(m) => tx.send(m),
+                            Err(e) => eprintln!("harness-native: runs: {e}"),
+                        }
+                        LinkState::Up
                     }
-                    wake();
-                    if state != LinkState::Up {
-                        // A daemon that comes back may be a newer one: try its feed again.
-                        (feed, polled) = (None, false);
-                        let _ = poked.recv_timeout(POLL);
+                    // A daemon is there but cannot be spoken to: say so in the window (asked again each POLL, so
+                    // a `harness stop` and a fresh daemon bring the link up), never "connecting" forever.
+                    Err((_, Some(why))) => {
+                        if refused_why.as_deref() != Some(why.as_str()) {
+                            eprintln!("harness-native: {why}");
+                            tx.send(Msg::Refused(why.clone()));
+                            refused_why = Some(why);
+                        }
+                        LinkState::Refused
+                    }
+                    Err((e, None)) => {
+                        if up == Some(LinkState::Up) {
+                            eprintln!("harness-native: list: {e}");
+                        }
+                        if up != Some(LinkState::Connecting) {
+                            tx.send(Msg::Link(LinkState::Connecting));
+                            wake();
+                        }
+                        match ensure_daemon(&config) {
+                            Ok(()) => LinkState::Connecting,
+                            Err(e) => {
+                                eprintln!("harness-native: {e}");
+                                LinkState::Down
+                            }
+                        }
+                    }
+                };
+                if state != LinkState::Refused {
+                    refused_why = None;
+                }
+                if up != Some(state) {
+                    tx.send(Msg::Link(state));
+                    up = Some(state);
+                }
+                wake();
+                if state != LinkState::Up {
+                    // A daemon that comes back may be a newer one: try its feed again.
+                    (feed, polled) = (None, false);
+                    let _ = poked.recv_timeout(POLL);
+                    continue;
+                }
+                // The daemon pushes a change event (a session or run came, went, or changed its status, title or
+                // busyness): ask for the list again only then. Its events coalesce, so a burst asks once.
+                if feed.is_none() && !polled {
+                    feed = watch_feed(a);
+                    polled = feed.is_none();
+                    if feed.is_some() {
+                        // Ask once more: a change made before the feed opened is in this answer.
                         continue;
                     }
-                    // The daemon pushes a change event (a session or run came, went, or changed its status, title or
-                    // busyness): ask for the list again only then. Its events coalesce, so a burst asks once.
-                    if feed.is_none() && !polled {
-                        feed = watch_feed(a);
-                        polled = feed.is_none();
-                        if feed.is_some() {
-                            // Ask once more: a change made before the feed opened is in this answer.
-                            continue;
-                        }
-                    }
-                    match feed.as_mut() {
-                        Some(s) => match recv(s, a) {
-                            Ok(Down::Changed { .. }) => {}
-                            Ok(Down::Hello { .. } | Down::Reply(_) | Down::Error { .. } | Down::Exit { .. } | Down::Ui { .. })
-                            | Err(_) => feed = None,
-                        },
-                        None => {
-                            // An older daemon: poll, woken early by a spawn or a kill so the tree follows at once.
-                            let _ = poked.recv_timeout(POLL);
-                        }
-                    }
-                    while poked.try_recv().is_ok() {}
                 }
-            })
-        {
+                match feed.as_mut() {
+                    Some(s) => match recv(s, a) {
+                        Ok(Down::Changed { .. }) => {}
+                        Ok(
+                            Down::Hello { .. }
+                            | Down::Reply(_)
+                            | Down::Error { .. }
+                            | Down::Exit { .. }
+                            | Down::Ui { .. },
+                        )
+                        | Err(_) => feed = None,
+                    },
+                    None => {
+                        // An older daemon: poll, woken early by a spawn or a kill so the tree follows at once.
+                        let _ = poked.recv_timeout(POLL);
+                    }
+                }
+                while poked.try_recv().is_ok() {}
+            }
+        }) {
             let why = format!("starting the daemon list thread: {e}");
             eprintln!("harness-native: {why}");
             link.tx.send(Msg::Refused(why));
@@ -632,7 +649,11 @@ impl Link {
 
     /// The bytes run `r{run}`'s output (its stage `stage`) has carried since launch.
     pub fn run_bytes(&self, run: u64, stage: Option<u32>) -> u64 {
-        self.run_bytes.lock().unwrap_or_else(PoisonError::into_inner).get(&(run, stage)).map_or(0, |c| c.load(Ordering::Relaxed))
+        self.run_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(run, stage))
+            .map_or(0, |c| c.load(Ordering::Relaxed))
     }
 
     pub fn attached(&self, id: u64) -> bool {
@@ -666,78 +687,76 @@ impl Link {
         self.streams.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (generation, Arc::new(Mutex::new(w))));
         let (tx, wake, streams) = (self.tx.clone(), self.wake.clone(), self.streams.clone());
         let counted = self.bytes.lock().unwrap_or_else(PoisonError::into_inner).entry(id).or_default().clone();
-        if let Err(e) = std::thread::Builder::new()
-            .name(format!("harness-attach-{id}"))
-            .spawn(move || {
-                let mut s = std::io::BufReader::with_capacity(256 * 1024, s);
-                // Keep the reply deadline until the daemon accepts. A refused or
-                // incomplete handshake must release both descriptors even if the peer stays open.
-                let attached = match recv(&mut s, a) {
-                    Ok(Down::Reply(Reply::Attached { .. })) => match s.get_ref().set_read_timeout(None) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            eprintln!("harness-native: clearing attach timeout for {id}: {e}");
-                            false
-                        }
-                    },
-                    other => {
-                        eprintln!("harness-native: attach {id}: {}", said(&other, a));
+        if let Err(e) = std::thread::Builder::new().name(format!("harness-attach-{id}")).spawn(move || {
+            let mut s = std::io::BufReader::with_capacity(256 * 1024, s);
+            // Keep the reply deadline until the daemon accepts. A refused or
+            // incomplete handshake must release both descriptors even if the peer stays open.
+            let attached = match recv(&mut s, a) {
+                Ok(Down::Reply(Reply::Attached { .. })) => match s.get_ref().set_read_timeout(None) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("harness-native: clearing attach timeout for {id}: {e}");
                         false
                     }
-                };
-                // A chat's events, as whole frames, gathered while more are already read (a history comes as one batch).
-                let mut events = Vec::new();
-                let live = || streams.lock().unwrap_or_else(PoisonError::into_inner)
-                    .get(&id).is_some_and(|(g, _)| *g == generation);
-                while attached {
-                    let got = frame_io::read(&mut s, a);
-                    if let Ok(Some((T_EVENT, body))) = &got {
-                        events.extend_from_slice(&frame::head(T_EVENT, body.len()));
-                        events.extend_from_slice(body);
-                        if !s.buffer().is_empty() && events.len() < 256 * 1024 {
-                            continue;
-                        }
+                },
+                other => {
+                    eprintln!("harness-native: attach {id}: {}", said(&other, a));
+                    false
+                }
+            };
+            // A chat's events, as whole frames, gathered while more are already read (a history comes as one batch).
+            let mut events = Vec::new();
+            let live = || {
+                streams.lock().unwrap_or_else(PoisonError::into_inner).get(&id).is_some_and(|(g, _)| *g == generation)
+            };
+            while attached {
+                let got = frame_io::read(&mut s, a);
+                if let Ok(Some((T_EVENT, body))) = &got {
+                    events.extend_from_slice(&frame::head(T_EVENT, body.len()));
+                    events.extend_from_slice(body);
+                    if !s.buffer().is_empty() && events.len() < 256 * 1024 {
+                        continue;
                     }
-                    if !events.is_empty() {
-                        counted.fetch_add(u64::try_from(events.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
-                        if !post_stream(&tx, &wake, &live, Msg::Data { id, bytes: core::mem::take(&mut events) }) {
+                }
+                if !events.is_empty() {
+                    counted.fetch_add(u64::try_from(events.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
+                    if !post_stream(&tx, &wake, &live, Msg::Data { id, bytes: core::mem::take(&mut events) }) {
+                        break;
+                    }
+                }
+                match got {
+                    Ok(Some((T_EVENT, _))) => {}
+                    Ok(Some((T_DATA, body))) => {
+                        counted.fetch_add(u64::try_from(body.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
+                        if !post_stream(&tx, &wake, &live, Msg::Data { id, bytes: body.to_vec() }) {
                             break;
                         }
                     }
-                    match got {
-                        Ok(Some((T_EVENT, _))) => {}
-                        Ok(Some((T_DATA, body))) => {
-                            counted.fetch_add(u64::try_from(body.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
-                            if !post_stream(&tx, &wake, &live, Msg::Data { id, bytes: body.to_vec() }) {
+                    Ok(Some((T_CBOR, body))) => match decode_down(&body, a) {
+                        Ok(Down::Exit { code }) => {
+                            if !post_stream(&tx, &wake, &live, Msg::Exit { id, code }) {
                                 break;
                             }
                         }
-                        Ok(Some((T_CBOR, body))) => match decode_down(&body, a) {
-                            Ok(Down::Exit { code }) => {
-                                if !post_stream(&tx, &wake, &live, Msg::Exit { id, code }) {
-                                    break;
-                                }
-                            }
-                            other => eprintln!("harness-native: attach {id}: {}", said(&other, a)),
-                        },
-                        Ok(Some((t, _))) => eprintln!("harness-native: attach {id}: a frame of type {t}"),
-                        Ok(None) => break,
-                        Err(e) => {
-                            eprintln!("harness-native: attach {id}: {e}");
-                            break;
-                        }
+                        other => eprintln!("harness-native: attach {id}: {}", said(&other, a)),
+                    },
+                    Ok(Some((t, _))) => eprintln!("harness-native: attach {id}: a frame of type {t}"),
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!("harness-native: attach {id}: {e}");
+                        break;
                     }
-                    wake();
                 }
-                let mut map = streams.lock().unwrap_or_else(PoisonError::into_inner);
-                if map.get(&id).is_some_and(|(g, _)| *g == generation) {
-                    map.remove(&id);
-                    drop(map);
-                    tx.send(Msg::Detached { id });
-                    wake();
-                }
-            })
-        {
+                wake();
+            }
+            let mut map = streams.lock().unwrap_or_else(PoisonError::into_inner);
+            if map.get(&id).is_some_and(|(g, _)| *g == generation) {
+                map.remove(&id);
+                drop(map);
+                tx.send(Msg::Detached { id });
+                wake();
+            }
+        }) {
             let mut map = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
             if map.get(&id).is_some_and(|(g, _)| *g == generation) {
                 map.remove(&id);
@@ -856,7 +875,10 @@ impl Link {
         let (a, poke) = (self.alloc, self.poke.clone());
         std::thread::spawn(move || {
             let what = format!("model {model:?} effort {effort:?}");
-            match request(Request::SetModel { id, model: opt_text(model.as_deref(), a), effort: opt_text(effort.as_deref(), a) }, a) {
+            match request(
+                Request::SetModel { id, model: opt_text(model.as_deref(), a), effort: opt_text(effort.as_deref(), a) },
+                a,
+            ) {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => eprintln!("harness-native: set-model {id} ({what}): {e}"),
                 Err(e) => eprintln!("harness-native: set-model {id} ({what}): {e}"),
@@ -991,7 +1013,8 @@ impl Link {
     pub fn chat_interrupt(&self, id: u64) {
         let a = self.alloc;
         std::thread::spawn(move || {
-            let r = Request::Rpc { id: text(&format!("s{id}"), a), method: text("interrupt", a), args: proto::Value::Null };
+            let r =
+                Request::Rpc { id: text(&format!("s{id}"), a), method: text("interrupt", a), args: proto::Value::Null };
             match request(r, a) {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => eprintln!("harness-native: interrupt {id}: {e}"),
@@ -1066,60 +1089,66 @@ impl Link {
         let generation = GEN.fetch_add(1, Ordering::Relaxed);
         self.run_watch.lock().unwrap_or_else(PoisonError::into_inner).insert((run, stage), generation);
         let (a, tx, wake, watches) = (self.alloc, self.tx.clone(), self.wake.clone(), self.run_watch.clone());
-        let counted = self.run_bytes.lock().unwrap_or_else(PoisonError::into_inner).entry((run, stage)).or_default().clone();
-        let current = move || watches.lock().unwrap_or_else(PoisonError::into_inner).get(&(run, stage)) == Some(&generation);
-        if let Err(e) = std::thread::Builder::new()
-            .name(format!("harness-run-r{run}"))
-            .spawn(move || {
-                let live = || current();
-                let send = |err: bool, data: &str| {
-                    if !data.is_empty() {
-                        counted.fetch_add(u64::try_from(data.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
-                        let msg = Msg::RunData {
-                            run,
-                            stage,
-                            err,
-                            bytes: data.as_bytes().to_vec(),
-                        };
-                        if post_stream(&tx, &wake, &live, msg) {
-                            wake();
-                        }
+        let counted =
+            self.run_bytes.lock().unwrap_or_else(PoisonError::into_inner).entry((run, stage)).or_default().clone();
+        let current =
+            move || watches.lock().unwrap_or_else(PoisonError::into_inner).get(&(run, stage)) == Some(&generation);
+        if let Err(e) = std::thread::Builder::new().name(format!("harness-run-r{run}")).spawn(move || {
+            let live = || current();
+            let send = |err: bool, data: &str| {
+                if !data.is_empty() {
+                    counted.fetch_add(u64::try_from(data.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
+                    let msg = Msg::RunData { run, stage, err, bytes: data.as_bytes().to_vec() };
+                    if post_stream(&tx, &wake, &live, msg) {
+                        wake();
                     }
-                };
-                if follow(run, stage, "ordered", &live, |v| {
+                }
+            };
+            if follow(
+                run,
+                stage,
+                "ordered",
+                &live,
+                |v| {
                     for c in v.get("chunks").and_then(proto::Value::as_list).unwrap_or(&[]) {
                         send(c.get("err").and_then(proto::Value::as_bool) == Some(true), text_of(c, "data"));
                     }
-                }, a) {
-                    return;
-                }
-                let err_side = {
-                    let (tx, wake, current) = (tx.clone(), wake.clone(), current.clone());
-                    std::thread::spawn(move || {
-                        follow(run, stage, "err", &current, |v| {
+                },
+                a,
+            ) {
+                return;
+            }
+            let err_side = {
+                let (tx, wake, current) = (tx.clone(), wake.clone(), current.clone());
+                std::thread::spawn(move || {
+                    follow(
+                        run,
+                        stage,
+                        "err",
+                        &current,
+                        |v| {
                             let data = text_of(v, "data");
                             if !data.is_empty() {
-                                let msg = Msg::RunData {
-                                    run,
-                                    stage,
-                                    err: true,
-                                    bytes: data.as_bytes().to_vec(),
-                                };
+                                let msg = Msg::RunData { run, stage, err: true, bytes: data.as_bytes().to_vec() };
                                 if post_stream(&tx, &wake, &current, msg) {
                                     wake();
                                 }
                             }
-                        }, a);
-                    })
-                };
-                follow(run, stage, "out", &live, |v| send(false, text_of(v, "data")), a);
-                if let Err(payload) = err_side.join() {
-                    let reason = payload.downcast_ref::<String>().map(String::as_str)
-                        .or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("non-text panic");
-                    eprintln!("harness-native: run {run} stage {stage:?} stderr reader panicked: {reason}");
-                }
-            })
-        {
+                        },
+                        a,
+                    );
+                })
+            };
+            follow(run, stage, "out", &live, |v| send(false, text_of(v, "data")), a);
+            if let Err(payload) = err_side.join() {
+                let reason = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-text panic");
+                eprintln!("harness-native: run {run} stage {stage:?} stderr reader panicked: {reason}");
+            }
+        }) {
             let mut watches = self.run_watch.lock().unwrap_or_else(PoisonError::into_inner);
             if watches.get(&(run, stage)) == Some(&generation) {
                 watches.remove(&(run, stage));

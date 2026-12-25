@@ -12,12 +12,12 @@ use blaze_int::Cast;
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
+use crate::gpu::{
+    AirGpuModule, AirGpuTy, EffectMask, EventOp, FusedSink, FusedStage, NodeId, NodeKind, RangeU32, RegionId, ScalarTy,
+    Uniformity, ValDef, ValId,
+};
 use crate::numeric::{u64_from_u32, usize_to_u32_sat};
 use crate::verify::{GpuAirVerifyError, VerifiedGpuAir, verify_module};
-use crate::gpu::{
-    AirGpuModule, AirGpuTy, EffectMask, EventOp, FusedSink, FusedStage, NodeId, NodeKind,
-    RangeU32, RegionId, ScalarTy, Uniformity, ValDef, ValId,
-};
 
 /// Maximum number of combinator stages fused into one [`NodeKind::FusedPipeline`].
 pub const MAX_FUSED_STAGES: usize = 32;
@@ -232,10 +232,7 @@ impl TileEdge {
         let n = if n == 0 { 1 } else { u64_from_u32(n) };
         let k = if k == 0 { 1 } else { u64_from_u32(k) };
         let st = if self.stages == 0 { 1 } else { Cast::<u8, u64>::widen(self.stages) };
-        m.saturating_mul(n)
-            .saturating_mul(k)
-            .saturating_mul(u64_from_u32(self.elem_bytes))
-            .saturating_mul(st)
+        m.saturating_mul(n).saturating_mul(k).saturating_mul(u64_from_u32(self.elem_bytes)).saturating_mul(st)
     }
 
     /// Global HBM/DRAM traffic incurred if this edge is NOT fused (producer write + consumer read).
@@ -287,12 +284,7 @@ impl TileTrafficPlan {
     /// Creates an empty Welder tile-traffic plan seeded with sink tile dimensions `root_tile`.
     #[inline]
     pub const fn new(root_tile: [u32; 3]) -> Self {
-        Self {
-            edges: [TileEdge::EMPTY; MAX_TILE_EDGES],
-            edge_count: 0,
-            root_tile,
-            propagated: false,
-        }
+        Self { edges: [TileEdge::EMPTY; MAX_TILE_EDGES], edge_count: 0, root_tile, propagated: false }
     }
 
     /// Number of edges currently recorded in the tile-graph plan.
@@ -362,13 +354,7 @@ impl TileTrafficPlan {
 
             if let Some(slot) = self.edges.get_mut(i) {
                 slot.tile_dims = match level {
-                    MemLevel::Register => {
-                        if requires_shared {
-                            [m, n, 1]
-                        } else {
-                            [1, 1, 1]
-                        }
-                    }
+                    MemLevel::Register => if requires_shared { [m, n, 1] } else { [1, 1, 1] },
                     MemLevel::Tmem => [m, n, 1],
                     MemLevel::Smem => [m, n, k.max(rk)],
                     MemLevel::Hbm => [m, n, k],
@@ -393,8 +379,7 @@ impl TileTrafficPlan {
             let raw_bytes = edge.unfused_hbm_bytes();
             let unfused_eff = raw_bytes.saturating_add(target.launch_overhead_bytes);
             unfused_hbm_bytes = unfused_hbm_bytes.saturating_add(raw_bytes);
-            unfused_cost_fs =
-                unfused_cost_fs.saturating_add(bytes_to_fs(unfused_eff, target.hbm_bw_gbps));
+            unfused_cost_fs = unfused_cost_fs.saturating_add(bytes_to_fs(unfused_eff, target.hbm_bw_gbps));
 
             let footprint = edge.tile_footprint_bytes();
             match edge.level {
@@ -403,29 +388,25 @@ impl TileTrafficPlan {
                         fits_capacity = false;
                     }
                     reg_bytes_used = reg_bytes_used.saturating_add(footprint);
-                    fused_cost_fs =
-                        fused_cost_fs.saturating_add(bytes_to_fs(raw_bytes, target.reg_bw_gbps));
+                    fused_cost_fs = fused_cost_fs.saturating_add(bytes_to_fs(raw_bytes, target.reg_bw_gbps));
                 }
                 MemLevel::Tmem => {
                     if !target.supports_level(MemLevel::Tmem) {
                         fits_capacity = false;
                     }
                     tmem_bytes_used = tmem_bytes_used.saturating_add(footprint);
-                    fused_cost_fs =
-                        fused_cost_fs.saturating_add(bytes_to_fs(raw_bytes, target.tmem_bw_gbps));
+                    fused_cost_fs = fused_cost_fs.saturating_add(bytes_to_fs(raw_bytes, target.tmem_bw_gbps));
                 }
                 MemLevel::Smem => {
                     if !target.supports_level(MemLevel::Smem) {
                         fits_capacity = false;
                     }
                     smem_bytes_used = smem_bytes_used.saturating_add(footprint);
-                    fused_cost_fs =
-                        fused_cost_fs.saturating_add(bytes_to_fs(raw_bytes, target.smem_bw_gbps));
+                    fused_cost_fs = fused_cost_fs.saturating_add(bytes_to_fs(raw_bytes, target.smem_bw_gbps));
                 }
                 MemLevel::Hbm => {
                     fused_hbm_bytes = fused_hbm_bytes.saturating_add(raw_bytes);
-                    fused_cost_fs =
-                        fused_cost_fs.saturating_add(bytes_to_fs(unfused_eff, target.hbm_bw_gbps));
+                    fused_cost_fs = fused_cost_fs.saturating_add(bytes_to_fs(unfused_eff, target.hbm_bw_gbps));
                 }
             }
         }
@@ -476,10 +457,7 @@ pub fn score_fusion_traffic(plan: &TileTrafficPlan, target: &TargetMemHierarchy)
 
 /// Selects the highest-bandwidth legal [`MemLevel`] (`Register` -> `Tmem` -> `Smem` -> `Hbm`)
 /// for all edges in `plan` that fits `target` capacities and strictly reduces memory traffic.
-pub fn select_best_mem_level(
-    plan: &mut TileTrafficPlan,
-    target: &TargetMemHierarchy,
-) -> (MemLevel, TrafficScore) {
+pub fn select_best_mem_level(plan: &mut TileTrafficPlan, target: &TargetMemHierarchy) -> (MemLevel, TrafficScore) {
     let mut best_level = MemLevel::Hbm;
     let mut best_score = TrafficScore::default();
     let mut found = false;
@@ -513,8 +491,7 @@ const fn bytes_to_fs(bytes: u64, bw_gbps: u64) -> u64 {
     if bw_gbps == 0 {
         return u64::MAX;
     }
-    let fs = Cast::<u64, u128>::widen(bytes).saturating_mul(1_000_000)
-        / Cast::<u64, u128>::widen(bw_gbps);
+    let fs = Cast::<u64, u128>::widen(bytes).saturating_mul(1_000_000) / Cast::<u64, u128>::widen(bw_gbps);
     if fs > Cast::<u64, u128>::widen(u64::MAX) {
         u64::MAX
     } else if fs == 0 {
@@ -668,23 +645,19 @@ pub fn fuse_module_for_target(
 
         // First scan: detect fusible chains terminating at `Reduce` or `Scan` inside `rid`,
         // and gate each chain with Welder's `SetConnect`/`Propagate` tile-traffic cost model.
-        let mut chains =
-            LinearGuard::new(CompactVec::<FusibleChain>::new(), |v| v.drop_with(alloc));
+        let mut chains = LinearGuard::new(CompactVec::<FusibleChain>::new(), |v| v.drop_with(alloc));
         for (pos, &nid) in region_nodes.iter().enumerate() {
             if node_dead.as_slice().get(nid.index()).copied().unwrap_or(false) {
                 continue;
             }
-            if let Some(mut chain) =
-                try_match_chain(&out, rid, pos, nid, use_counts.as_slice(), node_dead.as_slice())
-            {
+            if let Some(mut chain) = try_match_chain(&out, rid, pos, nid, use_counts.as_slice(), node_dead.as_slice()) {
                 if chain_crosses_internal_event(&out, &chain) {
                     continue;
                 }
                 let mut plan = build_chain_traffic_plan(&chain, region_tile);
                 let (selected_level, score) = select_best_mem_level(&mut plan, target);
                 if selected_level == MemLevel::Hbm || !score.profitable {
-                    stats.fusions_rejected_by_cost =
-                        stats.fusions_rejected_by_cost.saturating_add(1);
+                    stats.fusions_rejected_by_cost = stats.fusions_rejected_by_cost.saturating_add(1);
                     continue;
                 }
                 chain.selected_level = selected_level;
@@ -721,9 +694,7 @@ pub fn fuse_module_for_target(
                 let out_unif = out.val_uniformity(old_sink_out).ok_or(invalid_node)?;
                 let sink_policy = *out.node_policies().get(nid.index()).ok_or(invalid_node)?;
                 // Reserve every compact table before assigning a node or value ID.
-                let capacity = |err| {
-                    FuseError::table_allocation(err, "fused pipeline exceeds AIR table capacity")
-                };
+                let capacity = |err| FuseError::table_allocation(err, "fused pipeline exceeds AIR table capacity");
                 out.fused_stages.try_reserve(stage_slice.len()).map_err(capacity)?;
                 out.nodes.try_reserve(1).map_err(capacity)?;
                 out.vals.try_reserve(2).map_err(capacity)?;
@@ -731,9 +702,7 @@ pub fn fuse_module_for_target(
                 let stage_range = out.push_fused_stages(stage_slice);
                 let effects = match chain.sink {
                     FusedSink::Reduce { .. } => EffectMask::READ_MEM,
-                    FusedSink::Scan { .. } | FusedSink::Store { .. } => {
-                        EffectMask::READ_MEM | EffectMask::WRITE_MEM
-                    }
+                    FusedSink::Scan { .. } | FusedSink::Store { .. } => EffectMask::READ_MEM | EffectMask::WRITE_MEM,
                 };
                 let fused_nid = out.push_node(
                     NodeKind::FusedPipeline {
@@ -748,10 +717,7 @@ pub fn fuse_module_for_target(
                     effects,
                     out_unif,
                     sink_policy,
-                    &[
-                        (out_ty, out_unif, EffectMask::PURE),
-                        (AirGpuTy::State, Uniformity::Uniform, effects),
-                    ],
+                    &[(out_ty, out_unif, EffectMask::PURE), (AirGpuTy::State, Uniformity::Uniform, effects)],
                 );
                 let &[new_val, new_state] = out.node_outputs(fused_nid) else {
                     return Err(FuseError::Verify(GpuAirVerifyError::ArityMismatch {
@@ -788,8 +754,7 @@ pub fn fuse_module_for_target(
                 // Total stages = upstream combinators (Map/Filter) + terminal sink (Reduce/Scan).
                 let total_stages = usize_to_u32_sat(chain.stage_count).saturating_add(1);
                 stats.fused_stages = stats.fused_stages.saturating_add(total_stages);
-                stats.loops_eliminated =
-                    stats.loops_eliminated.saturating_add(total_stages.saturating_sub(1));
+                stats.loops_eliminated = stats.loops_eliminated.saturating_add(total_stages.saturating_sub(1));
                 stats.pipelines_created = stats.pipelines_created.saturating_add(1);
                 stats.hbm_bytes_saved = stats.hbm_bytes_saved.saturating_add(chain.hbm_bytes_saved);
                 stats.last_selected_level = Some(chain.selected_level);
@@ -800,9 +765,9 @@ pub fn fuse_module_for_target(
             }
         }
 
-        out.node_pool.try_reserve(new_nodes.len()).map_err(|err| {
-            FuseError::table_allocation(err, "fused region exceeds AIR node pool capacity")
-        })?;
+        out.node_pool
+            .try_reserve(new_nodes.len())
+            .map_err(|err| FuseError::table_allocation(err, "fused region exceeds AIR node pool capacity"))?;
         let new_range = out.push_node_list(new_nodes.as_slice());
         if let Some(slot) = out.regions.column_mut::<2>().get_mut(r_idx) {
             *slot = new_range;
@@ -827,14 +792,7 @@ fn build_chain_traffic_plan(chain: &FusibleChain, region_tile: [u32; 3]) -> Tile
     let total_elems = u64::from(chain.len);
     if let Some(edge_slice) = chain.edges.get(..chain.edge_count) {
         for &(prod, cons, elem_bytes) in edge_slice {
-            plan.add_edge(TileEdge::new(
-                prod,
-                cons,
-                elem_bytes,
-                total_elems,
-                stages,
-                requires_shared,
-            ));
+            plan.add_edge(TileEdge::new(prod, cons, elem_bytes, total_elems, stages, requires_shared));
         }
     }
     plan
@@ -924,9 +882,7 @@ fn try_match_chain(
     let region_nodes = module.region_nodes(region);
 
     loop {
-        let ValDef::NodeOutput { node: prod_nid, output: 0 } =
-            *module.val_defs().get(cur_stream.index())?
-        else {
+        let ValDef::NodeOutput { node: prod_nid, output: 0 } = *module.val_defs().get(cur_stream.index())? else {
             return None;
         };
         if node_dead.get(prod_nid.index()).copied().unwrap_or(true) {
@@ -989,26 +945,20 @@ fn try_match_chain(
                 {
                     return None;
                 }
-                let ValDef::NodeOutput { node: lhs_n, output: 0 } =
-                    *module.val_defs().get(lhs.index())?
-                else {
+                let ValDef::NodeOutput { node: lhs_n, output: 0 } = *module.val_defs().get(lhs.index())? else {
                     return None;
                 };
-                let ValDef::NodeOutput { node: rhs_n, output: 0 } =
-                    *module.val_defs().get(rhs.index())?
-                else {
+                let ValDef::NodeOutput { node: rhs_n, output: 0 } = *module.val_defs().get(rhs.index())? else {
                     return None;
                 };
                 let prefix = region_nodes.get(..prod_pos)?;
                 let lhs_pos = prefix.iter().position(|&n| n == lhs_n)?;
                 let rhs_pos = prefix.iter().position(|&n| n == rhs_n)?;
-                let NodeKind::Source { buf: buf_a, len: len_a, elem: elem_a, state: s_a } =
-                    module.node_kind(lhs_n)?
+                let NodeKind::Source { buf: buf_a, len: len_a, elem: elem_a, state: s_a } = module.node_kind(lhs_n)?
                 else {
                     return None;
                 };
-                let NodeKind::Source { buf: buf_b, len: len_b, elem: elem_b, state: s_b } =
-                    module.node_kind(rhs_n)?
+                let NodeKind::Source { buf: buf_b, len: len_b, elem: elem_b, state: s_b } = module.node_kind(rhs_n)?
                 else {
                     return None;
                 };
@@ -1026,13 +976,7 @@ fn try_match_chain(
                     return None;
                 };
                 // Ensure `out_state_old` is not consumed by any intervening node before `sink_pos`.
-                if state_used_between(
-                    module,
-                    region_nodes,
-                    last_src_pos + 1,
-                    sink_pos,
-                    out_state_old,
-                ) {
+                if state_used_between(module, region_nodes, last_src_pos + 1, sink_pos, out_state_old) {
                     return None;
                 }
                 *dead_nodes.get_mut(dead_count)? = prod_nid;
@@ -1050,15 +994,11 @@ fn try_match_chain(
                 rev_edge_count += 1;
 
                 let mut stages = [FusedStage::Map { region: RegionId(0) }; MAX_FUSED_STAGES];
-                for (slot, &src_stage) in
-                    stages.iter_mut().zip(rev_stages.get(..rev_count)?.iter().rev())
-                {
+                for (slot, &src_stage) in stages.iter_mut().zip(rev_stages.get(..rev_count)?.iter().rev()) {
                     *slot = src_stage;
                 }
                 let mut edges = [(NodeId(0), NodeId(0), 4u32); MAX_FUSED_STAGES + 3];
-                for (slot, &src_edge) in
-                    edges.iter_mut().zip(rev_edges.get(..rev_edge_count)?.iter().rev())
-                {
+                for (slot, &src_edge) in edges.iter_mut().zip(rev_edges.get(..rev_edge_count)?.iter().rev()) {
                     *slot = src_edge;
                 }
                 return Some(FusibleChain {
@@ -1093,15 +1033,11 @@ fn try_match_chain(
                 rev_edge_count += 1;
 
                 let mut stages = [FusedStage::Map { region: RegionId(0) }; MAX_FUSED_STAGES];
-                for (slot, &src_stage) in
-                    stages.iter_mut().zip(rev_stages.get(..rev_count)?.iter().rev())
-                {
+                for (slot, &src_stage) in stages.iter_mut().zip(rev_stages.get(..rev_count)?.iter().rev()) {
                     *slot = src_stage;
                 }
                 let mut edges = [(NodeId(0), NodeId(0), 4u32); MAX_FUSED_STAGES + 3];
-                for (slot, &src_edge) in
-                    edges.iter_mut().zip(rev_edges.get(..rev_edge_count)?.iter().rev())
-                {
+                for (slot, &src_edge) in edges.iter_mut().zip(rev_edges.get(..rev_edge_count)?.iter().rev()) {
                     *slot = src_edge;
                 }
                 return Some(FusibleChain {
@@ -1157,13 +1093,7 @@ fn try_match_chain(
 }
 
 /// Returns `true` if any node in `region_nodes[from..to]` references `state`.
-fn state_used_between(
-    module: &AirGpuModule,
-    region_nodes: &[NodeId],
-    from: usize,
-    to: usize,
-    state: ValId,
-) -> bool {
+fn state_used_between(module: &AirGpuModule, region_nodes: &[NodeId], from: usize, to: usize, state: ValId) -> bool {
     let Some(window) = region_nodes.get(from..to) else {
         return false;
     };
@@ -1235,8 +1165,7 @@ fn apply_val_remaps(module: &mut AirGpuModule, remap: &[ValId]) {
                 *if_true = resolve_val(remap, *if_true);
                 *if_false = resolve_val(remap, *if_false);
             }
-            NodeKind::Load { buf, idx, state }
-            | NodeKind::SoaField { base: buf, idx, state, .. } => {
+            NodeKind::Load { buf, idx, state } | NodeKind::SoaField { base: buf, idx, state, .. } => {
                 *buf = resolve_val(remap, *buf);
                 *idx = resolve_val(remap, *idx);
                 *state = resolve_val(remap, *state);
@@ -1280,9 +1209,7 @@ fn apply_val_remaps(module: &mut AirGpuModule, remap: &[ValId]) {
                 *buf = resolve_val(remap, *buf);
                 *state = resolve_val(remap, *state);
             }
-            NodeKind::Map { input, .. }
-            | NodeKind::Filter { input, .. }
-            | NodeKind::Tile { input, .. } => {
+            NodeKind::Map { input, .. } | NodeKind::Filter { input, .. } | NodeKind::Tile { input, .. } => {
                 *input = resolve_val(remap, *input);
             }
             NodeKind::Zip { lhs, rhs } => {
@@ -1328,9 +1255,7 @@ fn apply_val_remaps(module: &mut AirGpuModule, remap: &[ValId]) {
     for n_idx in 0..n_count {
         let range = match module.node_kinds().get(n_idx).copied() {
             Some(NodeKind::If { inputs, .. } | NodeKind::Switch { inputs, .. }) => Some(inputs),
-            Some(NodeKind::For { init_vals, .. } | NodeKind::While { init_vals, .. }) => {
-                Some(init_vals)
-            }
+            Some(NodeKind::For { init_vals, .. } | NodeKind::While { init_vals, .. }) => Some(init_vals),
             Some(
                 NodeKind::ConstI32(_)
                 | NodeKind::ConstU32(_)

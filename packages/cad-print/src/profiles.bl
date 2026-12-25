@@ -119,45 +119,23 @@ const NO_EXCLUSIONS: &[ExclusionZone] = &[];
 
 /// Bambu X1C / P1S / P1P front-left filament cutter exclusion + rear purge chute keep-out.
 const BAMBU_256_EXCLUSIONS: &[ExclusionZone] = &[
-    ExclusionZone {
-        name: "front-left filament cutter",
-        min: [mm(0), mm(0), mm(0)],
-        max: [mm(18), mm(28), mm(256)],
-    },
-    ExclusionZone {
-        name: "rear purge wiper margin",
-        min: [mm(180), mm(248), mm(0)],
-        max: [mm(256), mm(256), mm(256)],
-    },
+    ExclusionZone { name: "front-left filament cutter", min: [mm(0), mm(0), mm(0)], max: [mm(18), mm(28), mm(256)] },
+    ExclusionZone { name: "rear purge wiper margin", min: [mm(180), mm(248), mm(0)], max: [mm(256), mm(256), mm(256)] },
 ];
 
 /// Bambu H2D dual-nozzle left/right single-nozzle parking exclusion strips.
 const BAMBU_H2D_EXCLUSIONS: &[ExclusionZone] = &[
-    ExclusionZone {
-        name: "left nozzle parking zone",
-        min: [mm(0), mm(0), mm(0)],
-        max: [mm(25), mm(320), mm(325)],
-    },
-    ExclusionZone {
-        name: "right nozzle parking zone",
-        min: [mm(325), mm(0), mm(0)],
-        max: [mm(350), mm(320), mm(325)],
-    },
+    ExclusionZone { name: "left nozzle parking zone", min: [mm(0), mm(0), mm(0)], max: [mm(25), mm(320), mm(325)] },
+    ExclusionZone { name: "right nozzle parking zone", min: [mm(325), mm(0), mm(0)], max: [mm(350), mm(320), mm(325)] },
 ];
 
 /// Prusa XL front calibration/wipe strip.
-const PRUSA_XL_EXCLUSIONS: &[ExclusionZone] = &[ExclusionZone {
-    name: "front purge line strip",
-    min: [mm(0), mm(0), mm(0)],
-    max: [mm(360), mm(8), mm(4)],
-}];
+const PRUSA_XL_EXCLUSIONS: &[ExclusionZone] =
+    &[ExclusionZone { name: "front purge line strip", min: [mm(0), mm(0), mm(0)], max: [mm(360), mm(8), mm(4)] }];
 
 /// Formlabs Form 4 perimeter tank gasket keep-out.
-const FORM4_EXCLUSIONS: &[ExclusionZone] = &[ExclusionZone {
-    name: "front tank margin",
-    min: [mm(0), mm(0), mm(0)],
-    max: [mm(200), mm(4), mm(210)],
-}];
+const FORM4_EXCLUSIONS: &[ExclusionZone] =
+    &[ExclusionZone { name: "front tank margin", min: [mm(0), mm(0), mm(0)], max: [mm(200), mm(4), mm(210)] }];
 
 /// Catalog entries share the standard FDM nozzle and layer unless specified.
 #[blaze::args]
@@ -211,90 +189,195 @@ const PRUSA_MMU: SwapProfile = SwapProfile { slots: 5, purge_mm3: 50.0, seconds:
 /// Shipped table of 18 desktop, prosumer, and industrial 3D printers.
 pub const PRINTERS: [PrinterProfile; 18] = [
     printer(PrinterOpts {
-        id: PrinterId::BambuX1C, name: "Bambu Lab X1-Carbon", volume_mm: [256; 3],
-        flow_mm3_s: 24.0, heated_chamber: true, exclusions: BAMBU_256_EXCLUSIONS, swaps: Some(BAMBU_AMS), ..
+        id: PrinterId::BambuX1C,
+        name: "Bambu Lab X1-Carbon",
+        volume_mm: [256; 3],
+        flow_mm3_s: 24.0,
+        heated_chamber: true,
+        exclusions: BAMBU_256_EXCLUSIONS,
+        swaps: Some(BAMBU_AMS),
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::BambuP1S, name: "Bambu Lab P1S", volume_mm: [256; 3],
-        flow_mm3_s: 24.0, heated_chamber: true, exclusions: BAMBU_256_EXCLUSIONS, swaps: Some(BAMBU_AMS), ..
+        id: PrinterId::BambuP1S,
+        name: "Bambu Lab P1S",
+        volume_mm: [256; 3],
+        flow_mm3_s: 24.0,
+        heated_chamber: true,
+        exclusions: BAMBU_256_EXCLUSIONS,
+        swaps: Some(BAMBU_AMS),
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::BambuP1P, name: "Bambu Lab P1P", volume_mm: [256; 3],
-        flow_mm3_s: 24.0, heated_chamber: false, exclusions: BAMBU_256_EXCLUSIONS, swaps: Some(BAMBU_AMS), ..
+        id: PrinterId::BambuP1P,
+        name: "Bambu Lab P1P",
+        volume_mm: [256; 3],
+        flow_mm3_s: 24.0,
+        heated_chamber: false,
+        exclusions: BAMBU_256_EXCLUSIONS,
+        swaps: Some(BAMBU_AMS),
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::BambuA1, name: "Bambu Lab A1", volume_mm: [256; 3],
-        flow_mm3_s: 22.0, heated_chamber: false, swaps: Some(BAMBU_AMS_LITE), ..
+        id: PrinterId::BambuA1,
+        name: "Bambu Lab A1",
+        volume_mm: [256; 3],
+        flow_mm3_s: 22.0,
+        heated_chamber: false,
+        swaps: Some(BAMBU_AMS_LITE),
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::BambuA1Mini, name: "Bambu Lab A1 Mini", volume_mm: [180; 3],
-        flow_mm3_s: 22.0, heated_chamber: false, swaps: Some(BAMBU_AMS_LITE), ..
+        id: PrinterId::BambuA1Mini,
+        name: "Bambu Lab A1 Mini",
+        volume_mm: [180; 3],
+        flow_mm3_s: 22.0,
+        heated_chamber: false,
+        swaps: Some(BAMBU_AMS_LITE),
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::BambuH2D, name: "Bambu Lab H2D", volume_mm: [350, 320, 325],
-        flow_mm3_s: 32.0, heated_chamber: true, exclusions: BAMBU_H2D_EXCLUSIONS,
-        swaps: Some(SwapProfile { slots: 16, purge_mm3: 18.0, seconds: 15.0 }), ..
+        id: PrinterId::BambuH2D,
+        name: "Bambu Lab H2D",
+        volume_mm: [350, 320, 325],
+        flow_mm3_s: 32.0,
+        heated_chamber: true,
+        exclusions: BAMBU_H2D_EXCLUSIONS,
+        swaps: Some(SwapProfile { slots: 16, purge_mm3: 18.0, seconds: 15.0 }),
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::PrusaMk4S, name: "Prusa MK4S", volume_mm: [250, 210, 220],
-        flow_mm3_s: 20.0, heated_chamber: false, swaps: Some(PRUSA_MMU), ..
+        id: PrinterId::PrusaMk4S,
+        name: "Prusa MK4S",
+        volume_mm: [250, 210, 220],
+        flow_mm3_s: 20.0,
+        heated_chamber: false,
+        swaps: Some(PRUSA_MMU),
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::PrusaCoreOne, name: "Prusa CORE One", volume_mm: [250, 220, 270],
-        flow_mm3_s: 24.0, heated_chamber: true, swaps: Some(PRUSA_MMU), ..
+        id: PrinterId::PrusaCoreOne,
+        name: "Prusa CORE One",
+        volume_mm: [250, 220, 270],
+        flow_mm3_s: 24.0,
+        heated_chamber: true,
+        swaps: Some(PRUSA_MMU),
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::PrusaXl, name: "Prusa XL 5-Toolhead", volume_mm: [360; 3],
-        flow_mm3_s: 24.0, heated_chamber: false, exclusions: PRUSA_XL_EXCLUSIONS,
-        swaps: Some(SwapProfile { slots: 5, purge_mm3: 8.0, seconds: 8.0 }), ..
+        id: PrinterId::PrusaXl,
+        name: "Prusa XL 5-Toolhead",
+        volume_mm: [360; 3],
+        flow_mm3_s: 24.0,
+        heated_chamber: false,
+        exclusions: PRUSA_XL_EXCLUSIONS,
+        swaps: Some(SwapProfile { slots: 5, purge_mm3: 8.0, seconds: 8.0 }),
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::PrusaMiniPlus, name: "Prusa MINI+", volume_mm: [180; 3],
-        flow_mm3_s: 14.0, heated_chamber: false, ..
+        id: PrinterId::PrusaMiniPlus,
+        name: "Prusa MINI+",
+        volume_mm: [180; 3],
+        flow_mm3_s: 14.0,
+        heated_chamber: false,
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::Voron24_350, name: "Voron 2.4 350", volume_mm: [350, 350, 330],
-        flow_mm3_s: 28.0, heated_chamber: true, ..
+        id: PrinterId::Voron24_350,
+        name: "Voron 2.4 350",
+        volume_mm: [350, 350, 330],
+        flow_mm3_s: 28.0,
+        heated_chamber: true,
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::Voron24_300, name: "Voron 2.4 300", volume_mm: [300, 300, 280],
-        flow_mm3_s: 28.0, heated_chamber: true, ..
+        id: PrinterId::Voron24_300,
+        name: "Voron 2.4 300",
+        volume_mm: [300, 300, 280],
+        flow_mm3_s: 28.0,
+        heated_chamber: true,
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::Voron02, name: "Voron 0.2", volume_mm: [120; 3],
-        flow_mm3_s: 20.0, heated_chamber: true, ..
+        id: PrinterId::Voron02,
+        name: "Voron 0.2",
+        volume_mm: [120; 3],
+        flow_mm3_s: 20.0,
+        heated_chamber: true,
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::CrealityK2Plus, name: "Creality K2 Plus", volume_mm: [350; 3],
-        flow_mm3_s: 32.0, heated_chamber: true,
-        swaps: Some(SwapProfile { slots: 16, purge_mm3: 80.0, seconds: 90.0 }), ..
+        id: PrinterId::CrealityK2Plus,
+        name: "Creality K2 Plus",
+        volume_mm: [350; 3],
+        flow_mm3_s: 32.0,
+        heated_chamber: true,
+        swaps: Some(SwapProfile { slots: 16, purge_mm3: 80.0, seconds: 90.0 }),
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::CrealityK1Max, name: "Creality K1 Max", volume_mm: [300; 3],
-        flow_mm3_s: 23.0, heated_chamber: true, ..
+        id: PrinterId::CrealityK1Max,
+        name: "Creality K1 Max",
+        volume_mm: [300; 3],
+        flow_mm3_s: 23.0,
+        heated_chamber: true,
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::RatRigVCore4_400, name: "RatRig V-Core 4 400", volume_mm: [400; 3],
-        flow_mm3_s: 35.0, heated_chamber: true,
-        swaps: Some(SwapProfile { slots: 2, purge_mm3: 12.0, seconds: 10.0 }), ..
+        id: PrinterId::RatRigVCore4_400,
+        name: "RatRig V-Core 4 400",
+        volume_mm: [400; 3],
+        flow_mm3_s: 35.0,
+        heated_chamber: true,
+        swaps: Some(SwapProfile { slots: 2, purge_mm3: 12.0, seconds: 10.0 }),
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::FormlabsForm4, name: "Formlabs Form 4", volume_mm: [200, 125, 210],
-        flow_mm3_s: 12.0, heated_chamber: true, exclusions: FORM4_EXCLUSIONS,
-        process: PrintProcess::Sla, nozzle_um: 50, layer_um: 50, ..
+        id: PrinterId::FormlabsForm4,
+        name: "Formlabs Form 4",
+        volume_mm: [200, 125, 210],
+        flow_mm3_s: 12.0,
+        heated_chamber: true,
+        exclusions: FORM4_EXCLUSIONS,
+        process: PrintProcess::Sla,
+        nozzle_um: 50,
+        layer_um: 50,
+        ..
     }),
     printer(PrinterOpts {
-        id: PrinterId::FormlabsFuse1Plus, name: "Formlabs Fuse 1+ 30W", volume_mm: [165, 165, 300],
-        flow_mm3_s: 18.0, heated_chamber: true,
-        process: PrintProcess::Sls, nozzle_um: 200, layer_um: 110, ..
+        id: PrinterId::FormlabsFuse1Plus,
+        name: "Formlabs Fuse 1+ 30W",
+        volume_mm: [165, 165, 300],
+        flow_mm3_s: 18.0,
+        heated_chamber: true,
+        process: PrintProcess::Sls,
+        nozzle_um: 200,
+        layer_um: 110,
+        ..
     }),
 ];
 
 /// Look up a printer profile by [`PrinterId`] in O(1).
 pub const fn printer_profile(id: PrinterId) -> &'static PrinterProfile {
     let [
-        x1c, p1s, p1p, a1, a1_mini, h2d, mk4s, core_one, xl, mini_plus,
-        voron_350, voron_300, voron_02, k2_plus, k1_max, vcore, form4, fuse1_plus,
+        x1c,
+        p1s,
+        p1p,
+        a1,
+        a1_mini,
+        h2d,
+        mk4s,
+        core_one,
+        xl,
+        mini_plus,
+        voron_350,
+        voron_300,
+        voron_02,
+        k2_plus,
+        k1_max,
+        vcore,
+        form4,
+        fuse1_plus,
     ] = &PRINTERS;
     match id {
         PrinterId::BambuX1C => x1c,
@@ -373,11 +456,7 @@ impl MaterialProfile {
     #[inline]
     pub fn density(&self) -> Density {
         let kg_per_m3 = self.density_g_cm3 * 1000.0;
-        if kg_per_m3.is_finite() && kg_per_m3 > 0.0 {
-            Density::kg_per_m3(kg_per_m3)
-        } else {
-            Density::ZERO
-        }
+        if kg_per_m3.is_finite() && kg_per_m3 > 0.0 { Density::kg_per_m3(kg_per_m3) } else { Density::ZERO }
     }
 }
 
@@ -722,17 +801,13 @@ pub const fn heat_set_insert(size: InsertSize) -> &'static HeatSetInsertSpec {
     }
 }
 
-fn find_profile<T>(
-    profiles: &'static [T],
-    query: &str,
-    name: impl Fn(&T) -> &'static str,
-) -> Option<&'static T> {
+fn find_profile<T>(profiles: &'static [T], query: &str, name: impl Fn(&T) -> &'static str) -> Option<&'static T> {
     if query.is_empty() {
         return None;
     }
     profiles.iter().find(|p| name(p).eq_ignore_ascii_case(query)).or_else(|| {
-        profiles.iter().find(|p| {
-            name(p).as_bytes().windows(query.len()).any(|s| s.eq_ignore_ascii_case(query.as_bytes()))
-        })
+        profiles
+            .iter()
+            .find(|p| name(p).as_bytes().windows(query.len()).any(|s| s.eq_ignore_ascii_case(query.as_bytes())))
     })
 }

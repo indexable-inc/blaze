@@ -118,13 +118,7 @@ impl WitnessChain {
 pub enum PatchError {
     ReversedRange { start: u32, end: u32 },
     ReplaceLengthMismatch { expected: u32, actual: usize },
-    OverlappingEdits {
-        path: String,
-        first_start: u32,
-        first_end: u32,
-        second_start: u32,
-        second_end: u32,
-    },
+    OverlappingEdits { path: String, first_start: u32, first_end: u32, second_start: u32, second_end: u32 },
 }
 
 impl core::fmt::Display for PatchError {
@@ -145,8 +139,7 @@ impl core::error::Error for PatchError {}
 
 /// Insertions at either boundary are valid, but two insertions at a single point are ambiguous.
 pub(crate) fn edits_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
-    (a_start < b_end && b_start < a_end)
-        || (a_start == a_end && b_start == b_end && a_start == b_start)
+    (a_start < b_end && b_start < a_end) || (a_start == a_end && b_start == b_end && a_start == b_start)
 }
 
 fn split_rooted_drive(path: &str) -> (Option<&str>, &str) {
@@ -164,7 +157,9 @@ fn is_unc(path: &str) -> bool {
 /// Resolve relative paths against the workspace before lexical normalization.
 pub fn normalize_path_with_root(path: &str, workspace: Option<&str>) -> String {
     let (path_drive, path_rest) = split_rooted_drive(path);
-    if path_drive.is_none() && let Some(root) = workspace {
+    if path_drive.is_none()
+        && let Some(root) = workspace
+    {
         if !path_rest.starts_with(['/', '\\']) {
             let separator = if root.ends_with(['/', '\\']) { "" } else { "/" };
             return normalize_path(&format!("{root}{separator}{path}"));
@@ -230,14 +225,8 @@ impl PatchEdit {
         with: impl Into<String>,
         reason: impl Into<String>,
     ) -> Result<Self, PatchError> {
-        let edit = Self {
-            end,
-            path: path.into(),
-            with: with.into(),
-            start,
-            reason: reason.into(),
-            replace: replace.into(),
-        };
+        let edit =
+            Self { end, path: path.into(), with: with.into(), start, reason: reason.into(), replace: replace.into() };
         edit.validate()?;
         Ok(edit)
     }
@@ -267,10 +256,8 @@ impl PatchEdit {
     }
 
     pub fn validate(&self) -> Result<(), PatchError> {
-        let expected = self.end.checked_sub(self.start).ok_or(PatchError::ReversedRange {
-            start: self.start,
-            end: self.end,
-        })?;
+        let expected =
+            self.end.checked_sub(self.start).ok_or(PatchError::ReversedRange { start: self.start, end: self.end })?;
         let actual = self.replace.len();
         if usize::try_from(expected) != Ok(actual) {
             return Err(PatchError::ReplaceLengthMismatch { expected, actual });
@@ -363,10 +350,7 @@ mod tests {
 
     #[test]
     fn patch_ranges_count_bytes() -> Result<(), PatchError> {
-        assert_eq!(
-            PatchEdit::new("a", 5, 3, "", "", ""),
-            Err(PatchError::ReversedRange { start: 5, end: 3 })
-        );
+        assert_eq!(PatchEdit::new("a", 5, 3, "", "", ""), Err(PatchError::ReversedRange { start: 5, end: 3 }));
         assert_eq!(
             PatchEdit::new("a", 3, 4, "é", "", ""),
             Err(PatchError::ReplaceLengthMismatch { expected: 1, actual: 2 })
@@ -392,10 +376,8 @@ mod tests {
 
     #[test]
     fn workspace_resolves_relative_and_absolute_aliases() -> Result<(), PatchError> {
-        let edits = [
-            PatchEdit::new("src/lib.rs", 0, 2, "ab", "x", "")?,
-            PatchEdit::new("/w/src/lib.rs", 1, 3, "bc", "y", "")?,
-        ];
+        let edits =
+            [PatchEdit::new("src/lib.rs", 0, 2, "ab", "x", "")?, PatchEdit::new("/w/src/lib.rs", 1, 3, "bc", "y", "")?];
         PatchEdit::validate_group(&edits)?;
         PatchEdit::validate_group_with_root(&edits, Some("/other"))?;
         assert!(matches!(
@@ -407,10 +389,8 @@ mod tests {
 
     #[test]
     fn triple_slash_paths_overlap_workspace_relative_edits() -> Result<(), PatchError> {
-        let edits = [
-            PatchEdit::new("///w/src/a.rs", 0, 2, "ab", "x", "")?,
-            PatchEdit::new("src/a.rs", 1, 3, "bc", "y", "")?,
-        ];
+        let edits =
+            [PatchEdit::new("///w/src/a.rs", 0, 2, "ab", "x", "")?, PatchEdit::new("src/a.rs", 1, 3, "bc", "y", "")?];
         assert!(matches!(
             PatchEdit::validate_group_with_root(&edits, Some("/w")),
             Err(PatchError::OverlappingEdits { path, .. }) if path == "/w/src/a.rs"
@@ -445,14 +425,12 @@ mod tests {
         let fix = Fix::patch(middle.clone())?
             .with_patch(PatchEdit::new("a", 0, 2, "ab", "x", "")?)?
             .with_patch(PatchEdit::new("b", 2, 5, "abc", "y", "")?)?;
-        for conflicting in [
-            PatchEdit::new("a", 4, 6, "cd", "", "")?,
-            PatchEdit::new("a", 3, 3, "", "x", "")?,
-        ] {
+        for conflicting in [PatchEdit::new("a", 4, 6, "cd", "", "")?, PatchEdit::new("a", 3, 3, "", "x", "")?] {
             assert!(matches!(fix.clone().with_patch(conflicting), Err(PatchError::OverlappingEdits { .. })));
         }
         let insertion = PatchEdit::new("a", 2, 2, "", "x", "")?;
-        let boundaries = fix.with_patch(insertion.clone())?
+        let boundaries = fix
+            .with_patch(insertion.clone())?
             .with_patch(PatchEdit::new("a", 5, 5, "", "y", "")?)?
             .with_patch(PatchEdit::new("b", 2, 2, "", "z", "")?)?;
         PatchEdit::validate_group(boundaries.patches())?;

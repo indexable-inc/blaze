@@ -20,46 +20,40 @@
 //! ([`crate::journal::barrier`]): nothing is written for it. While a flush waits, reads are
 //! asked without waiting, so one returns at the journal's end even when no record comes.
 
-use std::{
-    fmt, io,
-    os::windows::io::OwnedHandle,
-    path::Path,
-    sync::Arc,
-};
+use std::{fmt, io, os::windows::io::OwnedHandle, path::Path, sync::Arc};
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use std::alloc::Global;
 use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Handle,
     foundation::{
-        ERROR_ACCESS_DENIED, ERROR_CANT_ACCESS_FILE, ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND,
-        ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
-        ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE,
-        ERROR_PATH_NOT_FOUND,
+        ERROR_ACCESS_DENIED, ERROR_CANT_ACCESS_FILE, ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF,
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED,
+        ERROR_JOURNAL_NOT_ACTIVE, ERROR_PATH_NOT_FOUND,
     },
     fs::{
-        ExtendedFileIdType, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_ID_128, FILE_ID_DESCRIPTOR,
-        FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-        FILE_TRAVERSE, FileIdInfo,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-        OpenFileById, VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT,
+        ExtendedFileIdType, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_OVERLAPPED, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_ID_INFO,
+        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_TRAVERSE, FileIdInfo, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, OpenFileById, VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT,
     },
     io::{
         DeviceIoControl, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, OVERLAPPED,
-        READ_USN_JOURNAL_DATA_V1, USN_JOURNAL_DATA_V1, USN_REASON_BASIC_INFO_CHANGE,
-        USN_REASON_CLOSE, USN_REASON_COMPRESSION_CHANGE, USN_REASON_DATA_EXTEND,
-        USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION, USN_REASON_EA_CHANGE,
-        USN_REASON_ENCRYPTION_CHANGE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
+        READ_USN_JOURNAL_DATA_V1, USN_JOURNAL_DATA_V1, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE,
+        USN_REASON_COMPRESSION_CHANGE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION,
+        USN_REASON_EA_CHANGE, USN_REASON_ENCRYPTION_CHANGE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
         USN_REASON_HARD_LINK_CHANGE, USN_REASON_INDEXABLE_CHANGE, USN_REASON_INTEGRITY_CHANGE,
-        USN_REASON_NAMED_DATA_EXTEND, USN_REASON_NAMED_DATA_OVERWRITE,
-        USN_REASON_NAMED_DATA_TRUNCATION, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
-        USN_REASON_REPARSE_POINT_CHANGE, USN_REASON_SECURITY_CHANGE, USN_REASON_STREAM_CHANGE,
+        USN_REASON_NAMED_DATA_EXTEND, USN_REASON_NAMED_DATA_OVERWRITE, USN_REASON_NAMED_DATA_TRUNCATION,
+        USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME, USN_REASON_REPARSE_POINT_CHANGE,
+        USN_REASON_SECURITY_CHANGE, USN_REASON_STREAM_CHANGE,
     },
 };
+use std::alloc::Global;
 
-use super::{sys::{self, BACKSLASH}, word};
+use super::{
+    sys::{self, BACKSLASH},
+    word,
+};
 use crate::{Cursor, FileName, Journaled, Lost, journal::barrier::At};
 
 /// What one read of the journal fills at most.
@@ -155,10 +149,8 @@ pub(super) fn parse(bytes: &[u8], records: &mut Vec<Record>) -> Result<i64, Stri
         // alloc: an error path.
         let bad = |what: &str| format!("the record at byte {at} of the read {what}");
         let rest = bytes.get(at..).ok_or_else(|| bad("starts past its end"))?;
-        let len =
-            word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(|| bad("is cut short"))?.to_usize();
-        let major =
-            word::<2>(rest, 4).map(u16::from_le_bytes).ok_or_else(|| bad("is cut short"))?;
+        let len = word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(|| bad("is cut short"))?.to_usize();
+        let major = word::<2>(rest, 4).map(u16::from_le_bytes).ok_or_else(|| bad("is cut short"))?;
         let record = rest.get(..len).ok_or_else(|| bad("runs past its end"))?;
         let u64_at = |at| word::<8>(record, at).map(u64::from_le_bytes);
         let u128_at = |at| word::<16>(record, at).map(u128::from_le_bytes);
@@ -167,21 +159,14 @@ pub(super) fn parse(bytes: &[u8], records: &mut Vec<Record>) -> Result<i64, Stri
             3 => (u128_at(8), u128_at(24), 56),
             // alloc: an error path.
             _ => {
-                return Err(bad(&format!(
-                    "is of version {major}; versions 2 and 3 were asked for"
-                )));
+                return Err(bad(&format!("is of version {major}; versions 2 and 3 were asked for")));
             }
         };
         let u32_at = |at| word::<4>(record, at).map(u32::from_le_bytes);
         let u16_at = |at| word::<2>(record, at).map(u16::from_le_bytes);
-        let (Some(id), Some(parent), Some(reason), Some(attributes), Some(name_len), Some(name_at)) = (
-            id,
-            parent,
-            u32_at(fields),
-            u32_at(fields + 12),
-            u16_at(fields + 16),
-            u16_at(fields + 18),
-        ) else {
+        let (Some(id), Some(parent), Some(reason), Some(attributes), Some(name_len), Some(name_at)) =
+            (id, parent, u32_at(fields), u32_at(fields + 12), u16_at(fields + 16), u16_at(fields + 18))
+        else {
             return Err(bad("is shorter than its fields"));
         };
         let name_at = usize::from(name_at);
@@ -189,13 +174,7 @@ pub(super) fn parse(bytes: &[u8], records: &mut Vec<Record>) -> Result<i64, Stri
             return Err(bad("has a name past its end"));
         }
         let start = u32::try_from(at + name_at).map_err(|_| bad("has a name offset past u32"))?;
-        records.push(Record {
-            id,
-            parent,
-            reason,
-            attributes,
-            name: (start, u32::from(name_len)),
-        });
+        records.push(Record { id, parent, reason, attributes, name: (start, u32::from(name_len)) });
         at += len;
     }
     Ok(next)
@@ -314,8 +293,7 @@ impl Names {
 
     /// What was gathered, each once, sorted, and the gathering begun again.
     pub(super) fn drain(&mut self) -> (Vec<FileName>, Vec<(FileName, Lost)>) {
-        let (mut files, mut lost) =
-            (core::mem::take(&mut self.files), core::mem::take(&mut self.lost));
+        let (mut files, mut lost) = (core::mem::take(&mut self.files), core::mem::take(&mut self.lost));
         files.sort_unstable();
         files.dedup();
         lost.sort_unstable();
@@ -398,8 +376,7 @@ impl Names {
         self.text.clear();
         self.text.push_str(self.paths.get(at)?.as_str());
         self.text.push('/');
-        let units = name.chunks_exact(2)
-            .filter_map(|pair| word::<2>(pair, 0).map(u16::from_le_bytes));
+        let units = name.chunks_exact(2).filter_map(|pair| word::<2>(pair, 0).map(u16::from_le_bytes));
         for unit in char::decode_utf16(units) {
             match unit {
                 Ok('/' | '\\') | Err(_) => return None,
@@ -428,12 +405,7 @@ impl Names {
     }
 
     /// One record, with its name's bytes where the read gave it one.
-    pub(super) fn record(
-        &mut self,
-        record: &Record,
-        name: Option<&[u8]>,
-        system: &mut impl System,
-    ) {
+    pub(super) fn record(&mut self, record: &Record, name: Option<&[u8]>, system: &mut impl System) {
         let is_dir = record.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let how = How::of(record.reason);
         if record.id == self.root {
@@ -450,8 +422,7 @@ impl Names {
                 Some(named) => Some(named),
                 None => return self.lose(at, Lost::Rescan),
             },
-            (Place::Under(_), None)
-            | (Place::Outside | Place::Unnameable(_) | Place::Gone, _) => None,
+            (Place::Under(_), None) | (Place::Outside | Place::Unnameable(_) | Place::Gone, _) => None,
         };
         if is_dir && (how.gone || how.arrived) {
             // A directory known is named where it was, wherever its parent is now.
@@ -469,10 +440,7 @@ impl Names {
             Place::Unnameable(at) => self.lose(at, Lost::Rescan),
             Place::Under(at) => match named {
                 Some(named) => {
-                    if is_dir
-                        && !how.gone
-                        && (how.arrived || record.reason & USN_REASON_FILE_CREATE != 0)
-                    {
+                    if is_dir && !how.gone && (how.arrived || record.reason & USN_REASON_FILE_CREATE != 0) {
                         // clone: one for the map of directories, one for the batch.
                         let at = self.intern(named.clone());
                         self.dirs.insert(record.id, Place::Under(at));
@@ -526,14 +494,7 @@ impl Names {
     }
 
     /// A record with no name, in the directory at `at`.
-    fn unnamed(
-        &mut self,
-        record: &Record,
-        at: usize,
-        is_dir: bool,
-        how: How,
-        system: &mut impl System,
-    ) {
+    fn unnamed(&mut self, record: &Record, at: usize, is_dir: bool, how: How, system: &mut impl System) {
         if how.names {
             self.lose(at, Lost::Unnamed);
         }
@@ -544,10 +505,12 @@ impl Names {
         let found = match is_dir {
             true => match self.dirs.get(&record.id) {
                 // clone: a name the batch owns.
-                Some(&Place::Under(it)) if !how.arrived => self.paths.get(it)
-                    .cloned().map_or_else(|| system.find(record.id), Found::Under),
-                Some(Place::Under(_) | Place::Outside | Place::Unnameable(_) | Place::Gone)
-                | None => system.find(record.id),
+                Some(&Place::Under(it)) if !how.arrived => {
+                    self.paths.get(it).cloned().map_or_else(|| system.find(record.id), Found::Under)
+                }
+                Some(Place::Under(_) | Place::Outside | Place::Unnameable(_) | Place::Gone) | None => {
+                    system.find(record.id)
+                }
             },
             false if !self.seen.insert(record.id) => return,
             false => system.find(record.id),
@@ -622,9 +585,7 @@ impl System for Volume {
                 Err(_) => return Found::Unknown,
             },
             Type: ExtendedFileIdType,
-            Anonymous: FILE_ID_DESCRIPTOR_0 {
-                ExtendedFileId: FILE_ID_128 { Identifier: id.to_le_bytes() },
-            },
+            Anonymous: FILE_ID_DESCRIPTOR_0 { ExtendedFileId: FILE_ID_128 { Identifier: id.to_le_bytes() } },
         };
         // SAFETY: an open handle on the volume, a descriptor of the size it says, and no
         // security attributes. No access is asked: a name needs none.
@@ -643,10 +604,7 @@ impl System for Volume {
             Err(error) => {
                 return match error.raw_os_error().map(|it| u32::from_ne_bytes(it.to_ne_bytes())) {
                     Some(
-                        ERROR_INVALID_PARAMETER
-                        | ERROR_FILE_NOT_FOUND
-                        | ERROR_PATH_NOT_FOUND
-                        | ERROR_DELETE_PENDING,
+                        ERROR_INVALID_PARAMETER | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DELETE_PENDING,
                     ) => Found::Gone,
                     Some(ERROR_ACCESS_DENIED | ERROR_CANT_ACCESS_FILE) => Found::Outside,
                     Some(_) | None => Found::Unknown,
@@ -673,14 +631,7 @@ fn final_path(handle: &OwnedHandle, flags: u32, into: &mut Vec<u16>) -> io::Resu
         let room = u32::try_from(into.capacity().max(260)).map_err(io::Error::other)?;
         into.resize(room.to_usize(), 0);
         // SAFETY: an open handle and a buffer of the length given.
-        let len = unsafe {
-            GetFinalPathNameByHandleW(
-                sys::handle_of(handle),
-                into.as_mut_ptr(),
-                room,
-                flags,
-            )
-        };
+        let len = unsafe { GetFinalPathNameByHandleW(sys::handle_of(handle), into.as_mut_ptr(), room, flags) };
         let len = len.to_usize();
         if len == 0 {
             return Err(io::Error::last_os_error());
@@ -800,10 +751,7 @@ impl Journal {
         let path = root.join(dir.as_str());
         let context = |what: &str, error: io::Error| {
             // alloc: an error path.
-            io::Error::new(
-                error.kind(),
-                format!("the USN journal of {}: {what}: {error}", path.display()),
-            )
+            io::Error::new(error.kind(), format!("the USN journal of {}: {what}: {error}", path.display()))
         };
         let refuse = |why: String| io::Error::new(io::ErrorKind::Unsupported, why);
         let wide = sys::path(&path)?;
@@ -812,14 +760,12 @@ impl Journal {
         let (serial, root_id) = file_id(&hint).map_err(|it| context("its file ID", it))?;
         // alloc: setup, the watch's scratch for every path it asks for.
         let mut scratch = Vec::with_capacity(512);
-        final_path(&hint, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, &mut scratch)
-            .map_err(|it| context("its path", it))?;
+        final_path(&hint, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, &mut scratch).map_err(|it| context("its path", it))?;
         let shown = String::from_utf16_lossy(&scratch); // alloc: setup.
         // alloc: setup.
         let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned();
         let mut root_nt = Vec::with_capacity(scratch.len().min(4096) + 16);
-        final_path(&hint, FILE_NAME_NORMALIZED | VOLUME_NAME_NT, &mut root_nt)
-            .map_err(|it| context("its path", it))?;
+        final_path(&hint, FILE_NAME_NORMALIZED | VOLUME_NAME_NT, &mut root_nt).map_err(|it| context("its path", it))?;
         let share = r"\Device\Mup\";
         if share.encode_utf16().eq(root_nt.iter().copied().take(share.len())) {
             // alloc: an error path.
@@ -834,16 +780,11 @@ impl Journal {
         // `\\?\Volume{GUID}\...`: the volume is its first component, opened as a device.
         final_path(&hint, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID, &mut scratch)
             .map_err(|it| context("its volume", it))?;
-        let end = scratch
-            .iter()
-            .skip(4)
-            .position(|&it| it == BACKSLASH)
-            .map_or(scratch.len(), |it| it + 4);
+        let end = scratch.iter().skip(4).position(|&it| it == BACKSLASH).map_or(scratch.len(), |it| it + 4);
         // alloc: setup.
         let mut device = scratch.iter().take(end).copied().collect::<Vec<_>>();
         device.push(0);
-        let querier =
-            sys::open_existing(&device, FILE_TRAVERSE, 0).map_err(|it| context("opening its volume", it))?;
+        let querier = sys::open_existing(&device, FILE_TRAVERSE, 0).map_err(|it| context("opening its volume", it))?;
         // alloc: setup, shared with the flushes' marks for the watch's life.
         let querier = Arc::new(querier);
         let reader = sys::open_existing(&device, FILE_TRAVERSE, FILE_FLAG_OVERLAPPED)
@@ -862,19 +803,13 @@ impl Journal {
         })?;
         let now = data.NextUsn;
         let (next, lost) = match since {
-            Cursor::Usn { volume, journal, next }
-                if volume == serial && journal == data.UsnJournalID =>
-            {
-                match next {
-                    next if next < data.FirstUsn => (now, Some(Lost::Truncated)),
-                    next if next > now => (now, Some(Lost::Reset)),
-                    next => (next, None),
-                }
-            }
+            Cursor::Usn { volume, journal, next } if volume == serial && journal == data.UsnJournalID => match next {
+                next if next < data.FirstUsn => (now, Some(Lost::Truncated)),
+                next if next > now => (now, Some(Lost::Reset)),
+                next => (next, None),
+            },
             Cursor::None => (now, None),
-            Cursor::Usn { .. } | Cursor::FsEvents { .. } | Cursor::Sim { .. } => {
-                (now, Some(Lost::Reset))
-            }
+            Cursor::Usn { .. } | Cursor::FsEvents { .. } | Cursor::Sim { .. } => (now, Some(Lost::Reset)),
         };
         // clone: setup.
         let mut names = Names::new(dir.clone(), root_id);
@@ -1031,9 +966,8 @@ impl Journal {
             false => self.names.gathered() >= GATHER,
         };
         if self.names.root_changed {
-            return self.end(format_args!(
-                "the watched directory was moved, replaced or removed: it is to be watched again"
-            ));
+            return self
+                .end(format_args!("the watched directory was moved, replaced or removed: it is to be watched again"));
         }
         let batch = tell.then(|| self.batch());
         Taken { batch, end: None, read: Some(self.reached(stalled)) }
@@ -1091,11 +1025,9 @@ impl Journal {
             // Deleted, or made again with another ID, since the last read: made again is a
             // reset, read from its start now; deleted and not made again ends the watch, its
             // last batch saying the whole directory is lost.
-            Some(
-                ERROR_JOURNAL_DELETE_IN_PROGRESS
-                | ERROR_JOURNAL_NOT_ACTIVE
-                | ERROR_INVALID_PARAMETER,
-            ) => match query(&self.querier) {
+            Some(ERROR_JOURNAL_DELETE_IN_PROGRESS | ERROR_JOURNAL_NOT_ACTIVE | ERROR_INVALID_PARAMETER) => match query(
+                &self.querier,
+            ) {
                 Ok(data) if data.UsnJournalID != self.journal => self.restart(&data, Lost::Reset),
                 Ok(_) => self.end(format_args!("reading it: {error}")),
                 Err(again) => match again.raw_os_error().map(|it| u32::from_ne_bytes(it.to_ne_bytes())) {
@@ -1117,10 +1049,10 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::{
-        FILE_ATTRIBUTE_DIRECTORY, FileName, FixedState, Found, Global, How, Lost, Map, Names,
-        Record, System, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE, USN_REASON_DATA_EXTEND,
-        USN_REASON_DATA_OVERWRITE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
-        USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME, parse,
+        FILE_ATTRIBUTE_DIRECTORY, FileName, FixedState, Found, Global, How, Lost, Map, Names, Record, System,
+        USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE,
+        USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME,
+        USN_REASON_RENAME_OLD_NAME, parse,
     };
 
     fn name(it: &str) -> FileName {
@@ -1167,8 +1099,7 @@ mod tests {
         records: &[(Record, Option<&str>)],
     ) -> (Vec<FileName>, Vec<(FileName, Lost)>) {
         for (record, leaf) in records {
-            let bytes: Option<Vec<u8>> =
-                leaf.map(|it| it.encode_utf16().flat_map(u16::to_le_bytes).collect());
+            let bytes: Option<Vec<u8>> = leaf.map(|it| it.encode_utf16().flat_map(u16::to_le_bytes).collect());
             names.record(record, bytes.as_deref(), system);
         }
         names.read_done();
@@ -1204,15 +1135,7 @@ mod tests {
                 (record(3, ROOT, USN_REASON_FILE_DELETE | USN_REASON_CLOSE, 0), None),
                 (record(4, 2, USN_REASON_RENAME_OLD_NAME, 0), None),
                 (record(4, 2, USN_REASON_RENAME_NEW_NAME, 0), None),
-                (
-                    record(
-                        4,
-                        2,
-                        USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME | USN_REASON_CLOSE,
-                        0,
-                    ),
-                    None,
-                ),
+                (record(4, 2, USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME | USN_REASON_CLOSE, 0), None),
             ],
         );
         assert_eq!(files, self::files(&["w/src/new.rs"]));
@@ -1226,11 +1149,8 @@ mod tests {
         system.now.insert(9, Found::Outside);
         let write = record(10, 9, USN_REASON_DATA_OVERWRITE, 0);
         for _ in 0..3 {
-            let (files, lost) = run(
-                &mut names,
-                &mut system,
-                &[(write, None), (record(11, 9, USN_REASON_FILE_DELETE, 0), None)],
-            );
+            let (files, lost) =
+                run(&mut names, &mut system, &[(write, None), (record(11, 9, USN_REASON_FILE_DELETE, 0), None)]);
             assert!(files.is_empty() && lost.is_empty());
         }
         assert_eq!(system.asked, [9]);
@@ -1271,10 +1191,7 @@ mod tests {
                 (record(8, ROOT, USN_REASON_DATA_EXTEND, 0), Some("n\u{e9}.rs")),
             ],
         );
-        assert_eq!(
-            files,
-            self::files(&["w/moved", "w/moved/g.rs", "w/new", "w/new/f.rs", "w/n\u{e9}.rs"])
-        );
+        assert_eq!(files, self::files(&["w/moved", "w/moved/g.rs", "w/new", "w/new/f.rs", "w/n\u{e9}.rs"]));
         assert!(lost.is_empty());
         assert!(system.asked.is_empty(), "{:?}", system.asked);
     }
@@ -1296,11 +1213,8 @@ mod tests {
     fn the_watched_directory_moving_ends_the_watch() {
         let mut names = Names::new(name("w"), ROOT);
         let mut system = Fake::default();
-        let (files, lost) = run(
-            &mut names,
-            &mut system,
-            &[(record(ROOT, 99, USN_REASON_BASIC_INFO_CHANGE, DIR), None)],
-        );
+        let (files, lost) =
+            run(&mut names, &mut system, &[(record(ROOT, 99, USN_REASON_BASIC_INFO_CHANGE, DIR), None)]);
         assert_eq!((files, lost), (self::files(&["w"]), vec![]));
         assert!(!names.root_changed);
         run(&mut names, &mut system, &[(record(ROOT, 99, USN_REASON_RENAME_OLD_NAME, DIR), None)]);
@@ -1309,11 +1223,7 @@ mod tests {
         let mut names = Names::new(name("w"), ROOT);
         let mut system = Fake { moved: true, ..Fake::default() };
         system.now.insert(50, Found::Outside);
-        let (_, lost) = run(
-            &mut names,
-            &mut system,
-            &[(record(51, 50, USN_REASON_RENAME_OLD_NAME, DIR), None)],
-        );
+        let (_, lost) = run(&mut names, &mut system, &[(record(51, 50, USN_REASON_RENAME_OLD_NAME, DIR), None)]);
         assert!(names.root_changed);
         assert_eq!(lost, [(name("w"), Lost::RootChanged)]);
     }
@@ -1324,20 +1234,13 @@ mod tests {
         let mut system = Fake::default().at(2, "w/a/b").at(3, "w/a/b/f.rs");
         system.now.insert(4, Found::Outside);
         let write = record(3, 2, USN_REASON_DATA_EXTEND, 0);
-        run(
-            &mut names,
-            &mut system,
-            &[(write, None), (record(30, 4, USN_REASON_DATA_EXTEND, 0), None)],
-        );
+        run(&mut names, &mut system, &[(write, None), (record(30, 4, USN_REASON_DATA_EXTEND, 0), None)]);
         assert_eq!(system.asked, [2, 3, 4]);
         // `w/a`, never met, moves to `w/c`: `w/a/b` is not where it was.
         system.now.insert(2, Found::Under(name("w/c/b")));
         system.now.insert(3, Found::Under(name("w/c/b/f.rs")));
-        let (files, lost) = run(
-            &mut names,
-            &mut system,
-            &[(record(20, ROOT, USN_REASON_RENAME_OLD_NAME, DIR), None), (write, None)],
-        );
+        let (files, lost) =
+            run(&mut names, &mut system, &[(record(20, ROOT, USN_REASON_RENAME_OLD_NAME, DIR), None), (write, None)]);
         assert_eq!(files, self::files(&["w/c/b/f.rs"]));
         assert_eq!(lost, [(name("w"), Lost::Unnamed)]);
         assert_eq!(&system.asked[3..], [2, 3]);
@@ -1345,10 +1248,7 @@ mod tests {
         let (files, _) = run(
             &mut names,
             &mut system,
-            &[
-                (record(2, 20, USN_REASON_RENAME_OLD_NAME, DIR), None),
-                (record(30, 4, USN_REASON_DATA_EXTEND, 0), None),
-            ],
+            &[(record(2, 20, USN_REASON_RENAME_OLD_NAME, DIR), None), (record(30, 4, USN_REASON_DATA_EXTEND, 0), None)],
         );
         assert_eq!(files, self::files(&["w/c/b"]));
         assert_eq!(&system.asked[5..], [20]);
@@ -1358,11 +1258,7 @@ mod tests {
     fn what_is_gathered_is_told_each_once_sorted() {
         let mut names = Names::new(name("w"), ROOT);
         names.files.extend([name("w/b"), name("w/a"), name("w/b")]);
-        names.lost.extend([
-            (name("w/x"), Lost::Unnamed),
-            (name("w"), Lost::Reset),
-            (name("w/x"), Lost::Unnamed),
-        ]);
+        names.lost.extend([(name("w/x"), Lost::Unnamed), (name("w"), Lost::Reset), (name("w/x"), Lost::Unnamed)]);
         let (files, lost) = names.drain();
         assert_eq!(files, self::files(&["w/a", "w/b"]));
         assert_eq!(lost, [(name("w"), Lost::Reset), (name("w/x"), Lost::Unnamed)]);
@@ -1409,13 +1305,7 @@ mod tests {
         assert_eq!(
             records,
             [
-                Record {
-                    id: 5,
-                    parent: 1,
-                    reason: USN_REASON_FILE_CREATE,
-                    attributes: DIR,
-                    name: (8 + 60, 6)
-                },
+                Record { id: 5, parent: 1, reason: USN_REASON_FILE_CREATE, attributes: DIR, name: (8 + 60, 6) },
                 Record {
                     id: 1 << 70,
                     parent: 5,
@@ -1425,10 +1315,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(
-            &bytes[68..74],
-            "src".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>()
-        );
+        assert_eq!(&bytes[68..74], "src".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1451,11 +1338,9 @@ mod tests {
 
     #[test]
     fn a_close_tells_only_a_removal_of_names() {
-        let close =
-            How::of(USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME | USN_REASON_CLOSE);
+        let close = How::of(USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME | USN_REASON_CLOSE);
         assert!(!close.gone && !close.arrived && !close.names);
-        let removed =
-            How::of(USN_REASON_FILE_DELETE | USN_REASON_RENAME_NEW_NAME | USN_REASON_CLOSE);
+        let removed = How::of(USN_REASON_FILE_DELETE | USN_REASON_RENAME_NEW_NAME | USN_REASON_CLOSE);
         assert!(removed.gone && !removed.arrived && removed.names);
         let link = How::of(USN_REASON_HARD_LINK_CHANGE);
         assert!(!link.gone && link.names);

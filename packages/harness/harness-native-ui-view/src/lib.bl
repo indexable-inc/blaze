@@ -21,7 +21,9 @@ pub use table::table;
 
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::Action;
-use harness_native_ui_layout_api::{AnchoredTo, Background, Collapse, Lazy, LazyIndex, LazyRange, Overlay, ScrollerPart};
+use harness_native_ui_layout_api::{
+    AnchoredTo, Background, Collapse, Lazy, LazyIndex, LazyRange, Overlay, ScrollerPart,
+};
 use harness_native_ui_motion_api::{Leaving, Transition};
 use harness_native_ui_node_api::{Clip, Node, Placed};
 use harness_native_ui_text_api::{Drawing, Icon, Text};
@@ -213,13 +215,22 @@ pub struct PropsHash {
 ///
 /// Inside a system the rows it makes arrive at the end of the system; reordering waits for the call in which every row
 /// already exists (rows that are only appended keep their order without it).
-pub fn for_each<'a, K: AsRef<str>, T>(parent: View<'a>, prefab: &str, rows: impl IntoIterator<Item = (K, T)>, update: impl FnMut(View<'a>, T, bool)) {
+pub fn for_each<'a, K: AsRef<str>, T>(
+    parent: View<'a>,
+    prefab: &str,
+    rows: impl IntoIterator<Item = (K, T)>,
+    update: impl FnMut(View<'a>, T, bool),
+) {
     for_each_of(parent, rows.into_iter().map(|(k, t)| (k, prefab, t)), update);
 }
 
 /// [`for_each`] for a list whose rows are not all alike (a tree of folders and files, a note where a list is empty): each
 /// row says its prefab. A key whose prefab changed is made again from the new one.
-pub fn for_each_of<'a, 'p, K: AsRef<str>, T>(parent: View<'a>, rows: impl IntoIterator<Item = (K, &'p str, T)>, mut update: impl FnMut(View<'a>, T, bool)) {
+pub fn for_each_of<'a, 'p, K: AsRef<str>, T>(
+    parent: View<'a>,
+    rows: impl IntoIterator<Item = (K, &'p str, T)>,
+    mut update: impl FnMut(View<'a>, T, bool),
+) {
     let world = parent.0.world();
     let mut seen = HashSet::new();
     let mut order = Vec::new();
@@ -322,7 +333,13 @@ pub fn bridged(anchor: EntityView<'_>, plate: EntityView<'_>) -> bool {
 /// recycled for one that scrolled in (renamed, re-indexed, `update` told it is fresh) and the rest are deleted. `update`
 /// runs for every row in view with its index and whether it was just made or rebound. Before layout has said a range, the
 /// first `overscan` + 16 rows are made. Returns how many rows exist.
-pub fn lazy_for_each<'a, K: AsRef<str>>(parent: View<'a>, prefab: &str, count: u32, key: impl Fn(u32) -> K, update: impl FnMut(View<'a>, u32, bool)) -> usize {
+pub fn lazy_for_each<'a, K: AsRef<str>>(
+    parent: View<'a>,
+    prefab: &str,
+    count: u32,
+    key: impl Fn(u32) -> K,
+    update: impl FnMut(View<'a>, u32, bool),
+) -> usize {
     lazy_for_each_of(parent, count, key, |_| prefab, update)
 }
 
@@ -330,7 +347,11 @@ pub fn lazy_for_each<'a, K: AsRef<str>>(parent: View<'a>, prefab: &str, count: u
 /// row `i` is made from `prefab(i)`, and a row that scrolled out is recycled only for one made from the same prefab.
 /// Every row is still the `Lazy` container's `row` points long.
 pub fn lazy_for_each_of<'a, 'p, K: AsRef<str>>(
-    parent: View<'a>, count: u32, key: impl Fn(u32) -> K, prefab: impl Fn(u32) -> &'p str, mut update: impl FnMut(View<'a>, u32, bool),
+    parent: View<'a>,
+    count: u32,
+    key: impl Fn(u32) -> K,
+    prefab: impl Fn(u32) -> &'p str,
+    mut update: impl FnMut(View<'a>, u32, bool),
 ) -> usize {
     let e = parent.0;
     let world = e.world();
@@ -341,13 +362,19 @@ pub fn lazy_for_each_of<'a, 'p, K: AsRef<str>>(
         lazy.count = count;
         e.set(lazy);
     }
-    let range = e.try_cloned::<&LazyRange>().map_or(0..count.min(lazy.overscan.saturating_add(16)), |r| r.first.min(count)..r.last.min(count));
+    let range = e
+        .try_cloned::<&LazyRange>()
+        .map_or(0..count.min(lazy.overscan.saturating_add(16)), |r| r.first.min(count)..r.last.min(count));
     let want: Vec<(u32, String)> = range.map(|i| (i, key(i).as_ref().to_owned())).collect();
     let wanted: HashSet<&str> = want.iter().map(|(_, k)| k.as_str()).collect();
     // Rows no longer in view, free to be bound again.
     let mut spare: Vec<EntityView<'a>> = Vec::new();
     e.each_child(|c| {
-        if c.has(Node::id()) && !c.has(Leaving::id()) && !c.has(ScrollerPart::id()) && !wanted.contains(c.name().as_str()) {
+        if c.has(Node::id())
+            && !c.has(Leaving::id())
+            && !c.has(ScrollerPart::id())
+            && !wanted.contains(c.name().as_str())
+        {
             spare.push(c);
         }
     });
@@ -434,8 +461,15 @@ pub struct Stacked {
 /// around the stack hides it) and still updated, so what it floats over the pane stays up; in view again, it rejoins the
 /// flow as the same entity.
 pub fn lazy_stack<'a, 'p, K: AsRef<str>>(
-    parent: View<'a>, heights: &mut Heights, top: f32, room: f32, count: usize, key: impl Fn(usize) -> K,
-    prefab: impl Fn(usize) -> &'p str, keep: impl Fn(usize) -> bool, mut update: impl FnMut(View<'a>, usize, bool),
+    parent: View<'a>,
+    heights: &mut Heights,
+    top: f32,
+    room: f32,
+    count: usize,
+    key: impl Fn(usize) -> K,
+    prefab: impl Fn(usize) -> &'p str,
+    keep: impl Fn(usize) -> bool,
+    mut update: impl FnMut(View<'a>, usize, bool),
 ) -> Stacked {
     use harness_native_ui_layout_api::{LazyStack, Size, SizeKind, Sizing};
     use harness_native_ui_node_api::Laid;
@@ -505,7 +539,9 @@ pub fn lazy_stack<'a, 'p, K: AsRef<str>>(
     let rows = core::iter::once(("_top", "ui.Node", Slot::Gap(above)))
         .chain(indexed.take(last).skip(first).map(|(i, k)| (k.as_str(), prefab(i), Slot::Row(i))))
         .chain(core::iter::once(("_foot", "ui.Node", Slot::Gap(total - below))))
-        .chain(parked.map(|(i, k)| (k.as_str(), prefab(i), Slot::Parked(i, heights.h.get(k).copied().unwrap_or(spec.estimate)))));
+        .chain(parked.map(|(i, k)| {
+            (k.as_str(), prefab(i), Slot::Parked(i, heights.h.get(k).copied().unwrap_or(spec.estimate)))
+        }));
     for_each_of(parent, rows, |row, slot, new| match slot {
         Slot::Gap(h) => {
             if row.0.try_cloned::<&Size>().map_or(true, |s| (s.h.value - h).abs() > 0.01) {

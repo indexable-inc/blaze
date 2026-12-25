@@ -55,11 +55,7 @@ impl<'a> Iterator for Words<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.is_ascii() {
-            self.next_ascii()
-        } else {
-            self.next_unicode()
-        }
+        if self.is_ascii() { self.next_ascii() } else { self.next_unicode() }
     }
 }
 
@@ -82,8 +78,7 @@ impl<'a> Words<'a> {
             // Within a word, a non-uppercase ASCII predecessor is a digit or lowercase.
             if !curr.is_ascii_alphanumeric()
                 || (curr.is_ascii_uppercase()
-                    && (!prev.is_ascii_uppercase()
-                        || iter.peek().is_some_and(u8::is_ascii_lowercase)))
+                    && (!prev.is_ascii_uppercase() || iter.peek().is_some_and(u8::is_ascii_lowercase)))
             {
                 break;
             }
@@ -122,9 +117,7 @@ impl<'a> Words<'a> {
             let next_ch = chars.peek().map(|&(_, c)| c);
             let boundary = (prev.is_lowercase() && curr.is_uppercase())
                 || (prev.is_numeric() && curr.is_uppercase())
-                || (prev.is_uppercase()
-                    && curr.is_uppercase()
-                    && next_ch.is_some_and(char::is_lowercase));
+                || (prev.is_uppercase() && curr.is_uppercase() && next_ch.is_some_and(char::is_lowercase));
             if boundary {
                 end = idx;
                 break;
@@ -182,11 +175,7 @@ enum Case {
     Title,
 }
 
-fn convert_case_in<A: Allocator + Copy>(
-    mut words: Words<'_>,
-    case: Case,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+fn convert_case_in<A: Allocator + Copy>(mut words: Words<'_>, case: Case, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut out = String::try_with_capacity_in(words.rest.len(), alloc)?;
     let ascii = words.is_ascii();
     let separator = match case {
@@ -245,50 +234,32 @@ fn push_ascii_word<A: Allocator + Copy>(
 }
 
 /// Convert `input` to `snake_case` in `alloc`.
-pub fn to_snake_case_in<A: Allocator + Copy>(
-    input: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn to_snake_case_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     convert_case_in(split_words(input), Case::Snake, alloc)
 }
 
 /// Convert `input` to `SCREAMING_SNAKE_CASE` in `alloc`.
-pub fn to_screaming_snake_case_in<A: Allocator + Copy>(
-    input: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn to_screaming_snake_case_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     convert_case_in(split_words(input), Case::ScreamingSnake, alloc)
 }
 
 /// Convert `input` to `kebab-case` in `alloc`.
-pub fn to_kebab_case_in<A: Allocator + Copy>(
-    input: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn to_kebab_case_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     convert_case_in(split_words(input), Case::Kebab, alloc)
 }
 
 /// Convert `input` to `camelCase` in `alloc`.
-pub fn to_camel_case_in<A: Allocator + Copy>(
-    input: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn to_camel_case_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     convert_case_in(split_words(input), Case::Camel, alloc)
 }
 
 /// Convert `input` to `PascalCase` in `alloc`.
-pub fn to_pascal_case_in<A: Allocator + Copy>(
-    input: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn to_pascal_case_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     convert_case_in(split_words(input), Case::Pascal, alloc)
 }
 
 /// Convert `input` to `Title Case` in `alloc`.
-pub fn to_title_case_in<A: Allocator + Copy>(
-    input: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn to_title_case_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     convert_case_in(split_words(input), Case::Title, alloc)
 }
 
@@ -330,11 +301,7 @@ const fn fold_latin_special(ch: char) -> Option<&'static str> {
 /// Decomposes characters via Unicode NFD (`blaze_unicode::nfd_chars`), strips combining marks,
 /// folds common non-decomposing Latin letters (`ß`, `æ`, `œ`, `ø`, `đ`, `ł`, `þ`), lowercases
 /// ASCII alphanumerics, collapses runs of separators, and trims leading/trailing separators.
-pub fn slugify_in<A: Allocator + Copy>(
-    input: &str,
-    separator: char,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn slugify_in<A: Allocator + Copy>(input: &str, separator: char, alloc: A) -> Result<String<A>, AllocFailure> {
     if !input.is_ascii() {
         return slugify_unicode_in(input, separator, alloc);
     }
@@ -348,11 +315,7 @@ pub fn slugify_in<A: Allocator + Copy>(
     Ok(out)
 }
 
-fn slugify_unicode_in<A: Allocator + Copy>(
-    input: &str,
-    separator: char,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+fn slugify_unicode_in<A: Allocator + Copy>(input: &str, separator: char, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut out = String::try_with_capacity_in(input.len(), alloc)?;
     let mut pending_sep = false;
 
@@ -414,37 +377,18 @@ fn strip_leading_zeros(digits: &[u8]) -> &[u8] {
     digits.get(i..).unwrap_or(&[])
 }
 
-fn cmp_natural_tokens(
-    a: NaturalToken<'_>,
-    b: NaturalToken<'_>,
-    plant_lexicographic_digits: bool,
-) -> Ordering {
+fn cmp_natural_tokens(a: NaturalToken<'_>, b: NaturalToken<'_>, plant_lexicographic_digits: bool) -> Ordering {
     match (a, b) {
         (NaturalToken::Byte(x), NaturalToken::Byte(y)) => x.cmp(&y),
-        (NaturalToken::Byte(x), NaturalToken::Digits(_)) => {
-            if x < b'0' {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        }
-        (NaturalToken::Digits(_), NaturalToken::Byte(y)) => {
-            if y < b'0' {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            }
-        }
+        (NaturalToken::Byte(x), NaturalToken::Digits(_)) => if x < b'0' { Ordering::Less } else { Ordering::Greater },
+        (NaturalToken::Digits(_), NaturalToken::Byte(y)) => if y < b'0' { Ordering::Greater } else { Ordering::Less },
         (NaturalToken::Digits(da), NaturalToken::Digits(db)) => {
             if plant_lexicographic_digits {
                 da.cmp(db)
             } else {
                 let ta = strip_leading_zeros(da);
                 let tb = strip_leading_zeros(db);
-                ta.len()
-                    .cmp(&tb.len())
-                    .then_with(|| ta.cmp(tb))
-                    .then_with(|| da.len().cmp(&db.len()))
+                ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| da.len().cmp(&db.len()))
             }
         }
     }
@@ -530,10 +474,7 @@ fn common_ws_prefix<'a>(a: &'a str, b: &str) -> &'a str {
 /// Strip the common leading space/tab indentation across all non-empty lines in `alloc`.
 ///
 /// Preserves line endings (`\n` and `\r\n`) and keeps blank lines empty.
-pub fn dedent_in<A: Allocator + Copy>(
-    input: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn dedent_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut common: Option<&str> = None;
     for (content, _) in lines_with_endings(input) {
         if is_blank_line(content) {
@@ -560,11 +501,7 @@ pub fn dedent_in<A: Allocator + Copy>(
 
 /// Prepend `prefix` to every non-blank line of `input` in `alloc`, preserving line endings and
 /// blank lines.
-pub fn indent_in<A: Allocator + Copy>(
-    input: &str,
-    prefix: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn indent_in<A: Allocator + Copy>(input: &str, prefix: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut out = String::try_with_capacity_in(input.len(), alloc)?;
     for (content, ending) in lines_with_endings(input) {
         if !is_blank_line(content) {
@@ -580,11 +517,7 @@ pub fn indent_in<A: Allocator + Copy>(
 // ANSI / Unicode Display-Width Truncation
 // ---------------------------------------------------------------------------
 
-fn push_width_prefix_in<A: Allocator>(
-    src: &str,
-    budget: usize,
-    out: &mut String<A>,
-) -> Result<bool, AllocFailure> {
+fn push_width_prefix_in<A: Allocator>(src: &str, budget: usize, out: &mut String<A>) -> Result<bool, AllocFailure> {
     if budget == 0 {
         return Ok(false);
     }
@@ -650,11 +583,7 @@ pub fn truncate_width_in<A: Allocator + Copy>(
     }
 
     let budget = max_width - ellipsis_width;
-    let cap = input
-        .len()
-        .min(max_width.saturating_mul(4))
-        .saturating_add(ellipsis.len())
-        .saturating_add(8);
+    let cap = input.len().min(max_width.saturating_mul(4)).saturating_add(ellipsis.len()).saturating_add(8);
     let mut out = String::try_with_capacity_in(cap, alloc)?;
 
     let esc_in = push_width_prefix_in(input, budget, &mut out)?;
@@ -772,19 +701,14 @@ mod tests {
             Ok("cafe-creme-brulee")
         );
         assert_eq!(
-            slugify_in("  --- Hello, World! 2026 ---  ", '_', alloc)
-                .as_ref()
-                .map(OwnString::as_str),
+            slugify_in("  --- Hello, World! 2026 ---  ", '_', alloc).as_ref().map(OwnString::as_str),
             Ok("hello_world_2026")
         );
         assert_eq!(
             slugify_in("Über Straße & Cœur", '-', alloc).as_ref().map(OwnString::as_str),
             Ok("uber-strasse-coeur")
         );
-        assert_eq!(
-            slugify_in("!!!", '-', alloc).as_ref().map(OwnString::as_str),
-            Ok("")
-        );
+        assert_eq!(slugify_in("!!!", '-', alloc).as_ref().map(OwnString::as_str), Ok(""));
     }
 
     #[test]
@@ -830,10 +754,7 @@ mod tests {
 
         let src = "    fn main() {\n        greet(\"hi\");\n    \n    }\n";
         let dedented = dedent_in(src, alloc);
-        assert_eq!(
-            dedented.as_ref().map(OwnString::as_str),
-            Ok("fn main() {\n    greet(\"hi\");\n\n}\n")
-        );
+        assert_eq!(dedented.as_ref().map(OwnString::as_str), Ok("fn main() {\n    greet(\"hi\");\n\n}\n"));
 
         let crlf = "\t\ta\r\n\t\t\r\n\tb";
         assert_eq!(dedent_in(crlf, alloc).as_ref().map(OwnString::as_str), Ok("\ta\r\n\r\nb"));
@@ -853,10 +774,7 @@ mod tests {
 
         // Fits verbatim without truncation or added reset.
         let short = "\x1b[31mhi\x1b[0m";
-        assert_eq!(
-            truncate_width_in(short, 5, "…", alloc).as_ref().map(OwnString::as_str),
-            Ok(short)
-        );
+        assert_eq!(truncate_width_in(short, 5, "…", alloc).as_ref().map(OwnString::as_str), Ok(short));
 
         // Truncated ANSI string closes color with \x1b[0m.
         let colored = "\x1b[31mhello world\x1b[0m";
@@ -887,9 +805,7 @@ mod tests {
     }
 
     fn draw_natural_str<A: Allocator + Copy>(tape: &Tape, alloc: A) -> OwnString<A> {
-        const PIECES: &[&str] = &[
-            "a", "b", "0", "00", "1", "01", "2", "10", "99", "100", "-", ".", "/", "_", ":",
-        ];
+        const PIECES: &[&str] = &["a", "b", "0", "00", "1", "01", "2", "10", "99", "100", "-", ".", "/", "_", ":"];
         let count = tape.int_in(0usize..=5, "pieces");
         let mut s = OwnString::new_in(alloc);
         for _ in 0..count {
@@ -918,9 +834,7 @@ mod tests {
             let ba = natural_cmp(b.as_str(), a.as_str());
             if ab != ba.reverse() {
                 return Err(Broke::Oracle(
-                    format_in!(alloc, "antisymmetry failed for {:?} vs {:?}", a.as_str(), b.as_str())
-                        .as_str()
-                        .into(),
+                    format_in!(alloc, "antisymmetry failed for {:?} vs {:?}", a.as_str(), b.as_str()).as_str().into(),
                 ));
             }
             if (ab == Ordering::Equal) != (a.as_str() == b.as_str()) {
@@ -936,15 +850,9 @@ mod tests {
             let ac = natural_cmp(a.as_str(), c.as_str());
             if ab == Ordering::Less && bc == Ordering::Less && ac != Ordering::Less {
                 return Err(Broke::Oracle(
-                    format_in!(
-                        alloc,
-                        "transitivity failed: {:?} < {:?} < {:?}",
-                        a.as_str(),
-                        b.as_str(),
-                        c.as_str()
-                    )
-                    .as_str()
-                    .into(),
+                    format_in!(alloc, "transitivity failed: {:?} < {:?} < {:?}", a.as_str(), b.as_str(), c.as_str())
+                        .as_str()
+                        .into(),
                 ));
             }
             if ab == Ordering::Greater && bc == Ordering::Greater && ac != Ordering::Greater {
@@ -967,9 +875,7 @@ mod tests {
             let sx = format_in!(alloc, "item{x}.txt");
             let sy = format_in!(alloc, "item{y}.txt");
             if natural_cmp(sx.as_str(), sy.as_str()) != x.cmp(&y) {
-                return Err(Broke::Oracle(
-                    format_in!(alloc, "numeric mismatch for {sx} vs {sy}").as_str().into(),
-                ));
+                return Err(Broke::Oracle(format_in!(alloc, "numeric mismatch for {sx} vs {sy}").as_str().into()));
             }
             Ok(())
         });
@@ -979,17 +885,7 @@ mod tests {
     #[test]
     fn property_truncate_width_respects_bound() {
         let h = heap();
-        const CHUNKS: &[&str] = &[
-            "a",
-            "hello",
-            "日",
-            "本語",
-            "e\u{0301}",
-            "\x1b[31m",
-            "\x1b[1;34m",
-            "\x1b[0m",
-            " ",
-        ];
+        const CHUNKS: &[&str] = &["a", "hello", "日", "本語", "e\u{0301}", "\x1b[31m", "\x1b[1;34m", "\x1b[0m", " "];
         const ELLIPSES: &[&str] = &["…", "...", "", "——"];
 
         blaze_sim::check(Config::cases(256), |tape| {
@@ -1018,18 +914,12 @@ mod tests {
                 ));
             }
             if visible_width(input.as_str()) <= max_width && out.as_str() != input.as_str() {
-                return Err(Broke::Oracle(
-                    format_in!(alloc, "non-truncated input was altered").as_str().into(),
-                ));
+                return Err(Broke::Oracle(format_in!(alloc, "non-truncated input was altered").as_str().into()));
             }
-            if visible_width(input.as_str()) > max_width
-                && has_ansi(out.as_str())
-                && !out.as_str().ends_with("\x1b[0m")
+            if visible_width(input.as_str()) > max_width && has_ansi(out.as_str()) && !out.as_str().ends_with("\x1b[0m")
             {
                 return Err(Broke::Oracle(
-                    format_in!(alloc, "truncated ANSI output leaked style: {:?}", out.as_str())
-                        .as_str()
-                        .into(),
+                    format_in!(alloc, "truncated ANSI output leaked style: {:?}", out.as_str()).as_str().into(),
                 ));
             }
             Ok(())

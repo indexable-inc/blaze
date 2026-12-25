@@ -149,11 +149,11 @@ const fn cstr_from_nul(bytes: &[u8]) -> &core::ffi::CStr {
     }
 }
 
-mod errno;
-mod flags;
 pub mod bulk_io;
 pub mod cpu;
 pub mod effects;
+mod errno;
+mod flags;
 pub mod fs_watch;
 pub mod hv_pure;
 pub mod linux_net_abi;
@@ -167,17 +167,15 @@ pub mod win_pure;
 pub use cpu::{CpuError, CpuFeatures};
 pub use errno::Errno;
 pub use live_proc::{
-    HostMemTelemetry, current_pid_ppid, display_clock_hms, parse_linux_proc_meminfo,
-    parse_linux_proc_pid_start_ns, process_identity_matches, process_is_alive,
-    process_start_time_ns, sample_host_mem, sample_load_avg_x100, wall_clock_ms,
+    HostMemTelemetry, current_pid_ppid, display_clock_hms, parse_linux_proc_meminfo, parse_linux_proc_pid_start_ns,
+    process_identity_matches, process_is_alive, process_start_time_ns, sample_host_mem, sample_load_avg_x100,
+    wall_clock_ms,
 };
 pub use per_core::{CoreTicks, MAX_CORES, compute_per_core_pct, parse_linux_proc_stat, sample_per_core_ticks};
-pub use proc_telemetry::{
-    ProcRates, ProcTelemetry, compute_proc_cpu_x10, compute_proc_rates, sample_proc_telemetry,
-};
-pub use types::{Fd, Path, Timespec, WindowSize};
+pub use proc_telemetry::{ProcRates, ProcTelemetry, compute_proc_cpu_x10, compute_proc_rates, sample_proc_telemetry};
 #[cfg(unix)]
 pub(crate) use types::overflow;
+pub use types::{Fd, Path, Timespec, WindowSize};
 pub(crate) use types::{u16_to_u32, u16_to_usize, u32_to_u64, u32_to_usize, u128_from_u64, usize_to_u64};
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -185,16 +183,16 @@ pub mod linux;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
-/// The measured experiment of rule 45 (2026-11-20): libsystem_kernel's own entries and the raw
-/// trap as strategies beside libSystem's public calls, one seam; the default stays `Public`.
-#[cfg(target_os = "macos")]
-pub mod macos_kernel;
 /// D182: a block device's facts on macOS (`DKIOC*`), preallocation and hole punching.
 #[cfg(target_os = "macos")]
 pub mod macos_block;
 /// macOS's facts, probed once (D185): the OS version and which private entries exist.
 #[cfg(target_os = "macos")]
 pub mod macos_facts;
+/// The measured experiment of rule 45 (2026-11-20): libsystem_kernel's own entries and the raw
+/// trap as strategies beside libSystem's public calls, one seam; the default stays `Public`.
+#[cfg(target_os = "macos")]
+pub mod macos_kernel;
 /// macOS host telemetry and process inspection: Mach CPU/VM counters, libproc process queries,
 /// `KERN_PROCARGS2` sysctl, and `kill(2)`.
 #[cfg(target_os = "macos")]
@@ -389,9 +387,7 @@ pub mod host {
     pub fn macos_arm64_optional_features() -> (bool, bool, bool, bool) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let has = |name: &core::ffi::CStr| {
-                matches!(crate::macos::sysctl_u32(name), Ok(Some(v)) if v != 0)
-            };
+            let has = |name: &core::ffi::CStr| matches!(crate::macos::sysctl_u32(name), Ok(Some(v)) if v != 0);
             (
                 has(const { crate::cstr_from_nul(b"hw.optional.arm.FEAT_SME\0") }),
                 has(const { crate::cstr_from_nul(b"hw.optional.arm.FEAT_SME2\0") }),

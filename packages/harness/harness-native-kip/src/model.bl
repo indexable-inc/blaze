@@ -64,10 +64,7 @@ pub struct Vertex {
     pub info: [u32; 4],
 }
 
-blaze_own::impl_pod!(Vertex {
-    pos: [f32; 4],
-    info: [u32; 4],
-});
+blaze_own::impl_pod!(Vertex { pos: [f32; 4], info: [u32; 4] });
 
 /// Each face direction: its normal, then the two axes across it (u x v = n, both positive).
 const FACES: [([i32; 3], [i32; 3], [i32; 3]); 6] = [
@@ -111,8 +108,9 @@ impl Shape {
     /// Charge the full bounding box before iterating, including cuts, paints and rejected corners.
     fn cells(self, remaining: &mut i64) -> Option<impl Iterator<Item = [i32; 3]>> {
         let axes = match self {
-            Shape::Ellipsoid([x, y, z], [rx, ry, rz]) => [(x, rx), (y, ry), (z, rz)]
-                .map(|(c, r)| bound((c - r - 1.0).floor())..=bound((c + r + 1.0).ceil())),
+            Shape::Ellipsoid([x, y, z], [rx, ry, rz]) => {
+                [(x, rx), (y, ry), (z, rz)].map(|(c, r)| bound((c - r - 1.0).floor())..=bound((c + r + 1.0).ceil()))
+            }
             Shape::Box([x, y, z], [u, v, w]) => [(x, u), (y, v), (z, w)].map(|(a, b)| a.min(b)..=a.max(b)),
         };
         let mut visits = 1i64;
@@ -130,11 +128,20 @@ impl Shape {
             let zs = zs.clone();
             ys.clone().flat_map(move |y| zs.clone().map(move |z| [x, y, z]))
         });
-        Some(candidates.filter(move |p| match self {
-            Shape::Box(..) => true,
-            Shape::Ellipsoid(c, r) => p.iter().zip(c).zip(r)
-                .map(|((&value, center), radius)| ((coordinate(value) + 0.5 - center) / radius.max(1e-3)).powi(2))
-                .sum::<f32>() <= 1.0 + 1e-4,
+        Some(candidates.filter(move |p| {
+            match self {
+                Shape::Box(..) => true,
+                Shape::Ellipsoid(c, r) => {
+                    p.iter()
+                        .zip(c)
+                        .zip(r)
+                        .map(|((&value, center), radius)| {
+                            ((coordinate(value) + 0.5 - center) / radius.max(1e-3)).powi(2)
+                        })
+                        .sum::<f32>()
+                        <= 1.0 + 1e-4
+                }
+            }
         }))
     }
 }
@@ -210,14 +217,23 @@ impl Show for VoxelsError<'_> {
             VoxelsWhat::TooManyParts => out.str("a character has at most ").int(MAX_PARTS).str(" parts"),
             VoxelsWhat::ParentNeedsPart => out.str("`parent` needs a part"),
             VoxelsWhat::NotAPartAbove { name } => out.byte(b'`').str(name).str("` is not a part above this one"),
-            VoxelsWhat::PartLine { word } => out.byte(b'`').str(word).str("`: a part line is `part <name> parent <part> at <x> <y> <z>`"),
+            VoxelsWhat::PartLine { word } => {
+                out.byte(b'`').str(word).str("`: a part line is `part <name> parent <part> at <x> <y> <z>`")
+            }
             VoxelsWhat::RestOutsidePart => out.str("`rest` belongs to a part"),
             VoxelsWhat::ShapeWord { op } => out.byte(b'`').str(op).str("` takes `ellipsoid` or `box`"),
             VoxelsWhat::NeedsInk { op } => out.byte(b'`').str(op).str("` needs an ink"),
             VoxelsWhat::OutsidePart { op } => out.byte(b'`').str(op).str("` belongs to a part"),
-            VoxelsWhat::NotALine { word } => out.byte(b'`').str(word).str("` is not a line of a voxels file (ink, part, rest, fill, paint, cut, cell)"),
-            VoxelsWhat::TooManyWords { word } => out.byte(b'`').str(word).str("`: a line has at most ").int(MAX_WORDS).str(" words"),
-            VoxelsWhat::TooManyCellVisits => out.str("the character exceeds ").int(MAX_CELL_VISITS).str(" candidate cells across all shapes"),
+            VoxelsWhat::NotALine { word } => out
+                .byte(b'`')
+                .str(word)
+                .str("` is not a line of a voxels file (ink, part, rest, fill, paint, cut, cell)"),
+            VoxelsWhat::TooManyWords { word } => {
+                out.byte(b'`').str(word).str("`: a line has at most ").int(MAX_WORDS).str(" words")
+            }
+            VoxelsWhat::TooManyCellVisits => {
+                out.str("the character exceeds ").int(MAX_CELL_VISITS).str(" candidate cells across all shapes")
+            }
             VoxelsWhat::NoCells => out.str("the character has no cells"),
         };
     }
@@ -265,10 +281,14 @@ impl Model {
                 header = true;
                 continue;
             }
-            let ink_of = |name: &str, inks: &[(String, [f32; 3])]| (0u8..).zip(inks).find_map(|(i, (ink, _))| (ink == name).then_some(i));
+            let ink_of = |name: &str, inks: &[(String, [f32; 3])]| {
+                (0u8..).zip(inks).find_map(|(i, (ink, _))| (ink == name).then_some(i))
+            };
             match op {
                 "ink" => {
-                    let (Some(&name), Some(&hex)) = (words.get(1), words.get(2)) else { return Err(at(VoxelsWhat::InkLine)) };
+                    let (Some(&name), Some(&hex)) = (words.get(1), words.get(2)) else {
+                        return Err(at(VoxelsWhat::InkLine))
+                    };
                     let rgb = hex_colour(hex).ok_or_else(|| at(VoxelsWhat::NotAColour { word: hex }))?;
                     if inks.iter().any(|(i, _)| i == name) {
                         return Err(at(VoxelsWhat::TwoInks { name }));
@@ -291,7 +311,16 @@ impl Model {
                         match word {
                             "parent" => {
                                 let &p = words.get(i + 1).ok_or_else(|| at(VoxelsWhat::ParentNeedsPart))?;
-                                parent = if p == "root" { None } else { Some(parts.iter().position(|q| q.name == p).ok_or_else(|| at(VoxelsWhat::NotAPartAbove { name: p }))?) };
+                                parent = if p == "root" {
+                                    None
+                                } else {
+                                    Some(
+                                        parts
+                                            .iter()
+                                            .position(|q| q.name == p)
+                                            .ok_or_else(|| at(VoxelsWhat::NotAPartAbove { name: p }))?,
+                                    )
+                                };
                                 i += 2;
                             }
                             "at" => {
@@ -301,7 +330,13 @@ impl Model {
                             word => return Err(at(VoxelsWhat::PartLine { word })),
                         }
                     }
-                    parts.push(Part { name: name.to_owned(), parent, at: pivot, rest: [0.0; 3], cells: BTreeMap::new() });
+                    parts.push(Part {
+                        name: name.to_owned(),
+                        parent,
+                        at: pivot,
+                        rest: [0.0; 3],
+                        cells: BTreeMap::new(),
+                    });
                 }
                 "rest" => {
                     let p = parts.last_mut().ok_or_else(|| at(VoxelsWhat::RestOutsidePart))?;
@@ -313,8 +348,14 @@ impl Model {
                         (Shape::Box(c, c), words.get(4).copied())
                     } else {
                         match words.get(1).copied() {
-                            Some("ellipsoid") => (Shape::Ellipsoid([num(2)?, num(3)?, num(4)?], [num(5)?, num(6)?, num(7)?]), words.get(8).copied()),
-                            Some("box") => (Shape::Box([int(2)?, int(3)?, int(4)?], [int(5)?, int(6)?, int(7)?]), words.get(8).copied()),
+                            Some("ellipsoid") => (
+                                Shape::Ellipsoid([num(2)?, num(3)?, num(4)?], [num(5)?, num(6)?, num(7)?]),
+                                words.get(8).copied(),
+                            ),
+                            Some("box") => (
+                                Shape::Box([int(2)?, int(3)?, int(4)?], [int(5)?, int(6)?, int(7)?]),
+                                words.get(8).copied(),
+                            ),
                             Some(_) | None => return Err(at(VoxelsWhat::ShapeWord { op })),
                         }
                     };
@@ -377,21 +418,31 @@ impl Model {
                         let su = if a == 1 { u } else { neg(u) };
                         let sv = if b == 1 { v } else { neg(v) };
                         let side = front.and_then(|f| add(f, su));
-                        let (s1, s2, k) = (filled(side), filled(front.and_then(|f| add(f, sv))), filled(side.and_then(|s| add(s, sv))));
+                        let (s1, s2, k) = (
+                            filled(side),
+                            filled(front.and_then(|f| add(f, sv))),
+                            filled(side.and_then(|s| add(s, sv))),
+                        );
                         let ao = if s1 && s2 { 0 } else { 3 - u32::from(s1) - u32::from(s2) - u32::from(k) };
                         let [x, y, z] = c;
                         let [nx, ny, nz] = n;
                         let [ux, uy, uz] = u;
                         let [vx, vy, vz] = v;
                         // At i32::MAX the next unit rounds to the same f32.
-                        let p = |cell: i32, normal: i32, du: i32, dv: i32| coordinate(cell.saturating_add(normal.max(0) + du * a + dv * b));
+                        let p = |cell: i32, normal: i32, du: i32, dv: i32| {
+                            coordinate(cell.saturating_add(normal.max(0) + du * a + dv * b))
+                        };
                         let pos = [p(x, nx, ux, vx), p(y, ny, uy, vy), p(z, nz, uz, vz), f32::from(pi)];
                         Vertex { pos, info: [dir, u32::from(ink), ao, which] }
                     };
                     let [a, b, c0, d] = [corner(0, 0, 0), corner(1, 0, 1), corner(1, 1, 2), corner(0, 1, 3)];
                     let ao = |Vertex { info: [_, _, shade, _], .. }| shade;
                     // Split along the brighter diagonal, so a dark corner stays a corner.
-                    out.extend(if ao(a) + ao(c0) >= ao(b) + ao(d) { [a, b, c0, a, c0, d] } else { [b, c0, d, b, d, a] });
+                    out.extend(if ao(a) + ao(c0) >= ao(b) + ao(d) {
+                        [a, b, c0, a, c0, d]
+                    } else {
+                        [b, c0, d, b, d, a]
+                    });
                 }
             }
         }
@@ -429,8 +480,11 @@ mod tests {
     /// The refusal names the line and the word, with the text the String form had.
     #[test]
     fn a_refusal_names_its_line_and_word() -> Result<(), &'static str> {
-        let e = Model::parse("voxels 1\nink body #8ea2ff\npart body parent root at 0 1 0\n  fill ellipsoid 0 4.5 0  4.6 4.9 3.8 belly\n")
-            .err().ok_or("an unknown ink parsed")?;
+        let e = Model::parse(
+            "voxels 1\nink body #8ea2ff\npart body parent root at 0 1 0\n  fill ellipsoid 0 4.5 0  4.6 4.9 3.8 belly\n",
+        )
+        .err()
+        .ok_or("an unknown ink parsed")?;
         assert!(e == VoxelsError { line: 4, what: VoxelsWhat::NoSuchInk { name: "belly" } });
         assert_said(e, "line 4: no ink is called `belly`");
         let e = Model::parse("voxels 2\n").err().ok_or("a second version parsed")?;

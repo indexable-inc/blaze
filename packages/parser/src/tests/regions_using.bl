@@ -19,7 +19,10 @@ fn fn_using_clause_and_empty_using() {
     assert_eq!(pure_fn.iter().filter(|it| *it == "USING_CLAUSE").count(), 1, "{pure_fn:#?}");
     assert_eq!(pure_fn.iter().filter(|it| *it == "USING_PARAM").count(), 0, "{pure_fn:#?}");
     assert!(
-        has_run(&pure_fn, &["USING_CLAUSE", "USING_KW \"using\"", "WHITESPACE \" \"", "L_CURLY \"{\"", "R_CURLY \"}\""]),
+        has_run(
+            &pure_fn,
+            &["USING_CLAUSE", "USING_KW \"using\"", "WHITESPACE \" \"", "L_CURLY \"{\"", "R_CURLY \"}\""]
+        ),
         "{pure_fn:#?}"
     );
 
@@ -27,7 +30,8 @@ fn fn_using_clause_and_empty_using() {
     assert_eq!(paren_single.iter().filter(|it| *it == "USING_CLAUSE").count(), 1, "{paren_single:#?}");
     assert_eq!(paren_single.iter().filter(|it| *it == "USING_PARAM").count(), 1, "{paren_single:#?}");
 
-    let paren_multi = clean("fn build_msg() -> Vec<u8> using (alloc: Alloc<'_>, mut clock: &mut Clock,) { Vec::new() }");
+    let paren_multi =
+        clean("fn build_msg() -> Vec<u8> using (alloc: Alloc<'_>, mut clock: &mut Clock,) { Vec::new() }");
     assert_eq!(paren_multi.iter().filter(|it| *it == "USING_CLAUSE").count(), 1, "{paren_multi:#?}");
     assert_eq!(paren_multi.iter().filter(|it| *it == "USING_PARAM").count(), 2, "{paren_multi:#?}");
 
@@ -35,11 +39,13 @@ fn fn_using_clause_and_empty_using() {
     assert_eq!(paren_empty.iter().filter(|it| *it == "USING_CLAUSE").count(), 1, "{paren_empty:#?}");
     assert_eq!(paren_empty.iter().filter(|it| *it == "USING_PARAM").count(), 0, "{paren_empty:#?}");
 
-    let after_where_trailing_comma = clean("fn from_slice<T>(s: &[T]) -> Vec<T> where T: Clone, using (alloc: Alloc<'_>) { Vec::new() }");
+    let after_where_trailing_comma =
+        clean("fn from_slice<T>(s: &[T]) -> Vec<T> where T: Clone, using (alloc: Alloc<'_>) { Vec::new() }");
     assert_eq!(after_where_trailing_comma.iter().filter(|it| *it == "WHERE_CLAUSE").count(), 1);
     assert_eq!(after_where_trailing_comma.iter().filter(|it| *it == "USING_CLAUSE").count(), 1);
 
-    let after_where_no_comma = clean("fn from_slice<T>(s: &[T]) -> Vec<T> where T: Clone using (alloc: Alloc<'_>) { Vec::new() }");
+    let after_where_no_comma =
+        clean("fn from_slice<T>(s: &[T]) -> Vec<T> where T: Clone using (alloc: Alloc<'_>) { Vec::new() }");
     assert_eq!(after_where_no_comma.iter().filter(|it| *it == "WHERE_CLAUSE").count(), 1);
     assert_eq!(after_where_no_comma.iter().filter(|it| *it == "USING_CLAUSE").count(), 1);
 
@@ -70,10 +76,7 @@ fn with_expr_bare_and_paren_forms() {
 fn try_expressions_stay_inside_the_with_body() {
     use crate::SyntaxKind::{BLOCK_EXPR, STMT_LIST, TRY_EXPR, WITH_EXPR};
 
-    for (body, expected) in [
-        ("x?", 1),
-        ("let y = read(x?)?; consume(y)?; finish()?", 4),
-    ] {
+    for (body, expected) in [("x?", 1), ("let y = read(x?)?; consume(y)?; finish()?", 4)] {
         let source = format!("fn load() {{ with alloc = provider {{ {body} }} }}");
         let mut tries = 0;
         super::lang_2040::blaze_nodes(&source, |parents, kind| {
@@ -94,11 +97,13 @@ fn try_expression_is_the_inner_with_tail() {
     let mut tries = 0;
     super::lang_2040::blaze_nodes(source, |parents, kind| {
         if kind == TRY_EXPR {
-            assert_eq!(parents, &[
-                SOURCE_FILE, FN, BLOCK_EXPR, STMT_LIST,
-                WITH_EXPR, BLOCK_EXPR, STMT_LIST,
-                WITH_EXPR, BLOCK_EXPR, STMT_LIST,
-            ]);
+            assert_eq!(
+                parents,
+                &[
+                    SOURCE_FILE, FN, BLOCK_EXPR, STMT_LIST, WITH_EXPR, BLOCK_EXPR, STMT_LIST, WITH_EXPR, BLOCK_EXPR,
+                    STMT_LIST,
+                ]
+            );
             tries += 1;
         }
     });
@@ -107,7 +112,9 @@ fn try_expression_is_the_inner_with_tail() {
 
 #[test]
 fn region_stmt_and_in_region_type() {
-    let tree = clean("fn build() -> Ast in out using out: &Arena { region tmp = Arena::new(); let v: Vec<u32> in tmp = Vec::new(); v }");
+    let tree = clean(
+        "fn build() -> Ast in out using out: &Arena { region tmp = Arena::new(); let v: Vec<u32> in tmp = Vec::new(); v }",
+    );
     assert_eq!(tree.iter().filter(|it| *it == "REGION_STMT").count(), 1, "{tree:#?}");
     assert_eq!(tree.iter().filter(|it| *it == "IN_REGION_TYPE").count(), 2, "{tree:#?}");
     assert_eq!(tree.iter().filter(|it| *it == "USING_CLAUSE").count(), 1, "{tree:#?}");
@@ -141,7 +148,9 @@ fn generic_regions_bind_to_individual_union_members() {
 
 #[test]
 fn contextual_keywords_remain_ordinary_idents() {
-    let tree = clean("fn using(with: u32, region: u32) { let using = with + region; region(1); with(2); x.region; x.with(3); }");
+    let tree = clean(
+        "fn using(with: u32, region: u32) { let using = with + region; region(1); with(2); x.region; x.with(3); }",
+    );
     assert!(!tree.iter().any(|it| it == "USING_CLAUSE"), "{tree:#?}");
     assert!(!tree.iter().any(|it| it == "WITH_EXPR"), "{tree:#?}");
     assert!(!tree.iter().any(|it| it == "REGION_STMT"), "{tree:#?}");
@@ -210,9 +219,7 @@ fn is_patterns_stop_at_condition_operators_and_bodies() {
 
 #[test]
 fn open_is_ranges_leave_expression_delimiters_to_the_caller() {
-    use crate::SyntaxKind::{
-        BIN_EXPR, BLOCK_EXPR, IF_EXPR, LET_EXPR, LITERAL_PAT, PATH_PAT, RANGE_PAT,
-    };
+    use crate::SyntaxKind::{BIN_EXPR, BLOCK_EXPR, IF_EXPR, LET_EXPR, LITERAL_PAT, PATH_PAT, RANGE_PAT};
 
     for (statement, binary, bounds) in [
         ("let ok = x is 1..;", false, 1),

@@ -20,19 +20,22 @@ use blaze_math::{Aabb3, Mat3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_pbr::{
-    Cc0PackView, DenoiseOpts, EnvironmentPreset, GBufferPixel, PostProcessOpts, SmartMaterial, SurfaceMasks, SurfacePbr,
-    TextureView, apply_smart_material, apply_tonemap, decode_tangent_normal, denoise_atrous, dominant_light, eval_direct_brdf,
-    eval_ibl_with_irradiance, fbm3, fresnel_schlick_roughness, hash2, perturb_normal, post_process_hdr, rnm_blend,
-    sample_bilinear, sample_environment, sample_ggx_vndf, sample_hex_tile, sample_triplanar,
-    sample_bilinear_normal, sample_bilinear_srgb, sample_hex_tile_normal, sample_hex_tile_srgb, sample_triplanar_normal,
-    sample_triplanar_srgb,
+    Cc0PackView, DenoiseOpts, EnvironmentPreset, GBufferPixel, PostProcessOpts, SmartMaterial, SurfaceMasks,
+    SurfacePbr, TextureView, apply_smart_material, apply_tonemap, decode_tangent_normal, denoise_atrous,
+    dominant_light, eval_direct_brdf, eval_ibl_with_irradiance, fbm3, fresnel_schlick_roughness, hash2, perturb_normal,
+    post_process_hdr, rnm_blend, sample_bilinear, sample_bilinear_normal, sample_bilinear_srgb, sample_environment,
+    sample_ggx_vndf, sample_hex_tile, sample_hex_tile_normal, sample_hex_tile_srgb, sample_triplanar,
+    sample_triplanar_normal, sample_triplanar_srgb,
 };
 
 use crate::shade::{
-    RGSS_2X2, ShadeContext, StudioLight, eval_strip_lights, linear_to_srgb, resolve_samples, shade_classic, shade_matcap,
-    shade_zebra, srgb_to_linear, studio_lighting,
+    RGSS_2X2, ShadeContext, StudioLight, eval_strip_lights, linear_to_srgb, resolve_samples, shade_classic,
+    shade_matcap, shade_zebra, srgb_to_linear, studio_lighting,
 };
-use crate::{Camera, LEAST_STEP, PbrOpts, Picture, PictureBuffers, PictureError, PictureOpts, PictureStats, RenderMode, Shading, StudioOpts, View, slab};
+use crate::{
+    Camera, LEAST_STEP, PbrOpts, Picture, PictureBuffers, PictureError, PictureOpts, PictureStats, RenderMode, Shading,
+    StudioOpts, View, slab,
+};
 
 /// Maximum triangles stored in a single BVH leaf.
 const LEAF_TRIS: usize = 4;
@@ -225,12 +228,8 @@ pub struct MaterialMaps<'a> {
 }
 
 impl MaterialMaps<'_> {
-    pub const NONE: MaterialMaps<'static> = MaterialMaps {
-        base_colour: None,
-        metallic_roughness: None,
-        normal: None,
-        normal_scale: 1.0,
-    };
+    pub const NONE: MaterialMaps<'static> =
+        MaterialMaps { base_colour: None, metallic_roughness: None, normal: None, normal_scale: 1.0 };
 
     fn validate_all(maps: &[MaterialMaps<'_>]) -> Result<(), PictureError> {
         for map in maps {
@@ -351,9 +350,13 @@ impl<'m> PbrRenderParams<'m> {
         }
         if ![
             pbr.exposure, pbr.direct_intensity, pbr.ibl_intensity, pbr.ao_strength, pbr.instance_wear,
-            pbr.bloom_threshold, pbr.bloom_strength, pbr.vignette, pbr.aperture_radius_mm,
-            pbr.focus_distance_m, pbr.atmosphere_haze,
-        ].iter().chain(pbr.ground_colour.iter()).all(|v| v.is_finite()) {
+            pbr.bloom_threshold, pbr.bloom_strength, pbr.vignette, pbr.aperture_radius_mm, pbr.focus_distance_m,
+            pbr.atmosphere_haze,
+        ]
+        .iter()
+        .chain(pbr.ground_colour.iter())
+        .all(|v| v.is_finite())
+        {
             return Err(PictureError::Unbounded);
         }
         // The PBR sampler multiplies dimensions in usize. Prove the product
@@ -375,10 +378,16 @@ impl<'m> PbrRenderParams<'m> {
         for look in self.material_looks {
             let pack = &look.textures;
             let smart = &look.smart;
-            if ![pack.normal_scale, smart.edge_wear, smart.edge_metallic, smart.edge_roughness,
-                smart.grime, smart.grime_roughness, smart.dust, smart.macro_variation, smart.macro_scale_m,
-                smart.ao_strength].iter().chain(pack.uv_scale.iter()).chain(smart.edge_colour.iter())
-                .chain(smart.grime_colour.iter()).chain(smart.dust_colour.iter()).all(|v| v.is_finite())
+            if ![
+                pack.normal_scale, smart.edge_wear, smart.edge_metallic, smart.edge_roughness, smart.grime,
+                smart.grime_roughness, smart.dust, smart.macro_variation, smart.macro_scale_m, smart.ao_strength,
+            ]
+            .iter()
+            .chain(pack.uv_scale.iter())
+            .chain(smart.edge_colour.iter())
+            .chain(smart.grime_colour.iter())
+            .chain(smart.dust_colour.iter())
+            .all(|v| v.is_finite())
             {
                 return Err(PictureError::Unbounded);
             }
@@ -424,7 +433,10 @@ impl StoredMaps {
             Some(TextureMap { width: tex.width, height: tex.height, rgba: pixels.get(tex.bytes.clone())? })
         };
         MaterialMaps {
-            base_colour: texture(base), metallic_roughness: texture(metallic), normal: texture(normal), normal_scale: self.normal_scale,
+            base_colour: texture(base),
+            metallic_roughness: texture(metallic),
+            normal: texture(normal),
+            normal_scale: self.normal_scale,
         }
     }
 }
@@ -473,14 +485,25 @@ impl<'s> PreparedMeshScene<'s> {
             for (slot, source) in textures.iter_mut().zip([map.base_colour, map.metallic_roughness, map.normal]) {
                 if let Some(tex) = source {
                     let start = buffers.pixels.len();
-                    let len = crate::idx(tex.width).checked_mul(crate::idx(tex.height))
-                        .and_then(|n| n.checked_mul(4)).ok_or(PictureError::Unbounded)?;
+                    let len = crate::idx(tex.width)
+                        .checked_mul(crate::idx(tex.height))
+                        .and_then(|n| n.checked_mul(4))
+                        .ok_or(PictureError::Unbounded)?;
                     if len > MAX_EXPANDED_BYTES.saturating_sub(start) {
-                        return Err(AllocFailure::CapacityOverflow { what: "baked textures", len: start, additional: len }.into());
+                        return Err(AllocFailure::CapacityOverflow {
+                            what: "baked textures",
+                            len: start,
+                            additional: len,
+                        }
+                        .into());
                     }
                     let bytes = tex.rgba.get(..len).ok_or(PictureError::Unbounded)?;
                     with alloc = scratch { buffers.pixels.try_extend_from_slice(bytes) }?;
-                    *slot = Some(StoredTexture { width: tex.width, height: tex.height, bytes: start..buffers.pixels.len() });
+                    *slot = Some(StoredTexture {
+                        width: tex.width,
+                        height: tex.height,
+                        bytes: start..buffers.pixels.len(),
+                    });
                 }
             }
             push(&mut buffers.maps, scratch, StoredMaps { textures, normal_scale: map.normal_scale })?;
@@ -563,7 +586,8 @@ impl PreparedMeshSceneRef<'_> {
         params.validate(pbr, self.bvh.scene_bounds)?;
         MaterialMaps::validate_all(self.bvh.material_maps)?;
 
-        let ctx = ShadeContext::from_colors(&cam, self.bvh.scene_bounds, params.fallback_colour, params.background, true);
+        let ctx =
+            ShadeContext::from_colors(&cam, self.bvh.scene_bounds, params.fallback_colour, params.background, true);
         let mut stats = PictureStats::default();
 
         let spp_side = u32::from(params.supersample);
@@ -574,11 +598,8 @@ impl PreparedMeshSceneRef<'_> {
         let lens_r = (pbr.aperture_radius_mm * 0.001).max(0.0);
         let eye_v = Vec3::from_array(view.eye.map(|v| v.as_m()));
         let tgt_v = Vec3::from_array(view.target.map(|v| v.as_m()));
-        let focus_dist = if pbr.focus_distance_m > 1e-3 {
-            pbr.focus_distance_m
-        } else {
-            (tgt_v - eye_v).length().max(0.05)
-        };
+        let focus_dist =
+            if pbr.focus_distance_m > 1e-3 { pbr.focus_distance_m } else { (tgt_v - eye_v).length().max(0.05) };
         let dof_active = lens_r > 1e-6 && spp > 1 && matches!(view.projection, crate::Projection::Perspective { .. });
 
         let mut outputs = out_hdr.iter_mut().zip(out_depth).zip(out_gbuf);
@@ -619,7 +640,8 @@ impl PreparedMeshSceneRef<'_> {
                         let u2 = fract(pix_hash2 + f64::from(si) * 0.6180339887);
                         let r_d = blaze_math::sqrt(u1.clamp(0.0, 1.0)) * lens_r;
                         let ang_d = u2 * core::f64::consts::TAU;
-                        let offset = cam.right * (r_d * blaze_math::cos(ang_d)) + cam.up * (r_d * blaze_math::sin(ang_d));
+                        let offset =
+                            cam.right * (r_d * blaze_math::cos(ang_d)) + cam.up * (r_d * blaze_math::sin(ang_d));
                         let denom = dir.dot(cam.forward).max(1e-4);
                         let focus_t = focus_dist / denom;
                         if !focus_t.is_finite() {
@@ -631,27 +653,36 @@ impl PreparedMeshSceneRef<'_> {
                     }
 
                     stats.rays = stats.rays.saturating_add(1);
-                    let (col, t, gp, has_surface) = if let Some(hit) = self.bvh.trace(origin, dir, f64::INFINITY, &mut stats) {
-                        stats.hits += 1;
-                        let tri = self.bvh.tris.get(crate::idx(hit.tri_idx)).ok_or(PictureError::Unbounded)?;
-                        let frame = hit.frame(tri, origin + dir * hit.t, dir, params.normal_source);
-                        let (mut col, gp) = shade_mesh_pbr_hdr(
-                            self.bvh, &ctx, params, pbr, frame, pbr.reflection_bounces, seed, &mut stats,
-                        );
-                        // Optional outdoor aerial perspective atmospheric haze.
-                        if pbr.atmosphere_haze > 1e-6 && hit.t > 2.0 {
-                            let haze = 1.0 - blaze_math::exp(-(hit.t - 2.0) * pbr.atmosphere_haze);
-                            let hdir = Vec3::new(dir.x, dir.y, 0.025).normalized().unwrap_or(dir);
-                            let hcol = sample_environment(pbr.environment, hdir, Vec3::new(0.0, 0.0, 1.0));
-                            for (channel, sky) in col.iter_mut().zip(hcol) {
-                                *channel = *channel * (1.0 - haze) + sky * haze;
+                    let (col, t, gp, has_surface) =
+                        if let Some(hit) = self.bvh.trace(origin, dir, f64::INFINITY, &mut stats) {
+                            stats.hits += 1;
+                            let tri = self.bvh.tris.get(crate::idx(hit.tri_idx)).ok_or(PictureError::Unbounded)?;
+                            let frame = hit.frame(tri, origin + dir * hit.t, dir, params.normal_source);
+                            let (mut col, gp) = shade_mesh_pbr_hdr(
+                                self.bvh,
+                                &ctx,
+                                params,
+                                pbr,
+                                frame,
+                                pbr.reflection_bounces,
+                                seed,
+                                &mut stats,
+                            );
+                            // Optional outdoor aerial perspective atmospheric haze.
+                            if pbr.atmosphere_haze > 1e-6 && hit.t > 2.0 {
+                                let haze = 1.0 - blaze_math::exp(-(hit.t - 2.0) * pbr.atmosphere_haze);
+                                let hdir = Vec3::new(dir.x, dir.y, 0.025).normalized().unwrap_or(dir);
+                                let hcol = sample_environment(pbr.environment, hdir, Vec3::new(0.0, 0.0, 1.0));
+                                for (channel, sky) in col.iter_mut().zip(hcol) {
+                                    *channel = *channel * (1.0 - haze) + sky * haze;
+                                }
                             }
-                        }
-                        (col, hit.t, gp, true)
-                    } else {
-                        let (bg, t, gp) = shade_pbr_miss_hdr(self.bvh, &ctx, params, pbr, origin, dir, seed, &mut stats);
-                        (bg, t, gp, t.is_finite())
-                    };
+                            (col, hit.t, gp, true)
+                        } else {
+                            let (bg, t, gp) =
+                                shade_pbr_miss_hdr(self.bvh, &ctx, params, pbr, origin, dir, seed, &mut stats);
+                            (bg, t, gp, t.is_finite())
+                        };
                     best_t = best_t.min(t);
                     let a = if has_surface || pbr.env_background || alpha.is_none() { 1.0 } else { background_alpha };
                     let [r, g, b] = col;
@@ -669,8 +700,10 @@ impl PreparedMeshSceneRef<'_> {
                     }
                 }
 
-                if !sum.iter().all(|v| v.is_finite()) || !depth_sum.is_finite()
-                    || !g_alb.iter().chain(g_nrm.iter()).all(|v| v.is_finite()) || !g_pres.is_finite()
+                if !sum.iter().all(|v| v.is_finite())
+                    || !depth_sum.is_finite()
+                    || !g_alb.iter().chain(g_nrm.iter()).all(|v| v.is_finite())
+                    || !g_pres.is_finite()
                 {
                     return Err(PictureError::Unbounded);
                 }
@@ -744,8 +777,9 @@ fn finish_frame<'a>(
     if ![pbr.exposure, pbr.bloom_threshold, pbr.bloom_strength, pbr.vignette].iter().all(|v| v.is_finite())
         || !hdr.iter().flatten().all(|v| v.is_finite())
         || !depth.iter().all(|d| *d >= 0.0)
-        || !gbuf.iter().all(|g| g.depth >= 0.0 && g.preserve.is_finite()
-            && g.normal.iter().chain(g.albedo.iter()).all(|v| v.is_finite()))
+        || !gbuf.iter().all(|g| {
+            g.depth >= 0.0 && g.preserve.is_finite() && g.normal.iter().chain(g.albedo.iter()).all(|v| v.is_finite())
+        })
     {
         return Err(PictureError::Unbounded);
     }
@@ -793,7 +827,8 @@ pub fn render_mesh_scene_planted<'a>(
     let n_usize = crate::frame_pixels(view.width, view.height, o.most_pixels)?;
 
     let bvh = build_bvh(parts, materials, o.fallback_colour, o.scratch, plant)?;
-    let active_maps: &[MaterialMaps<'_>] = if plant.has(MeshPicturePlant::IgnoreTextures) { &[] } else { o.material_maps };
+    let active_maps: &[MaterialMaps<'_>] =
+        if plant.has(MeshPicturePlant::IgnoreTextures) { &[] } else { o.material_maps };
 
     // Use the same HDR row renderer as prepared scenes.
     if let (true, Shading::Pbr(pbr)) = (is_pbr_fast, o.shading) {
@@ -819,10 +854,18 @@ pub fn render_mesh_scene_planted<'a>(
         }
         let params = PbrRenderParams::from_mesh_opts(&o);
         let stats = scene.render_rows(
-            view, &params, &pbr, 0, view.height, &mut hdr_buf, &mut gbuf, &mut depth,
+            view,
+            &params,
+            &pbr,
+            0,
+            view.height,
+            &mut hdr_buf,
+            &mut gbuf,
+            &mut depth,
             alpha.as_mut().map(|bytes| bytes.as_mut_slice()),
         )?;
-        let mut picture = finish_frame(&mut hdr_buf, &gbuf, depth, view.width, view.height, &pbr, stats, o.alloc, o.scratch)?;
+        let mut picture =
+            finish_frame(&mut hdr_buf, &gbuf, depth, view.width, view.height, &pbr, stats, o.alloc, o.scratch)?;
         if let Some(bytes) = alpha {
             let PictureBuffers { pixels, depth } = &mut picture.buffers.0;
             for ((pixel, depth), byte) in pixels.chunks_exact_mut(4).zip(depth.iter()).zip(bytes.iter()) {
@@ -857,7 +900,8 @@ pub fn render_mesh_scene_planted<'a>(
         MeshNormalSource::Shading => MeshNormalSource::Shading,
         MeshNormalSource::Geometric => MeshNormalSource::Geometric,
     };
-    let active_highlights: &[MeshHighlight] = if plant.has(MeshPicturePlant::IgnoreHighlights) { &[] } else { o.highlights };
+    let active_highlights: &[MeshHighlight] =
+        if plant.has(MeshPicturePlant::IgnoreHighlights) { &[] } else { o.highlights };
 
     let offsets: &[(f64, f64)] = if o.supersample == 1 { &[(0.5, 0.5)] } else { &RGSS_2X2 };
     let miss_pbr = if let (RenderMode::Shaded, Shading::Pbr(pbr)) = (o.mode, o.shading) {
@@ -882,11 +926,24 @@ pub fn render_mesh_scene_planted<'a>(
                     let tri = bvh.buffers.0.tris.get(crate::idx(hit.tri_idx)).ok_or(PictureError::Unbounded)?;
                     let frame = hit.frame(tri, origin + dir * hit.t, dir, normal_source);
                     let seed = (i64::from(y) * 1973) ^ (i64::from(x) * 9277);
-                    shade_mesh_hit(&bvh, &cam, &ctx, &o, active_highlights, active_maps, sx + sy, seed, frame, hit.t, &mut stats)
+                    shade_mesh_hit(
+                        &bvh,
+                        &cam,
+                        &ctx,
+                        &o,
+                        active_highlights,
+                        active_maps,
+                        sx + sy,
+                        seed,
+                        frame,
+                        hit.t,
+                        &mut stats,
+                    )
                 } else if let Some(pbr) = miss_pbr {
                     let seed = i64::from(y.wrapping_mul(1973) ^ x.wrapping_mul(9277) ^ si.wrapping_mul(26699));
                     let params = PbrRenderParams::from_mesh_opts(&o);
-                    let (bg, miss_t) = shade_pbr_miss(bvh.as_ref(active_maps), &ctx, &params, &pbr, origin, dir, seed, &mut stats);
+                    let (bg, miss_t) =
+                        shade_pbr_miss(bvh.as_ref(active_maps), &ctx, &params, &pbr, origin, dir, seed, &mut stats);
                     // Supersampled depth tracks mesh hits only, even over the ground plane.
                     if o.supersample == 1 {
                         best_t = miss_t;
@@ -1110,13 +1167,11 @@ fn build_bvh<'s>(
     let SceneBuffers { nodes, tris, inv_xforms, .. } = &mut buffers.0;
     with alloc = scratch { inv_xforms.try_reserve_exact(parts.len()) }?;
     for part in parts {
-        let local = if plant.has(MeshPicturePlant::IgnoreTransform) {
-            Matrix::IDENTITY
-        } else {
-            part.transform.to_matrix()
-        };
+        let local =
+            if plant.has(MeshPicturePlant::IgnoreTransform) { Matrix::IDENTITY } else { part.transform.to_matrix() };
         let world = match part.parent {
-            Some(parent) => world_xforms.get(crate::idx(parent))
+            Some(parent) => world_xforms
+                .get(crate::idx(parent))
                 .ok_or(PictureError::BadParent { part: world_xforms.len(), parent })?
                 .compose(local),
             None => local,
@@ -1234,11 +1289,28 @@ fn build_bvh<'s>(
                 let srgb = lin.map(linear_to_srgb);
                 let em_scale = mat.emissive_strength.unwrap_or(1.0).max(0.0);
                 let em = mat.emissive.map(|v| v * em_scale);
-                let (cc, cc_r) = mat.clearcoat.map(|c| (c.factor.clamp(0.0, 1.0), c.roughness.clamp(0.04, 1.0))).unwrap_or((0.0, 0.1));
+                let (cc, cc_r) = mat
+                    .clearcoat
+                    .map(|c| (c.factor.clamp(0.0, 1.0), c.roughness.clamp(0.04, 1.0)))
+                    .unwrap_or((0.0, 0.1));
                 let aniso = mat.anisotropy.map(|a| a.strength.clamp(-0.95, 0.95)).unwrap_or(0.0);
                 let (sc, sr) = mat.sheen.map(|s| (s.colour, s.roughness.clamp(0.04, 1.0))).unwrap_or(([0.0; 3], 0.5));
-                let (tr, ior) = mat.transmission.map(|t| (t.factor.clamp(0.0, 1.0), t.ior.max(1.0))).unwrap_or((0.0, 1.5));
-                (lin, srgb, mat.metallic.clamp(0.0, 1.0), mat.roughness.clamp(0.04, 1.0), em, cc, cc_r, aniso, sc, sr, tr, ior)
+                let (tr, ior) =
+                    mat.transmission.map(|t| (t.factor.clamp(0.0, 1.0), t.ior.max(1.0))).unwrap_or((0.0, 1.5));
+                (
+                    lin,
+                    srgb,
+                    mat.metallic.clamp(0.0, 1.0),
+                    mat.roughness.clamp(0.04, 1.0),
+                    em,
+                    cc,
+                    cc_r,
+                    aniso,
+                    sc,
+                    sr,
+                    tr,
+                    ior,
+                )
             } else {
                 (fb_linear, fb_srgb, 0.2, 0.5, [0.0; 3], 0.0, 0.1, 0.0, [0.0; 3], 0.5, 0.0, 1.5)
             };
@@ -1246,48 +1318,67 @@ fn build_bvh<'s>(
             let lo = a.min(b).min(c);
             let hi = a.max(b).max(c);
             let centroid = (a + b + c) * (1.0 / 3.0);
-            if !centroid.to_array().iter().chain(albedo_linear.iter()).chain(emissive.iter())
-                .chain(sheen_colour.iter()).all(|v| v.is_finite())
-                || ![metallic, roughness, clearcoat, clearcoat_roughness, anisotropy, sheen_roughness, transmission, ior]
-                    .iter().all(|v| v.is_finite())
+            if !centroid
+                .to_array()
+                .iter()
+                .chain(albedo_linear.iter())
+                .chain(emissive.iter())
+                .chain(sheen_colour.iter())
+                .all(|v| v.is_finite())
+                || ![
+                    metallic,
+                    roughness,
+                    clearcoat,
+                    clearcoat_roughness,
+                    anisotropy,
+                    sheen_roughness,
+                    transmission,
+                    ior,
+                ]
+                .iter()
+                .all(|v| v.is_finite())
                 || !uv.iter().flatten().all(|v| v.is_finite())
             {
                 return Err(PictureError::Unbounded);
             }
-            push(tris, scratch, WorldTri {
-                a,
-                e1,
-                e2,
-                n0,
-                n1,
-                n2,
-                ng,
-                uv,
-                tan,
-                tan_w,
-                col,
-                has_uv,
-                has_tan,
-                has_col,
-                alt_scale,
-                albedo_linear,
-                albedo_srgb,
-                metallic,
-                roughness,
-                emissive,
-                clearcoat,
-                clearcoat_roughness,
-                anisotropy,
-                sheen_colour,
-                sheen_roughness,
-                transmission,
-                ior,
-                role_idx,
-                part_idx,
-                has_tint_override: part.tint_override.is_some(),
-                bounds: Aabb3::new(lo, hi),
-                centroid,
-            })?;
+            push(
+                tris,
+                scratch,
+                WorldTri {
+                    a,
+                    e1,
+                    e2,
+                    n0,
+                    n1,
+                    n2,
+                    ng,
+                    uv,
+                    tan,
+                    tan_w,
+                    col,
+                    has_uv,
+                    has_tan,
+                    has_col,
+                    alt_scale,
+                    albedo_linear,
+                    albedo_srgb,
+                    metallic,
+                    roughness,
+                    emissive,
+                    clearcoat,
+                    clearcoat_roughness,
+                    anisotropy,
+                    sheen_colour,
+                    sheen_roughness,
+                    transmission,
+                    ior,
+                    role_idx,
+                    part_idx,
+                    has_tint_override: part.tint_override.is_some(),
+                    bounds: Aabb3::new(lo, hi),
+                    centroid,
+                },
+            )?;
         }
     }
 
@@ -1523,7 +1614,14 @@ impl MeshBvhRef<'_> {
         self.query(origin, dir, best_t, RayQuery::Closest, stats)
     }
 
-    fn query(self, origin: Vec3, dir: Vec3, mut best_t: f64, query: RayQuery, stats: &mut PictureStats) -> Option<MeshHit> {
+    fn query(
+        self,
+        origin: Vec3,
+        dir: Vec3,
+        mut best_t: f64,
+        query: RayQuery,
+        stats: &mut PictureStats,
+    ) -> Option<MeshHit> {
         let root = self.nodes.first()?;
         let mut stack = [0u32; 64];
         let mut sp = 1usize;
@@ -1736,7 +1834,8 @@ fn shade_mesh_hit(
     // PBR shades its own hits, including secondary bounces, with these same maps.
     let pbr_hit = matches!((o.mode, o.shading), (RenderMode::Shaded, Shading::Pbr(_)))
         && !matches!(o.wireframe, Wireframe::Only { .. });
-    let surface = sample_baked(frame, if pbr_hit { None } else { material_maps.get(crate::idx(tri.role_idx)).copied() });
+    let surface =
+        sample_baked(frame, if pbr_hit { None } else { material_maps.get(crate::idx(tri.role_idx)).copied() });
     if let Some(tn) = surface.tangent_normal {
         let [a, b, c] = tri.tan;
         let t_raw = a * w + b * u + c * v;
@@ -1746,7 +1845,12 @@ fn shade_mesh_hit(
     }
 
     let mut colour = match o.mode {
-        RenderMode::Normals => [(n.x * 0.5 + 0.5).clamp(0.0, 1.0), (n.y * 0.5 + 0.5).clamp(0.0, 1.0), (n.z * 0.5 + 0.5).clamp(0.0, 1.0), 1.0],
+        RenderMode::Normals => [
+            (n.x * 0.5 + 0.5).clamp(0.0, 1.0),
+            (n.y * 0.5 + 0.5).clamp(0.0, 1.0),
+            (n.z * 0.5 + 0.5).clamp(0.0, 1.0),
+            1.0,
+        ],
         RenderMode::Depth => {
             let proj = (p - cam.eye).dot(cam.forward);
             let span = (ctx.z_far - ctx.z_near).max(LEAST_STEP);
@@ -1769,11 +1873,20 @@ fn shade_mesh_hit(
             }
             Wireframe::Off | Wireframe::Overlay { .. } => match o.shading {
                 Shading::Classic => shade_classic(ctx, surface.albedo_srgb, n),
-                Shading::Studio(studio) => shade_mesh_studio(bvh, cam, ctx, &studio, p, dir, n, ng_face, tri, &surface, stats),
+                Shading::Studio(studio) => {
+                    shade_mesh_studio(bvh, cam, ctx, &studio, p, dir, n, ng_face, tri, &surface, stats)
+                }
                 Shading::Pbr(pbr) => {
                     let params = PbrRenderParams::from_mesh_opts(o);
                     let (hdr, _) = shade_mesh_pbr_hdr(
-                        bvh.as_ref(material_maps), ctx, &params, &pbr, frame, pbr.reflection_bounces, seed, stats,
+                        bvh.as_ref(material_maps),
+                        ctx,
+                        &params,
+                        &pbr,
+                        frame,
+                        pbr.reflection_bounces,
+                        seed,
+                        stats,
                     );
                     let [r, g, b] = apply_tonemap(hdr, pbr.exposure, pbr.tonemap);
                     [r, g, b, 1.0]
@@ -2122,11 +2235,8 @@ fn shade_pbr_miss_hdr(
 ) -> ([f64; 3], f64, GBufferPixel) {
     let world_up = Vec3::new(0.0, 0.0, 1.0);
     let [bg_r, bg_g, bg_b, _] = ctx.bg_linear;
-    let env_hdr = if pbr.env_background {
-        sample_environment(pbr.environment, dir, world_up)
-    } else {
-        [bg_r, bg_g, bg_b]
-    };
+    let env_hdr =
+        if pbr.env_background { sample_environment(pbr.environment, dir, world_up) } else { [bg_r, bg_g, bg_b] };
 
     if pbr.ground_plane && !bvh.scene_bounds.is_empty() && dir.z < -1e-6 {
         let z_floor = bvh.scene_bounds.lo.z - (ctx.scene_diag * 1e-4).max(1e-5);
@@ -2188,12 +2298,14 @@ fn shade_pbr_miss_hdr(
                         // Crisp multi-scale raking micro-bump so low golden-hour sun catches soil & gravel!
                         let gx = (fbm3(Vec3::new((p.x + 0.045) * 3.6, p.y * 3.6, 0.9), 3)
                             - fbm3(Vec3::new((p.x - 0.045) * 3.6, p.y * 3.6, 0.9), 3))
-                            + 0.45 * (fbm3(Vec3::new((p.x + 0.015) * 14.0, p.y * 14.0, 2.2), 2)
-                                - fbm3(Vec3::new((p.x - 0.015) * 14.0, p.y * 14.0, 2.2), 2));
+                            + 0.45
+                                * (fbm3(Vec3::new((p.x + 0.015) * 14.0, p.y * 14.0, 2.2), 2)
+                                    - fbm3(Vec3::new((p.x - 0.015) * 14.0, p.y * 14.0, 2.2), 2));
                         let gy = (fbm3(Vec3::new(p.x * 3.6, (p.y + 0.045) * 3.6, 0.9), 3)
                             - fbm3(Vec3::new(p.x * 3.6, (p.y - 0.045) * 3.6, 0.9), 3))
-                            + 0.45 * (fbm3(Vec3::new(p.x * 14.0, (p.y + 0.015) * 14.0, 2.2), 2)
-                                - fbm3(Vec3::new(p.x * 14.0, (p.y - 0.015) * 14.0, 2.2), 2));
+                            + 0.45
+                                * (fbm3(Vec3::new(p.x * 14.0, (p.y + 0.015) * 14.0, 2.2), 2)
+                                    - fbm3(Vec3::new(p.x * 14.0, (p.y - 0.015) * 14.0, 2.2), 2));
                         n = Vec3::new(-gx * 0.48, -gy * 0.48, 1.0).normalized().unwrap_or(world_up);
                         let rough = (0.88 - 0.16 * w_g + 0.08 * fine_n).clamp(0.62, 0.97);
                         (col, rough, 0.0)
@@ -2275,12 +2387,12 @@ fn shade_pbr_miss_hdr(
                     let r_dir = sample_ggx_vndf(v, n, t_ax, b_ax, (ground_rough * 0.62).clamp(0.04, 0.45), 0.0, u1, u2);
                     if r_dir.z > 0.01 {
                         stats.rays = stats.rays.saturating_add(1);
-                        if let Some((rhit, rtri)) = bvh.trace_surface(p + world_up * bias, r_dir, ctx.scene_diag * 3.0, stats) {
+                        if let Some((rhit, rtri)) =
+                            bvh.trace_surface(p + world_up * bias, r_dir, ctx.scene_diag * 3.0, stats)
+                        {
                             let rp = p + world_up * bias + r_dir * rhit.t;
                             let frame = rhit.frame(rtri, rp, r_dir, MeshNormalSource::Shading);
-                            let (rcol, _) = shade_mesh_pbr_hdr(
-                                bvh, ctx, o, pbr, frame, 0, seed ^ 0x2a7, stats,
-                            );
+                            let (rcol, _) = shade_mesh_pbr_hdr(bvh, ctx, o, pbr, frame, 0, seed ^ 0x2a7, stats);
                             let [fres, _, _] = fresnel_schlick_roughness(ndotv, [0.05; 3], ground_rough);
                             let dist_fade = (1.0 - smoothstep_f64(0.0, ctx.scene_diag * 1.4, rhit.t)).max(0.15);
                             let rw_blend = (ground_reflect * (0.35 + 1.8 * fres) * dist_fade).clamp(0.0, 0.65);
@@ -2307,9 +2419,7 @@ fn shade_pbr_miss_hdr(
     (env_hdr, f64::INFINITY, GBufferPixel::SKY)
 }
 
-fn lit_rgb(
-    direct: [f64; 3], colour: [f64; 3], intensity: f64, shadow: f64, ibl: [f64; 3], nee: [f64; 3],
-) -> [f64; 3] {
+fn lit_rgb(direct: [f64; 3], colour: [f64; 3], intensity: f64, shadow: f64, ibl: [f64; 3], nee: [f64; 3]) -> [f64; 3] {
     let direct = crate::shade::zip_rgb(direct, colour, |d, c| d * c * intensity * shadow);
     let reflected = crate::shade::zip_rgb(direct, ibl, |d, i| d + i);
     crate::shade::zip_rgb(reflected, nee, |r, e| r + e)
@@ -2348,7 +2458,13 @@ struct HitFrame<'a> {
 
 impl<'a> MeshBvhRef<'a> {
     /// Resolve the triangle before shading a secondary ray.
-    fn trace_surface(self, origin: Vec3, dir: Vec3, max_t: f64, stats: &mut PictureStats) -> Option<(MeshHit, &'a WorldTri)> {
+    fn trace_surface(
+        self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f64,
+        stats: &mut PictureStats,
+    ) -> Option<(MeshHit, &'a WorldTri)> {
         let hit = self.trace(origin, dir, max_t, stats)?;
         let tri = self.tris.get(crate::idx(hit.tri_idx))?;
         Some((hit, tri))
@@ -2359,7 +2475,9 @@ impl MeshHit {
     fn frame<'a>(&self, tri: &'a WorldTri, p: Vec3, dir: Vec3, source: MeshNormalSource) -> HitFrame<'a> {
         let w = (1.0 - self.u - self.v).max(0.0);
         let normal = match source {
-            MeshNormalSource::Shading => (tri.n0 * w + tri.n1 * self.u + tri.n2 * self.v).normalized().unwrap_or(tri.ng),
+            MeshNormalSource::Shading => {
+                (tri.n0 * w + tri.n1 * self.u + tri.n2 * self.v).normalized().unwrap_or(tri.ng)
+            }
             MeshNormalSource::Geometric => tri.ng,
         };
         // Orient both normals toward the camera for double-sided surfaces.
@@ -2443,7 +2561,11 @@ fn shade_mesh_pbr_hdr(
         };
         if let (false, Some(tex)) = (tri.has_tint_override, &pack.albedo) {
             let s = if tri.has_uv {
-                if pack.hex_tile { sample_hex_tile_srgb(tex, scaled_uv, 0.45) } else { sample_bilinear_srgb(tex, scaled_uv) }
+                if pack.hex_tile {
+                    sample_hex_tile_srgb(tex, scaled_uv, 0.45)
+                } else {
+                    sample_bilinear_srgb(tex, scaled_uv)
+                }
             } else {
                 sample_triplanar_srgb(tex, p, n_base, 1.0 / scale_u.max(1e-3), pack.hex_tile)
             };
@@ -2520,20 +2642,8 @@ fn shade_mesh_pbr_hdr(
         0
     };
     let gi_override = if gi_steps > 0 {
-        let (gi_irr, rt_ao) = eval_bvh_gi(
-            bvh,
-            pbr,
-            p,
-            n,
-            ng,
-            bias,
-            ctx.scene_diag * 2.2,
-            gi_steps,
-            seed,
-            world_up,
-            dom,
-            stats,
-        );
+        let (gi_irr, rt_ao) =
+            eval_bvh_gi(bvh, pbr, p, n, ng, bias, ctx.scene_diag * 2.2, gi_steps, seed, world_up, dom, stats);
         surf.ao = (micro_ao * rt_ao).clamp(0.0, 1.0);
         Some(gi_irr.map(|v| v * micro_ao))
     } else {
@@ -2542,8 +2652,20 @@ fn shade_mesh_pbr_hdr(
 
     // 4. Direct dominant light with Cranley-Patterson rotated Vogel-disk soft area shadows.
     let shadow = if n.dot(dom.direction) > 0.0 {
-        let s_samples = if bounces_left == pbr.reflection_bounces { pbr.shadow_samples } else { pbr.shadow_samples.min(1) };
-        mesh_soft_shadow(bvh, p, ng, dom.direction, dom.angular_radius, bias, ctx.scene_diag * 2.5, s_samples, seed, stats)
+        let s_samples =
+            if bounces_left == pbr.reflection_bounces { pbr.shadow_samples } else { pbr.shadow_samples.min(1) };
+        mesh_soft_shadow(
+            bvh,
+            p,
+            ng,
+            dom.direction,
+            dom.angular_radius,
+            bias,
+            ctx.scene_diag * 2.5,
+            s_samples,
+            seed,
+            stats,
+        )
     } else {
         0.0
     };
@@ -2551,15 +2673,7 @@ fn shade_mesh_pbr_hdr(
 
     // 5. Environment IBL (1-bounce GI diffuse + prefiltered GGX specular + clearcoat + sheen).
     let mut ibl = eval_ibl_with_irradiance(
-        pbr.environment,
-        &surf,
-        n,
-        t_vec,
-        b_vec,
-        view_v,
-        world_up,
-        pbr.ibl_intensity,
-        gi_override,
+        pbr.environment, &surf, n, t_vec, b_vec, view_v, world_up, pbr.ibl_intensity, gi_override,
     );
 
     // 6. Real BVH secondary ray bounces for glossy/metallic reflections & refractive glass canopies!
@@ -2587,9 +2701,8 @@ fn shade_mesh_pbr_hdr(
                 if let Some((rhit, rtri)) = bvh.trace_surface(p + ng * bias, r_dir, ctx.scene_diag * 3.0, stats) {
                     let rp = p + ng * bias + r_dir * rhit.t;
                     let frame = rhit.frame(rtri, rp, r_dir, MeshNormalSource::Shading);
-                    let (bounce_col, _) = shade_mesh_pbr_hdr(
-                        bvh, ctx, o, pbr, frame, bounces_left - 1, seed ^ 0x5c3, stats,
-                    );
+                    let (bounce_col, _) =
+                        shade_mesh_pbr_hdr(bvh, ctx, o, pbr, frame, bounces_left - 1, seed ^ 0x5c3, stats);
                     let blend = ((spec_strength - 0.32) / 0.68).clamp(0.0, 0.85);
                     for ((dst, bounced), fresnel) in ibl.iter_mut().zip(bounce_col).zip(f) {
                         *dst = *dst * (1.0 - blend * fresnel) + bounced * blend * fresnel;
@@ -2619,9 +2732,8 @@ fn shade_mesh_pbr_hdr(
                         continue;
                     }
                     let frame = thit.frame(ttri, tp, ray_dir, MeshNormalSource::Shading);
-                    let (behind, _) = shade_mesh_pbr_hdr(
-                        bvh, ctx, o, pbr, frame, bounces_left - 1, seed ^ 0x9b1, stats,
-                    );
+                    let (behind, _) =
+                        shade_mesh_pbr_hdr(bvh, ctx, o, pbr, frame, bounces_left - 1, seed ^ 0x9b1, stats);
                     behind_opt = Some(behind);
                     break;
                 } else {

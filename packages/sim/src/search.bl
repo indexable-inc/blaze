@@ -13,10 +13,10 @@ use blaze_own::cap::Vec as CapVec;
 use blaze_rng::SplitMix64;
 
 use crate::board::u64_of;
-#[cfg(test)]
-use crate::shrink;
 use crate::limits::{Point, PointId};
 use crate::observe::{ObserveMode, Tally};
+#[cfg(test)]
+use crate::shrink;
 use crate::shrink::{Fails, Fate, Shrinker};
 use crate::tape::{Choice, Record, Tail, Tape};
 use crate::text::{self, TextError};
@@ -141,11 +141,7 @@ impl Given {
     /// A number is decimal digits only; a count of 0 is refused, as is a tape with a seed or a
     /// count, and a seed with a count (the seed runs alone, so the count would mean nothing).
     #[blaze::limit(block)]
-    pub fn parse(
-        seed: Option<&str>,
-        seeds: Option<&str>,
-        tape: Option<&str>,
-    ) -> Result<Given, GivenError> {
+    pub fn parse(seed: Option<&str>, seeds: Option<&str>, tape: Option<&str>) -> Result<Given, GivenError> {
         let seed = match seed {
             Some(value) => Some(number_u64(SEED, value)?),
             None => None,
@@ -153,10 +149,8 @@ impl Given {
         let seeds = match seeds {
             Some(value) => {
                 let n = number_u64(SEEDS, value)?;
-                let n = u32::try_from(n).map_err(|_| GivenError::NotANumber {
-                    setting: SEEDS,
-                    value: value.to_owned(),
-                })?;
+                let n =
+                    u32::try_from(n).map_err(|_| GivenError::NotANumber { setting: SEEDS, value: value.to_owned() })?;
                 Some(n)
             }
             None => None,
@@ -171,11 +165,7 @@ impl Given {
 
     // Public fields let callers construct the same selection without parsing the environment.
     #[blaze::limit(block)]
-    fn validate_selection(
-        seed: Option<u64>,
-        seeds: Option<u32>,
-        has_tape: bool,
-    ) -> Result<(), GivenError> {
+    fn validate_selection(seed: Option<u64>, seeds: Option<u32>, has_tape: bool) -> Result<(), GivenError> {
         if seeds == Some(0) {
             return Err(GivenError::ZeroSeeds);
         }
@@ -204,10 +194,7 @@ fn number_u64(setting: &'static str, value: &str) -> Result<u64, GivenError> {
         if !byte.is_ascii_digit() {
             return Err(refused());
         }
-        out = out
-            .checked_mul(10)
-            .and_then(|n| n.checked_add(u64::from(byte - b'0')))
-            .ok_or_else(refused)?;
+        out = out.checked_mul(10).and_then(|n| n.checked_add(u64::from(byte - b'0'))).ok_or_else(refused)?;
     }
     Ok(out)
 }
@@ -239,10 +226,7 @@ impl core::fmt::Display for GivenError {
             }
             GivenError::ZeroSeeds => write!(f, "`{SEEDS}` is 0: a check of no cases tests nothing"),
             GivenError::SeedWithSeeds => {
-                write!(
-                    f,
-                    "`{SEED}` runs one seed alone, so it excludes `{SEEDS}`: give one of them"
-                )
+                write!(f, "`{SEED}` runs one seed alone, so it excludes `{SEEDS}`: give one of them")
             }
         }
     }
@@ -453,30 +437,14 @@ pub enum Verdict {
     Failed(Failed),
     /// The least tape, run once more, did not fail the same way: the case reads something
     /// outside its tape.
-    NotAFunction {
-        seed: Option<u64>,
-        tape: Vec<u64>,
-        first: Failure,
-        again: Ended,
-    },
+    NotAFunction { seed: Option<u64>, tape: Vec<u64>, first: Failure, again: Ended },
     /// No case drew a choice: it is no property test.
-    DrewNothing {
-        cases: u32,
-    },
-    AllDiscarded {
-        cases: u32,
-    },
+    DrewNothing { cases: u32 },
+    AllDiscarded { cases: u32 },
     /// Points of `Config::must_reach` no passing case reached.
-    Unreached {
-        cases: u32,
-        missing: Vec<&'static str>,
-    },
+    Unreached { cases: u32, missing: Vec<&'static str> },
     /// A given tape that did not fit the case: values lowered, or never drawn.
-    Misfit {
-        clamped: u32,
-        unused: u32,
-        ended: Ended,
-    },
+    Misfit { clamped: u32, unused: u32, ended: Ended },
 }
 
 /// A bug a control plants in the search or its shrinker, for a test's oracle to catch (rule
@@ -609,12 +577,7 @@ impl Search {
     /// for a failure of its own. The failure has no seed, since a guided case is a tape; `case` is
     /// which case it was, from 1, of `config.cases`, the cases that phase ran.
     #[blaze::limit(block)]
-    pub(crate) fn after_failure(
-        config: Config,
-        record: &Record,
-        failure: Failure,
-        case: u32,
-    ) -> Search {
+    pub(crate) fn after_failure(config: Config, record: &Record, failure: Failure, case: u32) -> Search {
         let mut search = Search::new(config.given(Given::NOTHING));
         // `new` of a run of no cases is already done: what follows replaces that.
         search.ran = case;
@@ -678,8 +641,7 @@ impl Search {
         #[blaze::limit(block, io, suspend, positions, state)]
         #[blaze::limit(panic)]
         #[blaze::limit(alloc)]
-        #[blaze::limit(block)]
-        P: Point,
+        #[blaze::limit(block)] P: Point,
     >(
         &self,
         point: P,
@@ -702,14 +664,12 @@ impl Search {
         }
         self.proposed = !self.is_done();
         match &self.stage {
-            Stage::Given(prefix) => {
-                Next::Run(Proposal {
-                    #[cfg(test)]
-                    phase: Phase::Given,
-                    prefix,
-                    tail: Tail::Calm,
-                })
-            }
+            Stage::Given(prefix) => Next::Run(Proposal {
+                #[cfg(test)]
+                phase: Phase::Given,
+                prefix,
+                tail: Tail::Calm,
+            }),
             Stage::Generate => {
                 let seed = self.seed_of(self.ran);
                 Next::Run(Proposal {
@@ -722,13 +682,8 @@ impl Search {
             Stage::Shrink(_, shrinker) => {
                 #[cfg(test)]
                 let tail = match self.plant {
-                    Plant::KeepsNotSimpler => {
-                        Tail::Seeded(SplitMix64::new(u64::from(shrinker.runs())))
-                    }
-                    Plant::None
-                    | Plant::KeepsPassing
-                    | Plant::ReportsProposed
-                    | Plant::SkipsFinalRun => Tail::Calm,
+                    Plant::KeepsNotSimpler => Tail::Seeded(SplitMix64::new(u64::from(shrinker.runs()))),
+                    Plant::None | Plant::KeepsPassing | Plant::ReportsProposed | Plant::SkipsFinalRun => Tail::Calm,
                 };
                 #[cfg(not(test))]
                 let tail = Tail::Calm;
@@ -798,9 +753,7 @@ impl Search {
             Stage::Generate => self.ran_case(record, ended),
             Stage::Shrink(mut found, mut shrinker) => {
                 let fails = match &ended {
-                    Ended::Failed(failure) if failure.origin == found.failure.origin => {
-                        Fails::TheSameWay
-                    }
+                    Ended::Failed(failure) if failure.origin == found.failure.origin => Fails::TheSameWay,
                     Ended::Failed(..) | Ended::Passed | Ended::Discarded => Fails::Otherwise,
                 };
                 let fate = match shrinker.consider(record, fails) {
@@ -918,8 +871,7 @@ impl Search {
                     return;
                 }
                 #[cfg(test)]
-                let shrinker =
-                    Shrinker::planted(record, self.config.shrink_runs, shrinker_plant(self.plant));
+                let shrinker = Shrinker::planted(record, self.config.shrink_runs, shrinker_plant(self.plant));
                 #[cfg(not(test))]
                 let shrinker = Shrinker::new(record, self.config.shrink_runs);
                 self.expect_trace(record);
@@ -934,9 +886,8 @@ impl Search {
 
     fn ran_final(&mut self, found: Found, shrinker: &Shrinker, record: &Record, ended: Ended) {
         let shrink_runs = shrinker.runs();
-        let exact = record.unused == 0
-            && record.clamped == 0
-            && record.choices.as_slice() == crate::cap_slice(&self.expected);
+        let exact =
+            record.unused == 0 && record.clamped == 0 && record.choices.as_slice() == crate::cap_slice(&self.expected);
         let verdict = match ended {
             Ended::Failed(failure) if exact && failure == found.failure => {
                 #[cfg(test)]

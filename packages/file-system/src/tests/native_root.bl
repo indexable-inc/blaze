@@ -10,9 +10,7 @@
 
 use super::{path, root, write_synced};
 use blaze_path::{Path, PathWhy};
-use blaze_runtime::{
-    io::Io,
-};
+use blaze_runtime::io::Io;
 
 /// A world from `blaze_runtime::test::native` is native and over `dir` alone: a file written through
 /// its root lands at `<dir>/a` on the real disk; it may read no folder above `dir`. The control:
@@ -37,7 +35,8 @@ fn a_native_world_is_made_only_from_a_root() {
     std::fs::remove_file(dir.join("a")).expect("the file is removed");
     let sim = Io::sim(0);
     let sim_cx = root(&sim);
-    write_synced(&sim_cx, &crate::Fs::need(&sim).expect("fs").root(), &path("a"), b"made").expect("a file in the simulation");
+    write_synced(&sim_cx, &crate::Fs::need(&sim).expect("fs").root(), &path("a"), b"made")
+        .expect("a file in the simulation");
     assert!(!dir.join("a").exists(), "a simulated world wrote to the real disk");
 
     let rooted = Path::new("/etc").expect_err("a rooted path");

@@ -23,8 +23,8 @@ mod shortcuts;
 mod sink;
 pub mod split;
 mod syntax_kind;
-mod token_set;
 pub mod token_key;
+mod token_set;
 pub mod unescape;
 
 #[cfg(test)]
@@ -33,9 +33,8 @@ mod tests;
 pub(crate) use token_set::TokenSet;
 
 pub use edition::{
-    UnsafeHazard, UnsafeHazardSet,
-    BlazeEdition, Edition, Extensions, UnknownBlazeEdition, VerificationEnabled, default_extensions_for_path,
-    is_bl_file, is_blaze_source_ext, is_source_path,
+    BlazeEdition, Edition, Extensions, UnknownBlazeEdition, UnsafeHazard, UnsafeHazardSet, VerificationEnabled,
+    default_extensions_for_path, is_bl_file, is_blaze_source_ext, is_source_path,
 };
 
 pub use crate::{
@@ -115,12 +114,7 @@ impl TopEntryPoint {
 
     /// Parse a source file in batches of roughly `target_tokens` non-trivia tokens.
     /// A goal of zero or one tries every candidate. Other entries parse directly.
-    pub fn parse_chunked<'t>(
-        &self,
-        input: impl Into<Tokens<'t>>,
-        target_tokens: usize,
-        par: &impl ChunkPar,
-    ) -> Output {
+    pub fn parse_chunked<'t>(&self, input: impl Into<Tokens<'t>>, target_tokens: usize, par: &impl ChunkPar) -> Output {
         self.parse_with(input.into(), false, target_tokens, Some(par))
     }
 
@@ -132,9 +126,7 @@ impl TopEntryPoint {
 
     /// Run one grammar invocation to produce both resolved [`Output`] and a caller's projection.
     /// The caller's sink sees every grammar callback and controls early satisfaction.
-    pub fn parse_with_sink<'t, S: Sink>(
-        &self, input: impl Into<Tokens<'t>>, outline: bool, sink: S,
-    ) -> (Output, S) {
+    pub fn parse_with_sink<'t, S: Sink>(&self, input: impl Into<Tokens<'t>>, outline: bool, sink: S) -> (Output, S) {
         let input = input.into();
         let mirror = sink::EventMirror::new(input.len(), sink);
         let mut parser = parser::Parser::with_sink(input, outline, mirror);
@@ -194,15 +186,8 @@ impl TopEntryPoint {
         }
     }
 
-    fn parse_with<P: ChunkPar>(
-        &self,
-        input: Tokens<'_>,
-        outline: bool,
-        target: usize,
-        par: Option<&P>,
-    ) -> Output {
-        let _p =
-            blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse", ?self, outline).entered();
+    fn parse_with<P: ChunkPar>(&self, input: Tokens<'_>, outline: bool, target: usize, par: Option<&P>) -> Output {
+        let _p = blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse", ?self, outline).entered();
         let res = if *self == Self::SourceFile && (par.is_some() || input.len() >= target) {
             let mut output = Output::with_event_capacity(input.len().saturating_mul(3));
             split::source(input, outline, target, par, &mut output);
@@ -224,8 +209,7 @@ impl TopEntryPoint {
                     OutlineStep::Step(Step::FloatSplit { ends_in_dot: has_pseudo_dot }) => {
                         depth -= 1 + usize::from(!has_pseudo_dot)
                     }
-                    OutlineStep::Step(Step::Token { .. } | Step::Error { .. })
-                    | OutlineStep::Lazy { .. } => (),
+                    OutlineStep::Step(Step::Token { .. } | Step::Error { .. }) | OutlineStep::Lazy { .. } => (),
                 }
             }
             assert!(!first, "no tree at all");
@@ -307,11 +291,7 @@ pub struct Reparser(fn(&mut parser::Parser<'_>));
 
 impl Reparser {
     /// If the node is a braced block, return the corresponding `Reparser`.
-    pub fn for_node(
-        node: SyntaxKind,
-        first_child: Option<SyntaxKind>,
-        parent: Option<SyntaxKind>,
-    ) -> Option<Reparser> {
+    pub fn for_node(node: SyntaxKind, first_child: Option<SyntaxKind>, parent: Option<SyntaxKind>) -> Option<Reparser> {
         grammar::reparser(node, first_child, parent).map(Reparser)
     }
 

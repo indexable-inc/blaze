@@ -7,10 +7,10 @@ use blaze_hash::cap::Map;
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 
-use crate::{index, len64};
 use crate::canon::{self, WordKind};
 use crate::guarded::guard;
 use crate::share::{MOST_KEY_WORDS, SOLVER_CODE_ID};
+use crate::{index, len64};
 
 const GOAL: u16 = 256;
 const CLAUSE: u16 = 257;
@@ -253,7 +253,9 @@ impl CongruenceTable {
                         self.parent_proof.get_mut(index(loser.0)),
                         self.size.get_mut(index(winner.0)),
                         self.uses.get_mut(index(winner.0)),
-                    ) else { return };
+                    ) else {
+                        return
+                    };
                     if uses.last != NO_LINK {
                         let Some(edge) = self.edges.get_mut(index(uses.last)) else { return };
                         edge.next = NO_LINK;
@@ -289,40 +291,30 @@ impl CongruenceTable {
     }
 
     /// Intern exactly one canonical term, retaining the canonical ID of its class.
-    pub fn intern_canon_term(
-        &mut self,
-        words: &[u32],
-    ) -> Result<(CanonTyId, bool), CongruenceError> using alloc: Alloc<'_> {
+    pub fn intern_canon_term(&mut self, words: &[u32]) -> Result<(CanonTyId, bool), CongruenceError>
+    using alloc: Alloc<'_> {
         let form = self.read_term(words)?;
         Ok((self.class_id(form.root.id), form.hit))
     }
 
     /// Intern the solver's code ID, limit, mode, binders, elaborated environment and predicate.
-    pub fn intern_canon_goal_key(
-        &mut self,
-        words: &[u32],
-    ) -> Result<(CanonTyId, bool), CongruenceError> using alloc: Alloc<'_> {
+    pub fn intern_canon_goal_key(&mut self, words: &[u32]) -> Result<(CanonTyId, bool), CongruenceError>
+    using alloc: Alloc<'_> {
         let form = self.read_goal(words)?;
         Ok((self.class_id(form.root.id), form.hit))
     }
 
     /// Append projection labels for the substitutions made while interning these
     /// words and while moving the interned goal to its class representative.
-    pub(crate) fn explain_goal(
-        &mut self,
-        words: &[u32],
-        labels: &mut Vec<u32>,
-    ) -> Result<CanonTyId, CongruenceError> using alloc: Alloc<'_> {
+    pub(crate) fn explain_goal(&mut self, words: &[u32], labels: &mut Vec<u32>) -> Result<CanonTyId, CongruenceError>
+    using alloc: Alloc<'_> {
         self.explaining = true;
         let parsed = self.read_goal(words);
         self.finish_explanation(parsed, labels)
     }
 
-    pub(crate) fn explain_term(
-        &mut self,
-        words: &[u32],
-        labels: &mut Vec<u32>,
-    ) -> Result<CanonTyId, CongruenceError> using alloc: Alloc<'_> {
+    pub(crate) fn explain_term(&mut self, words: &[u32], labels: &mut Vec<u32>) -> Result<CanonTyId, CongruenceError>
+    using alloc: Alloc<'_> {
         self.explaining = true;
         let parsed = self.read_term(words);
         self.finish_explanation(parsed, labels)
@@ -394,12 +386,8 @@ impl CongruenceTable {
 
     // The strictly increasing stamps along each path let the two walks meet at
     // their first common ancestor. The shared suffix contributes no equality proof.
-    fn note_equivalence(
-        &mut self,
-        mut a: CanonTyId,
-        mut b: CanonTyId,
-        before: u32,
-    ) -> Result<(), CongruenceError> using alloc: Alloc<'_> {
+    fn note_equivalence(&mut self, mut a: CanonTyId, mut b: CanonTyId, before: u32) -> Result<(), CongruenceError>
+    using alloc: Alloc<'_> {
         if !self.valid(a) {
             return Err(CongruenceError::InvalidId(a));
         }
@@ -422,7 +410,8 @@ impl CongruenceTable {
         Ok(())
     }
 
-    fn note_previous_root(&mut self, mut node: CanonTyId, before: u32) -> Result<(), CongruenceError> using alloc: Alloc<'_> {
+    fn note_previous_root(&mut self, mut node: CanonTyId, before: u32) -> Result<(), CongruenceError>
+    using alloc: Alloc<'_> {
         loop {
             let stamp = *self.parent_proof.get(index(node.0)).ok_or(CongruenceError::InvalidId(node))?;
             if stamp >= before {
@@ -433,9 +422,10 @@ impl CongruenceTable {
         }
     }
 
-    fn expand_proof(&mut self, stamp: u32, labels: &mut Vec<u32>) -> Result<(), CongruenceError> using alloc: Alloc<'_> {
-        let Equality { left, right, reason } = self.proofs.get(index(stamp))
-            .ok_or(CongruenceError::Malformed { at: index(stamp) })?.equality;
+    fn expand_proof(&mut self, stamp: u32, labels: &mut Vec<u32>) -> Result<(), CongruenceError> using alloc: Alloc<'_>
+    {
+        let Equality { left, right, reason } =
+            self.proofs.get(index(stamp)).ok_or(CongruenceError::Malformed { at: index(stamp) })?.equality;
         self.note_previous_root(left, stamp)?;
         self.note_previous_root(right, stamp)?;
         match reason {
@@ -460,9 +450,9 @@ impl CongruenceTable {
         &mut self,
         words: &[u32],
     ) -> Result<Option<(CanonTyId, CanonTyId)>, CongruenceError> using alloc: Alloc<'_> {
-        Ok(self.ground_projection(words)?.and_then(|(alias, term)| {
-            (term.groundness == Groundness::Concrete).then_some((alias.id, term.id))
-        }))
+        Ok(self
+            .ground_projection(words)?
+            .and_then(|(alias, term)| (term.groundness == Groundness::Concrete).then_some((alias.id, term.id))))
     }
 
     /// Terms for a ground projection with a fresh type output, using the solver's final
@@ -487,13 +477,12 @@ impl CongruenceTable {
         Ok((term.groundness == Groundness::Concrete).then_some((alias.id, term.id)))
     }
 
-    fn ground_projection(
-        &mut self,
-        words: &[u32],
-    ) -> Result<Option<(Parsed, Parsed)>, CongruenceError> using alloc: Alloc<'_> {
-        Ok(self.read_goal(words)?.projection.filter(|(alias, _)| {
-            alias.projection_alias && alias.groundness == Groundness::GroundWithAlias
-        }))
+    fn ground_projection(&mut self, words: &[u32]) -> Result<Option<(Parsed, Parsed)>, CongruenceError>
+    using alloc: Alloc<'_> {
+        Ok(self
+            .read_goal(words)?
+            .projection
+            .filter(|(alias, _)| alias.projection_alias && alias.groundness == Groundness::GroundWithAlias))
     }
 
     fn read_term(&mut self, words: &[u32]) -> Result<Form, CongruenceError> using alloc: Alloc<'_> {
@@ -526,7 +515,9 @@ impl CongruenceTable {
         if *mode > 2 {
             return Err(CongruenceError::Malformed { at: 2 });
         }
-        let env_end = 5usize.checked_add(index(*env_len)).filter(|&end| end < words.len())
+        let env_end = 5usize
+            .checked_add(index(*env_len))
+            .filter(|&end| end < words.len())
             .ok_or(CongruenceError::Malformed { at: 4 })?;
         let start = self.trail.len();
         let scratch = replace_linear(&mut self.parser, Vec::new());
@@ -646,12 +637,7 @@ impl CongruenceTable {
         Ok(Form { root: *root, hit: last_hit, projection: None })
     }
 
-    fn signature(
-        &self,
-        tag: u16,
-        payload: &[u32],
-        children: impl Iterator<Item = CanonTyId>,
-    ) -> u64 {
+    fn signature(&self, tag: u16, payload: &[u32], children: impl Iterator<Item = CanonTyId>) -> u64 {
         let mut hash = Fnv1a64::new().word(u64::from(tag)).word(len64(payload.len()));
         for &word in payload {
             hash = hash.word(u64::from(word));
@@ -674,7 +660,12 @@ impl CongruenceTable {
             let node = self.nodes.get(index(id.0))?;
             let equivalent = node.tag == tag
                 && self.payload.get(node.payload.range())? == payload
-                && self.children.get(node.children.range())?.iter().copied().map(|child| self.class_id(child))
+                && self
+                    .children
+                    .get(node.children.range())?
+                    .iter()
+                    .copied()
+                    .map(|child| self.class_id(child))
                     .eq(children.clone().map(|child| self.class_id(child)));
             if equivalent {
                 return Some(id);
@@ -827,11 +818,8 @@ impl CongruenceTable {
         self.merge_equality(Equality { left: a, right: b, reason: EqualityReason::Proven(proof) }, plant)
     }
 
-    fn merge_equality(
-        &mut self,
-        equality: Equality,
-        plant: CongruencePlant,
-    ) -> Result<CanonTyId, CongruenceError> using alloc: Alloc<'_> {
+    fn merge_equality(&mut self, equality: Equality, plant: CongruencePlant) -> Result<CanonTyId, CongruenceError>
+    using alloc: Alloc<'_> {
         let Equality { left: a, right: b, .. } = equality;
         for id in [a, b] {
             if !self.valid(id) {
@@ -877,8 +865,8 @@ impl CongruenceTable {
     fn remove_dirty(&mut self, loser: CanonTyId) -> Result<(), CongruenceError> using alloc: Alloc<'_> {
         let mut edge = self.uses.get(index(loser.0)).ok_or(CongruenceError::InvalidId(loser))?.first;
         while edge != NO_LINK {
-            let UseEdge { parent, next } = *self.edges.get(index(edge))
-                .ok_or(CongruenceError::Malformed { at: index(edge) })?;
+            let UseEdge { parent, next } =
+                *self.edges.get(index(edge)).ok_or(CongruenceError::Malformed { at: index(edge) })?;
             edge = next;
             let node = self.nodes.get_mut(index(parent.0)).ok_or(CongruenceError::InvalidId(parent))?;
             if !node.queued {
@@ -892,12 +880,8 @@ impl CongruenceTable {
         Ok(())
     }
 
-    fn union(
-        &mut self,
-        winner: CanonTyId,
-        loser: CanonTyId,
-        equality: Equality,
-    ) -> Result<(), CongruenceError> using alloc: Alloc<'_> {
+    fn union(&mut self, winner: CanonTyId, loser: CanonTyId, equality: Equality) -> Result<(), CongruenceError>
+    using alloc: Alloc<'_> {
         let win = index(winner.0);
         let lose = index(loser.0);
         let Ok(proof) = u32::try_from(self.proofs.len()) else { return Err(CongruenceError::Limit) };
@@ -913,8 +897,8 @@ impl CongruenceTable {
             if uses.last == NO_LINK {
                 merged = losing_uses;
             } else {
-                let tail = self.edges.get_mut(index(uses.last))
-                    .ok_or(CongruenceError::Malformed { at: index(uses.last) })?;
+                let tail =
+                    self.edges.get_mut(index(uses.last)).ok_or(CongruenceError::Malformed { at: index(uses.last) })?;
                 tail.next = losing_uses.first;
                 merged.last = losing_uses.last;
             }
@@ -950,8 +934,22 @@ impl<'a> DropWith<Alloc<'a>> for CongruenceTable {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
         let Self {
-            nodes, parent, parent_proof, proofs, size, payload, children, uses, edges,
-            hashcons, trail, parser, dirty, pending, explain_pending, ..
+            nodes,
+            parent,
+            parent_proof,
+            proofs,
+            size,
+            payload,
+            children,
+            uses,
+            edges,
+            hashcons,
+            trail,
+            parser,
+            dirty,
+            pending,
+            explain_pending,
+            ..
         } = self;
         nodes.drop_with(alloc);
         parent.drop_with(alloc);
@@ -990,7 +988,9 @@ fn wide_signatures_bound_rehash_work_and_rollback_the_whole_path() -> Result<(),
         let right = tys.mk(TyKind::Tuple(right))?;
         let words = |t| {
             let mut out = guard(Vec::new(), alloc);
-            with alloc = alloc { canon::Canon::new_in(alloc).term_into(&tys, &mut out.0, t)?; }
+            with alloc = alloc {
+                canon::Canon::new_in(alloc).term_into(&tys, &mut out.0, t)?;
+            }
             Ok::<_, crate::SolveError>(out)
         };
         Ok::<_, crate::SolveError>((words(left)?, words(right)?, words(a)?, words(b)?))

@@ -124,14 +124,8 @@ impl Size {
     /// The surface less padding (ghostty `subPadding`, saturating).
     fn terminal(self) -> Pixels {
         Pixels {
-            width: self
-                .screen
-                .width
-                .saturating_sub(self.padding.left.saturating_add(self.padding.right)),
-            height: self
-                .screen
-                .height
-                .saturating_sub(self.padding.top.saturating_add(self.padding.bottom)),
+            width: self.screen.width.saturating_sub(self.padding.left.saturating_add(self.padding.right)),
+            height: self.screen.height.saturating_sub(self.padding.top.saturating_add(self.padding.bottom)),
         }
     }
 
@@ -141,10 +135,7 @@ impl Size {
         let t = self.terminal();
         let cols = t.width / self.cell.width.max(1);
         let rows = t.height / self.cell.height.max(1);
-        Cell {
-            x: u16::try_from(cols.max(1)).unwrap_or(u16::MAX),
-            y: u16::try_from(rows.max(1)).unwrap_or(u16::MAX),
-        }
+        Cell { x: u16::try_from(cols.max(1)).unwrap_or(u16::MAX), y: u16::try_from(rows.max(1)).unwrap_or(u16::MAX) }
     }
 }
 
@@ -214,10 +205,7 @@ fn write(
 
     // Motion only when the cell changed, unless the format reports pixels.
     if let Some(last) = last_cell.as_deref() {
-        if event.action == MouseAction::Motion
-            && opts.format != MouseFormat::SgrPixels
-            && *last == Some(cell)
-        {
+        if event.action == MouseAction::Motion && opts.format != MouseFormat::SgrPixels && *last == Some(cell) {
             return Ok(());
         }
     }
@@ -229,10 +217,7 @@ fn write(
     match opts.format {
         MouseFormat::X10 => {
             // One byte per coordinate, 1-based, offset by 32.
-            let (Ok(x), Ok(y)) = (
-                u8::try_from(u32::from(cell.x) + 33),
-                u8::try_from(u32::from(cell.y) + 33),
-            ) else {
+            let (Ok(x), Ok(y)) = (u8::try_from(u32::from(cell.x) + 33), u8::try_from(u32::from(cell.y) + 33)) else {
                 return Ok(());
             };
             w.bytes(b"\x1B[M")?;
@@ -243,10 +228,8 @@ fn write(
         MouseFormat::Utf8 => {
             // A surrogate cannot encode a coordinate. Drop the whole report before
             // writing its prefix, just as for an unrepresentable X10 coordinate.
-            let (Some(x), Some(y)) = (
-                char::from_u32(u32::from(cell.x) + 33),
-                char::from_u32(u32::from(cell.y) + 33),
-            ) else {
+            let (Some(x), Some(y)) = (char::from_u32(u32::from(cell.x) + 33), char::from_u32(u32::from(cell.y) + 33))
+            else {
                 return Ok(());
             };
             w.bytes(b"\x1B[M")?;
@@ -295,10 +278,7 @@ fn should_report(event: &MouseEvent, opts: &MouseOpts) -> bool {
         MouseEvents::None => false,
         MouseEvents::X10 => {
             event.action == MouseAction::Press
-                && matches!(
-                    event.button,
-                    Some(MouseButton::Left | MouseButton::Middle | MouseButton::Right)
-                )
+                && matches!(event.button, Some(MouseButton::Left | MouseButton::Middle | MouseButton::Right))
         }
         MouseEvents::Normal => event.action != MouseAction::Motion,
         MouseEvents::Button => event.button.is_some(),
@@ -327,9 +307,7 @@ fn button_code(event: &MouseEvent, opts: &MouseOpts) -> Option<u8> {
         },
     };
     // Only a supported button can generate a generic legacy release.
-    if event.action == MouseAction::Release
-        && !matches!(opts.format, MouseFormat::Sgr | MouseFormat::SgrPixels)
-    {
+    if event.action == MouseAction::Release && !matches!(opts.format, MouseFormat::Sgr | MouseFormat::SgrPixels) {
         acc = 3;
     }
     // X10 mode carries no modifiers.
@@ -415,18 +393,14 @@ mod tests {
         encode(event, opts, Some(last), &mut buf).unwrap().to_vec()
     }
 
-    const ACTIONS: [MouseAction; 3] =
-        [MouseAction::Press, MouseAction::Release, MouseAction::Motion];
+    const ACTIONS: [MouseAction; 3] = [MouseAction::Press, MouseAction::Release, MouseAction::Motion];
     const LEFT: Option<MouseButton> = Some(MouseButton::Left);
 
     // ghostty mouse_encode.zig:292 "shouldReport: none mode never reports"
     #[test]
     fn should_report_none_mode_never_reports() {
         for a in ACTIONS {
-            assert!(!should_report(
-                &ev(LEFT, a, 0.0, 0.0),
-                &opts(MouseEvents::None, MouseFormat::X10)
-            ));
+            assert!(!should_report(&ev(LEFT, a, 0.0, 0.0), &opts(MouseEvents::None, MouseFormat::X10)));
         }
     }
 
@@ -478,10 +452,7 @@ mod tests {
         let mut e = ev(LEFT, MouseAction::Press, 0.0, 0.0);
         e.mods = Mods::SHIFT | Mods::ALT | Mods::CTRL;
         let mut last = None;
-        assert_eq!(
-            enc(&e, &opts(MouseEvents::X10, MouseFormat::X10), &mut last),
-            [0x1B, b'[', b'M', 32, 33, 33]
-        );
+        assert_eq!(enc(&e, &opts(MouseEvents::X10, MouseFormat::X10), &mut last), [0x1B, b'[', b'M', 32, 33, 33]);
     }
 
     // ghostty mouse_encode.zig:416 "x10 ignores release"
@@ -489,12 +460,8 @@ mod tests {
     fn x10_ignores_release() {
         let mut last = None;
         assert!(
-            enc(
-                &ev(LEFT, MouseAction::Release, 0.0, 0.0),
-                &opts(MouseEvents::X10, MouseFormat::X10),
-                &mut last
-            )
-            .is_empty()
+            enc(&ev(LEFT, MouseAction::Release, 0.0, 0.0), &opts(MouseEvents::X10, MouseFormat::X10), &mut last)
+                .is_empty()
         );
     }
 
@@ -503,12 +470,8 @@ mod tests {
     fn normal_ignores_motion() {
         let mut last = None;
         assert!(
-            enc(
-                &ev(LEFT, MouseAction::Motion, 0.0, 0.0),
-                &opts(MouseEvents::Normal, MouseFormat::Sgr),
-                &mut last
-            )
-            .is_empty()
+            enc(&ev(LEFT, MouseAction::Motion, 0.0, 0.0), &opts(MouseEvents::Normal, MouseFormat::Sgr), &mut last)
+                .is_empty()
         );
     }
 
@@ -517,12 +480,8 @@ mod tests {
     fn button_mode_requires_button() {
         let mut last = None;
         assert!(
-            enc(
-                &ev(None, MouseAction::Motion, 0.0, 0.0),
-                &opts(MouseEvents::Button, MouseFormat::Sgr),
-                &mut last
-            )
-            .is_empty()
+            enc(&ev(None, MouseAction::Motion, 0.0, 0.0), &opts(MouseEvents::Button, MouseFormat::Sgr), &mut last)
+                .is_empty()
         );
     }
 
@@ -548,31 +507,21 @@ mod tests {
         let mut last = None;
         let mut e = ev(LEFT, MouseAction::Press, 2.0, 3.0);
         e.mods = Mods::SHIFT | Mods::ALT | Mods::CTRL;
-        assert_eq!(
-            enc(&e, &opts(MouseEvents::Any, MouseFormat::Urxvt), &mut last),
-            b"\x1B[60;3;4M"
-        );
+        assert_eq!(enc(&e, &opts(MouseEvents::Any, MouseFormat::Urxvt), &mut last), b"\x1B[60;3;4M");
     }
 
     // ghostty mouse_encode.zig:522 "utf8 encodes large coordinates"
     #[test]
     fn utf8_encodes_large_coordinates() {
         let mut last = None;
-        let out = enc(
-            &ev(LEFT, MouseAction::Press, 300.0, 400.0),
-            &opts(MouseEvents::Any, MouseFormat::Utf8),
-            &mut last,
-        );
+        let out =
+            enc(&ev(LEFT, MouseAction::Press, 300.0, 400.0), &opts(MouseEvents::Any, MouseFormat::Utf8), &mut last);
         assert_eq!(out[..4], [0x1B, b'[', b'M', 32]);
-        let cps: Vec<u32> =
-            core::str::from_utf8(&out[4..]).unwrap().chars().map(u32::from).collect();
+        let cps: Vec<u32> = core::str::from_utf8(&out[4..]).unwrap().chars().map(u32::from).collect();
         assert_eq!(cps, [333, 433]);
         // Button eight is 128 + 32, also a two-byte UTF-8 scalar.
         let e = ev(Some(MouseButton::Eight), MouseAction::Press, 0.0, 0.0);
-        assert_eq!(
-            enc(&e, &opts(MouseEvents::Any, MouseFormat::Utf8), &mut last),
-            b"\x1B[M\xC2\xA0!!"
-        );
+        assert_eq!(enc(&e, &opts(MouseEvents::Any, MouseFormat::Utf8), &mut last), b"\x1B[M\xC2\xA0!!");
     }
 
     // ghostty mouse_encode.zig:547 "x10 coordinate limit"
@@ -580,12 +529,8 @@ mod tests {
     fn x10_coordinate_limit() {
         let mut last = None;
         assert!(
-            enc(
-                &ev(LEFT, MouseAction::Press, 223.0, 0.0),
-                &opts(MouseEvents::X10, MouseFormat::X10),
-                &mut last
-            )
-            .is_empty()
+            enc(&ev(LEFT, MouseAction::Press, 223.0, 0.0), &opts(MouseEvents::X10, MouseFormat::X10), &mut last)
+                .is_empty()
         );
     }
 
@@ -599,11 +544,8 @@ mod tests {
             (MouseButton::Seven, 67),
         ] {
             let mut last = None;
-            let out = enc(
-                &ev(Some(b), MouseAction::Press, 0.0, 0.0),
-                &opts(MouseEvents::Any, MouseFormat::Sgr),
-                &mut last,
-            );
+            let out =
+                enc(&ev(Some(b), MouseAction::Press, 0.0, 0.0), &opts(MouseEvents::Any, MouseFormat::Sgr), &mut last);
             assert_eq!(out, alloc::format!("\x1B[<{code};1;1M").as_bytes());
         }
     }
@@ -613,10 +555,7 @@ mod tests {
     fn urxvt_release_uses_legacy_button_3_encoding() {
         let mut last = None;
         let e = ev(Some(MouseButton::Right), MouseAction::Release, 2.0, 3.0);
-        assert_eq!(
-            enc(&e, &opts(MouseEvents::Any, MouseFormat::Urxvt), &mut last),
-            b"\x1B[35;3;4M"
-        );
+        assert_eq!(enc(&e, &opts(MouseEvents::Any, MouseFormat::Urxvt), &mut last), b"\x1B[35;3;4M");
     }
 
     // ghostty mouse_encode.zig:615 "unsupported button is ignored"
@@ -635,10 +574,7 @@ mod tests {
     fn sgr_pixels_uses_terminal_space_cursor_coordinates() {
         let mut last = None;
         let e = ev(LEFT, MouseAction::Press, 10.0, 20.0);
-        assert_eq!(
-            enc(&e, &opts(MouseEvents::Any, MouseFormat::SgrPixels), &mut last),
-            b"\x1B[<0;10;20M"
-        );
+        assert_eq!(enc(&e, &opts(MouseEvents::Any, MouseFormat::SgrPixels), &mut last), b"\x1B[<0;10;20M");
     }
 
     // ghostty mouse_encode.zig:651 "sgr pixels release keeps button identity"
@@ -646,10 +582,7 @@ mod tests {
     fn sgr_pixels_release_keeps_button_identity() {
         let mut last = None;
         let e = ev(Some(MouseButton::Right), MouseAction::Release, 10.0, 20.0);
-        assert_eq!(
-            enc(&e, &opts(MouseEvents::Any, MouseFormat::SgrPixels), &mut last),
-            b"\x1B[<2;10;20m"
-        );
+        assert_eq!(enc(&e, &opts(MouseEvents::Any, MouseFormat::SgrPixels), &mut last), b"\x1B[<2;10;20m");
     }
 
     // ghostty mouse_encode.zig:669 "position exactly at viewport boundary is encoded in final cell"
@@ -679,10 +612,7 @@ mod tests {
         let mut last = None;
         let mut o = opts(MouseEvents::Any, MouseFormat::Sgr);
         o.any_button_pressed = true;
-        assert_eq!(
-            enc(&ev(LEFT, MouseAction::Motion, -1.0, -1.0), &o, &mut last),
-            b"\x1B[<32;1;1M"
-        );
+        assert_eq!(enc(&ev(LEFT, MouseAction::Motion, -1.0, -1.0), &o, &mut last), b"\x1B[<32;1;1M");
     }
 
     #[test]
@@ -733,10 +663,7 @@ mod tests {
         assert_eq!(enc(&ev(LEFT, MouseAction::Press, 5.5, 4.5), &o, &mut last), b"\x1B[<0;1;-1M");
         // Past the grid: the last cell.
         o.format = MouseFormat::Sgr;
-        assert_eq!(
-            enc(&ev(LEFT, MouseAction::Press, 109.0, 109.0), &o, &mut last),
-            b"\x1B[<0;10;10M"
-        );
+        assert_eq!(enc(&ev(LEFT, MouseAction::Press, 109.0, 109.0), &o, &mut last), b"\x1B[<0;10;10M");
     }
 
     #[test]
@@ -760,28 +687,17 @@ mod tests {
                 Some(MouseButton::Nine),
                 Some(MouseButton::Eleven),
             ];
-            const EVENTS: [MouseEvents; 5] = [
-                MouseEvents::None,
-                MouseEvents::X10,
-                MouseEvents::Normal,
-                MouseEvents::Button,
-                MouseEvents::Any,
-            ];
-            const FORMATS: [MouseFormat; 5] = [
-                MouseFormat::X10,
-                MouseFormat::Utf8,
-                MouseFormat::Sgr,
-                MouseFormat::Urxvt,
-                MouseFormat::SgrPixels,
-            ];
+            const EVENTS: [MouseEvents; 5] =
+                [MouseEvents::None, MouseEvents::X10, MouseEvents::Normal, MouseEvents::Button, MouseEvents::Any];
+            const FORMATS: [MouseFormat; 5] =
+                [MouseFormat::X10, MouseFormat::Utf8, MouseFormat::Sgr, MouseFormat::Urxvt, MouseFormat::SgrPixels];
             let coord = |t: &blaze_sim::Tape, l| match t.below(3, l) {
                 0 => f32::MAX,
                 1 => -f32::MAX,
                 _ => {
                     // Both halves and their sum are exact in f32 over this range.
                     let [a, b, c, d] = t.int_in(-100_000..=100_000i32, l).to_le_bytes();
-                    f32::from(i16::from_le_bytes([c, d])) * 65536.0
-                        + f32::from(u16::from_le_bytes([a, b]))
+                    f32::from(i16::from_le_bytes([c, d])) * 65536.0 + f32::from(u16::from_le_bytes([a, b]))
                 }
             };
             let e = MouseEvent {
@@ -794,14 +710,8 @@ mod tests {
                 event: *tape.pick(&EVENTS, "event").unwrap_or(&MouseEvents::Any),
                 format: *tape.pick(&FORMATS, "format").unwrap_or(&MouseFormat::Sgr),
                 size: Size {
-                    screen: Pixels {
-                        width: tape.int_in(0..=u32::MAX, "w"),
-                        height: tape.int_in(0..=u32::MAX, "h"),
-                    },
-                    cell: Pixels {
-                        width: tape.int_in(1..=40u32, "cw"),
-                        height: tape.int_in(1..=40u32, "ch"),
-                    },
+                    screen: Pixels { width: tape.int_in(0..=u32::MAX, "w"), height: tape.int_in(0..=u32::MAX, "h") },
+                    cell: Pixels { width: tape.int_in(1..=40u32, "cw"), height: tape.int_in(1..=40u32, "ch") },
                     padding: Padding {
                         top: tape.int_in(0..=50u32, "pt"),
                         bottom: tape.int_in(0..=50u32, "pb"),

@@ -75,10 +75,7 @@ impl Quad {
     pub fn at(&self, t: f32) -> [f32; 2] {
         let s = 1.0 - t;
         let [[ax, ay], [bx, by], [cx, cy]] = self.0;
-        [
-            s * s * ax + 2.0 * s * t * bx + t * t * cx,
-            s * s * ay + 2.0 * s * t * by + t * t * cy,
-        ]
+        [s * s * ax + 2.0 * s * t * bx + t * t * cx, s * s * ay + 2.0 * s * t * by + t * t * cy]
     }
 
     /// Exact curve bounding box `[x0, y0, x1, y1]`.
@@ -162,9 +159,7 @@ pub fn cubic_quads<'a>(
 
     let split = |p: [[f64; 2]; 4], t: f64| -> ([[f64; 2]; 4], [[f64; 2]; 4]) {
         let [a, b, c, d] = p;
-        let lerp = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2]| {
-            [ax + (bx - ax) * t, ay + (by - ay) * t]
-        };
+        let lerp = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2]| [ax + (bx - ax) * t, ay + (by - ay) * t];
         let ab = lerp(a, b);
         let bc = lerp(b, c);
         let cd = lerp(c, d);
@@ -224,13 +219,7 @@ impl<A: Allocator + Copy> Drop for PathBuilder<A> {
 
 impl<A: Allocator + Copy> PathBuilder<A> {
     pub fn new_in(alloc: A) -> Self {
-        Self {
-            alloc,
-            done: Vec::new(),
-            cur: Vec::new(),
-            start: [0.0, 0.0],
-            at: [0.0, 0.0],
-        }
+        Self { alloc, done: Vec::new(), cur: Vec::new(), start: [0.0, 0.0], at: [0.0, 0.0] }
     }
 
     pub fn move_to(&mut self, p: [f64; 2]) -> Result<(), UiError> {
@@ -267,8 +256,7 @@ impl<A: Allocator + Copy> PathBuilder<A> {
         let mut pending = LinearGuard::new(&mut self.cur, |cur| cur.truncate(before));
         for &[a, b, c] in quads.0.as_slice() {
             let quad = Quad([narrow_pt(a)?, narrow_pt(b)?, narrow_pt(c)?]);
-            with alloc = storage.handle() { pending.try_push(quad) }
-                .map_err(|r| UiError::Alloc(r.why))?;
+            with alloc = storage.handle() { pending.try_push(quad) }.map_err(|r| UiError::Alloc(r.why))?;
         }
         let _ = LinearGuard::dismiss(pending);
         self.at = p;
@@ -320,10 +308,7 @@ impl<A: Allocator + Copy> Outline<A> {
         self.curves.as_slice()
     }
 
-    fn new(
-        contours: &mut Vec<Vec<Quad>>,
-        alloc: A,
-    ) -> Result<Option<Self>, UiError> {
+    fn new(contours: &mut Vec<Vec<Quad>>, alloc: A) -> Result<Option<Self>, UiError> {
         let mut area = 0.0f64;
         for c in contours.as_slice() {
             if !c.as_slice().iter().all(Quad::valid) {
@@ -431,12 +416,8 @@ pub fn pack_outline_into<A: Allocator + Copy>(
         bands_out.try_reserve(idx(words))?;
         for q in outline.curves.as_slice() {
             let [[ax, ay], [bx, by], [cx, cy]] = q.0;
-            curves_out
-                .try_push([ax, ay, bx, by])
-                .map_err(|r| UiError::Alloc(r.why))?;
-            curves_out
-                .try_push([cx, cy, 0.0, 0.0])
-                .map_err(|r| UiError::Alloc(r.why))?;
+            curves_out.try_push([ax, ay, bx, by]).map_err(|r| UiError::Alloc(r.why))?;
+            curves_out.try_push([cx, cy, 0.0, 0.0]).map_err(|r| UiError::Alloc(r.why))?;
         }
         let mut cursor = header;
         for list in lists.clone() {
@@ -463,9 +444,13 @@ fn glyph_meta(bbox: [f32; 4], nh: usize, nv: usize, base: u32) -> Result<SlugGly
     let [x0, y0, x1, y1] = bbox;
     let w = x1 - x0;
     let h = y1 - y0;
-    if !(1..=MAX_BANDS).contains(&nh) || !(1..=MAX_BANDS).contains(&nv)
+    if !(1..=MAX_BANDS).contains(&nh)
+        || !(1..=MAX_BANDS).contains(&nv)
         || !bbox.iter().all(|v| v.abs() <= MAX_GPU_VALUE)
-        || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
     {
         return Err(UiError::InvalidGlyphTable);
     }
@@ -488,13 +473,8 @@ fn glyph_meta(bbox: [f32; 4], nh: usize, nv: usize, base: u32) -> Result<SlugGly
     })
 }
 
-fn assign_bands(
-    curves: &[Quad],
-    axis: usize,
-    bands: &mut [Vec<u32>],
-    lo: f32,
-    hi: f32,
-) -> Result<(), UiError> using alloc: Alloc<'_> {
+fn assign_bands(curves: &[Quad], axis: usize, bands: &mut [Vec<u32>], lo: f32, hi: f32) -> Result<(), UiError>
+using alloc: Alloc<'_> {
     let thick = (hi - lo).max(1e-6) / usize_to_f32(bands.len());
     let other = 1 - axis;
     for (idx, q) in curves.iter().enumerate() {
@@ -513,9 +493,7 @@ fn assign_bands(
     }
     // A band can contain every curve. Sort in place with the original
     // curve index as tie-breaker to preserve order for equal extents.
-    let extent = |index: u32| {
-        curves.get(idx(index)).map_or(f32::MIN, |q| q.span(other).1)
-    };
+    let extent = |index: u32| curves.get(idx(index)).map_or(f32::MIN, |q| q.span(other).1);
     for list in bands {
         list.as_mut_slice().sort_unstable_by(|&a, &b| {
             let x = extent(a);
@@ -655,8 +633,12 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
         }
 
         // Bound all record counts by their source sections before allocating.
-        if inst_at < BZG1_HEADER_WORDS || inst_at > map_at || map_at > dir_at
-            || dir_at > curves_at || curves_at > bands_at || bands_at > total_words
+        if inst_at < BZG1_HEADER_WORDS
+            || inst_at > map_at
+            || map_at > dir_at
+            || dir_at > curves_at
+            || curves_at > bands_at
+            || bands_at > total_words
             || inst_count > (map_at - inst_at) / BZG1_INSTANCE_WORDS
             || glyph_count > (curves_at - dir_at) / BZG1_DIR_WORDS
         {
@@ -695,7 +677,8 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
                     map_start,
                     map_count,
                 })
-            }.map_err(|r| UiError::Alloc(r.why))?;
+            }
+            .map_err(|r| UiError::Alloc(r.why))?;
         }
 
         // 2. Read sorted character map entries
@@ -788,8 +771,7 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
                 for k in 0..cnt {
                     let rel_t = usize::from(read_band_u16(bytes, bands_at, band_start + list_off + k)?);
                     while rel_to_slot.len() <= rel_t {
-                        with alloc = cx { rel_to_slot.try_push((usize::MAX, 0)) }
-                            .map_err(|r| UiError::Alloc(r.why))?;
+                        with alloc = cx { rel_to_slot.try_push((usize::MAX, 0)) }.map_err(|r| UiError::Alloc(r.why))?;
                     }
                     let entry = rel_to_slot.get_mut(rel_t).ok_or(UiError::InvalidGlyphTable)?;
                     if entry.0 != g {
@@ -936,8 +918,12 @@ pub fn slug_render_cpu(
     let [ppem_x, ppem_y] = ppem;
     let x = px * sx + ox;
     let y = py * sy + oy;
-    if idx(max_v) >= MAX_BANDS || idx(max_h) >= MAX_BANDS || !x.is_finite() || !y.is_finite()
-        || !embolden.is_finite() || !ppem.iter().all(|v| v.is_finite() && *v > 0.0)
+    if idx(max_v) >= MAX_BANDS
+        || idx(max_h) >= MAX_BANDS
+        || !x.is_finite()
+        || !y.is_finite()
+        || !embolden.is_finite()
+        || !ppem.iter().all(|v| v.is_finite() && *v > 0.0)
         || !render.iter().all(|v| v.abs() <= MAX_GPU_VALUE)
     {
         return 0.0;
@@ -1054,12 +1040,48 @@ fn bzg1_checks_map_order_and_band_records_before_upload() {
     let alloc = blaze_own::testing::heap().alloc();
     // One glyph, two code points and one curve shared by both axes.
     let words: [u32; 42] = [
-        BZG1_MAGIC, BZG1_VERSION, 1, 1, 16, 24, 28, 36, 39, 42, 0, 0, 0, 0, 0, 0,
-        0, 400, 0, 1000, 0, 0, 0, 2,
-        65, 0, 66, BZG1_NO_OUTLINE,
-        0, 0, 0x0001_0001, 0, 0, 0, 1.0f32.to_bits(), 1.0f32.to_bits(),
-        0, 0x3800_3800, 0x3c00_3c00,
-        0x0004_0001, 0x0005_0001, 0,
+        BZG1_MAGIC,
+        BZG1_VERSION,
+        1,
+        1,
+        16,
+        24,
+        28,
+        36,
+        39,
+        42,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        400,
+        0,
+        1000,
+        0,
+        0,
+        0,
+        2,
+        65,
+        0,
+        66,
+        BZG1_NO_OUTLINE,
+        0,
+        0,
+        0x0001_0001,
+        0,
+        0,
+        0,
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+        0,
+        0x3800_3800,
+        0x3c00_3c00,
+        0x0004_0001,
+        0x0005_0001,
+        0,
     ];
     let decode = |input: &[u32; 42]| {
         let mut bytes = [0u8; 42 * 4];
@@ -1076,9 +1098,17 @@ fn bzg1_checks_map_order_and_band_records_before_upload() {
     assert_eq!(table.curves.len(), 2);
 
     for (index, value) in [
-        (7, 27), (18, f32::NAN.to_bits()), (19, 0), (24, 0xd800), (26, 65),
-        (30, 1), (34, f32::NAN.to_bits()), (36, 0x7c00), (39, 0x0002_0001),
-        (40, 0x0006_0001), (41, 1),
+        (7, 27),
+        (18, f32::NAN.to_bits()),
+        (19, 0),
+        (24, 0xd800),
+        (26, 65),
+        (30, 1),
+        (34, f32::NAN.to_bits()),
+        (36, 0x7c00),
+        (39, 0x0002_0001),
+        (40, 0x0006_0001),
+        (41, 1),
     ] {
         let mut invalid = words;
         invalid[index] = value;

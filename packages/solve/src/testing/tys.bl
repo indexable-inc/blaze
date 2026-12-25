@@ -2,14 +2,16 @@
 //! hash-consed terms, a union-find of inference variables with an undo log, and unification
 //! by an explicit work list.
 
+use alloc::vec::Vec;
 use blaze_own::Int as _;
 use std::collections::HashMap;
-use alloc::vec::Vec;
 
 use blaze_own::{Alloc, Vec as OVec};
 
 use crate::error::{Limit, SolveError};
-use crate::term::{Children, Def, Flags, List, Markers, Rigid, Ty, TyKind, Var, VarKind, children, is_const, is_region};
+use crate::term::{
+    Children, Def, Flags, List, Markers, Rigid, Ty, TyKind, Var, VarKind, children, is_const, is_region,
+};
 use crate::tys::{FnBinder, Relate, Tys};
 
 /// The arena.
@@ -116,13 +118,35 @@ impl TestTys {
             TyKind::Bound(..) | TyKind::ReBound(..) => f |= Flags::HAS_BOUND,
             TyKind::Error => f |= Flags::HAS_ERROR,
             TyKind::Canonical(_) => f |= Flags::HAS_CANONICAL,
-            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-            | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
-            | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
-            | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..) | TyKind::Foreign(_)
-            | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
-            | TyKind::Dynamic(..) | TyKind::ReStatic | TyKind::ReErased | TyKind::ConstValue(..)
-            | TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_) => {}
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::Tuple(_)
+            | TyKind::Record(..)
+            | TyKind::Union(_)
+            | TyKind::Ref(..)
+            | TyKind::OutRef(..)
+            | TyKind::RawPtr(..)
+            | TyKind::Array(..)
+            | TyKind::Slice(_)
+            | TyKind::Pat(..)
+            | TyKind::Adt(..)
+            | TyKind::Foreign(_)
+            | TyKind::FnDef(..)
+            | TyKind::FnPtr(..)
+            | TyKind::Closure(..)
+            | TyKind::Coroutine(..)
+            | TyKind::Dynamic(..)
+            | TyKind::ReStatic
+            | TyKind::ReErased
+            | TyKind::ConstValue(..)
+            | TyKind::ExTrait(..)
+            | TyKind::ExProj(..)
+            | TyKind::ExAuto(_) => {}
         }
         Flags(f)
     }
@@ -215,11 +239,28 @@ impl TestTys {
             TyKind::ExTrait(d, l) => TyKind::ExTrait(d, list(self, l)?),
             TyKind::ExProj(d, l, x) => TyKind::ExProj(d, list(self, l)?, sub(self, x)?),
             TyKind::Pat(base, ranges) => TyKind::Pat(sub(self, base)?, list(self, ranges)?),
-            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-            | TyKind::Str | TyKind::Never | TyKind::Foreign(_) | TyKind::Param(_) | TyKind::Placeholder(..)
-            | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
-            | TyKind::ReStatic | TyKind::ReErased | TyKind::ReParam(_) | TyKind::ReBound(..)
-            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) | TyKind::ExAuto(_) => k,
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::Foreign(_)
+            | TyKind::Param(_)
+            | TyKind::Placeholder(..)
+            | TyKind::Bound(..)
+            | TyKind::Canonical(_)
+            | TyKind::Infer(_)
+            | TyKind::Error
+            | TyKind::ReStatic
+            | TyKind::ReErased
+            | TyKind::ReParam(_)
+            | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..)
+            | TyKind::ConstValue(..)
+            | TyKind::ConstParam(_)
+            | TyKind::ExAuto(_) => k,
         };
         self.intern(k2, self.fn_binder(t), self.scopes[crate::index(t.0)])
     }
@@ -227,10 +268,9 @@ impl TestTys {
 
 fn same_head(a: TyKind, b: TyKind) -> bool {
     use TyKind::{
-        Adt, Alias, Array, Bool, Bound, Canonical, Char, Closure, ConstParam, ConstValue,
-        Coroutine, Dynamic, Error, ExAuto, ExProj, ExTrait, Float, FnDef, FnPtr, Foreign,
-        Infer, Int, Never, OutRef, Param, Pat, Placeholder, RawPtr, ReBound, ReErased,
-        ReParam, RePlaceholder, ReStatic, Record, Ref, Slice, Str, Tuple, Uint, Union,
+        Adt, Alias, Array, Bool, Bound, Canonical, Char, Closure, ConstParam, ConstValue, Coroutine, Dynamic, Error,
+        ExAuto, ExProj, ExTrait, Float, FnDef, FnPtr, Foreign, Infer, Int, Never, OutRef, Param, Pat, Placeholder,
+        RawPtr, ReBound, ReErased, ReParam, RePlaceholder, ReStatic, Record, Ref, Slice, Str, Tuple, Uint, Union,
     };
     match (a, b) {
         (Int(x), Int(y)) => x == y,
@@ -258,11 +298,13 @@ fn same_head(a: TyKind, b: TyKind) -> bool {
         (ConstValue(a, x), ConstValue(b, y)) => a == b && x == y,
         (Canonical(i), Canonical(j)) => i == j,
         (Bool | Char | Str | Never | Error | ReStatic | ReErased | ReParam(_) | Infer(_), _) => a == b,
-        (Int(_) | Uint(_) | Float(_) | Tuple(_) | Record(..) | Union(_) | Ref(..) | OutRef(..)
-        | RawPtr(..) | Array(..) | Slice(_) | Pat(..) | Adt(..) | Foreign(_) | FnDef(..) | FnPtr(..)
-        | Closure(..) | Coroutine(..) | Dynamic(..) | Alias(..) | Param(_) | Placeholder(..)
-        | Bound(..) | Canonical(_) | ReBound(..) | RePlaceholder(..) | ConstValue(..)
-        | ConstParam(_) | ExTrait(..) | ExProj(..) | ExAuto(_), _) => false,
+        (
+            Int(_) | Uint(_) | Float(_) | Tuple(_) | Record(..) | Union(_) | Ref(..) | OutRef(..) | RawPtr(..)
+            | Array(..) | Slice(_) | Pat(..) | Adt(..) | Foreign(_) | FnDef(..) | FnPtr(..) | Closure(..)
+            | Coroutine(..) | Dynamic(..) | Alias(..) | Param(_) | Placeholder(..) | Bound(..) | Canonical(_)
+            | ReBound(..) | RePlaceholder(..) | ConstValue(..) | ConstParam(_) | ExTrait(..) | ExProj(..) | ExAuto(_),
+            _,
+        ) => false,
     }
 }
 
@@ -347,7 +389,13 @@ impl Tys for TestTys {
         t
     }
 
-    fn unify(&mut self, a: Ty, b: Ty, how: Relate, deferred: &mut OVec<(Ty, Ty), Alloc<'_>>) -> Result<bool, SolveError> {
+    fn unify(
+        &mut self,
+        a: Ty,
+        b: Ty,
+        how: Relate,
+        deferred: &mut OVec<(Ty, Ty), Alloc<'_>>,
+    ) -> Result<bool, SolveError> {
         let log0 = self.log.len();
         let def0 = deferred.len();
         let base = self.work.len();
@@ -376,7 +424,8 @@ impl Tys for TestTys {
             let (kx, ky) = (self.nodes[crate::index(x.0)], self.nodes[crate::index(y.0)]);
             // Check sorts before deferring aliases or binding a general type slot.
             // Error remains a recovery term of every sort.
-            if kx != TyKind::Error && ky != TyKind::Error
+            if kx != TyKind::Error
+                && ky != TyKind::Error
                 && (is_region(kx) != is_region(ky) || is_const(kx) != is_const(ky))
             {
                 fail(self, deferred);

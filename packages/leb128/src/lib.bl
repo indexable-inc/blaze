@@ -187,9 +187,7 @@ pub fn write_u64_in<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
 #[inline]
 pub fn write_i64_in<A: Allocator>(out: &mut Vec<u8, A>, value: i64) {
     match i8::try_from(value) {
-        Ok(small) if (-64..64).contains(&small) => {
-            out.push(u8::from_ne_bytes(small.to_ne_bytes()) & 0x7f)
-        }
+        Ok(small) if (-64..64).contains(&small) => out.push(u8::from_ne_bytes(small.to_ne_bytes()) & 0x7f),
         Ok(_) | Err(_) => {
             let (bytes, len) = encode_i64(value);
             let start = out.len();

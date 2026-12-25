@@ -115,8 +115,7 @@ mod queue {
                 if at > to {
                     break;
                 }
-                let level =
-                    crate::some((0..LEVELS).find(|it| self.occupied[*it] != 0));
+                let level = crate::some((0..LEVELS).find(|it| self.occupied[*it] != 0));
                 let slot = self.occupied[level].trailing_zeros().to_usize();
                 self.now = at;
                 let mut id = self.heads[level][slot];
@@ -250,17 +249,13 @@ fn the_wheels_fire_alike(tape: &Tape) {
                 wheel.advance(now, |deadline, step| fired.push((deadline, step)));
                 let mut old_fired = Vec::new();
                 old.advance(now, &mut old_fired);
-                let mut due: Vec<(u64, u64)> =
-                    set.iter().filter(|it| it.2 <= now).map(|it| (it.2, it.3)).collect();
+                let mut due: Vec<(u64, u64)> = set.iter().filter(|it| it.2 <= now).map(|it| (it.2, it.3)).collect();
                 due.sort_unstable();
                 assert_eq!(&fired, &due);
                 old_fired.sort_unstable();
                 let mut due_steps: Vec<u64> = due.iter().map(|it| it.1).collect();
                 due_steps.sort_unstable();
-                assert_eq!(
-                    old_fired, due_steps,
-                    "the queue wheel fires the same timers, in any order"
-                );
+                assert_eq!(old_fired, due_steps, "the queue wheel fires the same timers, in any order");
                 set.retain(|it| it.2 > now);
             }
         }
@@ -345,8 +340,7 @@ fn the_wheel_fires_what_a_list_would() {
                         fired.push(step);
                     });
                     fired.sort_unstable();
-                    let mut expected: Vec<u64> =
-                        set.iter().filter(|it| it.1 <= now).map(|it| it.2).collect();
+                    let mut expected: Vec<u64> = set.iter().filter(|it| it.1 <= now).map(|it| it.2).collect();
                     expected.sort_unstable();
                     assert_eq!(fired, expected, "seed {seed} step {step}");
                     set.retain(|it| it.1 > now);

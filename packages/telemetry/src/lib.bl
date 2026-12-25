@@ -120,13 +120,16 @@ mod tests;
 
 pub use brief::{Brief, FIELDS, Field, Unit};
 pub use chain::{
-    CHAIN_SHOWN, CHAIN_TASKS, CHAIN_WAITS, Chain, ChainReport, Link, Partial, Target, TaskRec, Then, WaitRec, longest, longest_chain,
+    CHAIN_SHOWN, CHAIN_TASKS, CHAIN_WAITS, Chain, ChainReport, Link, Partial, Target, TaskRec, Then, WaitRec, longest,
+    longest_chain,
 };
 pub use dist::{BUCKETS, Bracket, Dist, bucket};
 pub use effects::{EffectRow, Effects};
 pub use encode::{ENCODING, encode_dist};
 pub use pool::{DEPTH_SAMPLES, DepthSample, Idle, Longest, Pool};
-pub use report::{Exit, REPORT_SITE_ROWS, REPORT_SPAN_ROWS, REPORT_WAIT_ROWS, Reconciled, Report, ReportOpts, WorkerRow};
+pub use report::{
+    Exit, REPORT_SITE_ROWS, REPORT_SPAN_ROWS, REPORT_WAIT_ROWS, Reconciled, Report, ReportOpts, WorkerRow,
+};
 pub use sampler::{Period, Profile, Roster, SamplerError, SamplerPlant, SamplerRow};
 pub use sites::{SITE_ROWS, SiteRow, Sites};
 pub use spans::{Open, SPAN_DEPTH, SPAN_ROWS, SpanPath, SpanRow, Spans};
@@ -251,13 +254,22 @@ pub enum TelemetryError {
 impl fmt::Display for TelemetryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TelemetryError::Reserve { what, bytes } => write!(f, "runtime::telemetry: could not reserve {bytes} bytes for {what}"),
-            TelemetryError::MergedTwice { worker } => write!(f, "runtime::telemetry: worker {worker}'s cell was merged twice"),
+            TelemetryError::Reserve { what, bytes } => {
+                write!(f, "runtime::telemetry: could not reserve {bytes} bytes for {what}")
+            }
+            TelemetryError::MergedTwice { worker } => {
+                write!(f, "runtime::telemetry: worker {worker}'s cell was merged twice")
+            }
             TelemetryError::WorkerPastMost { worker, most } => {
                 write!(f, "runtime::telemetry: worker {worker} is past the report's {most} workers")
             }
             TelemetryError::LevelDiffers { cell, report } => {
-                write!(f, "runtime::telemetry: a cell kept at level {} merged into a report of level {}", cell.name(), report.name())
+                write!(
+                    f,
+                    "runtime::telemetry: a cell kept at level {} merged into a report of level {}",
+                    cell.name(),
+                    report.name()
+                )
             }
             TelemetryError::ClosedElsewhere { worker, opened } => {
                 write!(f, "runtime::telemetry: a span opened on worker {opened} closed on worker {worker}")
@@ -297,7 +309,16 @@ enum Opened {
     /// A task: its open sequence number, its id and name, its start, its snapshot, the path it
     /// charges, what tasks nested in it charged to their paths apart, and the task it ran on top
     /// of.
-    Task { seq: u64, task: u64, name: &'static str, start: u64, at: Brief, path: SpanPath, nested: Brief, below: Option<Current> },
+    Task {
+        seq: u64,
+        task: u64,
+        name: &'static str,
+        start: u64,
+        at: Brief,
+        path: SpanPath,
+        nested: Brief,
+        below: Option<Current>,
+    },
 }
 
 /// The task running on a worker now, for its waits' records.
@@ -353,8 +374,10 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     pub fn new(opts: CellOpts, alloc: A) -> Result<Cell<A>, TelemetryError> {
         let level = opts.level;
         let slots = if level.keeps(Level::Spans) { OPENS } else { 0 };
-        let mut opens = blaze_own::Vec::try_with_capacity_in(slots, alloc)
-            .map_err(|_| TelemetryError::Reserve { what: "the open table", bytes: slots.saturating_mul(size_of::<Option<Opened>>()) })?;
+        let mut opens = blaze_own::Vec::try_with_capacity_in(slots, alloc).map_err(|_| TelemetryError::Reserve {
+            what: "the open table",
+            bytes: slots.saturating_mul(size_of::<Option<Opened>>()),
+        })?;
         for _ in 0..slots {
             opens.push(None);
         }
@@ -402,8 +425,8 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
 
     /// A free slot of the open table, or `None` (counted) when it is full or not kept.
     fn free_slot(&mut self) -> Option<(usize, Slot)> {
-        let free = self.opens.iter().position(Option::is_none)
-            .and_then(|index| index.try_u32().map(|id| (index, Slot(id))));
+        let free =
+            self.opens.iter().position(Option::is_none).and_then(|index| index.try_u32().map(|id| (index, Slot(id))));
         if free.is_none() {
             self.unrecorded = self.unrecorded.saturating_add(1);
         }
@@ -413,7 +436,13 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     /// The hook of `Cx::span`, from `Spans`: a span named `name` opened under `parent` at
     /// `wall_ns`, `at` its snapshot. Its slot (for [`Cell::span_close`]) and its path (for the
     /// child context), or `None` with the table full (counted in [`Cell::unrecorded`]).
-    pub fn span_open(&mut self, parent: &SpanPath, name: &'static str, wall_ns: u64, at: Brief) -> Option<(Slot, SpanPath)> {
+    pub fn span_open(
+        &mut self,
+        parent: &SpanPath,
+        name: &'static str,
+        wall_ns: u64,
+        at: Brief,
+    ) -> Option<(Slot, SpanPath)> {
         if !self.level.keeps(Level::Spans) {
             return None;
         }
@@ -466,7 +495,8 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
                 self.open_seq = self.open_seq.saturating_add(1);
                 let seq = self.open_seq;
                 let below = self.current.replace(Current { task, waited: 0 });
-                self.opens[free] = Some(Opened::Task { seq, task, name, start: wall_ns, at, path: *path, nested: Brief::ZERO, below });
+                self.opens[free] =
+                    Some(Opened::Task { seq, task, name, start: wall_ns, at, path: *path, nested: Brief::ZERO, below });
                 slot
             })
         };
@@ -596,7 +626,12 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     /// what it waited on) and, from `Spans`, to its distribution and the chain's records. The
     /// one seam a wait's way out calls (`workers::charge_wait`).
     #[inline]
-    pub fn wait_ended(&mut self, tally: &mut blaze_meter::Tally, rec: WaitRec, plant: impl blaze_own::planted::Planted<TelemetryPlant>) {
+    pub fn wait_ended(
+        &mut self,
+        tally: &mut blaze_meter::Tally,
+        rec: WaitRec,
+        plant: impl blaze_own::planted::Planted<TelemetryPlant>,
+    ) {
         if plant.has(TelemetryPlant::WaitUnrecorded) {
             return;
         }

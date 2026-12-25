@@ -131,10 +131,7 @@ mod threads {
         let threads: Vec<_> = (0..THREADS)
             .map(|at| {
                 let work = Arc::clone(&work);
-                match thread::Builder::new()
-                    .name(format!("raw lock test {at}"))
-                    .spawn(move || work())
-                {
+                match thread::Builder::new().name(format!("raw lock test {at}")).spawn(move || work()) {
                     Ok(handle) => handle,
                     Err(err) => panic!("a test thread: {err:?}"),
                 }
@@ -188,20 +185,17 @@ mod threads {
     fn a_condition_hands_over_each_value() {
         let state = Arc::new((Mutex::new(0usize), Cond::new()));
         let theirs = Arc::clone(&state);
-        let notifier = match thread::Builder::new()
-            .name("raw cond test".to_owned())
-            .spawn(move || {
-                let (lock, cond) = &*theirs;
-                for _ in 0..EACH {
-                    let mut held = lock.lock();
-                    while *held % 2 == 1 {
-                        cond.wait(&mut held, None);
-                    }
-                    *held += 1;
-                    cond.notify(true);
+        let notifier = match thread::Builder::new().name("raw cond test".to_owned()).spawn(move || {
+            let (lock, cond) = &*theirs;
+            for _ in 0..EACH {
+                let mut held = lock.lock();
+                while *held % 2 == 1 {
+                    cond.wait(&mut held, None);
                 }
-            })
-        {
+                *held += 1;
+                cond.notify(true);
+            }
+        }) {
             Ok(handle) => handle,
             Err(err) => panic!("a test thread: {err:?}"),
         };
@@ -255,7 +249,6 @@ mod threads {
 
 #[cfg(blaze_check)]
 mod checked {
-    use std::vec::Vec;
     use blaze_check::{
         cell, model,
         sync::{
@@ -264,6 +257,7 @@ mod checked {
         },
         thread,
     };
+    use std::vec::Vec;
 
     use super::super::{Mutex, Plant, RawMutex, RawRwLock};
 

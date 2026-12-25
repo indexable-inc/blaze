@@ -94,8 +94,8 @@ fn words(text: &str) -> Vec<Word> {
         if kind != SyntaxKind::COMMENT {
             after_comma = kind == SyntaxKind::COMMA;
         }
-        let ends = kind == SyntaxKind::SEMICOLON
-            || (!sortable && matches!(kind, SyntaxKind::L_CURLY | SyntaxKind::R_CURLY));
+        let ends =
+            kind == SyntaxKind::SEMICOLON || (!sortable && matches!(kind, SyntaxKind::L_CURLY | SyntaxKind::R_CURLY));
         if !ends {
             continue;
         }

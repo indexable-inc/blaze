@@ -94,9 +94,7 @@ impl Table {
         for id in 1..table.first {
             let bytes = (table.shape.static_bytes)(id);
             // A value compiled in twice is the first.
-            let _ = table
-                .records
-                .intern(table.overlay.hash(bytes), bytes, || (id, (table.shape.key)(bytes)));
+            let _ = table.records.intern(table.overlay.hash(bytes), bytes, || (id, (table.shape.key)(bytes)));
         }
         table
     }

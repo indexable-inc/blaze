@@ -101,11 +101,8 @@ pub struct ShellError<'a> {
 
 impl<'a> ShellError<'a> {
     pub fn new(kind: ErrorKind, span: Span, message: &str, alloc: Alloc<'a>) -> ShellError<'a> {
-        let message = if message.len() > MAX_DIAGNOSTIC_BYTES {
-            "shell diagnostic exceeds display limit"
-        } else {
-            message
-        };
+        let message =
+            if message.len() > MAX_DIAGNOSTIC_BYTES { "shell diagnostic exceeds display limit" } else { message };
         ShellError {
             kind,
             message: Scoped::new(with alloc = alloc { String::from_str(message) }, alloc),
@@ -114,12 +111,7 @@ impl<'a> ShellError<'a> {
         }
     }
 
-    pub(crate) fn formatted(
-        kind: ErrorKind,
-        span: Span,
-        args: fmt::Arguments<'_>,
-        alloc: Alloc<'a>,
-    ) -> Self {
+    pub(crate) fn formatted(kind: ErrorKind, span: Span, args: fmt::Arguments<'_>, alloc: Alloc<'a>) -> Self {
         let mut message = Scoped::new(String::new(), alloc);
         if fmt::write(&mut Diagnostic(&mut message), args).is_err() {
             return Self::new(kind, span, "shell diagnostic could not be displayed within its limit", alloc);

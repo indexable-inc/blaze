@@ -90,10 +90,7 @@ impl Merges<'_> {
 /// Scratch is reused across pieces and bounded by the longest piece in bytes.
 #[must_use]
 pub fn o200k_count(mut text: &str, alloc: blaze_own::Alloc<'_>) -> usize {
-    let mut merges = Merges {
-        links: blaze_own::Vec::new_in(alloc),
-        pending: blaze_own::Heap4::new_in(alloc),
-    };
+    let mut merges = Merges { links: blaze_own::Vec::new_in(alloc), pending: blaze_own::Heap4::new_in(alloc) };
     let mut count = 0;
     while let Some((piece, rest)) = split::first(text) {
         count += merges.count(piece.as_bytes());

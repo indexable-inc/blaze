@@ -20,8 +20,8 @@ use core::{cell::RefCell, fmt, time::Duration};
 use blaze_sim::{Broken, Config, Tape, controls};
 
 use super::{Look, Published, PublishedCore, PublishedError, PublishedPlant};
-use blaze_stop::Stopped;
 use crate::{io::Io, sync::once::Wake};
+use blaze_stop::Stopped;
 
 const MOST_READERS: usize = 6;
 const VALUE: u64 = 42;

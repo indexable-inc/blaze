@@ -8,10 +8,7 @@ use super::*;
 fn guarded_string_after_guarded_prefix() {
     let mut cursor = Cursor::new("###\"é\"#", FrontmatterAllowed::No);
     assert_eq!(cursor.advance_token().kind, TokenKind::GuardedStrPrefix);
-    assert_eq!(
-        cursor.guarded_double_quoted_string(),
-        Some(GuardedStr { n_hashes: 1, terminated: true, token_len: 6 }),
-    );
+    assert_eq!(cursor.guarded_double_quoted_string(), Some(GuardedStr { n_hashes: 1, terminated: true, token_len: 6 }),);
     assert!(cursor.as_str().is_empty());
 }
 
@@ -49,16 +46,9 @@ fn newline_fence_is_upstreams_find() {
 fn raw_terminator_hint_counts_utf8_bytes() {
     assert_eq!(
         validate_raw_str("br##\"é\"#", 2),
-        Err(RawStrError::NoTerminator {
-            expected: 2,
-            found: 1,
-            possible_terminator_offset: Some(8),
-        }),
+        Err(RawStrError::NoTerminator { expected: 2, found: 1, possible_terminator_offset: Some(8) }),
     );
-    assert_eq!(
-        validate_raw_str("ér\"\"", 2),
-        Err(RawStrError::InvalidStarter { bad_char: 'é' }),
-    );
+    assert_eq!(validate_raw_str("ér\"\"", 2), Err(RawStrError::InvalidStarter { bad_char: 'é' }),);
 }
 
 #[test]
@@ -74,10 +64,7 @@ fn nested_comments_scan_past_nul() {
 
     source.push_str("*/x");
     let mut cursor = Cursor::new(&source, FrontmatterAllowed::No);
-    assert_eq!(
-        cursor.advance_token().kind,
-        TokenKind::BlockComment { doc_style: None, terminated: true },
-    );
+    assert_eq!(cursor.advance_token().kind, TokenKind::BlockComment { doc_style: None, terminated: true },);
     assert_eq!(cursor.as_str(), "x");
 }
 
@@ -105,11 +92,7 @@ fn test_unterminated() {
     );
     check_raw_str(
         r###"##"abc"#"###,
-        Err(RawStrError::NoTerminator {
-            expected: 2,
-            found: 1,
-            possible_terminator_offset: Some(7),
-        }),
+        Err(RawStrError::NoTerminator { expected: 2, found: 1, possible_terminator_offset: Some(7) }),
     );
     // We're looking for "# not just any #
     check_raw_str(
@@ -126,10 +109,7 @@ fn test_invalid_start() {
 #[test]
 fn test_unterminated_no_pound() {
     // https://github.com/rust-lang/rust/issues/70677
-    check_raw_str(
-        r#"""#,
-        Err(RawStrError::NoTerminator { expected: 0, found: 0, possible_terminator_offset: None }),
-    );
+    check_raw_str(r#"""#, Err(RawStrError::NoTerminator { expected: 0, found: 0, possible_terminator_offset: None }));
 }
 
 #[test]
@@ -196,17 +176,12 @@ fn test_valid_shebang() {
 }
 
 fn token_text(src: &str, frontmatter_allowed: FrontmatterAllowed) -> String {
-    tokenize(src, frontmatter_allowed)
-        .map(|token| format(format_args!("{token:?}\n")))
-        .collect()
+    tokenize(src, frontmatter_allowed).map(|token| format(format_args!("{token:?}\n"))).collect()
 }
 
 #[test]
 fn smoke_test() {
-    let actual = token_text(
-        "/* my source file */ fn main() { println!(\"zebra\"); }\n",
-        FrontmatterAllowed::No,
-    );
+    let actual = token_text("/* my source file */ fn main() { println!(\"zebra\"); }\n", FrontmatterAllowed::No);
     expect_text(
         r#"
             Token { kind: BlockComment { doc_style: None, terminated: true }, len: 20 }

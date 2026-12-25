@@ -22,9 +22,9 @@ use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
-use blaze_text::{Put, PutDisplay, Show, Writes};
-use blaze_runtime::cx::Cx;
 use blaze_clock::{Clock, SleepError};
+use blaze_runtime::cx::Cx;
+use blaze_text::{Put, PutDisplay, Show, Writes};
 
 use block2::RcBlock;
 use harness_native_render::gpu::{Dev, Tex};
@@ -35,8 +35,8 @@ use objc2_av_foundation::{
 };
 use objc2_avf_audio::{AVEncoderBitDepthHintKey, AVFormatIDKey, AVNumberOfChannelsKey, AVSampleRateKey};
 use objc2_core_audio_types::{
-    AudioStreamBasicDescription, kAudioFormatFlagIsFloat, kAudioFormatFlagIsPacked, kAudioFormatLinearPCM,
-    kAudioFormatAppleLossless,
+    AudioStreamBasicDescription, kAudioFormatAppleLossless, kAudioFormatFlagIsFloat, kAudioFormatFlagIsPacked,
+    kAudioFormatLinearPCM,
 };
 use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
@@ -45,14 +45,15 @@ use objc2_core_media::{
     kCMVideoCodecType_HEVC,
 };
 use objc2_core_video::{
-    CVAttachmentMode, CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer, CVPixelBufferPool,
-    kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Left,
-    kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, kCVImageBufferTransferFunctionKey,
-    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020,
-    kCVMetalTextureUsage, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidthOfPlane,
-    CVPixelBufferGetPlaneCount, CVPixelBufferGetPixelFormatType, kCVReturnSuccess,
+    CVAttachmentMode, CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer,
+    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidthOfPlane, CVPixelBufferPool, kCVImageBufferChromaLocation_Left,
+    kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferChromaLocationTopFieldKey,
+    kCVImageBufferColorPrimaries_ITU_R_2020, kCVImageBufferColorPrimariesKey,
+    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunctionKey,
+    kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVImageBufferYCbCrMatrixKey, kCVMetalTextureUsage, kCVPixelBufferHeightKey,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVReturnSuccess,
 };
 use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString, NSURL};
 use objc2_metal::{MTLPixelFormat, MTLTextureUsage};
@@ -62,10 +63,10 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_HDRMetadataInsertionMode, kVTCompressionPropertyKey_MasteringDisplayColorVolume,
     kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kVTCompressionPropertyKey_ProfileLevel,
-    kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_SpatialAdaptiveQPLevel,
-    kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix, kVTHDRMetadataInsertionMode_Auto,
-    kVTProfileLevel_HEVC_Main10_AutoLevel, kVTQPModulationLevel_Default,
-    kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+    kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime,
+    kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, kVTCompressionPropertyKey_TransferFunction,
+    kVTCompressionPropertyKey_YCbCrMatrix, kVTHDRMetadataInsertionMode_Auto, kVTProfileLevel_HEVC_Main10_AutoLevel,
+    kVTQPModulationLevel_Default, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
 
 use crate::hdr::PEAK_NITS;
@@ -209,10 +210,14 @@ impl Show for Call {
             Call::PrepareToEncode => _ = out.str("VTCompressionSessionPrepareToEncodeFrames"),
             Call::EncodeFrame { frame } => _ = out.str("VTCompressionSessionEncodeFrame refused frame ").int(frame),
             Call::CompleteFrames => _ = out.str("VTCompressionSessionCompleteFrames"),
-            Call::AudioFormat { rate } => _ = out.str("CMAudioFormatDescriptionCreate for ").int(rate).str(" Hz stereo float"),
+            Call::AudioFormat { rate } => {
+                _ = out.str("CMAudioFormatDescriptionCreate for ").int(rate).str(" Hz stereo float")
+            }
             Call::BlockBufferCreate => _ = out.str("CMBlockBufferCreateWithMemoryBlock"),
             Call::BlockBufferReplace => _ = out.str("CMBlockBufferReplaceDataBytes"),
-            Call::AudioSampleBuffer { at } => _ = out.str("CMAudioSampleBufferCreateReadyWithPacketDescriptions at frame ").int(at),
+            Call::AudioSampleBuffer { at } => {
+                _ = out.str("CMAudioSampleBufferCreateReadyWithPacketDescriptions at frame ").int(at)
+            }
         }
     }
 }
@@ -235,7 +240,11 @@ impl Show for EncodeError {
         let wait = WAIT.as_secs();
         match self {
             EncodeError::InvalidDimensions { w, h } => {
-                out.str("invalid frame size ").int(*w).byte(b'x').int(*h).str(" (expected positive even i32 dimensions)");
+                out.str("invalid frame size ")
+                    .int(*w)
+                    .byte(b'x')
+                    .int(*h)
+                    .str(" (expected positive even i32 dimensions)");
             }
             EncodeError::InvalidFrameRate { fps } => {
                 out.str("invalid frame rate ").float(*fps).str(" fps (rounded fps × 1000 must fit a positive i32)");
@@ -256,11 +265,20 @@ impl Show for EncodeError {
             }
             EncodeError::IntegerRange { field, why } => _ = out.str(field).str(": ").put_display(why),
             EncodeError::InvalidPixelBuffer { format, planes } => {
-                out.str("invalid pixel buffer format ").int(*format).str(" with ").int(*planes).str(" planes (expected two-plane x420)");
+                out.str("invalid pixel buffer format ")
+                    .int(*format)
+                    .str(" with ")
+                    .int(*planes)
+                    .str(" planes (expected two-plane x420)");
             }
             EncodeError::InvalidPlane { plane, w, h, stride, expected } => {
                 out.str("invalid x420 plane ").int(*plane).str(" layout ").int(*w).byte(b'x').int(*h);
-                out.str(" with byte stride ").int(*stride).str(" (expected ").int(expected.0).byte(b'x').int(expected.1);
+                out.str(" with byte stride ")
+                    .int(*stride)
+                    .str(" (expected ")
+                    .int(expected.0)
+                    .byte(b'x')
+                    .int(expected.1);
                 out.str(" with whole texels and sufficient row storage)");
             }
             EncodeError::Lost(Lost::Failed { frame, status }) => {
@@ -273,54 +291,79 @@ impl Show for EncodeError {
             EncodeError::Status { call, status } => _ = out.show(call).str(" (OSStatus ").int(*status).byte(b')'),
             EncodeError::NoHardwareEncoder { w, h, status } => {
                 out.str("no hardware HEVC encoder for ").int(*w).byte(b'x').int(*h);
-                out.str(" (VTCompressionSessionCreate with RequireHardwareAcceleratedVideoEncoder, OSStatus ").int(*status);
+                out.str(" (VTCompressionSessionCreate with RequireHardwareAcceleratedVideoEncoder, OSStatus ")
+                    .int(*status);
                 out.str("); a software encoder is never used");
             }
-            EncodeError::NoTextureCache { cv } => _ = out.str("CoreVideo made no Metal texture cache (CVReturn ").int(*cv).byte(b')'),
+            EncodeError::NoTextureCache { cv } => {
+                _ = out.str("CoreVideo made no Metal texture cache (CVReturn ").int(*cv).byte(b')')
+            }
             EncodeError::NoPool => _ = out.str("the VideoToolbox session has no pixel buffer pool"),
             EncodeError::Sleep(e) => _ = out.str("waiting for the writer: ").put_display(e),
             EncodeError::NoMp4Type => _ = out.str("AVFoundation has no AVFileTypeMPEG4"),
             EncodeError::Writer(e) => _ = out.str("AVAssetWriter: ").put_display(&*e.localizedDescription()),
             EncodeError::NoPixelBuffer { frame, cv } => {
-                out.str("frame ").int(*frame).str(": the encoder's pool gave no pixel buffer (CVReturn ").int(*cv).byte(b')');
+                out.str("frame ")
+                    .int(*frame)
+                    .str(": the encoder's pool gave no pixel buffer (CVReturn ")
+                    .int(*cv)
+                    .byte(b')');
             }
             EncodeError::MapPlane { plane, w, h, format, cv } => {
                 out.str("CoreVideo could not map plane ").int(*plane).str(" (").int(*w).byte(b'x').int(*h).str(", ");
                 out.debug(format).str(") into Metal (CVReturn ").int(*cv).byte(b')');
             }
-            EncodeError::NoPlaneTexture { plane } => _ = out.str("plane ").int(*plane).str(" mapped to no Metal texture"),
+            EncodeError::NoPlaneTexture { plane } => {
+                _ = out.str("plane ").int(*plane).str(" mapped to no Metal texture")
+            }
             EncodeError::EncoderSilent { frame, in_flight } => {
                 out.str("frame ").int(*frame).str(": the encoder returned nothing for ").int(wait).str(" s with ");
                 out.int(*in_flight).str(" frames in it");
             }
             EncodeError::ChannelClosed => _ = out.str("the encoder's channel closed"),
             EncodeError::NoFormatHint => _ = out.str("the first compressed frame has no format description"),
-            EncodeError::InvalidTimestamp => _ = out.str("compressed frame has no finite nonnegative presentation time"),
+            EncodeError::InvalidTimestamp => {
+                _ = out.str("compressed frame has no finite nonnegative presentation time")
+            }
             EncodeError::NoVideoType => _ = out.str("AVFoundation has no AVMediaTypeVideo"),
             EncodeError::NoAudioType => _ = out.str("AVFoundation has no AVMediaTypeAudio"),
             EncodeError::NoAudioKey { name } => _ = out.str("AVFAudio has no ").str(name),
             EncodeError::CannotAddVideo => _ = out.str("AVAssetWriter cannot take the HEVC track"),
             EncodeError::AlacRefused { rate } => {
-                out.str("AVAssetWriter refuses ALAC at ").int(*rate).str(" Hz, 2 channels, ").int(AUDIO_BITS).str(" bits");
+                out.str("AVAssetWriter refuses ALAC at ")
+                    .int(*rate)
+                    .str(" Hz, 2 channels, ")
+                    .int(AUDIO_BITS)
+                    .str(" bits");
             }
             EncodeError::CannotAddAudio => _ = out.str("AVAssetWriter cannot take the ALAC track"),
             EncodeError::StartWriting(why) => _ = out.str("AVAssetWriter startWriting: ").show(&Words(why)),
             EncodeError::NoFrames => _ = out.str("the encoder gave no frames"),
             EncodeError::NoVideoInput => _ = out.str("no video input"),
             EncodeError::NoAudioInput => _ = out.str("no audio input"),
-            EncodeError::VideoAppend(why) => _ = out.str("AVAssetWriter took no video sample (").show(&Words(why)).byte(b')'),
+            EncodeError::VideoAppend(why) => {
+                _ = out.str("AVAssetWriter took no video sample (").show(&Words(why)).byte(b')')
+            }
             EncodeError::AudioAppend { at_s, why } => {
                 out.str("AVAssetWriter took no audio at ").float(*at_s).str(" s (").show(&Words(why)).byte(b')');
             }
             EncodeError::WriterStalled { pending, audio_left, why } => {
-                out.str("AVAssetWriter took nothing for ").int(wait).str(" s (").int(*pending).str(" video samples waiting, audio ");
+                out.str("AVAssetWriter took nothing for ")
+                    .int(wait)
+                    .str(" s (")
+                    .int(*pending)
+                    .str(" video samples waiting, audio ");
                 out.str(if *audio_left { "unfinished" } else { "done" }).str("); its status: ").show(&Words(why));
             }
             EncodeError::CountMismatch { sent, received } => {
                 out.str("sent ").int(*sent).str(" frames, the encoder gave back ").int(*received);
             }
-            EncodeError::FinishWait(RecvTimeoutError::Timeout) => _ = out.str("AVAssetWriter did not finish within ").int(wait).str(" s"),
-            EncodeError::FinishWait(RecvTimeoutError::Disconnected) => _ = out.str("AVAssetWriter completion channel disconnected"),
+            EncodeError::FinishWait(RecvTimeoutError::Timeout) => {
+                _ = out.str("AVAssetWriter did not finish within ").int(wait).str(" s")
+            }
+            EncodeError::FinishWait(RecvTimeoutError::Disconnected) => {
+                _ = out.str("AVAssetWriter completion channel disconnected")
+            }
             EncodeError::FinishFailed { status, why } => {
                 out.str("finishing failed (status ").int(*status).str("): ").show(&Words(why));
             }
@@ -439,10 +482,7 @@ fn mastering_display() -> [u8; 24] {
 
 /// Whether `(w, h)` is a valid 4:2:0 HEVC frame size within edge and pixel caps.
 pub(crate) fn valid_dimensions(w: u32, h: u32) -> bool {
-    usize::try_from(w)
-        .ok()
-        .zip(usize::try_from(h).ok())
-        .is_some_and(|(wu, hu)| crate::hdr::valid_dimensions(wu, hu))
+    usize::try_from(w).ok().zip(usize::try_from(h).ok()).is_some_and(|(wu, hu)| crate::hdr::valid_dimensions(wu, hu))
 }
 
 /// The integer CoreMedia timescale (`round(fps * 1000)`) for a finite positive frame rate.
@@ -584,10 +624,22 @@ impl Encoder {
             set(Property::ProfileLevel, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel)?;
             set(Property::Quality, kVTCompressionPropertyKey_Quality, &CFNumber::new_f64(QUALITY))?;
             set(Property::RealTime, kVTCompressionPropertyKey_RealTime, CFBoolean::new(false))?;
-            set(Property::PrioritizeSpeed, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, CFBoolean::new(false))?;
+            set(
+                Property::PrioritizeSpeed,
+                kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                CFBoolean::new(false),
+            )?;
             set(Property::AllowFrameReordering, kVTCompressionPropertyKey_AllowFrameReordering, CFBoolean::new(true))?;
-            set(Property::MaxKeyFrameInterval { gop }, kVTCompressionPropertyKey_MaxKeyFrameInterval, &CFNumber::new_i32(gop))?;
-            set(Property::MaxKeyFrameIntervalDuration, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, &CFNumber::new_f64(0.5))?;
+            set(
+                Property::MaxKeyFrameInterval { gop },
+                kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                &CFNumber::new_i32(gop),
+            )?;
+            set(
+                Property::MaxKeyFrameIntervalDuration,
+                kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                &CFNumber::new_f64(0.5),
+            )?;
             set(
                 Property::ExpectedFrameRate { fps },
                 kVTCompressionPropertyKey_ExpectedFrameRate,
@@ -598,7 +650,11 @@ impl Encoder {
                 kVTCompressionPropertyKey_SpatialAdaptiveQPLevel,
                 &CFNumber::new_i32(kVTQPModulationLevel_Default),
             )?;
-            set(Property::ColorPrimaries, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020)?;
+            set(
+                Property::ColorPrimaries,
+                kVTCompressionPropertyKey_ColorPrimaries,
+                kCVImageBufferColorPrimaries_ITU_R_2020,
+            )?;
             set(
                 Property::TransferFunction,
                 kVTCompressionPropertyKey_TransferFunction,
@@ -606,7 +662,11 @@ impl Encoder {
             )?;
             set(Property::YCbCrMatrix, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)?;
             set(Property::MasteringDisplay, kVTCompressionPropertyKey_MasteringDisplayColorVolume, &mastering)?;
-            set(Property::HdrMetadataInsertion, kVTCompressionPropertyKey_HDRMetadataInsertionMode, kVTHDRMetadataInsertionMode_Auto)?;
+            set(
+                Property::HdrMetadataInsertion,
+                kVTCompressionPropertyKey_HDRMetadataInsertionMode,
+                kVTHDRMetadataInsertionMode_Auto,
+            )?;
         }
         Ok(())
     }
@@ -622,8 +682,7 @@ impl Encoder {
             // SAFETY: adopt CVPixelBufferPoolCreatePixelBuffer's non-null +1 before handling status.
             unsafe { CFRetained::from_raw(p) }
         });
-        let buf = buf.filter(|_| r == kCVReturnSuccess)
-            .ok_or(EncodeError::NoPixelBuffer { frame: self.sent, cv: r })?;
+        let buf = buf.filter(|_| r == kCVReturnSuccess).ok_or(EncodeError::NoPixelBuffer { frame: self.sent, cv: r })?;
         // SAFETY: CoreVideo's documented attachment keys with their documented CFString values, on a live buffer.
         unsafe {
             for (key, value) in [
@@ -637,7 +696,8 @@ impl Encoder {
             }
         }
         let flags = (MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite).bits();
-        let usage = i64::try_from(flags).map_err(|why| EncodeError::IntegerRange { field: "Metal texture usage", why })?;
+        let usage =
+            i64::try_from(flags).map_err(|why| EncodeError::IntegerRange { field: "Metal texture usage", why })?;
         let usage = CFNumber::new_i64(usage);
         // SAFETY: a CoreVideo string constant, alive for the process.
         let attrs = CFDictionary::<CFString, CFType>::from_slices(&[unsafe { kCVMetalTextureUsage }], &[&usage]);
@@ -647,7 +707,11 @@ impl Encoder {
         if format != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || planes != 2 {
             return Err(EncodeError::InvalidPixelBuffer { format, planes });
         }
-        let map = |plane: usize, format: MTLPixelFormat, pw: usize, ph: usize| -> Result<(CFRetained<CVMetalTexture>, Tex), EncodeError> {
+        let map = |plane: usize,
+                   format: MTLPixelFormat,
+                   pw: usize,
+                   ph: usize|
+         -> Result<(CFRetained<CVMetalTexture>, Tex), EncodeError> {
             let mut out: *mut CVMetalTexture = core::ptr::null_mut();
             // GPU-only access needs no CPU base-address lock. Check the actual pool layout
             // before requesting a view, including the byte extent of the padded rows.
@@ -655,7 +719,9 @@ impl Encoder {
             let h = CVPixelBufferGetHeightOfPlane(&buf, plane);
             let stride = CVPixelBufferGetBytesPerRowOfPlane(&buf, plane);
             let texel = if plane == 0 { 2 } else { 4 };
-            if (w, h) != (pw, ph) || stride % texel != 0 || stride / texel < pw
+            if (w, h) != (pw, ph)
+                || stride % texel != 0
+                || stride / texel < pw
                 || stride.checked_mul(ph).map_or(true, |n| isize::try_from(n).is_err())
             {
                 return Err(EncodeError::InvalidPlane { plane, w, h, stride, expected: (pw, ph) });
@@ -679,8 +745,13 @@ impl Encoder {
                 // SAFETY: adopt CVMetalTextureCacheCreateTextureFromImage's non-null +1 before handling status.
                 unsafe { CFRetained::from_raw(p) }
             });
-            let cv = cv.filter(|_| r == kCVReturnSuccess)
-                .ok_or(EncodeError::MapPlane { plane, w: pw, h: ph, format, cv: r })?;
+            let cv = cv.filter(|_| r == kCVReturnSuccess).ok_or(EncodeError::MapPlane {
+                plane,
+                w: pw,
+                h: ph,
+                format,
+                cv: r,
+            })?;
             let tex = CVMetalTextureGetTexture(&cv).ok_or(EncodeError::NoPlaneTexture { plane })?;
             Ok((cv, tex))
         };
@@ -708,7 +779,8 @@ impl Encoder {
         let tick = i64::from(self.tick);
         // SAFETY: new checks the positive timescale and fixes tick at 1000, so even
         // the last u32 frame timestamp fits i64.
-        let (pts, dur) = unsafe { (CMTime::new(i64::from(i) * tick, self.timescale), CMTime::new(tick, self.timescale)) };
+        let (pts, dur) =
+            unsafe { (CMTime::new(i64::from(i) * tick, self.timescale), CMTime::new(tick, self.timescale)) };
         let tx = self.tx.clone();
         let frame = usize::try_from(i).map_err(|why| EncodeError::IntegerRange { field: "frame index", why })?;
         let handler = RcBlock::new(move |status: i32, flags: VTEncodeInfoFlags, sample: *mut CMSampleBuffer| {
@@ -734,7 +806,13 @@ impl Encoder {
         // Sender and frame number are owned, with no pointers into the Encoder.
         let r = unsafe {
             VTCompressionSessionEncodeFrameWithOutputHandler(
-                &self.session.0, &buf, pts, dur, None, core::ptr::null_mut(), RcBlock::as_ptr(&handler),
+                &self.session.0,
+                &buf,
+                pts,
+                dur,
+                None,
+                core::ptr::null_mut(),
+                RcBlock::as_ptr(&handler),
             )
         };
         status(Call::EncodeFrame { frame: i }, r)?;
@@ -775,7 +853,11 @@ impl Encoder {
         // audio settings with canApplyOutputSettings (the same).
         unsafe {
             let video_type = AVMediaTypeVideo.ok_or(EncodeError::NoVideoType)?;
-            let video = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings_sourceFormatHint(video_type, None, Some(&hint));
+            let video = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings_sourceFormatHint(
+                video_type,
+                None,
+                Some(&hint),
+            );
             video.setExpectsMediaDataInRealTime(false);
             if !self.writer.canAddInput(&video) {
                 return Err(EncodeError::CannotAddVideo);
@@ -802,7 +884,8 @@ impl Encoder {
                 if !self.writer.canApplyOutputSettings_forMediaType(Some(&settings), audio_type) {
                     return Err(EncodeError::AlacRefused { rate: a.rate });
                 }
-                let input = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(audio_type, Some(&settings));
+                let input =
+                    AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(audio_type, Some(&settings));
                 input.setExpectsMediaDataInRealTime(false);
                 if !self.writer.canAddInput(&input) {
                     return Err(EncodeError::CannotAddAudio);
@@ -872,8 +955,10 @@ impl Encoder {
                 let input = a.input.as_ref().ok_or(EncodeError::NoAudioInput)?;
                 let limit = if video_done { f64::INFINITY } else { self.video_end + AUDIO_LEAD };
                 while a.at < a.frames.len() {
-                    let at = i64::try_from(a.at).map_err(|why| EncodeError::IntegerRange { field: "audio offset", why })?;
-                    let rate = i32::try_from(a.rate).map_err(|why| EncodeError::IntegerRange { field: "audio rate", why })?;
+                    let at =
+                        i64::try_from(a.at).map_err(|why| EncodeError::IntegerRange { field: "audio offset", why })?;
+                    let rate =
+                        i32::try_from(a.rate).map_err(|why| EncodeError::IntegerRange { field: "audio rate", why })?;
                     // SAFETY: lpcm verified a positive rate and the offset fits CMTimeValue.
                     let pts = unsafe { CMTime::new(at, rate) };
                     // SAFETY: a numeric CMTime and a live writer input.
@@ -931,9 +1016,11 @@ impl Encoder {
         }
         self.pump(cx, true)?;
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let handler = RcBlock::new(move || callback(|| {
-            let _ = tx.send(());
-        }));
+        let handler = RcBlock::new(move || {
+            callback(|| {
+                let _ = tx.send(());
+            })
+        });
         // SAFETY: the final drain finished both inputs. The completion handler owns a Sender and can run on any queue.
         unsafe {
             self.writer.finishWritingWithCompletionHandler(&handler);
@@ -981,7 +1068,16 @@ fn lpcm(rate: u32) -> Result<CFRetained<CMFormatDescription>, EncodeError> {
     // SAFETY: a valid ASBD (copied by the call), no channel layout, magic cookie or extensions, and a valid place for the
     // +1 result.
     let r = unsafe {
-        CMAudioFormatDescriptionCreate(None, NonNull::from(&asbd), 0, core::ptr::null(), 0, core::ptr::null(), None, NonNull::from(&mut out))
+        CMAudioFormatDescriptionCreate(
+            None,
+            NonNull::from(&asbd),
+            0,
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            None,
+            NonNull::from(&mut out),
+        )
     };
     let d = NonNull::new(out.cast_mut()).map(|p| {
         // SAFETY: the nullable CoreMedia Create output transfers one retain when present.
@@ -992,11 +1088,17 @@ fn lpcm(rate: u32) -> Result<CFRetained<CMFormatDescription>, EncodeError> {
 }
 
 /// One sample buffer of the soundtrack: `frames` from frame `at`, copied into a block buffer.
-fn chunk(format: &CMFormatDescription, pts: CMTime, at: usize, frames: &[[f32; 2]]) -> Result<CFRetained<CMSampleBuffer>, EncodeError> {
+fn chunk(
+    format: &CMFormatDescription,
+    pts: CMTime,
+    at: usize,
+    frames: &[[f32; 2]],
+) -> Result<CFRetained<CMSampleBuffer>, EncodeError> {
     if frames.is_empty() {
         return Err(EncodeError::EmptyAudioChunk { at });
     }
-    let count = isize::try_from(frames.len()).map_err(|why| EncodeError::IntegerRange { field: "audio sample count", why })?;
+    let count =
+        isize::try_from(frames.len()).map_err(|why| EncodeError::IntegerRange { field: "audio sample count", why })?;
     let bytes = core::mem::size_of_val(frames);
     let mut block: *mut CMBlockBuffer = core::ptr::null_mut();
     // SAFETY: a block buffer CoreMedia allocates now (null memory block, the default allocator), `bytes` long; `block`
@@ -1021,7 +1123,9 @@ fn chunk(format: &CMFormatDescription, pts: CMTime, at: usize, frames: &[[f32; 2
     status(Call::BlockBufferCreate, r)?;
     let block = block.ok_or(EncodeError::NoBlockBuffer)?;
     // SAFETY: `frames` is `bytes` long and the block holds `bytes` from offset 0.
-    status(Call::BlockBufferReplace, unsafe { CMBlockBuffer::replace_data_bytes(NonNull::from(frames).cast(), &block, 0, bytes) })?;
+    status(Call::BlockBufferReplace, unsafe {
+        CMBlockBuffer::replace_data_bytes(NonNull::from(frames).cast(), &block, 0, bytes)
+    })?;
     let mut out: *mut CMSampleBuffer = core::ptr::null_mut();
     // SAFETY: pump takes at most AUDIO_CHUNK stereo frames from one Vec, so the packet
     // count fits isize and its starting index fits i64. lpcm checked rate fits a positive

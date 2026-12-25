@@ -53,7 +53,6 @@ use crate::sync::{Once, once, once_value};
 // process-wide counters every test shares, which a model execution would reset.
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 
-
 use crate::{
     MemError, Region, Tag,
     stack::{LinkTable, Links, NONE, Stack},
@@ -373,9 +372,8 @@ impl Class {
     fn carve(&self) -> Result<NonNull<u8>, MemError> {
         // SAFETY: this is the sole cursor for the class. Class::new reserves max links
         // and max * size bytes, bounded by space or one nonzero block, whichever is larger.
-        let (index, _) = unsafe {
-            crate::pool::carve_committed(&self.carved.0, 1, self.max, &self.region, self.size, &self.links)
-        }?;
+        let (index, _) =
+            unsafe { crate::pool::carve_committed(&self.carved.0, 1, self.max, &self.region, self.size, &self.links) }?;
         // Committed (counted to `free` by the region), now its taker's: the taker counts it.
         tag::sub(self.free, self.size);
         Ok(self.region.at(crate::index(index) * self.size))
@@ -423,8 +421,7 @@ impl Class {
     /// Counts `blocks` more (or fewer) on the `free` stack: on the thread until they reach the
     /// class's `gather`, then on the class's line.
     fn gather(&self, free: Free, blocks: i32) {
-        let full =
-            tag::gathered(|gathered| self.gather_in(gathered, free, blocks)).unwrap_or(blocks);
+        let full = tag::gathered(|gathered| self.gather_in(gathered, free, blocks)).unwrap_or(blocks);
         if full != 0 {
             self.fold(free, full, true);
         }
@@ -488,9 +485,7 @@ impl Class {
                     let trimmed = self.trim();
                     if !trimmed.busy {
                         self.counts.trims.fetch_add(1, Ordering::Relaxed);
-                        self.counts
-                            .given_back
-                            .fetch_add(tag::as_u64(trimmed.given_back), Ordering::Relaxed);
+                        self.counts.given_back.fetch_add(tag::as_u64(trimmed.given_back), Ordering::Relaxed);
                     }
                 }
             }
@@ -522,16 +517,15 @@ impl Class {
             Some(scratch) => scratch,
             None => {
                 let bytes = TRIM_MOST * mem::size_of::<u32>();
-                let region = match Region::reserve(bytes, self.free)
-                    .and_then(|region| region.ensure(bytes).map(|()| region))
-                {
-                    Ok(region) => region,
-                    Err(_) => {
-                        let left = self.counts.warm.load(Ordering::Relaxed);
-                        self.counts.trim_at.store(trim_at(left), Ordering::Relaxed);
-                        return Trimmed { busy: true, ..Trimmed::default() };
-                    }
-                };
+                let region =
+                    match Region::reserve(bytes, self.free).and_then(|region| region.ensure(bytes).map(|()| region)) {
+                        Ok(region) => region,
+                        Err(_) => {
+                            let left = self.counts.warm.load(Ordering::Relaxed);
+                            self.counts.trim_at.store(trim_at(left), Ordering::Relaxed);
+                            return Trimmed { busy: true, ..Trimmed::default() };
+                        }
+                    };
                 // Only the thread holding `trimming` initializes `scratch`, so no other maker
                 // is waited on.
                 match once_value(self.scratch.get_or_try_init(|| Ok::<Region, core::convert::Infallible>(region))) {
@@ -542,9 +536,7 @@ impl Class {
         };
         // SAFETY: the page-aligned region starts zeroed and holds TRIM_MOST committed u32s.
         // Only the trimmer touches them, between acquiring the flag and TrimGuard's release.
-        let held = unsafe {
-            core::slice::from_raw_parts_mut(scratch.base().cast::<u32>().as_ptr(), TRIM_MOST)
-        };
+        let held = unsafe { core::slice::from_raw_parts_mut(scratch.base().cast::<u32>().as_ptr(), TRIM_MOST) };
         let mut taken = 0;
         let mut warm = self.counts.warm.load(Ordering::Relaxed);
         while taken < TRIM_MOST && warm > goal {
@@ -630,12 +622,7 @@ impl Class {
 
         let mut run = 0;
         for at in 1..=taken {
-            if at < taken
-                && held
-                    .get(at)
-                    .zip(held.get(at - 1))
-                    .is_some_and(|(&cur, &prev)| cur == prev + 1)
-            {
+            if at < taken && held.get(at).zip(held.get(at - 1)).is_some_and(|(&cur, &prev)| cur == prev + 1) {
                 continue;
             }
             let Some(&first) = held.get(run) else {
@@ -649,41 +636,21 @@ impl Class {
                 (end > start).then_some(start..end)
             });
             if let Some(range) = purgeable {
-                if let (Some(r_slot), Some(s_slot)) =
-                    (ranges.get_mut(batch_len), spans.get_mut(batch_len))
-                {
+                if let (Some(r_slot), Some(s_slot)) = (ranges.get_mut(batch_len), spans.get_mut(batch_len)) {
                     *r_slot = range;
-                    let (Ok(start), Ok(end)) = (u32::try_from(run), u32::try_from(at)) else {
-                        crate::sync::abort()
-                    };
+                    let (Ok(start), Ok(end)) = (u32::try_from(run), u32::try_from(at)) else { crate::sync::abort() };
                     *s_slot = (start, end);
                     batch_len += 1;
                 }
                 if batch_len == PURGE_BATCH {
-                    flush_batch(
-                        &mut batch_len,
-                        &ranges,
-                        &spans,
-                        held,
-                        &mut cold,
-                        &mut stays,
-                        &mut trimmed,
-                    );
+                    flush_batch(&mut batch_len, &ranges, &spans, held, &mut cold, &mut stays, &mut trimmed);
                 }
             } else if let Some(slice) = held.get(run..at) {
                 chain_warm(slice, &mut stays);
             }
             run = at;
         }
-        flush_batch(
-            &mut batch_len,
-            &ranges,
-            &spans,
-            held,
-            &mut cold,
-            &mut stays,
-            &mut trimmed,
-        );
+        flush_batch(&mut batch_len, &ranges, &spans, held, &mut cold, &mut stays, &mut trimmed);
         let Ok(bytes) = i64::try_from(cold * self.size) else { crate::sync::abort() };
         if let Some(cold_slice) = held.get(..cold) {
             self.cold.push_all(cold_slice, &self.links);
@@ -860,11 +827,8 @@ fn class_of(bytes: usize, align: usize, tag: Tag) -> Result<usize, MemError> {
 }
 
 fn class(index: usize) -> Result<&'static Class, MemError> {
-    let slot = CLASS.get(index).ok_or(MemError::TooLarge {
-        tag: Tag::Chunks,
-        what: "a block class index",
-        wanted: index,
-    })?;
+    let slot =
+        CLASS.get(index).ok_or(MemError::TooLarge { tag: Tag::Chunks, what: "a block class index", wanted: index })?;
     once_value(slot.get_or_try_init(|| Class::new(class_size(index), CLASS_BYTES, Some(index), Tag::Chunks)))
 }
 
@@ -932,11 +896,7 @@ pub struct Slice<T> {
 
 impl<T> Slice<T> {
     /// `len` values, the one at `at` made by `make(at)`, counted to `tag`.
-    pub fn new_with(
-        len: usize,
-        tag: Tag,
-        mut make: impl FnMut(usize) -> T,
-    ) -> Result<Slice<T>, MemError> {
+    pub fn new_with(len: usize, tag: Tag, mut make: impl FnMut(usize) -> T) -> Result<Slice<T>, MemError> {
         let bytes = len.checked_mul(mem::size_of::<T>()).ok_or(MemError::TooLarge {
             tag,
             what: "a block's values",
@@ -977,9 +937,7 @@ impl<T> Drop for Slice<T> {
     fn drop(&mut self) {
         // SAFETY: new_with counts only initialized elements, including during unwind.
         // We exclusively own that aligned prefix and the block outlives slice drop glue.
-        unsafe {
-            core::ptr::slice_from_raw_parts_mut(self.first().as_ptr(), self.len).drop_in_place()
-        };
+        unsafe { core::ptr::slice_from_raw_parts_mut(self.first().as_ptr(), self.len).drop_in_place() };
     }
 }
 
@@ -1044,17 +1002,11 @@ impl Kept {
 // unreserved), so a block stays valid until given back, and any `Kept` (a copy) may give back
 // what another took. Zero-size layouts are a dangling, aligned pointer, never given back.
 unsafe impl core::alloc::Allocator for Kept {
-    fn allocate(
-        &self,
-        layout: core::alloc::Layout,
-    ) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
+    fn allocate(&self, layout: core::alloc::Layout) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
         self.made(layout, Fill::Any)
     }
 
-    fn allocate_zeroed(
-        &self,
-        layout: core::alloc::Layout,
-    ) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
+    fn allocate_zeroed(&self, layout: core::alloc::Layout) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
         self.made(layout, Fill::Zeroed)
     }
 
@@ -1071,10 +1023,9 @@ unsafe impl core::alloc::Allocator for Kept {
         let size = class.size();
         // The tag's freed bytes and the class's warm blocks, gathered in one thread-local
         // access; a thread being torn down has nothing gathered left: straight to the lines.
-        let (freed, fold) = tag::gathered(|gathered| {
-            (gathered.freed(self.0, size), class.gather_in(gathered, Free::Warm, warm))
-        })
-        .unwrap_or((size, warm));
+        let (freed, fold) =
+            tag::gathered(|gathered| (gathered.freed(self.0, size), class.gather_in(gathered, Free::Warm, warm)))
+                .unwrap_or((size, warm));
         // A tag's line is never less than its live values hold: a value's bytes come off it
         // once they are freed, here or at the thread's fold.
         tag::sub(self.0, freed);
@@ -1122,11 +1073,7 @@ unsafe impl core::alloc::Allocator for Kept {
 unsafe impl core::alloc::AllocatorClone for Kept {}
 
 impl Kept {
-    fn made(
-        self,
-        layout: core::alloc::Layout,
-        fill: Fill,
-    ) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
+    fn made(self, layout: core::alloc::Layout, fill: Fill) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
         if layout.size() == 0 {
             // A dangling pointer aligned to `layout`: the contract's zero-size block.
             let at = NonNull::new(core::ptr::without_provenance_mut(layout.align())).ok_or(core::alloc::AllocError)?;
@@ -1139,10 +1086,9 @@ impl Kept {
         // The tag's allocated bytes and the class's warm blocks, gathered in one thread-local
         // access, so a kept value's allocation writes no shared line but the tag's live bytes.
         let bytes = tag::as_u64(size);
-        let (allocated, fold) = tag::gathered(|gathered| {
-            (gathered.allocated(self.0, bytes), class.gather_in(gathered, Free::Warm, warm))
-        })
-        .unwrap_or((bytes, warm));
+        let (allocated, fold) =
+            tag::gathered(|gathered| (gathered.allocated(self.0, bytes), class.gather_in(gathered, Free::Warm, warm)))
+                .unwrap_or((bytes, warm));
         tag::add_allocated(self.0, allocated);
         if fold != 0 {
             class.fold(Free::Warm, fold, true);
@@ -1185,13 +1131,7 @@ impl Kept {
         // SAFETY: `ptr` holds `old.size()` bytes (the caller's contract) and the new block at
         // least `new.size()`, in another block (this one is the caller's until given back
         // below), so the ranges do not overlap.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                ptr.as_ptr(),
-                made.cast::<u8>().as_ptr(),
-                old.size().min(new.size()),
-            )
-        };
+        unsafe { core::ptr::copy_nonoverlapping(ptr.as_ptr(), made.cast::<u8>().as_ptr(), old.size().min(new.size())) };
         // SAFETY: old still fits ptr, the copy is complete, and the caller relinquishes
         // the old block on success. Deallocation cannot unwind after retiring the block.
         unsafe { core::alloc::Allocator::deallocate(&self, ptr, old) };
@@ -1205,8 +1145,8 @@ mod tests;
 #[cfg(all(test, not(blaze_check)))]
 #[test]
 fn kept_grow_zeroed_clears_the_entire_class_tail() {
-    use core::alloc::{Allocator, Layout};
     use crate::ok;
+    use core::alloc::{Allocator, Layout};
 
     let kept = Kept(Tag::Other);
     let old = ok(Layout::from_size_align(17, 8));
@@ -1300,11 +1240,7 @@ mod vm_perf_tests {
                 if round > 0 {
                     let prev = (round - 1).wrapping_add(0x41);
                     for block in &blocks {
-                        assert_eq!(
-                            block.bytes()[0],
-                            prev,
-                            "warm {size}-byte block kept its resident bytes (no purge)"
-                        );
+                        assert_eq!(block.bytes()[0], prev, "warm {size}-byte block kept its resident bytes (no purge)");
                         assert_eq!(block.bytes()[size - 1], prev);
                     }
                 }
@@ -1331,11 +1267,7 @@ mod vm_perf_tests {
             drop(over);
             let trimmed = class.counters();
             assert_eq!(trimmed.trims, 1, "class {size} trimmed once past KEEP: {trimmed:?}");
-            assert_eq!(
-                trimmed.warm,
-                tag::as_u64(KEEP / 2),
-                "class {size} kept KEEP/2 warm after trim: {trimmed:?}"
-            );
+            assert_eq!(trimmed.warm, tag::as_u64(KEEP / 2), "class {size} kept KEEP/2 warm after trim: {trimmed:?}");
             assert!(trimmed.cold > 0 && trimmed.given_back > 0, "class {size} purged excess");
 
             // Re-taking all blocks drains both warm and cold without carving more.
@@ -1374,27 +1306,15 @@ mod vm_perf_tests {
 
             let trimmed = class.trim_to(0);
             assert!(!trimmed.busy);
-            assert_eq!(
-                trimmed.given_back,
-                disjoint * page,
-                "every disjoint run across both batches was purged"
-            );
+            assert_eq!(trimmed.given_back, disjoint * page, "every disjoint run across both batches was purged");
             let counters = class.counters();
-            assert_eq!(
-                (counters.warm, counters.cold),
-                (0, tag::as_u64(disjoint * page)),
-                "{counters:?}"
-            );
+            assert_eq!((counters.warm, counters.cold), (0, tag::as_u64(disjoint * page)), "{counters:?}");
             for (i, block) in &odd {
                 let want = ok(u8::try_from((i % 251) + 1));
-                assert!(
-                    block.bytes().iter().all(|&b| b == want),
-                    "live neighbor block {i} stayed intact"
-                );
+                assert!(block.bytes().iter().all(|&b| b == want), "live neighbor block {i} stayed intact");
             }
 
-            let retaken: Vec<LocalOwned<'_>> =
-                (0..disjoint).map(|_| LocalOwned::take(&class, Fill::Zeroed)).collect();
+            let retaken: Vec<LocalOwned<'_>> = (0..disjoint).map(|_| LocalOwned::take(&class, Fill::Zeroed)).collect();
             assert_eq!(class.carved(), ok(u32::try_from(total)), "every cold block recycled");
             assert_eq!(class.counters().cold, 0);
             for block in &retaken {
@@ -1428,10 +1348,10 @@ mod vm_perf_tests {
                 let pg = i / per_page;
                 let off = i % per_page;
                 let free = match pg {
-                    0 | 2 | 4 => true,      // 3 whole pages -> purgeable runs
-                    1 => off % 2 == 1,      // alternating blocks -> no whole page -> stays warm
-                    3 => off == 0,          // single block -> no whole page -> stays warm
-                    _ => false,             // page 5 stays live
+                    0 | 2 | 4 => true, // 3 whole pages -> purgeable runs
+                    1 => off % 2 == 1, // alternating blocks -> no whole page -> stays warm
+                    3 => off == 0,     // single block -> no whole page -> stays warm
+                    _ => false,        // page 5 stays live
                 };
                 if free {
                     freed_count += 1;
@@ -1456,8 +1376,7 @@ mod vm_perf_tests {
                 assert!(block.bytes().iter().all(|&b| b == want), "kept block {i} untouched");
             }
 
-            let retaken: Vec<LocalOwned<'_>> =
-                (0..freed_count).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
+            let retaken: Vec<LocalOwned<'_>> = (0..freed_count).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
             assert_eq!(class.carved(), ok(u32::try_from(total)), "no block lost or duplicated");
             let after = class.counters();
             assert_eq!((after.warm, after.cold), (0, 0), "{after:?}");
@@ -1516,8 +1435,7 @@ mod vm_perf_tests {
         {
             let size = 256 << 10;
             let class = ok(Class::new(size, 4 << 20, None, Tag::Chunks));
-            let mut blocks: Vec<LocalOwned<'_>> =
-                (0..4).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
+            let mut blocks: Vec<LocalOwned<'_>> = (0..4).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
             for block in &mut blocks {
                 block.fill(0xCC);
             }
@@ -1530,8 +1448,7 @@ mod vm_perf_tests {
             assert!(cold_bytes() >= 4 * size);
             assert!(crate::tag::snapshot().purged >= tag::as_u64(4 * size));
 
-            let retaken: Vec<LocalOwned<'_>> =
-                (0..4).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
+            let retaken: Vec<LocalOwned<'_>> = (0..4).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
             assert_eq!(class.counters().cold, 0);
             drop(retaken);
         }

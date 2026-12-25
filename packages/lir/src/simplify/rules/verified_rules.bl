@@ -21,12 +21,10 @@ use super::width_mask;
 const MASTER_SOUNDNESS_THEOREM: &str = "BlazeSemantics.RewriteVerify.verifiedRules_all_sound";
 
 /// Decidable strict polynomial termination theorem (`rhs.weight < lhs.weight`).
-const TERMINATION_THEOREM: &str =
-    "BlazeSemantics.RewriteVerify.verifiedRules_strictly_terminating";
+const TERMINATION_THEOREM: &str = "BlazeSemantics.RewriteVerify.verifiedRules_strictly_terminating";
 
 /// Instantiated strong normalization theorem (zero rewrite cycles for all substitutions).
-const STRONG_NORMALIZATION_THEOREM: &str =
-    "BlazeSemantics.RewriteVerify.verifiedRules_instantiate_weight_lt";
+const STRONG_NORMALIZATION_THEOREM: &str = "BlazeSemantics.RewriteVerify.verifiedRules_instantiate_weight_lt";
 
 /// Contextual congruence and arbitrary-length chaining soundness theorem.
 const COMPOSITIONALITY_THEOREM: &str = "BlazeSemantics.RewriteVerify.compose_sound";
@@ -383,8 +381,7 @@ const _: () = {
     }
 
     const fn ends_with(haystack: &[u8], suffix: &[u8]) -> bool {
-        haystack.len() >= suffix.len()
-            && starts_with(haystack.split_at(haystack.len() - suffix.len()).1, suffix)
+        haystack.len() >= suffix.len() && starts_with(haystack.split_at(haystack.len() - suffix.len()).1, suffix)
     }
 
     assert!(VERIFIED_AIR_REWRITE_RULES.len() == VerifiedRuleId::COUNT);
@@ -494,11 +491,7 @@ pub(super) fn apply_verified_rules<E: VerifiedRuleEnv>(
     match_verified_rule(view, inst, env).filter(|hit| hit.rule != VerifiedRuleId::AddNuwDropFlag)
 }
 
-fn match_verified_rule<E: VerifiedRuleEnv>(
-    view: View<'_>,
-    inst: usize,
-    env: &E,
-) -> Option<VerifiedRewriteHit> {
+fn match_verified_rule<E: VerifiedRuleEnv>(view: View<'_>, inst: usize, env: &E) -> Option<VerifiedRewriteHit> {
     let Ok(inst_id) = u32::try_from(inst) else { return None };
     let op = view.op(inst);
     let ty = view.ty(Value(inst_id));
@@ -544,20 +537,13 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
             let has_nuw = view.flags(inst).contains(Flags::NUW);
 
             // Commutative constant canonicalization.
-            let (lhs, rconst, rconst_col) = if ca.is_some() && cb.is_none() {
-                (b, ca, ca_col)
-            } else {
-                (a, cb, cb_col)
-            };
+            let (lhs, rconst, rconst_col) =
+                if ca.is_some() && cb.is_none() { (b, ca, ca_col) } else { (a, cb, cb_col) };
 
             // Rules 1 & 30: `x + 0 => x` / `add_nuw x 0 => x`.
             if rconst == Some(0) {
                 return Some(VerifiedRewriteHit {
-                    rule: if has_nuw {
-                        VerifiedRuleId::AddNuwZero
-                    } else {
-                        VerifiedRuleId::AddZero
-                    },
+                    rule: if has_nuw { VerifiedRuleId::AddNuwZero } else { VerifiedRuleId::AddZero },
                     action: VerifiedRewriteAction::Alias(lhs),
                     used_color: rconst_col,
                 });
@@ -570,11 +556,7 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
                     let action = if sum == 0 {
                         VerifiedRewriteAction::Alias(x)
                     } else {
-                        VerifiedRewriteAction::BinaryWithConst {
-                            op: Op::Add,
-                            lhs: x,
-                            rhs_const: sum,
-                        }
+                        VerifiedRewriteAction::BinaryWithConst { op: Op::Add, lhs: x, rhs_const: sum }
                     };
                     return Some(VerifiedRewriteHit {
                         rule: VerifiedRuleId::AddConstReassoc,
@@ -642,11 +624,7 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
                     let action = if sum == 0 {
                         VerifiedRewriteAction::Alias(x)
                     } else {
-                        VerifiedRewriteAction::BinaryWithConst {
-                            op: Op::Sub,
-                            lhs: x,
-                            rhs_const: sum,
-                        }
+                        VerifiedRewriteAction::BinaryWithConst { op: Op::Sub, lhs: x, rhs_const: sum }
                     };
                     return Some(VerifiedRewriteHit {
                         rule: VerifiedRuleId::SubConstReassoc,
@@ -673,11 +651,8 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
             let (cb_opt, cb_col) = env.resolve_const(b);
             let ca = ca_opt.map(|(c, _)| c & wmask);
             let cb = cb_opt.map(|(c, _)| c & wmask);
-            let (lhs, rconst, rconst_col) = if ca.is_some() && cb.is_none() {
-                (b, ca, ca_col)
-            } else {
-                (a, cb, cb_col)
-            };
+            let (lhs, rconst, rconst_col) =
+                if ca.is_some() && cb.is_none() { (b, ca, ca_col) } else { (a, cb, cb_col) };
 
             match rconst {
                 // Rule 4: `x * 0 => 0`.
@@ -746,11 +721,7 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
                 if c > 1 && c.is_power_of_two() && c.trailing_zeros() < max_verified_shift {
                     return Some(VerifiedRewriteHit {
                         rule: VerifiedRuleId::UremPow2ToAnd,
-                        action: VerifiedRewriteAction::BinaryWithConst {
-                            op: Op::And,
-                            lhs: a,
-                            rhs_const: c - 1,
-                        },
+                        action: VerifiedRewriteAction::BinaryWithConst { op: Op::And, lhs: a, rhs_const: c - 1 },
                         used_color: cb_col,
                     });
                 }
@@ -764,11 +735,8 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
             let (cb_opt, cb_col) = env.resolve_const(b);
             let ca = ca_opt.map(|(c, _)| c & wmask);
             let cb = cb_opt.map(|(c, _)| c & wmask);
-            let (lhs, rconst, rconst_col) = if ca.is_some() && cb.is_none() {
-                (b, ca, ca_col)
-            } else {
-                (a, cb, cb_col)
-            };
+            let (lhs, rconst, rconst_col) =
+                if ca.is_some() && cb.is_none() { (b, ca, ca_col) } else { (a, cb, cb_col) };
 
             // Rule 11: `x ^ 0 => x`.
             if rconst == Some(0) {
@@ -796,11 +764,8 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
             let (cb_opt, cb_col) = env.resolve_const(b);
             let ca = ca_opt.map(|(c, _)| c & wmask);
             let cb = cb_opt.map(|(c, _)| c & wmask);
-            let (lhs, rconst, rconst_col) = if ca.is_some() && cb.is_none() {
-                (b, ca, ca_col)
-            } else {
-                (a, cb, cb_col)
-            };
+            let (lhs, rconst, rconst_col) =
+                if ca.is_some() && cb.is_none() { (b, ca, ca_col) } else { (a, cb, cb_col) };
 
             // Rule 14: `x & 0 => 0`.
             if rconst == Some(0) {
@@ -843,11 +808,7 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
             let (cb_opt, cb_col) = env.resolve_const(b);
             let ca = ca_opt.map(|(c, _)| c & wmask);
             let cb = cb_opt.map(|(c, _)| c & wmask);
-            let (rconst, rconst_col) = if ca.is_some() && cb.is_none() {
-                (ca, ca_col)
-            } else {
-                (cb, cb_col)
-            };
+            let (rconst, rconst_col) = if ca.is_some() && cb.is_none() { (ca, ca_col) } else { (cb, cb_col) };
 
             // Rule 15: `x | ~0 => ~0`.
             if rconst == Some(wmask) {
@@ -888,11 +849,7 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
                     if c0 < lim && c1 < lim && c0 + c1 < lim {
                         return Some(VerifiedRewriteHit {
                             rule: VerifiedRuleId::ShlShlFold,
-                            action: VerifiedRewriteAction::BinaryWithConst {
-                                op: Op::Shl,
-                                lhs: x,
-                                rhs_const: c0 + c1,
-                            },
+                            action: VerifiedRewriteAction::BinaryWithConst { op: Op::Shl, lhs: x, rhs_const: c0 + c1 },
                             used_color: cb_col,
                         });
                     }
@@ -912,11 +869,7 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
                     if c0 < lim && c1 < lim && c0 + c1 < lim {
                         return Some(VerifiedRewriteHit {
                             rule: VerifiedRuleId::LshrLshrFold,
-                            action: VerifiedRewriteAction::BinaryWithConst {
-                                op: Op::Lshr,
-                                lhs: x,
-                                rhs_const: c0 + c1,
-                            },
+                            action: VerifiedRewriteAction::BinaryWithConst { op: Op::Lshr, lhs: x, rhs_const: c0 + c1 },
                             used_color: cb_col,
                         });
                     }
@@ -986,38 +939,31 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
             }
             None
         }
-        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
-         | Op::Uninit | Op::Neg | Op::Sdiv | Op::Srem | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi
-         | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax
-         | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
-         | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
-         | Op::Icmp | Op::Fcmp | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi
-         | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv
-         | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg
-         | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma
-         | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed
-         | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive
-         | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
-         | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat
-         | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul
-         | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
-         | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask
-         | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect
-         | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress
-         | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap
-         | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr
-         | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
-         | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca
-         | Op::StackSave | Op::StackRestore => None,
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit
+        | Op::Neg | Op::Sdiv | Op::Srem | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat
+        | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
+        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz
+        | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Zext | Op::Sext | Op::Trunc
+        | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd
+        | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+        | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest
+        | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
+        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr
+        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+        | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
+        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr
+        | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
+        | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore
+        | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project
+        | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return
+        | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
+        | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
+        | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
+        | Op::DynAlloca | Op::StackSave | Op::StackRestore => None,
     }
 }
 
-fn match_sub_add_cancel<E: VerifiedRuleEnv>(
-    view: View<'_>,
-    sub_cand: u32,
-    other: u32,
-    env: &E,
-) -> Option<(u32, bool)> {
+fn match_sub_add_cancel<E: VerifiedRuleEnv>(view: View<'_>, sub_cand: u32, other: u32, env: &E) -> Option<(u32, bool)> {
     let Ok(sub_cand) = usize::try_from(sub_cand) else { return None };
     if view.op(sub_cand) != Op::Sub {
         return None;
@@ -1063,12 +1009,7 @@ fn match_add_sub_cancel<E: VerifiedRuleEnv>(
     None
 }
 
-fn match_and_or_not_select<E: VerifiedRuleEnv>(
-    view: View<'_>,
-    a: u32,
-    b: u32,
-    env: &E,
-) -> Option<(u32, bool)> {
+fn match_and_or_not_select<E: VerifiedRuleEnv>(view: View<'_>, a: u32, b: u32, env: &E) -> Option<(u32, bool)> {
     let Ok(a) = usize::try_from(a) else { return None };
     let Ok(b) = usize::try_from(b) else { return None };
     if view.op(a) != Op::And || view.op(b) != Op::And {
@@ -1082,12 +1023,7 @@ fn match_and_or_not_select<E: VerifiedRuleEnv>(
     let b1 = env.resolve_alias(bo.value().0);
 
     // Check all 4 pairings of `(x, y)` from `a = (a0 & a1)` and `(x', ~y')` from `b = (b0 & b1)`.
-    let pairs = [
-        (a0, a1, b0, b1),
-        (a0, a1, b1, b0),
-        (a1, a0, b0, b1),
-        (a1, a0, b1, b0),
-    ];
+    let pairs = [(a0, a1, b0, b1), (a0, a1, b1, b0), (a1, a0, b0, b1), (a1, a0, b1, b0)];
     for (x, y, x2, y2) in pairs {
         let (x_eq, x_col) = env.vars_equal(x, x2);
         if !x_eq {
@@ -1116,10 +1052,10 @@ fn match_and_or_not_select<E: VerifiedRuleEnv>(
 #[cfg(test)]
 mod tests {
     use super::{MASTER_SOUNDNESS_THEOREM, VERIFIED_AIR_REWRITE_RULES};
-    use crate::simplify::sound_tests::must_ok_msg;
     use crate::builder::{Builder, Param, Variadic};
     use crate::eval::{Outcome as LirOutcome, Val as LirVal, run_in as lir_run_in};
     use crate::func::{BlockKind, Conv};
+    use crate::simplify::sound_tests::must_ok_msg;
     use crate::{Flags, IntCond, Op, Ty};
     use blaze_own::testing::heap;
 
@@ -1143,12 +1079,7 @@ mod tests {
     fn egraph_fires_verified_rules_end_to_end_with_exact_semantics() {
         let alloc = heap().alloc();
         let mut b = Builder::new_in(64, alloc);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
@@ -1180,12 +1111,8 @@ mod tests {
             out.stats.verified_rules_applied
         );
 
-        let cases: &[(u64, u64)] = &[
-            (0, 0),
-            (1, 0xFFFF),
-            (0x1234_5678_9ABC_DEF0, 0xAAAA_5555_AAAA_5555),
-            (u64::MAX, 42),
-        ];
+        let cases: &[(u64, u64)] =
+            &[(0, 0), (1, 0xFFFF), (0x1234_5678_9ABC_DEF0, 0xAAAA_5555_AAAA_5555), (u64::MAX, 42)];
         for &(vx, vy) in cases {
             let args = [LirVal::Int(u128::from(vx)), LirVal::Int(u128::from(vy))];
             let before = must_ok_msg(lir_run_in(func.view(), &args, 10_000, alloc), "eval before");
@@ -1206,12 +1133,7 @@ mod tests {
     fn egraph_fires_assume_bce_elim_rule_28() {
         let alloc = heap().alloc();
         let mut b = Builder::new_in(64, alloc);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I1)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I1)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);

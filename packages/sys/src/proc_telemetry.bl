@@ -160,18 +160,10 @@ pub fn sample_proc_telemetry(pid: i32) -> Result<ProcTelemetry, Errno> {
 
         let io_path = format_proc_path(pid, b"io", &mut path_buf)?;
         let io_len = read_proc_file(io_path, &mut data_buf, 8)?;
-        let (disk_read_bytes, disk_write_bytes) =
-            parse_linux_proc_pid_io(data_buf.get(..io_len).unwrap_or(&[]));
+        let (disk_read_bytes, disk_write_bytes) = parse_linux_proc_pid_io(data_buf.get(..io_len).unwrap_or(&[]));
 
         let threads = if status_threads > 0 { status_threads } else { stat_threads };
-        Ok(ProcTelemetry {
-            cpu_time_ns,
-            phys_footprint_bytes,
-            rss_bytes,
-            disk_read_bytes,
-            disk_write_bytes,
-            threads,
-        })
+        Ok(ProcTelemetry { cpu_time_ns, phys_footprint_bytes, rss_bytes, disk_read_bytes, disk_write_bytes, threads })
     }
 
     #[cfg(not(any(
@@ -185,11 +177,7 @@ pub fn sample_proc_telemetry(pid: i32) -> Result<ProcTelemetry, Errno> {
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-pub(crate) fn read_proc_file(
-    path: crate::Path<'_>,
-    buf: &mut [u8],
-    max_reads: usize,
-) -> Result<usize, Errno> {
+pub(crate) fn read_proc_file(path: crate::Path<'_>, buf: &mut [u8], max_reads: usize) -> Result<usize, Errno> {
     let fd = openat(CWD, path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)?;
     let mut len = 0usize;
     let mut reads = 0usize;
@@ -226,12 +214,7 @@ pub fn format_proc_path<'a>(pid: u32, leaf: &[u8], buf: &'a mut [u8]) -> Result<
         }
     }
 
-    let total = PREFIX
-        .len()
-        .saturating_add(dlen)
-        .saturating_add(1)
-        .saturating_add(leaf.len())
-        .saturating_add(1);
+    let total = PREFIX.len().saturating_add(dlen).saturating_add(1).saturating_add(leaf.len()).saturating_add(1);
     if total > buf.len() {
         return Err(Errno::NameTooLong);
     }
@@ -437,13 +420,13 @@ pub(crate) fn parse_digits(bytes: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::sample_proc_telemetry;
     use super::{
         Errno, ProcRates, ProcTelemetry, compute_proc_cpu_x10, compute_proc_rates, format_proc_path,
         parse_linux_proc_pid_io, parse_linux_proc_pid_stat, parse_linux_proc_pid_status,
         parse_linux_proc_pid_status_with_rss,
     };
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    use super::sample_proc_telemetry;
     use crate::test_support::ok;
 
     #[test]

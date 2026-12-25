@@ -176,7 +176,12 @@ fn shared_inputs_match_an_optional_value_across_reuse() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let word = &words[i % words.len()];
         if seed >> 63 == 0 {
-            let expected = if old.is_some() { Err(word) } else { old = Some(word); Ok(()) };
+            let expected = if old.is_some() {
+                Err(word)
+            } else {
+                old = Some(word);
+                Ok(())
+            };
             assert_eq!(slot.put(word), expected);
         } else {
             assert_eq!(slot.take(), old.take());

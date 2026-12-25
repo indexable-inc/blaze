@@ -24,7 +24,9 @@
 use core::mem::size_of;
 
 use crate::{
-    posix::thread::{_dyld_get_image_vmaddr_slide, mach_task_self, pthread_mach_thread_np, pthread_self, this_thread_stack},
+    posix::thread::{
+        _dyld_get_image_vmaddr_slide, mach_task_self, pthread_mach_thread_np, pthread_self, this_thread_stack,
+    },
     sample::{Regs, SamplePlant, Slot, Stack, take_records},
 };
 

@@ -31,10 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{Faults, SCRIBBLE, Sim};
-use crate::{
-    Cache, Completion, DIRECT_ALIGN, Done, Driver, Effect, FileName, Memory, Priority, Tag,
-    wait::Deadline,
-};
+use crate::{Cache, Completion, DIRECT_ALIGN, Done, Driver, Effect, FileName, Memory, Priority, Tag, wait::Deadline};
 
 /// A page: a block, so its reads and writes could bypass the cache.
 const PAGE: usize = blaze_own::blaze_int::Cast::<u64, usize>::narrow_or_stop(DIRECT_ALIGN);
@@ -232,8 +229,11 @@ impl Pages {
             State::Unloaded => {
                 self.words[page].state = match self.plant {
                     Plant::LoadedAtAsk => State::Loaded,
-                    Plant::None | Plant::FailedLoadKept | Plant::NoCheck
-                    | Plant::EvictPinned | Plant::HeadBeforeSync => State::Loading,
+                    Plant::None
+                    | Plant::FailedLoadKept
+                    | Plant::NoCheck
+                    | Plant::EvictPinned
+                    | Plant::HeadBeforeSync => State::Loading,
                 };
                 self.ask(Asked::Load(page), effects, memory);
                 Outcome::Waiting
@@ -261,9 +261,7 @@ impl Pages {
         let failed = matches!(completion.done, Done::Failed(_));
         match asked {
             // Each failed step of the open or the commit is asked again.
-            Asked::Head | Asked::Cut | Asked::Write | Asked::Flip if failed => {
-                self.ask(asked, effects, memory)
-            }
+            Asked::Head | Asked::Cut | Asked::Write | Asked::Flip if failed => self.ask(asked, effects, memory),
             // A failed sync says nothing of what it covered: the write is made again.
             Asked::Sync if failed => self.ask(Asked::Write, effects, memory),
             Asked::Head => {
@@ -271,10 +269,7 @@ impl Pages {
                 if !bytes.is_empty() {
                     let count = u32::from_le_bytes(crate::ok(bytes[..4].try_into()));
                     self.committed = blaze_own::blaze_int::idx(count);
-                    self.crcs = bytes[4..]
-                        .chunks(4)
-                        .map(|it| u32::from_le_bytes(crate::ok(it.try_into())))
-                        .collect();
+                    self.crcs = bytes[4..].chunks(4).map(|it| u32::from_le_bytes(crate::ok(it.try_into()))).collect();
                     assert_eq!(self.crcs.len(), self.committed, "a head is written whole");
                 }
                 self.opening = Opening::Cutting;
@@ -283,8 +278,9 @@ impl Pages {
             Asked::Cut => self.opening = Opening::Open,
             Asked::Write => match self.plant {
                 Plant::HeadBeforeSync => self.ask(Asked::Flip, effects, memory),
-                Plant::None | Plant::LoadedAtAsk | Plant::FailedLoadKept
-                | Plant::NoCheck | Plant::EvictPinned => self.ask(Asked::Sync, effects, memory),
+                Plant::None | Plant::LoadedAtAsk | Plant::FailedLoadKept | Plant::NoCheck | Plant::EvictPinned => {
+                    self.ask(Asked::Sync, effects, memory)
+                }
             },
             Asked::Sync => self.ask(Asked::Flip, effects, memory),
             Asked::Flip => {
@@ -307,26 +303,66 @@ impl Pages {
                     }
                     // Cut short: asked again by the next read.
                     Done::ReadInto { .. } => State::Unloaded,
-                    Done::Read(_) | Done::ReadMany(_) | Done::Appended | Done::Synced
-                    | Done::Ordered | Done::WrittenBack | Done::Truncated | Done::Written
-                    | Done::Listed(_) | Done::Renamed | Done::Moded | Done::Private(_) | Done::Timed
-                    | Done::Cloned | Done::Copied { .. } | Done::Prewarmed { .. } | Done::Linked
-                    | Done::Stat(_) | Done::Removed | Done::Locked | Done::Contended
-                    | Done::Unlocked | Done::Changed { .. } | Done::Journaled(_) | Done::Stamped(_)
-                    | Done::Entries(_) | Done::Unwatched | Done::Pressed { .. } | Done::Flushed
-                    | Done::Fired | Done::Mapped(_) | Done::MappedWrite(_) | Done::Exited(_)
-                    | Done::Accepted { .. } | Done::Connected { .. } | Done::Unlistened
-                    | Done::Sent(_) | Done::HungUp | Done::Broken { .. } | Done::Bound { .. }
-                    | Done::Datagrams(_) | Done::SentDatagrams(_) | Done::DatagramsFailed { .. }
-                    | Done::Unbound | Done::Resolved(_) | Done::Unresolved(_) | Done::Wall(_)
-                    | Done::Random(_) | Done::Roots(_) | Done::Untrusted(_) | Done::MadeDir
-                    | Done::RemovedDir | Done::Ancestors(_) | Done::Allocated | Done::Discarded
-                    | Done::Advised | Done::Swapped | Done::WrittenMany { .. } | Done::Failed(_) => {
-                        if self.plant == Plant::FailedLoadKept {
-                            State::Loaded
-                        } else {
-                            State::Unloaded
-                        }
+                    Done::Read(_)
+                    | Done::ReadMany(_)
+                    | Done::Appended
+                    | Done::Synced
+                    | Done::Ordered
+                    | Done::WrittenBack
+                    | Done::Truncated
+                    | Done::Written
+                    | Done::Listed(_)
+                    | Done::Renamed
+                    | Done::Moded
+                    | Done::Private(_)
+                    | Done::Timed
+                    | Done::Cloned
+                    | Done::Copied { .. }
+                    | Done::Prewarmed { .. }
+                    | Done::Linked
+                    | Done::Stat(_)
+                    | Done::Removed
+                    | Done::Locked
+                    | Done::Contended
+                    | Done::Unlocked
+                    | Done::Changed { .. }
+                    | Done::Journaled(_)
+                    | Done::Stamped(_)
+                    | Done::Entries(_)
+                    | Done::Unwatched
+                    | Done::Pressed { .. }
+                    | Done::Flushed
+                    | Done::Fired
+                    | Done::Mapped(_)
+                    | Done::MappedWrite(_)
+                    | Done::Exited(_)
+                    | Done::Accepted { .. }
+                    | Done::Connected { .. }
+                    | Done::Unlistened
+                    | Done::Sent(_)
+                    | Done::HungUp
+                    | Done::Broken { .. }
+                    | Done::Bound { .. }
+                    | Done::Datagrams(_)
+                    | Done::SentDatagrams(_)
+                    | Done::DatagramsFailed { .. }
+                    | Done::Unbound
+                    | Done::Resolved(_)
+                    | Done::Unresolved(_)
+                    | Done::Wall(_)
+                    | Done::Random(_)
+                    | Done::Roots(_)
+                    | Done::Untrusted(_)
+                    | Done::MadeDir
+                    | Done::RemovedDir
+                    | Done::Ancestors(_)
+                    | Done::Allocated
+                    | Done::Discarded
+                    | Done::Advised
+                    | Done::Swapped
+                    | Done::WrittenMany { .. }
+                    | Done::Failed(_) => {
+                        if self.plant == Plant::FailedLoadKept { State::Loaded } else { State::Unloaded }
                     }
                 };
             }
@@ -429,16 +465,8 @@ impl World {
         let mut effects = Vec::new();
         let pages = Pages::open(plant, &mut memory, &mut effects);
         sim.submit(&mut effects);
-        let mut world = World {
-            sim,
-            memory,
-            pages,
-            plant,
-            effects,
-            out: Vec::new(),
-            model: Vec::new(),
-            rotted: BTreeSet::new(),
-        };
+        let mut world =
+            World { sim, memory, pages, plant, effects, out: Vec::new(), model: Vec::new(), rotted: BTreeSet::new() };
         world.faults(plan);
         world
     }
@@ -485,9 +513,7 @@ impl World {
                 )));
             }
             Outcome::Corrupt if !self.rotted.contains(&page) => {
-                return Err(Broke::Oracle(format!(
-                    "page {page} is refused as corrupt, and nothing rotted it"
-                )));
+                return Err(Broke::Oracle(format!("page {page} is refused as corrupt, and nothing rotted it")));
             }
             Outcome::Bytes(_) | Outcome::Waiting | Outcome::Corrupt | Outcome::Absent => {}
         }
@@ -525,8 +551,7 @@ impl World {
     /// Everything in flight let end, then every committed page read back.
     fn drain(&mut self) -> Result<(), Broke> {
         for _ in 0..DRAIN {
-            if self.pages.commit.is_none() && self.pages.loading() == 0 && self.sim.in_flight() == 0
-            {
+            if self.pages.commit.is_none() && self.pages.loading() == 0 && self.sim.in_flight() == 0 {
                 break;
             }
             self.sim.release_reads(core::time::Duration::ZERO);

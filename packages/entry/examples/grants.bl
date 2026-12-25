@@ -5,11 +5,11 @@
 
 #![forbid(unsafe_code)]
 
-use blaze_path::Path;
-use blaze_runtime::Cx;
-use blaze_entry::{entry::Error};
+use blaze_entry::entry::Error;
 use blaze_file_system::{Dir, ReadOnly};
 use blaze_output::out::Out;
+use blaze_path::Path;
+use blaze_runtime::Cx;
 
 #[blaze_entry::main]
 fn main(cx: &Cx, out: Out, data: Dir<ReadOnly>) -> Result<(), Error> {

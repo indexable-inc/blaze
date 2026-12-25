@@ -25,8 +25,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, Erased, cap};
 use crate::{GuardedVec, guard_vec};
+use blaze_own::{Alloc, Erased, cap};
 use blaze_sim::Tape;
 
 use crate::{
@@ -186,8 +186,8 @@ fn word_offset(index: impl TryInto<i32>) -> Result<i32, BuildError> {
 }
 
 fn draw_offset(tape: &Tape, size: u32, room: u32, label: &'static str) -> Result<i32, BuildError> {
-    let slots = room.checked_div(size).filter(|&n| n != 0)
-        .ok_or_else(|| generation_error("access does not fit memory slot"))?;
+    let slots =
+        room.checked_div(size).filter(|&n| n != 0).ok_or_else(|| generation_error("access does not fit memory slot"))?;
     let offset = u64::from(size) * tape.below(u64::from(slots), label);
     let Ok(offset) = i32::try_from(offset) else {
         return Err(generation_error("offset exceeds i32"));
@@ -197,14 +197,21 @@ fn draw_offset(tape: &Tape, size: u32, room: u32, label: &'static str) -> Result
 
 /// Select from a nonempty set of candidates. Only the caller's explicit choice
 /// of a new constant (or an empty set) should consume a constant draw.
-fn select_value(tape: &Tape, pool: &[(Value, Ty)], ty: Ty, odds: u64, new_at: u64) -> Result<Option<Value>, BuildError> {
+fn select_value(
+    tape: &Tape,
+    pool: &[(Value, Ty)],
+    ty: Ty,
+    odds: u64,
+    new_at: u64,
+) -> Result<Option<Value>, BuildError> {
     let mut candidates = pool.iter().filter(|it| it.1 == ty);
     let count = candidates.clone().count();
     if count == 0 || tape.below(odds, "a new constant") == new_at {
         return Ok(None);
     }
     let k = draw_index(tape, count, "which value")?;
-    candidates.nth(k)
+    candidates
+        .nth(k)
         .map(|&(value, _)| Some(value))
         .ok_or_else(|| generation_error("selected value missing from typed pool"))
 }
@@ -266,8 +273,7 @@ impl<'v, A: Allocator + Copy> Flat<'v, A> {
             }
             false => {
                 let k = draw_index(tape, self.pool.len(), "which value")?;
-                self.pool.get(k).map(|it| it.0)
-                    .ok_or_else(|| generation_error("selected value missing from pool"))
+                self.pool.get(k).map(|it| it.0).ok_or_else(|| generation_error("selected value missing from pool"))
             }
         }
     }
@@ -394,7 +400,10 @@ impl<'v, A: Allocator + Copy> Flat<'v, A> {
         let tys = self.block_params.get(to).ok_or_else(|| generation_error("missing block parameters"))?;
         let mut args = crate::scratch_vec(tys.len(), self.scratch);
         for at in 0..tys.len() {
-            let ty = *self.block_params.get(to).and_then(|params| params.get(at))
+            let ty = *self
+                .block_params
+                .get(to)
+                .and_then(|params| params.get(at))
                 .ok_or_else(|| generation_error("missing parameter type"))?;
             let value = self.of(tape, ty)?;
             args.push(value);
@@ -408,11 +417,7 @@ impl<'v, A: Allocator + Copy> Flat<'v, A> {
     fn forward(&mut self, tape: &Tape, from: usize, first: bool) -> Result<usize, BuildError> {
         let next = from.checked_add(1).ok_or_else(|| generation_error("block index overflow"))?;
         let tail = self.reached.get_mut(next..).ok_or_else(|| generation_error("missing successor list"))?;
-        let delta = if first && tail.first() == Some(&false) {
-            0
-        } else {
-            draw_index(tape, tail.len(), "target")?
-        };
+        let delta = if first && tail.first() == Some(&false) { 0 } else { draw_index(tape, tail.len(), "target")? };
         *tail.get_mut(delta).ok_or_else(|| generation_error("missing successor"))? = true;
         Ok(next + delta)
     }
@@ -485,7 +490,8 @@ impl<'v, A: Allocator + Copy> Flat<'v, A> {
                     let args = self.args(tape, on)?;
                     targets.push((value, on, args));
                 }
-                let mut cases: GuardedVec<'_, (u128, (Block, &[Value]))> = crate::scratch_vec(targets.len(), self.scratch);
+                let mut cases: GuardedVec<'_, (u128, (Block, &[Value]))> =
+                    crate::scratch_vec(targets.len(), self.scratch);
                 for (value, on, args) in targets.iter() {
                     cases.push((*value, (self.block_id(*on)?, args)));
                 }
@@ -497,14 +503,8 @@ impl<'v, A: Allocator + Copy> Flat<'v, A> {
     }
 }
 
-const OVERFLOW: [Op; 6] = [
-    Op::UaddOverflow,
-    Op::SaddOverflow,
-    Op::UsubOverflow,
-    Op::SsubOverflow,
-    Op::UmulOverflow,
-    Op::SmulOverflow,
-];
+const OVERFLOW: [Op; 6] =
+    [Op::UaddOverflow, Op::SaddOverflow, Op::UsubOverflow, Op::SsubOverflow, Op::UmulOverflow, Op::SmulOverflow];
 
 /// A generated function paired with arguments allocated by the same allocator.
 pub struct FlatProgram<A: Allocator> {
@@ -549,7 +549,9 @@ impl<A: Allocator> Drop for FlatProgram<A> {
 /// times), every value mixed into an accumulator slot the last block returns.
 pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result<FlatProgram<A>, BuildError> {
     // Switch terminators draw from stored even in a vocabulary without loads or stores.
-    if vocab.ints.is_empty() || vocab.stored.is_empty() || vocab.draws.is_empty()
+    if vocab.ints.is_empty()
+        || vocab.stored.is_empty()
+        || vocab.draws.is_empty()
         || (vocab.draws.contains(&Draw::Binary) && vocab.binary.is_empty())
         || (vocab.draws.contains(&Draw::Unary) && vocab.unary.is_empty())
     {
@@ -558,8 +560,7 @@ pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result
     if vocab.draws.contains(&Draw::Binary) && vocab.binary.iter().any(|op| !FULL.binary.contains(op)) {
         return Err(generation_error("invalid binary integer operation in flat vocabulary"));
     }
-    if vocab.draws.contains(&Draw::Unary)
-        && vocab.unary.iter().any(|op| *op != Op::Freeze && !FULL.unary.contains(op))
+    if vocab.draws.contains(&Draw::Unary) && vocab.unary.iter().any(|op| *op != Op::Freeze && !FULL.unary.contains(op))
     {
         return Err(generation_error("invalid unary integer operation in flat vocabulary"));
     }
@@ -758,10 +759,8 @@ pub fn pass_args() -> [[Val; 3]; 10] {
     const WORDS: [u128; 10] = [0, 1, 2, 3, 7, 8, 0x7f, 0x8000_0000, (1u128 << 64) - 1, 1 << 63];
     let [a, b, c, d, e, f, g, h, i, j] = WORDS;
     // For row k, use (3k + 1) mod 10 and (7k + 5) mod 10 for x and y.
-    [
-        (a, b, f), (b, e, c), (c, h, j), (d, a, g), (e, d, d),
-        (f, g, a), (g, j, h), (h, c, e), (i, f, b), (j, i, i),
-    ].map(|(n, x, y)| [Val::Int(n), Val::Int(x), Val::Int(y & 0xffff_ffff)])
+    [(a, b, f), (b, e, c), (c, h, j), (d, a, g), (e, d, d), (f, g, a), (g, j, h), (h, c, e), (i, f, b), (j, i, i)]
+        .map(|(n, x, y)| [Val::Int(n), Val::Int(x), Val::Int(y & 0xffff_ffff)])
 }
 
 blaze_sim::points! {
@@ -1107,11 +1106,8 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 let raw_ty = self.int_ty("store type");
                 let ty = if raw_ty == Ty::I1 { Ty::I8 } else { raw_ty };
                 let size = ty.bits(64) / 8;
-                let v = if self.tape.coin("store the running result") && ty == Ty::I64 {
-                    self.acc
-                } else {
-                    self.of(ty)?
-                };
+                let v =
+                    if self.tape.coin("store the running result") && ty == Ty::I64 { self.acc } else { self.of(ty)? };
                 let (ptr, offset) = self.address(size)?;
                 self.b.store(Flags::NONE, v, ptr, offset, mem_align(size));
             }
@@ -1684,8 +1680,7 @@ fn permute_non_entry_blocks<A: Allocator + Copy>(
     let scratch = arena.handle();
     let mut blk_map = crate::guard_filled(blocks, crate::simplify::dce::NONE, scratch);
     for (new_idx, &old_blk) in order.iter().enumerate() {
-        let slot = blk_map.get_mut(crate::index(old_blk))
-            .ok_or(BuildError::NoSuchBlock { block: Block(old_blk) })?;
+        let slot = blk_map.get_mut(crate::index(old_blk)).ok_or(BuildError::NoSuchBlock { block: Block(old_blk) })?;
         if *slot != crate::simplify::dce::NONE {
             return Err(BuildError::Begun { block: Block(old_blk) });
         }
@@ -1714,7 +1709,9 @@ fn permute_non_entry_blocks<A: Allocator + Copy>(
             return Err(BuildError::Full { table: "instructions" });
         };
         out.block_starts.push(start);
-        let &kind = view.block_kinds.get(crate::index(old_blk))
+        let &kind = view
+            .block_kinds
+            .get(crate::index(old_blk))
             .ok_or_else(|| generation_error("missing block kind in permutation"))?;
         out.block_kinds.push(kind);
         for inst in view.block(Block(old_blk)) {
@@ -1745,10 +1742,9 @@ fn permute_non_entry_blocks<A: Allocator + Copy>(
                     ValFixup::Extra { .. } => "extra",
                 };
                 match u32::try_from(inst) {
-                    Ok(row) => BuildError::Verify(crate::VerifyError {
-                        at: crate::verify::At::Row { table, row },
-                        rule: what,
-                    }),
+                    Ok(row) => {
+                        BuildError::Verify(crate::VerifyError { at: crate::verify::At::Row { table, row }, rule: what })
+                    }
                     Err(_) => BuildError::Full { table },
                 }
             }

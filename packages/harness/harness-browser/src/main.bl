@@ -157,15 +157,26 @@ impl Show for MainError {
             ),
             Self::LoadRefused { lib } => path_text(out.str("cef_load_library refused "), lib),
             Self::Nul { lib } => path_text(out, lib).str(" has a NUL byte"),
-            Self::SandboxLoad { lib, why } => path_text(out.str("loading the sandbox library "), lib).str(": ").show(&Lossy(why.as_bytes())),
+            Self::SandboxLoad { lib, why } => {
+                path_text(out.str("loading the sandbox library "), lib).str(": ").show(&Lossy(why.as_bytes()))
+            }
             Self::NoSandboxInit { lib } => path_text(out, lib).str(" has no cef_sandbox_initialize"),
             Self::NoSandboxDestroy { lib } => path_text(out, lib).str(" has no cef_sandbox_destroy"),
-            Self::SandboxRefused { lib } => path_text(out.str("cef_sandbox_initialize ("), lib).str(") refused to sandbox this helper"),
-            Self::NotSubprocess { code } => {
-                out.str("started with --type= but cef_execute_process returned ").int(*code).str(" (not a CEF sub-process)")
+            Self::SandboxRefused { lib } => {
+                path_text(out.str("cef_sandbox_initialize ("), lib).str(") refused to sandbox this helper")
             }
-            Self::Env { name, error } => out.str(name).str(" is not set (").put_display(error).str("); the harness daemon starts this host with it"),
-            Self::Pid { text, error } => out.str("HARNESS_DAEMON_PID=").escaped(text).str(" is not a pid: ").put_display(error),
+            Self::NotSubprocess { code } => out
+                .str("started with --type= but cef_execute_process returned ")
+                .int(*code)
+                .str(" (not a CEF sub-process)"),
+            Self::Env { name, error } => out
+                .str(name)
+                .str(" is not set (")
+                .put_display(error)
+                .str("); the harness daemon starts this host with it"),
+            Self::Pid { text, error } => {
+                out.str("HARNESS_DAEMON_PID=").escaped(text).str(" is not a pid: ").put_display(error)
+            }
             Self::CreateDir { path, error } => path_text(out.str("creating "), path).str(": ").put_display(error),
             Self::Chmod { path, error } => path_text(out.str("chmod 0700 "), path).str(": ").put_display(error),
             Self::NotUtf8 { path } => path_text(out, path).str(" is not UTF-8, which CEF's settings cannot carry"),
@@ -245,7 +256,11 @@ fn sandbox(exe: &Path, args: &MainArgs) -> Result<Sandbox, MainError> {
         // SAFETY: dlerror takes no arguments. Its non-null thread-local C string is copied immediately.
         let why = unsafe {
             let message = loader::dlerror();
-            if message.is_null() { c"dlopen failed without a diagnostic".to_owned() } else { core::ffi::CStr::from_ptr(message).to_owned() }
+            if message.is_null() {
+                c"dlopen failed without a diagnostic".to_owned()
+            } else {
+                core::ffi::CStr::from_ptr(message).to_owned()
+            }
         };
         return Err(MainError::SandboxLoad { lib, why });
     }
@@ -312,7 +327,8 @@ fn browser_main(args: &args::Args, alloc: host::Al) -> Result<i32, MainError> {
     let service = harness_proto::browser::service_name(home_bytes, alloc);
     let config = host::Config { service, dir: dir_bytes, daemon_pid, alloc };
     std::fs::create_dir_all(&dir).map_err(|error| MainError::CreateDir { path: dir.clone(), error })?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| MainError::Chmod { path: dir.clone(), error })?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| MainError::Chmod { path: dir.clone(), error })?;
     let profile = dir.join("profile");
     std::fs::create_dir_all(&profile).map_err(|error| MainError::CreateDir { path: profile.clone(), error })?;
 

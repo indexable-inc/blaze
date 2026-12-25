@@ -101,7 +101,9 @@ impl From<WaitError> for std::io::Error {
     fn from(error: WaitError) -> std::io::Error {
         match error.why {
             retry::Why::Io(CallError::Os(error)) => error,
-            retry::Why::Io(CallError::NoChild { .. }) | retry::Why::Stuck { .. } | retry::Why::Ran { .. } => std::io::Error::other(error),
+            retry::Why::Io(CallError::NoChild { .. }) | retry::Why::Stuck { .. } | retry::Why::Ran { .. } => {
+                std::io::Error::other(error)
+            }
         }
     }
 }
@@ -146,10 +148,7 @@ mod ring;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
-#[expect(
-    unsafe_code,
-    reason = "Windows' waits: GetQueuedCompletionStatusEx and WaitForSingleObject, one call each"
-)]
+#[expect(unsafe_code, reason = "Windows' waits: GetQueuedCompletionStatusEx and WaitForSingleObject, one call each")]
 mod windows;
 
 #[cfg(target_os = "linux")]
@@ -401,12 +400,7 @@ impl Parker {
     }
 
     /// Parks for at most `within`, measured from the same instant as the park meter.
-    pub fn park_for(
-        &self,
-        what: &'static str,
-        within: Duration,
-        clock: &impl Clock,
-    ) -> Result<Waited<()>, WaitError> {
+    pub fn park_for(&self, what: &'static str, within: Duration, clock: &impl Clock) -> Result<Waited<()>, WaitError> {
         let began = clock.now();
         self.park_on(what, Some(Deadline::after(began, within)), clock, began)
     }
@@ -630,9 +624,7 @@ pub(crate) fn reap(
     let plant = reaping::ReapPlant::None;
     match choice::chosen() {
         Waits::Ring => reaping::reap(what, &mut ring::Kids, pid, deadline, clock, plant),
-        Waits::Direct => {
-            reaping::reap(what, &mut direct::Direct(&direct::Kernel), pid, deadline, clock, plant)
-        }
+        Waits::Direct => reaping::reap(what, &mut direct::Direct(&direct::Kernel), pid, deadline, clock, plant),
     }
 }
 

@@ -250,7 +250,9 @@ pub fn sysctl_bytes(name: &core::ffi::CStr, into: &mut [u8]) -> Result<Option<us
         let errno = errno();
         return if errno == Errno::NoEnt { Ok(None) } else { Err(errno) };
     }
-    if len > into.len() { return Err(Errno::Range); }
+    if len > into.len() {
+        return Err(Errno::Range);
+    }
     Ok(Some(len))
 }
 
@@ -453,7 +455,13 @@ unsafe extern "C" {
     ///
     /// replaces libc::getpwuid_r
     #[blaze::limit(panic, alloc, trusted = "POSIX getpwuid_r C call")]
-    pub fn getpwuid_r(uid: uid_t, entry: *mut passwd, buffer: *mut c_char, len: size_t, found: *mut *mut passwd) -> c_int;
+    pub fn getpwuid_r(
+        uid: uid_t,
+        entry: *mut passwd,
+        buffer: *mut c_char,
+        len: size_t,
+        found: *mut *mut passwd,
+    ) -> c_int;
 
     /// `getpwuid` (pwd.h): the entry for `uid` in the library's own static storage, valid
     /// until the next call on any thread; null where there is none. Not thread-safe: prefer

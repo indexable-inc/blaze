@@ -60,9 +60,7 @@ impl Mat2 {
         }
         let inv = 1.0 / det;
         let [a, b] = self.cols;
-        Some(Self {
-            cols: [vec2(b.y * inv, -a.y * inv), vec2(-b.x * inv, a.x * inv)],
-        })
+        Some(Self { cols: [vec2(b.y * inv, -a.y * inv), vec2(-b.x * inv, a.x * inv)] })
     }
 }
 
@@ -129,9 +127,7 @@ impl Default for Mat3 {
 
 impl Mat3 {
     pub const ZERO: Self = Self { cols: [vec3(0.0, 0.0, 0.0); 3] };
-    pub const IDENTITY: Self = Self {
-        cols: [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)],
-    };
+    pub const IDENTITY: Self = Self { cols: [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)] };
 
     #[inline]
     pub const fn from_cols(c0: Vec3, c1: Vec3, c2: Vec3) -> Self {
@@ -140,17 +136,13 @@ impl Mat3 {
 
     #[inline]
     pub const fn from_diagonal(d: Vec3) -> Self {
-        Self {
-            cols: [vec3(d.x, 0.0, 0.0), vec3(0.0, d.y, 0.0), vec3(0.0, 0.0, d.z)],
-        }
+        Self { cols: [vec3(d.x, 0.0, 0.0), vec3(0.0, d.y, 0.0), vec3(0.0, 0.0, d.z)] }
     }
 
     #[inline]
     pub const fn transpose(self) -> Self {
         let [a, b, c] = self.cols;
-        Self {
-            cols: [vec3(a.x, b.x, c.x), vec3(a.y, b.y, c.y), vec3(a.z, b.z, c.z)],
-        }
+        Self { cols: [vec3(a.x, b.x, c.x), vec3(a.y, b.y, c.y), vec3(a.z, b.z, c.z)] }
     }
 
     #[inline]
@@ -238,12 +230,7 @@ impl Default for Mat4 {
 impl Mat4 {
     pub const ZERO: Self = Self { cols: [vec4(0.0, 0.0, 0.0, 0.0); 4] };
     pub const IDENTITY: Self = Self {
-        cols: [
-            vec4(1.0, 0.0, 0.0, 0.0),
-            vec4(0.0, 1.0, 0.0, 0.0),
-            vec4(0.0, 0.0, 1.0, 0.0),
-            vec4(0.0, 0.0, 0.0, 1.0),
-        ],
+        cols: [vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)],
     };
 
     #[inline]
@@ -387,12 +374,10 @@ impl Mat4 {
         let r1 = v.cross(a) - t * x;
         let r2 = d.cross(u) + s * w;
         let r3 = u.cross(c) - s * z;
-        Some(Self::from_cols(
-            r0.extend(-b.dot(t)),
-            r1.extend(a.dot(t)),
-            r2.extend(-d.dot(s)),
-            r3.extend(c.dot(s)),
-        ).transpose())
+        Some(
+            Self::from_cols(r0.extend(-b.dot(t)), r1.extend(a.dot(t)), r2.extend(-d.dot(s)), r3.extend(c.dot(s)))
+                .transpose(),
+        )
     }
 }
 

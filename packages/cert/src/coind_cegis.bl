@@ -18,21 +18,20 @@
 use core::fmt::{self, Write};
 
 use blaze_int::{Int, idx, len32};
-use blaze_own::cap::{String, Vec};
 use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 
 use crate::bv_lrat::{
-    BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert,
-    PredId, eval_bin_bv, eval_cmp_bv, eval_un_bv, prove_bv, validate_builder, width_mask,
+    BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert, PredId, eval_bin_bv,
+    eval_cmp_bv, eval_un_bv, prove_bv, validate_builder, width_mask,
 };
 use crate::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp, max_signed, min_signed};
 use crate::guarded::{Guarded, format_scratch, guard};
-use crate::report::{and_all, lookup_bv};
 use crate::pcc::{
-    EffectManifest, K_INDUCTION_MAX_K, KInductionEnvelope, PccEnvelope, VerifiedArtifact,
-    VerifiedKInduction, seal_bitvec_lrat, seal_coinductive_lrat, seal_k_induction_lrat,
-    verify_k_induction_envelope, verify_pcc_envelope,
+    EffectManifest, K_INDUCTION_MAX_K, KInductionEnvelope, PccEnvelope, VerifiedArtifact, VerifiedKInduction,
+    seal_bitvec_lrat, seal_coinductive_lrat, seal_k_induction_lrat, verify_k_induction_envelope, verify_pcc_envelope,
 };
+use crate::report::{and_all, lookup_bv};
 
 // ============================================================================
 // Small Bitvector & Sibling-Interface Helpers
@@ -57,10 +56,7 @@ impl fmt::Display for InvalidWidth<'_> {
     }
 }
 
-fn validate_widths<'a>(
-    system: &'a str,
-    schemas: &[(&'a str, &'a [(&'a str, u8)])],
-) -> Result<(), InvalidWidth<'a>> {
+fn validate_widths<'a>(system: &'a str, schemas: &[(&'a str, &'a [(&'a str, u8)])]) -> Result<(), InvalidWidth<'a>> {
     for &(role, fields) in schemas {
         for &(field, width) in fields {
             if width == 0 || width > 64 {
@@ -109,12 +105,8 @@ fn add_named_vars<'a>(
     }
 }
 
-fn append_named_vars(
-    b: &mut BvBuilder<'_>,
-    prefix: &str,
-    widths: &[(&str, u8)],
-    out: &mut Vec<BvId>,
-) using alloc: Alloc<'_> {
+fn append_named_vars(b: &mut BvBuilder<'_>, prefix: &str, widths: &[(&str, u8)], out: &mut Vec<BvId>)
+using alloc: Alloc<'_> {
     let mut full = guard(String::new(), alloc);
     for &(field, width) in widths {
         let name = if prefix.is_empty() {
@@ -152,9 +144,8 @@ fn extract_ce_param_values<'a>(
 ) -> Option<Guarded<'a, Vec<u64>>> {
     let mut vals = with alloc = alloc { guard(Vec::with_capacity(params.len().min(1024)), alloc) };
     for (pos, &(name, width)) in params.iter().enumerate() {
-        let value = lookup_bv(ce, name)
-            .or_else(|| ce.bv_values.as_slice().get(pos).map(|entry| entry.2))?
-            & width_mask(width);
+        let value =
+            lookup_bv(ce, name).or_else(|| ce.bv_values.as_slice().get(pos).map(|entry| entry.2))? & width_mask(width);
         with alloc = alloc {
             vals.get_mut().push(value);
         }
@@ -177,11 +168,7 @@ pub struct CoindMachine<'a> {
 impl<'a> CoindMachine<'a> {
     /// Capture the named state/event schema of any [`TransitionSystem`].
     pub fn from_system<S: TransitionSystem>(sys: &'a S) -> Self {
-        Self {
-            name: sys.name(),
-            state_vars: sys.state_widths(),
-            event_vars: sys.event_widths(),
-        }
+        Self { name: sys.name(), state_vars: sys.state_widths(), event_vars: sys.event_widths() }
     }
 }
 
@@ -199,13 +186,7 @@ pub trait TransitionSystem {
     fn event_widths(&self) -> &[(&str, u8)];
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId;
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId;
-    fn step(
-        &self,
-        b: &mut BvBuilder<'_>,
-        state: &[BvId],
-        event: &[BvId],
-        next_state: &[BvId],
-    ) -> PredId;
+    fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId;
 }
 
 /// Pure-data specification of a lockstep simulation / refinement relation between an
@@ -223,20 +204,8 @@ pub trait RefinementSpec {
     fn init_impl(&self, b: &mut BvBuilder<'_>, s_impl: &[BvId]) -> PredId;
     fn init_spec(&self, b: &mut BvBuilder<'_>, s_spec: &[BvId]) -> PredId;
     fn relation(&self, b: &mut BvBuilder<'_>, s_impl: &[BvId], s_spec: &[BvId]) -> PredId;
-    fn step_impl(
-        &self,
-        b: &mut BvBuilder<'_>,
-        s_impl: &[BvId],
-        event: &[BvId],
-        next_impl: &[BvId],
-    ) -> PredId;
-    fn step_spec(
-        &self,
-        b: &mut BvBuilder<'_>,
-        s_spec: &[BvId],
-        event: &[BvId],
-        next_spec: &[BvId],
-    ) -> PredId;
+    fn step_impl(&self, b: &mut BvBuilder<'_>, s_impl: &[BvId], event: &[BvId], next_impl: &[BvId]) -> PredId;
+    fn step_spec(&self, b: &mut BvBuilder<'_>, s_spec: &[BvId], event: &[BvId], next_spec: &[BvId]) -> PredId;
 }
 
 /// Outcome of proving a coinductive transition-system invariant or refinement relation.
@@ -256,14 +225,9 @@ pub enum CoindVerdict<'a> {
     /// Exact 1-step counterexample `(s, e, s')` satisfying `Inv(s) && Step(s, e, s') && !Inv(s')`.
     StepViolated(BvCounterexample<'a>),
     /// CDCL conflict budget exceeded during `"init"` or `"step"`.
-    BudgetExceeded {
-        phase: &'static str,
-        conflicts: u32,
-    },
+    BudgetExceeded { phase: &'static str, conflicts: u32 },
     /// Invalid machine specification or PCC verification refusal.
-    Refused {
-        reason: Guarded<'a, String>,
-    },
+    Refused { reason: Guarded<'a, String> },
 }
 
 fn coind_cert<'a>(
@@ -298,10 +262,7 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
             reason: format_scratch(alloc, format_args!("coind `{sys_name}` has no state variables")),
         };
     }
-    if let Err(reason) = validate_widths(
-        sys_name,
-        &[("state", state_widths), ("event", event_widths)],
-    ) {
+    if let Err(reason) = validate_widths(sys_name, &[("state", state_widths), ("event", event_widths)]) {
         return CoindVerdict::Refused { reason: format_scratch(alloc, format_args!("{reason}")) };
     }
 
@@ -313,9 +274,7 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
     init_b.add_assume(init_pred);
     init_b.set_goal(init_inv);
 
-    let init_cert = match coind_cert(
-        prove_bv(&init_b, opts, alloc), CoindVerdict::InitViolated, "init",
-    ) {
+    let init_cert = match coind_cert(prove_bv(&init_b, opts, alloc), CoindVerdict::InitViolated, "init") {
         Ok(cert) => cert,
         Err(verdict) => return verdict,
     };
@@ -333,9 +292,7 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
     step_b.add_assume(step_rel);
     step_b.set_goal(inv_next);
 
-    let step_cert = match coind_cert(
-        prove_bv(&step_b, opts, alloc), CoindVerdict::StepViolated, "step",
-    ) {
+    let step_cert = match coind_cert(prove_bv(&step_b, opts, alloc), CoindVerdict::StepViolated, "step") {
         Ok(cert) => cert,
         Err(verdict) => return verdict,
     };
@@ -343,9 +300,7 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
     // Phase 3: Seal both LRAT certificates into a canonical PCC envelope and verify it.
     let spec_desc = format_machine_spec_bytes(sys_name, state_widths, event_widths, alloc);
     let impl_desc = format_scratch(alloc, format_args!("coind_transition_system:{sys_name}"));
-    seal_coinduction(
-        "coind", sys_name, spec_desc.as_bytes(), impl_desc.as_bytes(), init_cert, step_cert, alloc,
-    )
+    seal_coinduction("coind", sys_name, spec_desc.as_bytes(), impl_desc.as_bytes(), init_cert, step_cert, alloc)
 }
 
 fn seal_coinduction<'a>(
@@ -360,17 +315,8 @@ fn seal_coinduction<'a>(
     let manifest = EffectManifest::pure_total();
     let (init_cnf, init_lrat) = cert_cnf_lrat(&init_cert);
     let (step_cnf, step_lrat) = cert_cnf_lrat(&step_cert);
-    let envelope = seal_coinductive_lrat(
-        name,
-        manifest,
-        spec_desc,
-        impl_desc,
-        init_cnf,
-        init_lrat,
-        step_cnf,
-        step_lrat,
-        alloc,
-    );
+    let envelope =
+        seal_coinductive_lrat(name, manifest, spec_desc, impl_desc, init_cnf, init_lrat, step_cnf, step_lrat, alloc);
 
     let verified = match verify_pcc_envelope(&envelope, &manifest, alloc) {
         Ok(v) => v,
@@ -378,10 +324,7 @@ fn seal_coinduction<'a>(
             return CoindVerdict::Refused {
                 reason: format_scratch(
                     alloc,
-                    format_args!(
-                        "{kind} `{name}` failed PCC envelope audit: {}",
-                        err.as_str()
-                    ),
+                    format_args!("{kind} `{name}` failed PCC envelope audit: {}", err.as_str()),
                 ),
             };
         }
@@ -414,16 +357,13 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
         return CoindVerdict::Refused {
             reason: format_scratch(
                 alloc,
-                format_args!(
-                    "refinement `{ref_name}` requires non-empty impl and spec state variables"
-                ),
+                format_args!("refinement `{ref_name}` requires non-empty impl and spec state variables"),
             ),
         };
     }
-    if let Err(reason) = validate_widths(
-        ref_name,
-        &[("impl_state", impl_widths), ("spec_state", spec_widths), ("event", event_widths)],
-    ) {
+    if let Err(reason) =
+        validate_widths(ref_name, &[("impl_state", impl_widths), ("spec_state", spec_widths), ("event", event_widths)])
+    {
         return CoindVerdict::Refused { reason: format_scratch(alloc, format_args!("{reason}")) };
     }
 
@@ -438,9 +378,7 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
     init_b.add_assume(init_s);
     init_b.set_goal(rel0);
 
-    let init_cert = match coind_cert(
-        prove_bv(&init_b, opts, alloc), CoindVerdict::InitViolated, "refinement::init",
-    ) {
+    let init_cert = match coind_cert(prove_bv(&init_b, opts, alloc), CoindVerdict::InitViolated, "refinement::init") {
         Ok(cert) => cert,
         Err(verdict) => return verdict,
     };
@@ -454,10 +392,8 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
     let next_spec = add_named_vars(&mut step_b, "next_spec::", spec_widths, alloc);
 
     let rel = spec.relation(&mut step_b, s_impl.as_slice(), s_spec.as_slice());
-    let step_i =
-        spec.step_impl(&mut step_b, s_impl.as_slice(), event.as_slice(), next_impl.as_slice());
-    let step_s =
-        spec.step_spec(&mut step_b, s_spec.as_slice(), event.as_slice(), next_spec.as_slice());
+    let step_i = spec.step_impl(&mut step_b, s_impl.as_slice(), event.as_slice(), next_impl.as_slice());
+    let step_s = spec.step_spec(&mut step_b, s_spec.as_slice(), event.as_slice(), next_spec.as_slice());
     let rel_next = spec.relation(&mut step_b, next_impl.as_slice(), next_spec.as_slice());
 
     step_b.add_assume(rel);
@@ -465,18 +401,14 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
     step_b.add_assume(step_s);
     step_b.set_goal(rel_next);
 
-    let step_cert = match coind_cert(
-        prove_bv(&step_b, opts, alloc), CoindVerdict::StepViolated, "refinement::step",
-    ) {
+    let step_cert = match coind_cert(prove_bv(&step_b, opts, alloc), CoindVerdict::StepViolated, "refinement::step") {
         Ok(cert) => cert,
         Err(verdict) => return verdict,
     };
 
     let spec_desc = format_machine_spec_bytes(ref_name, spec_widths, event_widths, alloc);
     let impl_desc = format_machine_spec_bytes(ref_name, impl_widths, event_widths, alloc);
-    seal_coinduction(
-        "refinement", ref_name, spec_desc.as_bytes(), impl_desc.as_bytes(), init_cert, step_cert, alloc,
-    )
+    seal_coinduction("refinement", ref_name, spec_desc.as_bytes(), impl_desc.as_bytes(), init_cert, step_cert, alloc)
 }
 
 // ============================================================================
@@ -532,13 +464,7 @@ impl TransitionSystem for RingBufferMachine {
         and_all(b, &[cap_ge_1, cap_le_max, head_lt_cap, len_le_cap])
     }
 
-    fn step(
-        &self,
-        b: &mut BvBuilder<'_>,
-        state: &[BvId],
-        event: &[BvId],
-        next_state: &[BvId],
-    ) -> PredId {
+    fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId {
         let &[head, len, cap, ..] = state else { return b.invalid_pred() };
         let &[op, ..] = event else { return b.invalid_pred() };
         let &[n_head, n_len, n_cap, ..] = next_state else { return b.invalid_pred() };
@@ -641,13 +567,7 @@ impl TransitionSystem for BoundedRetryMachine {
         and_all(b, &[max_ge_1, max_le_200, bounded, exhausted_at_limit])
     }
 
-    fn step(
-        &self,
-        b: &mut BvBuilder<'_>,
-        state: &[BvId],
-        event: &[BvId],
-        next_state: &[BvId],
-    ) -> PredId {
+    fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId {
         let &[retries, max_retries, phase, ..] = state else { return b.invalid_pred() };
         let &[ev, ..] = event else { return b.invalid_pred() };
         let &[n_retries, n_max, n_phase, ..] = next_state else { return b.invalid_pred() };
@@ -707,17 +627,9 @@ pub enum KIndVerdict<'a> {
         verified: VerifiedKInduction<'a>,
     },
     /// Exact reachable counterexample trace of length `violation_step + 1` starting from `Init(s_0)`.
-    ReachableViolation {
-        violation_step: u32,
-        counterexample: BvCounterexample<'a>,
-    },
-    BudgetExceeded {
-        k_tried: u32,
-        conflicts: u32,
-    },
-    Refused {
-        reason: Guarded<'a, String>,
-    },
+    ReachableViolation { violation_step: u32, counterexample: BvCounterexample<'a> },
+    BudgetExceeded { k_tried: u32, conflicts: u32 },
+    Refused { reason: Guarded<'a, String> },
 }
 
 /// Automatically proves safety invariants via `k`-induction over `k = 1..=max_k`:
@@ -747,9 +659,7 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
         return KIndVerdict::Refused {
             reason: format_scratch(
                 alloc,
-                format_args!(
-                    "k-induction `{sys_name}` requires 1 <= max_k <= {K_INDUCTION_MAX_K}, got {max_k}"
-                ),
+                format_args!("k-induction `{sys_name}` requires 1 <= max_k <= {K_INDUCTION_MAX_K}, got {max_k}"),
             ),
         };
     }
@@ -758,10 +668,7 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
             reason: format_scratch(alloc, format_args!("k-induction `{sys_name}` has no state variables")),
         };
     }
-    if let Err(reason) = validate_widths(
-        sys_name,
-        &[("state", state_widths), ("event", event_widths)],
-    ) {
+    if let Err(reason) = validate_widths(sys_name, &[("state", state_widths), ("event", event_widths)]) {
         return KIndVerdict::Refused { reason: format_scratch(alloc, format_args!("{reason}")) };
     }
 
@@ -802,10 +709,7 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
                 }
             }
             BvVerdict::Refuted(counterexample) => {
-                return KIndVerdict::ReachableViolation {
-                    violation_step: base_depth,
-                    counterexample,
-                };
+                return KIndVerdict::ReachableViolation { violation_step: base_depth, counterexample };
             }
             BvVerdict::BudgetExceeded { conflicts, .. } => {
                 return KIndVerdict::BudgetExceeded { k_tried: k, conflicts };
@@ -839,24 +743,23 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
             BvVerdict::Proved(step_cert) => {
                 let Ok(k_usize) = usize::try_from(k) else {
                     return KIndVerdict::Refused {
-                        reason: format_scratch(alloc, format_args!(
-                            "k-induction `{sys_name}` depth {k} does not fit usize"
-                        )),
+                        reason: format_scratch(
+                            alloc,
+                            format_args!("k-induction `{sys_name}` depth {k} does not fit usize"),
+                        ),
                     };
                 };
                 if base_certs.len() != k_usize {
                     return KIndVerdict::Refused {
-                        reason: format_scratch(alloc, format_args!(
-                            "k-induction `{sys_name}` needs {k} base proofs, got {}",
-                            base_certs.len()
-                        )),
+                        reason: format_scratch(
+                            alloc,
+                            format_args!("k-induction `{sys_name}` needs {k} base proofs, got {}", base_certs.len()),
+                        ),
                     };
                 }
                 let (step_cnf, step_lrat) = cert_cnf_lrat(&step_cert);
-                let spec_desc =
-                    format_machine_spec_bytes(sys_name, state_widths, event_widths, alloc);
-                let impl_desc =
-                    format_scratch(alloc, format_args!("coind_k_induction:{sys_name}:k={k}"));
+                let spec_desc = format_machine_spec_bytes(sys_name, state_widths, event_widths, alloc);
+                let impl_desc = format_scratch(alloc, format_args!("coind_k_induction:{sys_name}:k={k}"));
                 let manifest = EffectManifest::pure_total();
                 let envelope = with alloc = alloc {
                     let mut bases = guard(Vec::with_capacity(k_usize), alloc);
@@ -957,13 +860,7 @@ impl TransitionSystem for PipelineStageMachine {
         b.cmp(BvCmp::Ne, stage, fault)
     }
 
-    fn step(
-        &self,
-        b: &mut BvBuilder<'_>,
-        state: &[BvId],
-        event: &[BvId],
-        next_state: &[BvId],
-    ) -> PredId {
+    fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId {
         let &[stage, ..] = state else { return b.invalid_pred() };
         let &[advance, ..] = event else { return b.invalid_pred() };
         let &[n_stage, ..] = next_state else { return b.invalid_pred() };
@@ -1022,23 +919,15 @@ pub enum LivenessVerdict<'a> {
     /// Exact 1-step livelock / non-progress counterexample `(s, e, s')` where
     /// `Inv(s) && !Done(s) && Step(s, e, s') && V(s') >=u V(s)`.
     Livelock(BvCounterexample<'a>),
-    BudgetExceeded {
-        conflicts: u32,
-    },
-    Refused {
-        reason: Guarded<'a, String>,
-    },
+    BudgetExceeded { conflicts: u32 },
+    Refused { reason: Guarded<'a, String> },
 }
 
 /// Prove that `sys`'s unsigned ranking function `V(s)` strictly decreases on every non-done
 /// transition (`Inv(s) && !Done(s) && Step(s, e, s') => V(s') <u V(s)`), sealing the fresh-checked
 /// LRAT certificate into a canonical `BLAZE-PCC-V1` [`PccEnvelope`] and auditing it into a Rule-74
 /// [`VerifiedArtifact`].
-pub fn prove_liveness_rank<'a, L: LivenessSpec>(
-    sys: &L,
-    opts: BvOpts,
-    alloc: Alloc<'a>,
-) -> LivenessVerdict<'a> {
+pub fn prove_liveness_rank<'a, L: LivenessSpec>(sys: &L, opts: BvOpts, alloc: Alloc<'a>) -> LivenessVerdict<'a> {
     let sys_name = sys.name();
     let state_widths = sys.state_widths();
     let event_widths = sys.event_widths();
@@ -1048,10 +937,7 @@ pub fn prove_liveness_rank<'a, L: LivenessSpec>(
             reason: format_scratch(alloc, format_args!("liveness `{sys_name}` has no state variables")),
         };
     }
-    if let Err(reason) = validate_widths(
-        sys_name,
-        &[("state", state_widths), ("event", event_widths)],
-    ) {
+    if let Err(reason) = validate_widths(sys_name, &[("state", state_widths), ("event", event_widths)]) {
         return LivenessVerdict::Refused { reason: format_scratch(alloc, format_args!("{reason}")) };
     }
 
@@ -1073,9 +959,7 @@ pub fn prove_liveness_rank<'a, L: LivenessSpec>(
         return LivenessVerdict::Refused {
             reason: format_scratch(
                 alloc,
-                format_args!(
-                    "liveness `{sys_name}` rank bit-widths mismatch or invalid ({w_cur} vs {w_nxt})"
-                ),
+                format_args!("liveness `{sys_name}` rank bit-widths mismatch or invalid ({w_cur} vs {w_nxt})"),
             ),
         };
     }
@@ -1099,15 +983,8 @@ pub fn prove_liveness_rank<'a, L: LivenessSpec>(
     let impl_desc = format_scratch(alloc, format_args!("coind_liveness_rank:{sys_name}:u{w_cur}"));
     let manifest = EffectManifest::pure_total();
     let (cnf_text, lrat_text) = cert_cnf_lrat(&rank_cert);
-    let envelope = seal_bitvec_lrat(
-        sys_name,
-        manifest,
-        spec_desc.as_bytes(),
-        impl_desc.as_bytes(),
-        cnf_text,
-        lrat_text,
-        alloc,
-    );
+    let envelope =
+        seal_bitvec_lrat(sys_name, manifest, spec_desc.as_bytes(), impl_desc.as_bytes(), cnf_text, lrat_text, alloc);
 
     let verified = match verify_pcc_envelope(&envelope, &manifest, alloc) {
         Ok(v) => v,
@@ -1115,21 +992,13 @@ pub fn prove_liveness_rank<'a, L: LivenessSpec>(
             return LivenessVerdict::Refused {
                 reason: format_scratch(
                     alloc,
-                    format_args!(
-                        "liveness `{sys_name}` failed PCC envelope audit: {}",
-                        err.as_str()
-                    ),
+                    format_args!("liveness `{sys_name}` failed PCC envelope audit: {}", err.as_str()),
                 ),
             };
         }
     };
 
-    LivenessVerdict::Proved {
-        name: with alloc = alloc { Guarded::from_str(sys_name) },
-        rank_cert,
-        envelope,
-        verified,
-    }
+    LivenessVerdict::Proved { name: with alloc = alloc { Guarded::from_str(sys_name) }, rank_cert, envelope, verified }
 }
 
 /// Bounded countdown progress machine where both safety (`retries <= max_retries`) and liveness
@@ -1174,13 +1043,7 @@ impl TransitionSystem for CountdownProgressMachine {
         and_all(b, &[m_lo, m_hi, bounded])
     }
 
-    fn step(
-        &self,
-        b: &mut BvBuilder<'_>,
-        state: &[BvId],
-        _event: &[BvId],
-        next_state: &[BvId],
-    ) -> PredId {
+    fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], _event: &[BvId], next_state: &[BvId]) -> PredId {
         let &[retries, max_retries, ..] = state else { return b.invalid_pred() };
         let &[n_retries, n_max, ..] = next_state else { return b.invalid_pred() };
 
@@ -1217,13 +1080,7 @@ pub enum SynthExpr {
     Const(u64),
     Un(BvUnOp, u32),
     Bin(BvBinOp, u32, u32),
-    Ite {
-        cmp: BvCmp,
-        lhs: u32,
-        rhs: u32,
-        then_e: u32,
-        else_e: u32,
-    },
+    Ite { cmp: BvCmp, lhs: u32, rhs: u32, then_e: u32, else_e: u32 },
 }
 
 /// Synthesized bitvector program stored as a topologically ordered flat node pool.
@@ -1261,13 +1118,7 @@ fn eval_node_rec(nodes: &[SynthExpr], node_id: u32, width: u8, env: &[u64]) -> u
     }
 }
 
-fn lower_node_rec(
-    nodes: &[SynthExpr],
-    node_id: u32,
-    width: u8,
-    b: &mut BvBuilder<'_>,
-    param_ids: &[BvId],
-) -> BvId {
+fn lower_node_rec(nodes: &[SynthExpr], node_id: u32, width: u8, b: &mut BvBuilder<'_>, param_ids: &[BvId]) -> BvId {
     let Some(&node) = nodes.get(idx(node_id)) else { return b.invalid_term() };
     match node {
         SynthExpr::Var(i) => match param_ids.get(idx(i)) {
@@ -1395,9 +1246,7 @@ impl<'a> SynthProgram<'a> {
             match node {
                 SynthExpr::Var(_) | SynthExpr::Const(_) => true,
                 SynthExpr::Un(_, a) => visit(children, a, next, fuel),
-                SynthExpr::Bin(_, a, b) => {
-                    visit(children, a, next, fuel) && visit(children, b, next, fuel)
-                }
+                SynthExpr::Bin(_, a, b) => visit(children, a, next, fuel) && visit(children, b, next, fuel),
                 SynthExpr::Ite { lhs, rhs, then_e, else_e, .. } => {
                     visit(children, lhs, next, fuel)
                         && visit(children, rhs, next, fuel)
@@ -1407,8 +1256,7 @@ impl<'a> SynthProgram<'a> {
             }
         }
         let mut fuel = 65_536;
-        (1..=64).contains(&self.width)
-            && visit(self.nodes.as_slice(), self.root, 256, &mut fuel)
+        (1..=64).contains(&self.width) && visit(self.nodes.as_slice(), self.root, 256, &mut fuel)
     }
 
     /// Evaluate on concrete parameters. Invalid or oversized programs evaluate to zero.
@@ -1459,12 +1307,7 @@ pub struct CegisOpts {
 
 impl CegisOpts {
     pub fn default_fast() -> Self {
-        Self {
-            max_depth: 2,
-            max_candidates: 4096,
-            max_cegis_rounds: 32,
-            bv_opts: BvOpts::default_fast(),
-        }
+        Self { max_depth: 2, max_candidates: 4096, max_cegis_rounds: 32, bv_opts: BvOpts::default_fast() }
     }
 }
 
@@ -1487,10 +1330,7 @@ pub enum SynthVerdict<'a> {
         cegis_rounds: u32,
         candidates_pruned: u32,
     },
-    NotFound {
-        candidates_checked: u32,
-        cegis_rounds: u32,
-    },
+    NotFound { candidates_checked: u32, cegis_rounds: u32 },
 }
 
 // ----------------------------------------------------------------------------
@@ -1545,11 +1385,8 @@ fn copy_reachable_node(
     Some(new_id)
 }
 
-fn extract_minimal_program<'a>(
-    pool: &[SynthExpr],
-    candidate: SynthExpr,
-    width: u8,
-) -> Option<SynthProgram<'a>> using alloc: Alloc<'a> {
+fn extract_minimal_program<'a>(pool: &[SynthExpr], candidate: SynthExpr, width: u8) -> Option<SynthProgram<'a>>
+using alloc: Alloc<'a> {
     let mut remap = guard(Vec::from_elem(u32::MAX, pool.len()), alloc);
     let mut nodes = guard(Vec::new(), alloc);
     // Enumeration builds at most two edges from the candidate to a leaf.
@@ -1776,8 +1613,7 @@ fn seed_initial_corpus<'a>(
             *arg = value & width_mask(width);
         }
         let Some((_, row)) = eval_env.split_last() else { break };
-        if eval_b.eval_pred(req_pred, eval_env, &[])
-            && !corpus_contains(corpus.as_slice(), num_params, corpus_len, row)
+        if eval_b.eval_pred(req_pred, eval_env, &[]) && !corpus_contains(corpus.as_slice(), num_params, corpus_len, row)
         {
             with alloc = alloc {
                 corpus.get_mut().extend_from_slice(row);
@@ -1804,10 +1640,7 @@ const UN_OPS_ORDERED: [BvUnOp; 2] = [BvUnOp::Not, BvUnOp::Neg];
 const ITE_CMPS_ORDERED: [BvCmp; 4] = [BvCmp::Ult, BvCmp::Ule, BvCmp::Eq, BvCmp::Slt];
 
 fn is_commutative_bin(op: BvBinOp) -> bool {
-    matches!(
-        op,
-        BvBinOp::BitXor | BvBinOp::BitAnd | BvBinOp::BitOr | BvBinOp::Add | BvBinOp::Mul
-    )
+    matches!(op, BvBinOp::BitXor | BvBinOp::BitAnd | BvBinOp::BitOr | BvBinOp::Add | BvBinOp::Mul)
 }
 
 fn is_self_trivial_bin(op: BvBinOp) -> bool {
@@ -1852,9 +1685,7 @@ fn enumerate_candidate_for_corpus<'a>(
         if scratch_outs.len() != corpus_len {
             return None;
         }
-        if passes_corpus(
-            eval_b, ens_pred, corpus, num_params, corpus_len, scratch_outs.as_slice(), eval_env,
-        ) {
+        if passes_corpus(eval_b, ens_pred, corpus, num_params, corpus_len, scratch_outs.as_slice(), eval_env) {
             let prog = with alloc = alloc {
                 extract_minimal_program(pool.nodes.as_slice(), expr, out_width)?
             };
@@ -2030,11 +1861,7 @@ fn enumerate_candidate_for_corpus<'a>(
 
 /// Synthesize a provably-correct bitvector implementation from `spec` using Counterexample-Guided
 /// Inductive Synthesis (CEGIS) backed by Blaze's exact CDCL+LRAT verifier and Rule-74 PCC sealing.
-pub fn synthesize_verified_impl<'a, S: SynthSpec>(
-    spec: &S,
-    opts: CegisOpts,
-    alloc: Alloc<'a>,
-) -> SynthVerdict<'a> {
+pub fn synthesize_verified_impl<'a, S: SynthSpec>(spec: &S, opts: CegisOpts, alloc: Alloc<'a>) -> SynthVerdict<'a> {
     let spec_name = spec.name();
     let params = spec.params();
     let out_width = spec.out_width();
@@ -2066,8 +1893,7 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
         guard(Vec::from_elem(0u64, num_params + 1), alloc)
     };
     let eval_env = eval_storage.get_mut().as_mut_slice();
-    let (mut corpus, mut corpus_len) =
-        seed_initial_corpus(&eval_b, eval_req, params, eval_env, alloc);
+    let (mut corpus, mut corpus_len) = seed_initial_corpus(&eval_b, eval_req, params, eval_env, alloc);
 
     let param_names = with alloc = alloc {
         let mut names = guard(Vec::with_capacity(num_params.min(1024)), alloc);
@@ -2114,8 +1940,7 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
                 if program.format_rust(param_names.as_slice(), &mut rust_source).is_err() {
                     return SynthVerdict::NotFound { candidates_checked: total_checked, cegis_rounds };
                 }
-                let spec_desc =
-                    format_scratch(alloc, format_args!("cegis_spec:{spec_name}:u{out_width}"));
+                let spec_desc = format_scratch(alloc, format_args!("cegis_spec:{spec_name}:u{out_width}"));
                 let manifest = EffectManifest::pure_total();
                 let (cnf_text, lrat_text) = cert_cnf_lrat(&cert);
                 let envelope = seal_bitvec_lrat(
@@ -2141,10 +1966,7 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
                         };
                     }
                     Err(_) => {
-                        return SynthVerdict::NotFound {
-                            candidates_checked: total_checked,
-                            cegis_rounds,
-                        };
+                        return SynthVerdict::NotFound { candidates_checked: total_checked, cegis_rounds };
                     }
                 }
             }
@@ -2152,21 +1974,10 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
                 // CEGIS feedback: add exact counterexample inputs to corpus so every future
                 // candidate violating this point is pruned immediately.
                 let Some(ce_inputs) = extract_ce_param_values(&ce, params, alloc) else {
-                    return SynthVerdict::NotFound {
-                        candidates_checked: total_checked,
-                        cegis_rounds,
-                    };
+                    return SynthVerdict::NotFound { candidates_checked: total_checked, cegis_rounds };
                 };
-                if corpus_contains(
-                    corpus.as_slice(),
-                    num_params,
-                    corpus_len,
-                    ce_inputs.as_slice(),
-                ) {
-                    return SynthVerdict::NotFound {
-                        candidates_checked: total_checked,
-                        cegis_rounds,
-                    };
+                if corpus_contains(corpus.as_slice(), num_params, corpus_len, ce_inputs.as_slice()) {
+                    return SynthVerdict::NotFound { candidates_checked: total_checked, cegis_rounds };
                 }
                 with alloc = alloc {
                     corpus.get_mut().extend_from_slice(ce_inputs.as_slice());
@@ -2309,27 +2120,20 @@ fn fits_cic_budget(f: &CicFn<'_>, id: CicExprId, depth: u32, fuel: &mut u32) -> 
     }
     *fuel -= 1;
     let Some(expr) = f.expr(id) else { return false };
-    let mut child = |arg: CicExprId| {
-        arg.0 < id.0 && fits_cic_budget(f, arg, depth + 1, fuel)
-    };
+    let mut child = |arg: CicExprId| arg.0 < id.0 && fits_cic_budget(f, arg, depth + 1, fuel);
     match expr {
-        CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::IntLit(_)
-        | CicExpr::UintLit(_) => true,
+        CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::IntLit(_) | CicExpr::UintLit(_) => true,
         CicExpr::Trap | CicExpr::Ub => false,
         CicExpr::UnOp { arg, .. } => child(arg),
         CicExpr::BinOp { lhs, rhs, .. } => child(lhs) && child(rhs),
-        CicExpr::Select { cond, then_val, else_val } => {
-            child(cond) && child(then_val) && child(else_val)
-        }
+        CicExpr::Select { cond, then_val, else_val } => child(cond) && child(then_val) && child(else_val),
     }
 }
 
 #[inline]
 const fn low_u64_of_i128(val: i128) -> u64 {
     let bytes = val.to_le_bytes();
-    u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ])
+    u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
 }
 
 fn infer_cic_bv_ty(spec_fn: &CicFn<'_>, id: CicExprId, depth: u32) -> Option<CicTy> {
@@ -2341,16 +2145,12 @@ fn infer_cic_bv_ty(spec_fn: &CicFn<'_>, id: CicExprId, depth: u32) -> Option<Cic
         CicExpr::Param(p) => spec_fn.params.as_slice().get(idx(p)).map(|param| param.ty),
         CicExpr::Result => Some(spec_fn.ret_ty),
         CicExpr::IntLit(_) | CicExpr::UintLit(_) => None,
-        CicExpr::UnOp { op: CicUnOp::Neg | CicUnOp::BitNot, arg } => {
-            infer_cic_bv_ty(spec_fn, arg, depth + 1)
-        }
+        CicExpr::UnOp { op: CicUnOp::Neg | CicUnOp::BitNot, arg } => infer_cic_bv_ty(spec_fn, arg, depth + 1),
         CicExpr::BinOp { op, lhs, rhs } if !op.returns_bool() => {
-            infer_cic_bv_ty(spec_fn, lhs, depth + 1)
-                .or_else(|| infer_cic_bv_ty(spec_fn, rhs, depth + 1))
+            infer_cic_bv_ty(spec_fn, lhs, depth + 1).or_else(|| infer_cic_bv_ty(spec_fn, rhs, depth + 1))
         }
         CicExpr::Select { then_val, else_val, .. } => {
-            infer_cic_bv_ty(spec_fn, then_val, depth + 1)
-                .or_else(|| infer_cic_bv_ty(spec_fn, else_val, depth + 1))
+            infer_cic_bv_ty(spec_fn, then_val, depth + 1).or_else(|| infer_cic_bv_ty(spec_fn, else_val, depth + 1))
         }
         CicExpr::BoolLit(_)
         | CicExpr::UnOp { op: CicUnOp::Not, .. }
@@ -2369,9 +2169,7 @@ fn is_cic_bool_expr(spec_fn: &CicFn<'_>, id: CicExprId, depth: u32) -> bool {
     };
     match expr {
         CicExpr::BoolLit(_) => true,
-        CicExpr::Param(p) => {
-            spec_fn.params.as_slice().get(idx(p)).is_some_and(|param| param.ty.is_bool())
-        }
+        CicExpr::Param(p) => spec_fn.params.as_slice().get(idx(p)).is_some_and(|param| param.ty.is_bool()),
         CicExpr::Result => spec_fn.ret_ty.is_bool(),
         CicExpr::UnOp { op: CicUnOp::Not, .. } => true,
         CicExpr::UnOp { op: CicUnOp::BitNot, arg } => is_cic_bool_expr(spec_fn, arg, depth + 1),
@@ -2382,8 +2180,7 @@ fn is_cic_bool_expr(spec_fn: &CicFn<'_>, id: CicExprId, depth: u32) -> bool {
                     && is_cic_bool_expr(spec_fn, rhs, depth + 1))
         }
         CicExpr::Select { then_val, else_val, .. } => {
-            is_cic_bool_expr(spec_fn, then_val, depth + 1)
-                || is_cic_bool_expr(spec_fn, else_val, depth + 1)
+            is_cic_bool_expr(spec_fn, then_val, depth + 1) || is_cic_bool_expr(spec_fn, else_val, depth + 1)
         }
         CicExpr::IntLit(_)
         | CicExpr::UintLit(_)
@@ -2393,13 +2190,7 @@ fn is_cic_bool_expr(spec_fn: &CicFn<'_>, id: CicExprId, depth: u32) -> bool {
     }
 }
 
-fn lower_signed_div_or_rem(
-    b: &mut BvBuilder<'_>,
-    lhs: BvId,
-    rhs: BvId,
-    width: u8,
-    is_rem: bool,
-) -> BvId {
+fn lower_signed_div_or_rem(b: &mut BvBuilder<'_>, lhs: BvId, rhs: BvId, width: u8, is_rem: bool) -> BvId {
     let zero = b.bv_const(0, width);
     let lhs_neg = b.cmp(BvCmp::Slt, lhs, zero);
     let rhs_neg = b.cmp(BvCmp::Slt, rhs, zero);
@@ -2498,21 +2289,10 @@ fn lower_cic_bv(
                 CicBinOp::BitXor => b.bv_bin(BvBinOp::BitXor, lv, rv),
                 CicBinOp::Shl => b.bv_bin(BvBinOp::Shl, lv, rv),
                 CicBinOp::Shr => {
-                    if is_signed {
-                        b.bv_bin(BvBinOp::AShr, lv, rv)
-                    } else {
-                        b.bv_bin(BvBinOp::LShr, lv, rv)
-                    }
+                    if is_signed { b.bv_bin(BvBinOp::AShr, lv, rv) } else { b.bv_bin(BvBinOp::LShr, lv, rv) }
                 }
-                CicBinOp::Eq
-                | CicBinOp::Ne
-                | CicBinOp::Lt
-                | CicBinOp::Le
-                | CicBinOp::Gt
-                | CicBinOp::Ge
-                | CicBinOp::And
-                | CicBinOp::Or
-                | CicBinOp::Implies => return None,
+                CicBinOp::Eq | CicBinOp::Ne | CicBinOp::Lt | CicBinOp::Le | CicBinOp::Gt | CicBinOp::Ge
+                | CicBinOp::And | CicBinOp::Or | CicBinOp::Implies => return None,
             };
             Some(out)
         }
@@ -2577,12 +2357,7 @@ fn lower_cic_pred(
                 let rp = lower_cic_pred(spec_fn, rhs, b, params, result, depth + 1)?;
                 Some(b.pred_xor(lp, rp))
             }
-            CicBinOp::Eq
-            | CicBinOp::Ne
-            | CicBinOp::Lt
-            | CicBinOp::Le
-            | CicBinOp::Gt
-            | CicBinOp::Ge => {
+            CicBinOp::Eq | CicBinOp::Ne | CicBinOp::Lt | CicBinOp::Le | CicBinOp::Gt | CicBinOp::Ge => {
                 let lhs_bool = is_cic_bool_expr(spec_fn, lhs, depth + 1);
                 let rhs_bool = is_cic_bool_expr(spec_fn, rhs, depth + 1);
                 if lhs_bool && rhs_bool {
@@ -2601,10 +2376,9 @@ fn lower_cic_pred(
                             let not_r = b.pred_not(rp);
                             b.pred_and(lp, not_r)
                         }
-                        CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div
-                        | CicBinOp::Rem | CicBinOp::Shl | CicBinOp::Shr | CicBinOp::BitAnd
-                        | CicBinOp::BitOr | CicBinOp::BitXor | CicBinOp::And | CicBinOp::Or
-                        | CicBinOp::Implies => return None,
+                        CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div | CicBinOp::Rem
+                        | CicBinOp::Shl | CicBinOp::Shr | CicBinOp::BitAnd | CicBinOp::BitOr | CicBinOp::BitXor
+                        | CicBinOp::And | CicBinOp::Or | CicBinOp::Implies => return None,
                     };
                     return Some(out);
                 }
@@ -2621,30 +2395,31 @@ fn lower_cic_pred(
                 let cmp = match op {
                     CicBinOp::Eq => BvCmp::Eq,
                     CicBinOp::Ne => BvCmp::Ne,
-                    CicBinOp::Lt => {
-                        if is_signed { BvCmp::Slt } else { BvCmp::Ult }
-                    }
-                    CicBinOp::Le => {
-                        if is_signed { BvCmp::Sle } else { BvCmp::Ule }
-                    }
-                    CicBinOp::Gt => {
-                        if is_signed { BvCmp::Sgt } else { BvCmp::Ugt }
-                    }
-                    CicBinOp::Ge => {
-                        if is_signed { BvCmp::Sge } else { BvCmp::Uge }
-                    }
-                    CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div
-                    | CicBinOp::Rem | CicBinOp::Shl | CicBinOp::Shr | CicBinOp::BitAnd
-                    | CicBinOp::BitOr | CicBinOp::BitXor | CicBinOp::And | CicBinOp::Or
-                    | CicBinOp::Implies => return None,
+                    CicBinOp::Lt => if is_signed { BvCmp::Slt } else { BvCmp::Ult },
+                    CicBinOp::Le => if is_signed { BvCmp::Sle } else { BvCmp::Ule },
+                    CicBinOp::Gt => if is_signed { BvCmp::Sgt } else { BvCmp::Ugt },
+                    CicBinOp::Ge => if is_signed { BvCmp::Sge } else { BvCmp::Uge },
+                    CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div | CicBinOp::Rem | CicBinOp::Shl
+                    | CicBinOp::Shr | CicBinOp::BitAnd | CicBinOp::BitOr | CicBinOp::BitXor | CicBinOp::And
+                    | CicBinOp::Or | CicBinOp::Implies => return None,
                 };
                 Some(b.cmp(cmp, lv, rv))
             }
-            CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div
-            | CicBinOp::Rem | CicBinOp::Shl | CicBinOp::Shr => None,
+            CicBinOp::Add
+            | CicBinOp::Sub
+            | CicBinOp::Mul
+            | CicBinOp::Div
+            | CicBinOp::Rem
+            | CicBinOp::Shl
+            | CicBinOp::Shr => None,
         },
-        CicExpr::Param(_) | CicExpr::Result | CicExpr::IntLit(_) | CicExpr::UintLit(_)
-        | CicExpr::UnOp { op: CicUnOp::Neg, .. } | CicExpr::Trap | CicExpr::Ub => None,
+        CicExpr::Param(_)
+        | CicExpr::Result
+        | CicExpr::IntLit(_)
+        | CicExpr::UintLit(_)
+        | CicExpr::UnOp { op: CicUnOp::Neg, .. }
+        | CicExpr::Trap
+        | CicExpr::Ub => None,
     }
 }
 
@@ -2666,56 +2441,69 @@ impl<'f, 's, 'a> DynamicBvSpec<'f, 's, 'a> {
     /// Verifies that the return type and all parameters are fixed-width integers (`1..=64` bits),
     /// that at least one `ensures` clause exists, and that every `requires` and `ensures`
     /// predicate lowers cleanly into [`BvBuilder`].
-    pub fn try_from_cic(spec_fn: &'f CicFn<'s>) -> Result<Self, Guarded<'a, String>>
-    using alloc: Alloc<'a>
-    {
+    pub fn try_from_cic(spec_fn: &'f CicFn<'s>) -> Result<Self, Guarded<'a, String>> using alloc: Alloc<'a> {
         let Some(out_width) = spec_fn.ret_ty.bit_width() else {
-            return Err(format_scratch(alloc, format_args!(
-                "dynamic cegis `{}` requires fixed-width integer return type, got {:?}",
-                spec_fn.name.as_str(),
-                spec_fn.ret_ty
-            )));
+            return Err(format_scratch(
+                alloc,
+                format_args!(
+                    "dynamic cegis `{}` requires fixed-width integer return type, got {:?}",
+                    spec_fn.name.as_str(),
+                    spec_fn.ret_ty
+                ),
+            ));
         };
         if out_width == 0 || out_width > 64 {
-            return Err(format_scratch(alloc, format_args!(
-                "dynamic cegis `{}` return bit-width {out_width} out of range 1..=64",
-                spec_fn.name.as_str()
-            )));
+            return Err(format_scratch(
+                alloc,
+                format_args!(
+                    "dynamic cegis `{}` return bit-width {out_width} out of range 1..=64",
+                    spec_fn.name.as_str()
+                ),
+            ));
         }
         if spec_fn.ensures.is_empty() {
-            return Err(format_scratch(alloc, format_args!(
-                "dynamic cegis `{}` requires at least one `ensures` postcondition",
-                spec_fn.name.as_str()
-            )));
+            return Err(format_scratch(
+                alloc,
+                format_args!("dynamic cegis `{}` requires at least one `ensures` postcondition", spec_fn.name.as_str()),
+            ));
         }
 
         let mut fuel = 65_536;
         for clauses in [spec_fn.requires.as_slice(), spec_fn.ensures.as_slice()] {
             for &id in clauses {
                 if !fits_cic_budget(spec_fn, id, 0, &mut fuel) {
-                    return Err(format_scratch(alloc, format_args!(
-                        "dynamic cegis `{}` invalid or oversized contract expression {id:?}",
-                        spec_fn.name.as_str()
-                    )));
+                    return Err(format_scratch(
+                        alloc,
+                        format_args!(
+                            "dynamic cegis `{}` invalid or oversized contract expression {id:?}",
+                            spec_fn.name.as_str()
+                        ),
+                    ));
                 }
             }
         }
         let mut params = guard(Vec::with_capacity(spec_fn.params.len().min(1024)), alloc);
         for param in spec_fn.params.as_slice() {
             let Some(w) = param.ty.bit_width() else {
-                return Err(format_scratch(alloc, format_args!(
-                    "dynamic cegis `{}` parameter `{}` must be fixed-width integer, got {:?}",
-                    spec_fn.name.as_str(),
-                    param.name,
-                    param.ty
-                )));
+                return Err(format_scratch(
+                    alloc,
+                    format_args!(
+                        "dynamic cegis `{}` parameter `{}` must be fixed-width integer, got {:?}",
+                        spec_fn.name.as_str(),
+                        param.name,
+                        param.ty
+                    ),
+                ));
             };
             if w == 0 || w > 64 {
-                return Err(format_scratch(alloc, format_args!(
-                    "dynamic cegis `{}` parameter `{}` bit-width {w} out of range 1..=64",
-                    spec_fn.name.as_str(),
-                    param.name
-                )));
+                return Err(format_scratch(
+                    alloc,
+                    format_args!(
+                        "dynamic cegis `{}` parameter `{}` bit-width {w} out of range 1..=64",
+                        spec_fn.name.as_str(),
+                        param.name
+                    ),
+                ));
             }
             params.get_mut().push((param.name, w));
         }
@@ -2730,9 +2518,12 @@ impl<'f, 's, 'a> DynamicBvSpec<'f, 's, 'a> {
         let ens = spec.ensures(&mut trial_b, trial_params.as_slice(), trial_res);
         trial_b.add_assume(req);
         trial_b.set_goal(ens);
-        validate_builder(&trial_b, |why| format_scratch(alloc, format_args!(
-            "dynamic cegis `{}` could not lower contract: {why}", spec_fn.name.as_str()
-        )))?;
+        validate_builder(&trial_b, |why| {
+            format_scratch(
+                alloc,
+                format_args!("dynamic cegis `{}` could not lower contract: {why}", spec_fn.name.as_str()),
+            )
+        })?;
         Ok(spec)
     }
 }
@@ -2786,11 +2577,7 @@ impl<'f, 's, 'a> SynthSpec for DynamicBvSpec<'f, 's, 'a> {
 /// Synthesize a provably-correct bitvector implementation + fresh-checked LRAT proof +
 /// `BLAZE-PCC-V1` [`VerifiedArtifact`] directly from a parsed [`CicFn`] whose `requires` /
 /// `ensures` define the contract (ignoring its body, e.g. `todo!()`).
-pub fn synthesize_cic_spec<'a>(
-    spec_fn: &CicFn<'_>,
-    opts: CegisOpts,
-    alloc: Alloc<'a>,
-) -> SynthVerdict<'a> {
+pub fn synthesize_cic_spec<'a>(spec_fn: &CicFn<'_>, opts: CegisOpts, alloc: Alloc<'a>) -> SynthVerdict<'a> {
     let checked = with alloc = alloc { DynamicBvSpec::try_from_cic(spec_fn) };
     let Ok(dyn_spec) = checked else {
         return SynthVerdict::NotFound { candidates_checked: 0, cegis_rounds: 0 };
@@ -2853,13 +2640,7 @@ mod tests {
             and_all(b, &[c1, c2, le])
         }
 
-        fn step(
-            &self,
-            b: &mut BvBuilder<'_>,
-            state: &[BvId],
-            event: &[BvId],
-            next_state: &[BvId],
-        ) -> PredId {
+        fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId {
             let len = state[0];
             let cap = state[1];
             let push = event[0];
@@ -2905,14 +2686,8 @@ mod tests {
         match prove_coinductive_invariant(&BoundedRetryMachine, opts, alloc) {
             CoindVerdict::Proved { name, init_cert, step_cert, envelope, verified } => {
                 assert_eq!(name.as_str(), "coind::bounded_retry");
-                assert!(
-                    init_cert.fresh_verified,
-                    "bounded retry init LRAT must be fresh-verified"
-                );
-                assert!(
-                    step_cert.fresh_verified,
-                    "bounded retry step LRAT must be fresh-verified"
-                );
+                assert!(init_cert.fresh_verified, "bounded retry init LRAT must be fresh-verified");
+                assert!(step_cert.fresh_verified, "bounded retry step LRAT must be fresh-verified");
                 assert_eq!(envelope.kind, CertKind::CoinductiveLrat);
                 assert_eq!(verified.kind(), CertKind::CoinductiveLrat);
                 assert_eq!(verified.item(), "coind::bounded_retry");
@@ -2941,10 +2716,7 @@ mod tests {
                 }
                 let len_v = len_val.expect("counterexample must include `len`");
                 let cap_v = cap_val.expect("counterexample must include `cap`");
-                assert_eq!(
-                    len_v, cap_v,
-                    "unguarded push breaks `len <= cap` precisely when `len == cap`"
-                );
+                assert_eq!(len_v, cap_v, "unguarded push breaks `len <= cap` precisely when `len == cap`");
             }
             other => panic!("expected StepViolated with len == cap, got {other:?}"),
         }
@@ -2957,14 +2729,7 @@ mod tests {
 
         match synthesize_verified_impl(&MaxU8Spec, opts, alloc) {
             SynthVerdict::Synthesized {
-                name,
-                program,
-                rust_source,
-                cert,
-                envelope,
-                verified,
-                cegis_rounds,
-                ..
+                name, program, rust_source, cert, envelope, verified, cegis_rounds, ..
             } => {
                 assert_eq!(name.as_str(), "cegis::max_u8");
                 assert!(cert.fresh_verified, "max_u8 LRAT certificate must be fresh-verified");
@@ -2982,14 +2747,7 @@ mod tests {
 
         match synthesize_verified_impl(&XorSwapCancelU16Spec, opts, alloc) {
             SynthVerdict::Synthesized {
-                name,
-                program,
-                rust_source,
-                cert,
-                envelope,
-                verified,
-                cegis_rounds,
-                ..
+                name, program, rust_source, cert, envelope, verified, cegis_rounds, ..
             } => {
                 assert_eq!(name.as_str(), "cegis::branchless_xor_swap_cancel_u16");
                 assert!(cert.fresh_verified, "xor_inv LRAT certificate must be fresh-verified");
@@ -3054,13 +2812,7 @@ mod tests {
             and_all(b, &[same, bounded, flag_ok])
         }
 
-        fn step_impl(
-            &self,
-            b: &mut BvBuilder<'_>,
-            s_impl: &[BvId],
-            event: &[BvId],
-            next_impl: &[BvId],
-        ) -> PredId {
+        fn step_impl(&self, b: &mut BvBuilder<'_>, s_impl: &[BvId], event: &[BvId], next_impl: &[BvId]) -> PredId {
             let count = s_impl[0];
             let full = s_impl[1];
             let inc = event[0];
@@ -3082,13 +2834,7 @@ mod tests {
             b.pred_and(eq_c, eq_f)
         }
 
-        fn step_spec(
-            &self,
-            b: &mut BvBuilder<'_>,
-            s_spec: &[BvId],
-            event: &[BvId],
-            next_spec: &[BvId],
-        ) -> PredId {
+        fn step_spec(&self, b: &mut BvBuilder<'_>, s_spec: &[BvId], event: &[BvId], next_spec: &[BvId]) -> PredId {
             let count = s_spec[0];
             let inc = event[0];
             let one8 = b.bv_const(1, 8);
@@ -3161,9 +2907,8 @@ mod tests {
                 assert_eq!(verified.item(), "coind::pipeline_stage");
                 assert_eq!(verified.effects(), EffectManifest::pure_total());
                 assert!(verified.checked_steps() >= 3);
-                let replay = crate::pcc::verify_k_induction_wire(
-                    verified.wire(), &EffectManifest::pure_total(), alloc,
-                ).unwrap_or_else(|err| panic!("pipeline replay failed: {err:?}"));
+                let replay = crate::pcc::verify_k_induction_wire(verified.wire(), &EffectManifest::pure_total(), alloc)
+                    .unwrap_or_else(|err| panic!("pipeline replay failed: {err:?}"));
                 assert_eq!(replay.envelope_blake3(), verified.envelope_blake3());
                 assert_eq!(replay.checked_steps(), verified.checked_steps());
                 crate::pcc::assert_k2_integrity(&envelope, alloc);
@@ -3202,13 +2947,7 @@ mod tests {
             b.cmp(BvCmp::Ult, state[0], two)
         }
 
-        fn step(
-            &self,
-            b: &mut BvBuilder<'_>,
-            state: &[BvId],
-            _event: &[BvId],
-            next_state: &[BvId],
-        ) -> PredId {
+        fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], _event: &[BvId], next_state: &[BvId]) -> PredId {
             let one = b.bv_const(1, 8);
             let next = b.bv_bin(BvBinOp::Add, state[0], one);
             b.cmp(BvCmp::Eq, next_state[0], next)
@@ -3271,13 +3010,7 @@ mod tests {
             CountdownProgressMachine.invariant(b, state)
         }
 
-        fn step(
-            &self,
-            b: &mut BvBuilder<'_>,
-            state: &[BvId],
-            event: &[BvId],
-            next_state: &[BvId],
-        ) -> PredId {
+        fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId {
             let retries = state[0];
             let max_retries = state[1];
             let stall = event[0];
@@ -3380,14 +3113,7 @@ mod tests {
 
         match synthesize_cic_spec(&func, opts, alloc) {
             SynthVerdict::Synthesized {
-                name,
-                program,
-                rust_source,
-                cert,
-                envelope,
-                verified,
-                cegis_rounds,
-                ..
+                name, program, rust_source, cert, envelope, verified, cegis_rounds, ..
             } => {
                 assert_eq!(name.as_str(), "max_u8");
                 assert!(cert.fresh_verified, "dynamic CEGIS LRAT cert must be fresh-verified");

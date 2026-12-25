@@ -113,8 +113,7 @@ pub struct SshConfig<'a> {
 impl<'a> SshConfig<'a> {
     /// Resolve effective OpenSSH parameters for `alias` (first matching directive wins per OpenSSH).
     /// An invalid or overlong alias yields an empty alias and no resolved fields.
-    pub fn resolve(&self, alias: &str) -> Result<ResolvedHost<'a>, AllocFailure>
-    using alloc: Alloc<'a> {
+    pub fn resolve(&self, alias: &str) -> Result<ResolvedHost<'a>, AllocFailure> using alloc: Alloc<'a> {
         self.resolve_fields(alias, true)
     }
 
@@ -131,8 +130,7 @@ impl<'a> SshConfig<'a> {
         }
     }
 
-    fn resolve_fields(&self, alias: &str, full: bool) -> Result<ResolvedHost<'a>, AllocFailure>
-    using alloc: Alloc<'a> {
+    fn resolve_fields(&self, alias: &str, full: bool) -> Result<ResolvedHost<'a>, AllocFailure> using alloc: Alloc<'a> {
         let mut out = Self::unresolved();
         if !valid_host(alias, false) {
             return Ok(out);
@@ -186,8 +184,7 @@ impl<'a> SshConfig<'a> {
         }
     }
 
-    fn try_list_hosts(&self, limit: usize) -> Result<List<'a, HostSummary<'a>>, AllocFailure>
-    using alloc: Alloc<'a> {
+    fn try_list_hosts(&self, limit: usize) -> Result<List<'a, HostSummary<'a>>, AllocFailure> using alloc: Alloc<'a> {
         let mut out = List::new();
         let mut seen = Guarded::guard(blaze_own::cap::BTreeSet::new());
         for blk in self.blocks.iter() {
@@ -229,14 +226,12 @@ pub fn parse_config<'a>(text: &str, limits: ConfigLimits, alloc: Alloc<'a>) -> S
     }
 }
 
-fn parse<'a>(text: &str, limits: ConfigLimits) -> Result<SshConfig<'a>, AllocFailure>
-using alloc: Alloc<'a> {
+fn parse<'a>(text: &str, limits: ConfigLimits) -> Result<SshConfig<'a>, AllocFailure> using alloc: Alloc<'a> {
     let mut blocks = List::new();
     let mut includes = List::new();
-    if limits.max_files == 0 || text.len() > limits.max_file_bytes
-        || text.lines().any(|line| {
-            line.len() > MAX_LINE_BYTES || line.chars().any(|c| c.is_control() && c != '\t')
-        })
+    if limits.max_files == 0
+        || text.len() > limits.max_file_bytes
+        || text.lines().any(|line| line.len() > MAX_LINE_BYTES || line.chars().any(|c| c.is_control() && c != '\t'))
     {
         return Ok(SshConfig { blocks, includes });
     }
@@ -255,18 +250,25 @@ using alloc: Alloc<'a> {
         };
         if key_raw.eq_ignore_ascii_case("include") {
             // A detached fragment cannot inherit conditional Host or Match scope.
-            if in_match_block || current.as_ref().is_some_and(|blk| {
-                blk.patterns.len() != 1 || !blk.patterns.as_slice().first().is_some_and(|pat| {
-                    !pat.negated && pat.pattern.as_str() == "*"
+            if in_match_block
+                || current.as_ref().is_some_and(|blk| {
+                    blk.patterns.len() != 1
+                        || !blk
+                            .patterns
+                            .as_slice()
+                            .first()
+                            .is_some_and(|pat| !pat.negated && pat.pattern.as_str() == "*")
                 })
-            }) {
+            {
                 continue;
             }
             for tok in split_ssh_tokens(val_raw)?.iter() {
                 let path = tok.as_str();
                 if includes.len() < usize::from(limits.max_files)
-                    && !path.contains('\\') && !path.split('/').any(|part| part == "..")
-                    && !path.starts_with('-') && !path.chars().any(char::is_control)
+                    && !path.contains('\\')
+                    && !path.split('/').any(|part| part == "..")
+                    && !path.starts_with('-')
+                    && !path.chars().any(char::is_control)
                     && path.len() <= 4096
                 {
                     includes.try_push(Text::try_from_str(tok.as_str())?)?;
@@ -292,10 +294,8 @@ using alloc: Alloc<'a> {
                     in_match_block = true;
                     break;
                 }
-                blk.patterns.try_push(HostPattern {
-                    negated: s.starts_with('!'),
-                    pattern: Text::try_from_str(pattern)?,
-                })?;
+                blk.patterns
+                    .try_push(HostPattern { negated: s.starts_with('!'), pattern: Text::try_from_str(pattern)? })?;
             }
             if !in_match_block {
                 current = Some(blk);
@@ -309,10 +309,7 @@ using alloc: Alloc<'a> {
             Some(blk) => blk,
             slot @ None => {
                 let mut global = HostBlock::new();
-                global.patterns.try_push(HostPattern {
-                    negated: false,
-                    pattern: Text::try_from_str("*")?,
-                })?;
+                global.patterns.try_push(HostPattern { negated: false, pattern: Text::try_from_str("*")? })?;
                 slot.insert(global)
             }
         };
@@ -321,8 +318,11 @@ using alloc: Alloc<'a> {
             continue;
         }
         if !key_raw.eq_ignore_ascii_case("proxycommand")
-            && !(key_raw.eq_ignore_ascii_case("identityfile") && val_raw.starts_with('"')
-                && val_raw.ends_with('"') && !val.contains('"') && !val.starts_with('-'))
+            && !(key_raw.eq_ignore_ascii_case("identityfile")
+                && val_raw.starts_with('"')
+                && val_raw.ends_with('"')
+                && !val.contains('"')
+                && !val.starts_with('-'))
             && !valid_atom(val, false)
         {
             continue;
@@ -412,8 +412,7 @@ impl<'a> ConfigLoader<'a> {
         }
     }
 
-    fn try_new(root_text: &str, limits: ConfigLimits) -> Result<Self, AllocFailure>
-    using alloc: Alloc<'a> {
+    fn try_new(root_text: &str, limits: ConfigLimits) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
         let parsed = parse(root_text, limits)?;
         let requests_left = limits.max_files.saturating_sub(1);
         let queue = {
@@ -456,7 +455,8 @@ impl<'a> ConfigLoader<'a> {
             return Ok(LoadStep::NeedInclude(saved));
         }
         while let Some((pattern, depth)) = self.queue.data_mut().pop() {
-            if self.requests_left > 0 && depth <= self.limits.max_include_depth
+            if self.requests_left > 0
+                && depth <= self.limits.max_include_depth
                 && self.files_loaded < self.limits.max_files
             {
                 self.requests_left = self.requests_left.saturating_sub(1);
@@ -536,16 +536,14 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 const MAX_HOST_BYTES: usize = 1024;
 
 fn valid_host(value: &str, pattern: bool) -> bool {
-    value.len() <= MAX_HOST_BYTES && valid_atom(value, pattern)
-        && !value.contains(['@', ',', '/', '~'])
+    value.len() <= MAX_HOST_BYTES && valid_atom(value, pattern) && !value.contains(['@', ',', '/', '~'])
 }
 
 #[blaze::limit(block, io, suspend, positions, state)]
 pub(crate) fn valid_ipv6(value: &str) -> bool {
     // A link-local address can include a numeric scope or an interface name.
     let address = if let Some((address, zone)) = value.split_once('%') {
-        if zone.is_empty() || !zone.bytes().all(|b| b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.' | b'~'))
+        if zone.is_empty() || !zone.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
         {
             return false;
         }
@@ -578,26 +576,24 @@ fn valid_jump_chain(value: &str) -> bool {
         };
         if let Some(rest) = endpoint.strip_prefix('[') {
             let Some((ip, suffix)) = rest.split_once(']') else { return false };
-            return valid_ipv6(ip)
-                && (suffix.is_empty() || suffix.strip_prefix(':').and_then(parse_port).is_some());
+            return valid_ipv6(ip) && (suffix.is_empty() || suffix.strip_prefix(':').and_then(parse_port).is_some());
         }
         if endpoint.contains(['[', ']']) {
             return false;
         }
         if let Some((host, port)) = endpoint.split_once(':') {
-            return (valid_host(host, false) && parse_port(port).is_some())
-                || valid_ipv6(endpoint);
+            return (valid_host(host, false) && parse_port(port).is_some()) || valid_ipv6(endpoint);
         }
         valid_host(endpoint, false)
     })
 }
 
 fn valid_atom(value: &str, pattern: bool) -> bool {
-    !value.is_empty() && !value.starts_with('-')
-        && value.chars().all(|c| {
-            c.is_alphanumeric() || "._-:@%,[]+~/".contains(c)
-                || (pattern && (c == '*' || c == '?'))
-        })
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-:@%,[]+~/".contains(c) || (pattern && (c == '*' || c == '?')))
 }
 
 pub(crate) fn parse_port(value: &str) -> Option<u16> {
@@ -610,8 +606,7 @@ pub(crate) fn parse_port(value: &str) -> Option<u16> {
     }
 }
 
-fn expand_host_tokens<'a>(raw: &str, alias: &str) -> Result<Option<Text<'a>>, AllocFailure>
-using alloc: Alloc<'a> {
+fn expand_host_tokens<'a>(raw: &str, alias: &str) -> Result<Option<Text<'a>>, AllocFailure> using alloc: Alloc<'a> {
     if raw.len() > MAX_HOST_BYTES {
         return Ok(None);
     }
@@ -669,8 +664,7 @@ fn unquote(s: &str) -> &str {
     s.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')).unwrap_or(s)
 }
 
-fn split_ssh_tokens<'a>(raw: &str) -> Result<List<'a, Text<'a>>, AllocFailure>
-using alloc: Alloc<'a> {
+fn split_ssh_tokens<'a>(raw: &str) -> Result<List<'a, Text<'a>>, AllocFailure> using alloc: Alloc<'a> {
     let mut out = List::new();
     // Each token is nonempty and consumes disjoint input, bounding both count and bytes.
     if raw.len() > MAX_LINE_BYTES {
@@ -722,8 +716,10 @@ fn proxy_jump_checks_each_user_host_and_port() {
     assert!(valid_jump_chain("ssh://ops@relay:22,admin@[::1]:2222,db"));
     assert!(valid_jump_chain("SSH://relay:22/,admin@[fe80::1%en0]:2222"));
     assert!(!valid_jump_chain("[fe80::1%]:22"));
-    for bad in ["relay,-option", "ops@-option", "jump,,db", "@db", "u@v@db", "db:0",
-        "db:65536", "db:", "[bad]:22", "db/path", "relay,db\0"] {
+    for bad in [
+        "relay,-option", "ops@-option", "jump,,db", "@db", "u@v@db", "db:0", "db:65536", "db:", "[bad]:22", "db/path",
+        "relay,db\0",
+    ] {
         assert!(!valid_jump_chain(bad));
     }
     let alloc = blaze_own::testing::heap().alloc();

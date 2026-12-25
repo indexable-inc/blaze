@@ -25,11 +25,9 @@ pub(crate) fn parse_items_from_cfg_select<'a>(
     psess: &'a ParseSess,
     mac: &'a ast::MacCall,
 ) -> Result<Vec<ast::Item>, String> {
-    catch_unwind(AssertUnwindSafe(|| {
-        parse_items_from_cfg_select_inner(psess, mac)
-    }))
-    .map_err(|payload| super::cfg_parse_failure("cfg_select!", payload))?
-    .map_err(String::from)
+    catch_unwind(AssertUnwindSafe(|| parse_items_from_cfg_select_inner(psess, mac)))
+        .map_err(|payload| super::cfg_parse_failure("cfg_select!", payload))?
+        .map_err(String::from)
 }
 
 fn parse_items_from_cfg_select_inner<'a>(
@@ -105,13 +103,11 @@ impl PartialEq for &CfgSelectArm {
 
 impl Spanned for CfgSelectArm {
     fn span(&self) -> Span {
-        self.predicate
-            .span()
-            .with_hi(if let Some(comma) = self.trailing_comma {
-                comma.hi()
-            } else {
-                self.expr.span.hi()
-            })
+        self.predicate.span().with_hi(if let Some(comma) = self.trailing_comma {
+            comma.hi()
+        } else {
+            self.expr.span.hi()
+        })
     }
 }
 
@@ -161,10 +157,7 @@ impl CfgSelectArm {
 
 // FIXME(ytmimi) would be nice if rustfmt didn't need to implement parsing logic on its own
 // and could instead just call rustc_attr_parsing::parse_cfg_select, but this is fine for now.
-pub(crate) fn parse_cfg_select_arms(
-    psess: &ParseSess,
-    ts: &TokenStream,
-) -> Option<Vec<CfgSelectArm>> {
+pub(crate) fn parse_cfg_select_arms(psess: &ParseSess, ts: &TokenStream) -> Option<Vec<CfgSelectArm>> {
     let result = catch_unwind(AssertUnwindSafe(|| parse_cfg_select_arms_inner(psess, ts)));
     match result {
         Ok(arms) => arms,
@@ -213,12 +206,7 @@ fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Ve
             None
         };
 
-        let arm = CfgSelectArm {
-            predicate,
-            arrow,
-            expr,
-            trailing_comma,
-        };
+        let arm = CfgSelectArm { predicate, arrow, expr, trailing_comma };
 
         // The double-block rewrite emits only the predicate and body, and
         // reconstructs the arrow and comma. Keep comments in these gaps.

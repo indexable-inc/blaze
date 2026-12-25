@@ -6,9 +6,9 @@ use std::{collections::BTreeSet, format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};
 
+use crate::{SearchError, SearchKey, StaticSearch};
 use blaze_collection_check::plant::Plant;
 use blaze_collection_check::{counted, ensure, no_leaks, planted, under_every_failure};
-use crate::{SearchError, SearchKey, StaticSearch};
 
 fn case(tape: &Tape) -> Result<(), Broke> {
     let alloc = counted();
@@ -18,7 +18,9 @@ fn case(tape: &Tape) -> Result<(), Broke> {
         let spread = 1 + tape.below(8, "spread");
         let mut keys = BTreeSet::new();
         for _ in 0..n {
-            keys.insert(blaze_int::Int::truncate_to::<u32>(tape.below(u64::try_from(n).unwrap_or(1) * spread + 1, "key")));
+            keys.insert(blaze_int::Int::truncate_to::<u32>(
+                tape.below(u64::try_from(n).unwrap_or(1) * spread + 1, "key"),
+            ));
         }
         if tape.one_in(4, "max") {
             keys.insert(<u32 as SearchKey>::MAX);
@@ -38,12 +40,16 @@ fn case(tape: &Tape) -> Result<(), Broke> {
             let xs: &[u32; 8] = chunk.try_into().map_err(|e| Broke::Harness(format!("eight probes: {e}")))?;
             let want: [usize; 8] = xs.map(|x| keys.partition_point(|&k| k < x));
             let got = set.lower_bounds(xs);
-            ensure(got == want, || format!("the lower bounds of {xs:?} are {got:?}, the sorted keys' {want:?} of {}", keys.len()))?;
+            ensure(got == want, || {
+                format!("the lower bounds of {xs:?} are {got:?}, the sorted keys' {want:?} of {}", keys.len())
+            })?;
         }
         for &x in &probes {
             let want = keys.partition_point(|&k| k < x);
             let got = set.lower_bound(x);
-            ensure(got == want, || format!("the lower bound of {x} is {got}, the sorted keys' {want} of {}", keys.len()))?;
+            ensure(got == want, || {
+                format!("the lower bound of {x} is {got}, the sorted keys' {want} of {}", keys.len())
+            })?;
             let rank = keys.binary_search(&x).ok();
             ensure(set.contains(x) == rank.is_some(), || format!("contains {x} said wrong"))?;
             ensure(set.rank(x) == rank, || format!("rank of {x} said wrong"))?;

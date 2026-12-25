@@ -26,8 +26,8 @@ use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
 
 use crate::callback;
-use harness_proto::OwnedVec;
 use crate::host::{self, Al, Cmd, Host};
+use harness_proto::OwnedVec;
 
 // SAFETY: framework linkage only, no foreign functions declared here.
 #[link(name = "CoreLocation", kind = "framework")]
@@ -177,7 +177,13 @@ fn manager() -> Result<Retained<AnyObject>, Refusal> {
     }
     let kept = manager.clone();
     host::with("keeping the locator", move |h| {
-        h.locator = Some(Locator { manager: kept, _delegate: delegate, waiting: OwnedVec::new_in(h.alloc()), timers: 0, asked: false });
+        h.locator = Some(Locator {
+            manager: kept,
+            _delegate: delegate,
+            waiting: OwnedVec::new_in(h.alloc()),
+            timers: 0,
+            asked: false,
+        });
     })
     .ok_or(Refusal::NotRunning)?;
     Ok(manager)
@@ -208,7 +214,8 @@ pub fn request(conn: u64, req: u64) {
         l.timers = l.timers.saturating_add(1);
         l.waiting.push((conn, req));
         Some((l.waiting.len() == 1, h.poster()))
-    }).flatten() else {
+    })
+    .flatten() else {
         return;
     };
     let spawned = std::thread::Builder::new().name("harness-browser.location-wait".into()).spawn(move || {
@@ -233,13 +240,16 @@ pub fn request(conn: u64, req: u64) {
 /// Ask for the fix, or for the person's leave first, or refuse everyone waiting: by what macOS has been told.
 fn ask(manager: &AnyObject) {
     // SAFETY: +locationServicesEnabled and -authorizationStatus (an int enum) on a live manager.
-    let (on, status): (bool, i32) = unsafe { (msg_send![manager.class(), locationServicesEnabled], msg_send![manager, authorizationStatus]) };
+    let (on, status): (bool, i32) =
+        unsafe { (msg_send![manager.class(), locationServicesEnabled], msg_send![manager, authorizationStatus]) };
     if !on {
         return fail(&Refusal::ServicesOff);
     }
     match status {
         NOT_DETERMINED => {
-            let asked = host::with("asking for leave", |h| h.locator.as_mut().is_some_and(|l| core::mem::replace(&mut l.asked, true)));
+            let asked = host::with("asking for leave", |h| {
+                h.locator.as_mut().is_some_and(|l| core::mem::replace(&mut l.asked, true))
+            });
             if asked == Some(false) {
                 // SAFETY: -requestWhenInUseAuthorization on a live manager. macOS shows its question; the answer comes
                 // as locationManagerDidChangeAuthorization:, which asks again.
@@ -320,7 +330,9 @@ extern "C-unwind" fn did_update(_this: &AnyObject, _cmd: Sel, _manager: *mut Any
             })
         };
         // A negative or non-finite accuracy or out-of-range coordinate is not a valid fix.
-        let Some((at, accuracy, altitude, vertical, secs)) = fix.filter(|f| valid_fix(f.0.latitude, f.0.longitude, f.1, f.4)) else {
+        let Some((at, accuracy, altitude, vertical, secs)) =
+            fix.filter(|f| valid_fix(f.0.latitude, f.0.longitude, f.1, f.4))
+        else {
             return fail(&Refusal::NoValidFix);
         };
         // Truncate in milliseconds before conversion. Rounding seconds to nanoseconds first
@@ -336,7 +348,8 @@ extern "C-unwind" fn did_update(_this: &AnyObject, _cmd: Sel, _manager: *mut Any
                         latitude: at.latitude,
                         longitude: at.longitude,
                         accuracy_m: accuracy,
-                        altitude_m: (vertical.is_finite() && vertical > 0.0 && altitude.is_finite()).then_some(altitude),
+                        altitude_m: (vertical.is_finite() && vertical > 0.0 && altitude.is_finite())
+                            .then_some(altitude),
                         at_ms,
                     },
                 );
@@ -360,7 +373,8 @@ extern "C-unwind" fn did_fail(_this: &AnyObject, _cmd: Sel, _manager: *mut AnyOb
 extern "C-unwind" fn did_change(_this: &AnyObject, _cmd: Sel, manager: *mut AnyObject) {
     callback((), || {
         // Called once when the manager is made, and again when the person answers: only someone waiting makes it ask.
-        let anyone = host::with("checking the location requests", |h| h.locator.as_ref().is_some_and(|l| !l.waiting.is_empty()));
+        let anyone =
+            host::with("checking the location requests", |h| h.locator.as_ref().is_some_and(|l| !l.waiting.is_empty()));
         if anyone == Some(true) && !manager.is_null() {
             // SAFETY: the live manager Core Location handed its delegate.
             ask(unsafe { &*manager });

@@ -31,8 +31,8 @@ use super::{
     run::{ChannelError, Message, PREFIX, Reaped, RunChild, RunWaited, whole_messages},
 };
 use blaze_int::{Int, idx};
-use blaze_stop::Stopped;
 use blaze_process_effects::{ProcId, RunError, RunFault, RunStep};
+use blaze_stop::Stopped;
 
 /// The longest a piece of a message takes to arrive after the one before it.
 pub const MOST_DELAY: Duration = Duration::from_millis(3);
@@ -137,9 +137,10 @@ impl<'s> SimChild<'s> {
             return None;
         }
         match self.acts.get(self.next)? {
-            Act::Send { after, .. } | Act::Exit { after, .. } | Act::Signal { after, .. } | Act::DieMidMessage { after, .. } => {
-                Some(self.since.saturating_add(*after))
-            }
+            Act::Send { after, .. }
+            | Act::Exit { after, .. }
+            | Act::Signal { after, .. }
+            | Act::DieMidMessage { after, .. } => Some(self.since.saturating_add(*after)),
             Act::Await { answers } if self.answers >= *answers => Some(self.since),
             Act::Await { .. } | Act::Hang => None,
         }
@@ -206,7 +207,13 @@ impl<'s> SimChild<'s> {
     /// model refuses (a wait with no deadline is the bug the deadline exists for).
     fn until(&self, step: RunStep, deadline: Deadline) -> Result<Duration, RunError> {
         match deadline == Deadline::NEVER {
-            true => Err(self.error(step, RunFault::Stopped(Stopped::Deadline { span: "blaze_process sim child: no deadline", at: deadline.get() }))),
+            true => Err(self.error(
+                step,
+                RunFault::Stopped(Stopped::Deadline {
+                    span: "blaze_process sim child: no deadline",
+                    at: deadline.get(),
+                }),
+            )),
             false => Ok(deadline.get()),
         }
     }
@@ -269,7 +276,9 @@ impl SimChild<'_> {
             if self.ended.is_some() {
                 return match into.is_empty() {
                     true => Ok(Message::Closed),
-                    false => Err(self.error(RunStep::Recv, RunFault::Channel(ChannelError::Torn { have: into.len(), want }))),
+                    false => {
+                        Err(self.error(RunStep::Recv, RunFault::Channel(ChannelError::Torn { have: into.len(), want })))
+                    }
                 };
             }
             match self.due() {
@@ -290,7 +299,9 @@ impl SimChild<'_> {
         }
         let whole = whole_messages(bytes);
         if whole != bytes.len() {
-            return Err(self.error(RunStep::Send, RunFault::Channel(ChannelError::NotWhole { at: whole, of: bytes.len() })));
+            return Err(
+                self.error(RunStep::Send, RunFault::Channel(ChannelError::NotWhole { at: whole, of: bytes.len() }))
+            );
         }
         let mut at = 0;
         while let [a, b, c, d, ..] = &bytes[at..] {

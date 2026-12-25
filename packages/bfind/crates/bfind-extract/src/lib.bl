@@ -31,13 +31,12 @@ pub mod pdf;
 mod tests;
 
 pub use code::{
-    CodeExtractConfig, CodeLang, CodeSymbol, DEFAULT_MAX_CODE_BYTES, DEFAULT_MAX_SYMBOLS,
-    SymbolKind, extract_code_symbols, extract_code_symbols_with_config,
+    CodeExtractConfig, CodeLang, CodeSymbol, DEFAULT_MAX_CODE_BYTES, DEFAULT_MAX_SYMBOLS, SymbolKind,
+    extract_code_symbols, extract_code_symbols_with_config,
 };
 pub use media::{
-    Cue, ImageMetadata, MediaError, MediaMetadata, TextEntry, cosine_similarity,
-    extract_image_metadata, extract_mp4_metadata,
-    extract_video_metadata, extract_webm_metadata, format_timestamp_ms, parse_subtitles,
+    Cue, ImageMetadata, MediaError, MediaMetadata, TextEntry, cosine_similarity, extract_image_metadata,
+    extract_mp4_metadata, extract_video_metadata, extract_webm_metadata, format_timestamp_ms, parse_subtitles,
     visual_descriptor_rgba,
 };
 pub use pdf::{PdfDoc, PdfLimits, PdfWarning, extract_pdf};

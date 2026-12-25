@@ -12,9 +12,17 @@ use alloc::{boxed::Box, sync::Arc};
 use blaze_core::wait::Deadline;
 use blaze_mem::{Frame, Tag};
 
-use super::{NotAWorker, PoolWorker, TaskWhy, THREAD_PREFIX, isolate, threads::{Plants, Topology}};
-use crate::{Cx, io::{Io, Limits, NativeWorld}, mem::TASK_FRAME, rt::pool};
+use super::{
+    NotAWorker, PoolWorker, THREAD_PREFIX, TaskWhy, isolate,
+    threads::{Plants, Topology},
+};
 use crate::io::Exit;
+use crate::{
+    Cx,
+    io::{Io, Limits, NativeWorld},
+    mem::TASK_FRAME,
+    rt::pool,
+};
 
 fn sim_cx() -> Cx {
     Io::sim(7).cx(Duration::from_secs(5), TASK_FRAME).expect("a root context")
@@ -57,7 +65,8 @@ fn a_payload_that_is_not_text_says_so() {
 #[test]
 fn an_exit_is_passed_on() {
     let cx = sim_cx();
-    let outer = catch_unwind(AssertUnwindSafe(|| isolate(&cx, |_| -> () { resume_unwind(Box::new(Exit { status: 4 })) })));
+    let outer =
+        catch_unwind(AssertUnwindSafe(|| isolate(&cx, |_| -> () { resume_unwind(Box::new(Exit { status: 4 })) })));
     let payload = outer.err().expect("the exit unwound past isolate");
     assert_eq!(payload.downcast_ref::<Exit>().map(|exit| exit.status), Some(4));
 }

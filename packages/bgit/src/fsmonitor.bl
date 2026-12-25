@@ -19,12 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blaze_core::{
-    Completion, Cursor, DirName, Done, Driver, Effect, Native, Tag, wait::Deadline,
-};
+use blaze_core::{Completion, Cursor, DirName, Done, Driver, Effect, Native, Tag, wait::Deadline};
 use blaze_git::{
-    ChangeKind, ChangedSample, Detail, FileStatus, Head, PromptStatus, RepoState, ShortOid,
-    StatusCounts, StatusEntry, StatusOpts, Truncated, Upstream, WorktreeKind,
+    ChangeKind, ChangedSample, Detail, FileStatus, Head, PromptStatus, RepoState, ShortOid, StatusCounts, StatusEntry,
+    StatusOpts, Truncated, Upstream, WorktreeKind,
     guarded::{Scratch, Text},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
@@ -108,9 +106,7 @@ pub(crate) fn compute_meta_stamp(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(fs_err(FsOp::ReadStateFile, &head_path)(e)),
     };
-    let head_ref = head_text
-        .as_deref()
-        .and_then(|s| s.trim().strip_prefix("ref:").map(|r| r.trim().to_owned()));
+    let head_ref = head_text.as_deref().and_then(|s| s.trim().strip_prefix("ref:").map(|r| r.trim().to_owned()));
     // A symbolic HEAD's branch lives in the common dir, or (per-worktree refs) in the git dir.
     let head_ref_sig = match head_ref {
         Some(rel) if !crate::disk::valid_ref_name(&rel) => {
@@ -192,11 +188,7 @@ impl CachedPromptStatus {
             oid: u.oid,
             divergence: u.divergence,
         });
-        let changed_samples = s
-            .changed_samples
-            .iter()
-            .map(|c| (c.path.as_str().to_owned(), c.kind))
-            .collect();
+        let changed_samples = s.changed_samples.iter().map(|c| (c.path.as_str().to_owned(), c.kind)).collect();
         let entries = s
             .entries
             .iter()
@@ -222,11 +214,9 @@ impl CachedPromptStatus {
 
     fn materialize<'a>(&self, want_entries: bool, alloc: Alloc<'a>) -> PromptStatus<'a> {
         let head = match &self.head {
-            CachedHead::Branch { name, oid, short } => Head::Branch {
-                name: Text::from_str_in(name, alloc),
-                oid: *oid,
-                short: *short,
-            },
+            CachedHead::Branch { name, oid, short } => {
+                Head::Branch { name: Text::from_str_in(name, alloc), oid: *oid, short: *short }
+            }
             CachedHead::Detached { oid, short } => Head::Detached { oid: *oid, short: *short },
         };
         let upstream = self.upstream.as_ref().map(|u| Upstream {
@@ -237,14 +227,10 @@ impl CachedPromptStatus {
         });
         let mut changed_samples = Scratch::with_capacity_in(self.changed_samples.len(), alloc);
         for (p, k) in &self.changed_samples {
-            changed_samples
-                .push_in(ChangedSample { path: Text::from_str_in(p, alloc), kind: *k });
+            changed_samples.push_in(ChangedSample { path: Text::from_str_in(p, alloc), kind: *k });
         }
-        let mut entries = if want_entries {
-            Scratch::with_capacity_in(self.entries.len(), alloc)
-        } else {
-            Scratch::new_in(alloc)
-        };
+        let mut entries =
+            if want_entries { Scratch::with_capacity_in(self.entries.len(), alloc) } else { Scratch::new_in(alloc) };
         if want_entries {
             for e in &self.entries {
                 entries.push_in(StatusEntry {
@@ -308,10 +294,7 @@ impl CachedPromptStatus {
                     c.typechanged = c.typechanged.saturating_add(1);
                     ChangeKind::Modified
                 }
-                FileStatus::Unmodified
-                | FileStatus::Added
-                | FileStatus::Untracked
-                | FileStatus::Unmerged => {
+                FileStatus::Unmodified | FileStatus::Added | FileStatus::Untracked | FileStatus::Unmerged => {
                     if e.index == FileStatus::Unmodified {
                         continue;
                     }
@@ -366,23 +349,17 @@ struct RepoMonitor {
 /// subdirectories (Linux io_uring / Windows IOCP).
 #[cfg(any(test, not(target_os = "macos")))]
 fn named_watch_target(root: &Path) -> io::Result<(&Path, DirName, Option<blaze_core::FileName>)> {
-    let parent = root.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "cannot watch filesystem root")
-    })?;
-    let leaf_str = root.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "repository directory name is not valid UTF-8")
-    })?;
+    let parent =
+        root.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cannot watch filesystem root"))?;
+    let leaf_str = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "repository directory name is not valid UTF-8"))?;
     let dir_name = blaze_core::FileName::new(leaf_str).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repository directory name is not a valid FileName",
-        )
+        io::Error::new(io::ErrorKind::InvalidInput, "repository directory name is not a valid FileName")
     })?;
     let watch_leaf = blaze_core::FileName::new(leaf_str).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repository directory name is not a valid FileName",
-        )
+        io::Error::new(io::ErrorKind::InvalidInput, "repository directory name is not a valid FileName")
     })?;
     Ok((parent, DirName::Named(dir_name), Some(watch_leaf)))
 }
@@ -419,8 +396,7 @@ impl RepoMonitor {
         let (driver_root, watch_dir, watch_leaf) = named_watch_target(&root)?;
 
         let mut driver = blaze_core::native(driver_root, 1)?;
-        let mut effects =
-            vec![Effect::Journal { dir: watch_dir, since: Cursor::None, tag: WATCH_TAG }];
+        let mut effects = vec![Effect::Journal { dir: watch_dir, since: Cursor::None, tag: WATCH_TAG }];
         driver.submit(&mut effects);
 
         let deadline = Deadline::at(driver.now() + START_TIMEOUT);
@@ -574,13 +550,10 @@ impl RepoMonitor {
                 self.invalidate_all();
                 return;
             }
-            let is_ignore_or_submod = rel == ".gitignore"
-                || rel.ends_with("/.gitignore")
-                || rel == ".gitmodules"
-                || rel == ".gitattributes";
+            let is_ignore_or_submod =
+                rel == ".gitignore" || rel.ends_with("/.gitignore") || rel == ".gitmodules" || rel == ".gitattributes";
             if let Some(d) = self.diff_baseline.as_mut().filter(|d| !d.needs_full) {
-                let limit = usize::try_from(blaze_git::Limits::SHIPPED.most_worktree_entries)
-                    .unwrap_or(usize::MAX);
+                let limit = usize::try_from(blaze_git::Limits::SHIPPED.most_worktree_entries).unwrap_or(usize::MAX);
                 if d.pending_paths.len() >= limit {
                     d.needs_full = true;
                     d.pending_paths.clear();
@@ -609,7 +582,9 @@ impl RepoMonitor {
             let entries = load_index(root, alloc)?;
             *cached_index = Some(CachedIndex { sig, entries });
         }
-        cached_index.as_ref().map(|ci| &ci.entries)
+        cached_index
+            .as_ref()
+            .map(|ci| &ci.entries)
             .ok_or_else(|| io::Error::other("missing fsmonitor index after load"))
     }
 }
@@ -621,9 +596,7 @@ fn canonical_root(repo_root: &Path) -> io::Result<PathBuf> {
 /// Locks a monitor mutex; a lock poisoned by a panicking holder is an error naming the lock.
 fn lock_named<T>(m: &Mutex<T>, lock: MonitorLock) -> io::Result<MutexGuard<'_, T>> {
     // PoisonError owns a borrowed, non-Send guard. Retain its diagnostic and release the lock.
-    m.lock().map_err(|source| {
-        BgitError::MonitorLockPoisoned { lock, cause: source.to_string() }.into()
-    })
+    m.lock().map_err(|source| BgitError::MonitorLockPoisoned { lock, cause: source.to_string() }.into())
 }
 
 /// The monitor for `repo_root`. `Ok(None)` means no monitor was started for it (one-shot CLI
@@ -725,10 +698,7 @@ pub(crate) enum DiffFastPath<'a> {
 /// an FSEvents overflow, when there is no index file, or when the index file changed since the
 /// last scan: each is "the monitor cannot answer", and the caller runs the full scan. A failed
 /// journal flush, index read or poisoned lock is an error.
-pub(crate) fn try_diff_candidates<'a>(
-    repo_root: &Path,
-    alloc: Alloc<'a>,
-) -> io::Result<Option<DiffFastPath<'a>>> {
+pub(crate) fn try_diff_candidates<'a>(repo_root: &Path, alloc: Alloc<'a>) -> io::Result<Option<DiffFastPath<'a>>> {
     let Some(watch) = get_watch(repo_root)? else {
         return Ok(None);
     };
@@ -853,11 +823,7 @@ fn check_tracked_worktree_status(repo_root: &Path, e: &WritableIndexEntry) -> io
             Err(err) => return gone_or_err(err),
         }
     };
-    Ok(if oid_of(ObjectKind::Blob, &bytes) == e.oid {
-        FileStatus::Unmodified
-    } else {
-        FileStatus::Modified
-    })
+    Ok(if oid_of(ObjectKind::Blob, &bytes) == e.oid { FileStatus::Unmodified } else { FileStatus::Modified })
 }
 
 /// Attempts an O(dirty) `bgit status` lookup using the active FSEvents watch.
@@ -921,10 +887,10 @@ pub(crate) fn try_cached_status<'a>(
         return Ok(None);
     };
     let idx = RepoMonitor::index_for_sig(cached_index, root, index_sig, alloc)?;
-    let mut updates = LinearGuard::new(
-        with alloc = alloc { CapVec::with_capacity(base.pending_paths.len()) },
-        move |v| v.drop_with(alloc),
-    );
+    let mut updates =
+        LinearGuard::new(with alloc = alloc { CapVec::with_capacity(base.pending_paths.len()) }, move |v| {
+            v.drop_with(alloc)
+        });
     for p in &base.pending_paths {
         let Some(entry) = idx.get(p) else {
             // Newly created untracked file or directory -> full scan.
@@ -936,15 +902,16 @@ pub(crate) fn try_cached_status<'a>(
             return Ok(None);
         }
         let st = check_tracked_worktree_status(root, entry)?;
-        with alloc = alloc { updates.push(st); }
+        with alloc = alloc {
+            updates.push(st);
+        }
     }
 
     // Both the full snapshot and the pending BTreeSet use bytewise path order.
     // Validate before touching the snapshot, then merge in a single pass.
     let old = &mut base.snapshot.entries;
     if base.pending_paths.iter().any(|path| {
-        old.binary_search_by(|e| e.path.cmp(path))
-            .is_ok_and(|i| old.get(i).map_or(true, |entry| entry.unmerged))
+        old.binary_search_by(|e| e.path.cmp(path)).is_ok_and(|i| old.get(i).map_or(true, |entry| entry.unmerged))
     }) {
         return Ok(None);
     }

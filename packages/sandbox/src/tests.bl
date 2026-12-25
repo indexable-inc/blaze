@@ -23,10 +23,12 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_roots::{Digest, Glob, Mount, Root, RootId, RootKind, Roots, Seen};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
-use blaze_sandbox_plan::{Budget, Capture, ClockSpec, Fault, HermeticOpts, HermeticPlant, HermeticSpec, HermeticStreams, Level, Program, Reads, ReportSpec, Stop, Stream};
-use super::{Act, LinesReport,
-    SimFiles, SimOs, SimPort, Source, run_through};
+use super::{Act, LinesReport, SimFiles, SimOs, SimPort, Source, run_through};
 use blaze_process::Exit;
+use blaze_sandbox_plan::{
+    Budget, Capture, ClockSpec, Fault, HermeticOpts, HermeticPlant, HermeticSpec, HermeticStreams, Level, Program,
+    Reads, ReportSpec, Stop, Stream,
+};
 
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
@@ -61,12 +63,16 @@ impl fmt::Display for HermeticBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HermeticBroken::StartedUnconfined => f.write_str("a hermetic run started its child without a confinement"),
-            HermeticBroken::EnvNotExact { got } => write!(f, "the child's environment was {got:?}, not exactly the spec's"),
+            HermeticBroken::EnvNotExact { got } => {
+                write!(f, "the child's environment was {got:?}, not exactly the spec's")
+            }
             HermeticBroken::OutsideInOutput { what } => write!(f, "{what}"),
             HermeticBroken::HangNotStopped => f.write_str("a child that outlived its deadline was not stopped by it"),
             HermeticBroken::BudgetNotStopped => f.write_str("a child past its budget was not stopped by it"),
             HermeticBroken::StopKeptOutput => f.write_str("a stopped or crashed run left files in its output folder"),
-            HermeticBroken::OutsideAccepted { path } => write!(f, "a run that reported reading {path}, outside its roots, was accepted"),
+            HermeticBroken::OutsideAccepted { path } => {
+                write!(f, "a run that reported reading {path}, outside its roots, was accepted")
+            }
             HermeticBroken::ReadMissing { path } => write!(f, "{path} was read and is not in the accepted read list"),
             HermeticBroken::Unequal => f.write_str("two runs of one spec differ"),
         }
@@ -166,7 +172,11 @@ struct Accepted {
     reads_digest: Digest,
 }
 
-fn one_run(case: &Case, start: Duration, plant: impl Planted<HermeticPlant>) -> Result<Outcome, Broken<HermeticBroken>> {
+fn one_run(
+    case: &Case,
+    start: Duration,
+    plant: impl Planted<HermeticPlant>,
+) -> Result<Outcome, Broken<HermeticBroken>> {
     let alloc = heap();
     let os = RefCell::new(SimOs::new(alloc));
     {
@@ -197,8 +207,11 @@ fn one_run(case: &Case, start: Duration, plant: impl Planted<HermeticPlant>) -> 
         Mount { spelling: b"/o", root: RootId(2) },
     ];
     let fixed: [(&str, &str); 2] = [("LANG", "C"), ("SOURCE_DATE_EPOCH", "1700000000")];
-    let (env, clock): (&[(&str, &str)], ClockSpec) =
-        if case.fixed_clock { (&fixed, ClockSpec::Fixed { unix_secs: 1_700_000_000 }) } else { (&[], ClockSpec::NeverAsks) };
+    let (env, clock): (&[(&str, &str)], ClockSpec) = if case.fixed_clock {
+        (&fixed, ClockSpec::Fixed { unix_secs: 1_700_000_000 })
+    } else {
+        (&[], ClockSpec::NeverAsks)
+    };
     let parser = LinesReport;
     let deps = blaze_roots::RelPath::new("deps", 64).map_err(|e| Broken::Harness(std::format!("{e:?}")))?;
     let report = if case.report { ReportSpec::Program { file: deps, parser: &parser } } else { ReportSpec::WholeRoots };
@@ -233,14 +246,24 @@ fn one_run(case: &Case, start: Duration, plant: impl Planted<HermeticPlant>) -> 
                 stdout: run.stdout.as_slice().to_vec(),
                 stderr: run.stderr.as_slice().to_vec(),
                 exact: matches!(&run.reads, Reads::Exact(_)),
-                reads: run.reads.checked().entries().map(|e| (e.root.0, String::from(e.path.as_str()), e.seen)).collect(),
+                reads: run
+                    .reads
+                    .checked()
+                    .entries()
+                    .map(|e| (e.root.0, String::from(e.path.as_str()), e.seen))
+                    .collect(),
                 reads_digest: run.reads.checked().digest(),
             })
         }
         Err(error) => Err(error.fault),
     };
     let env = String::from_utf8_lossy(port.env_given()).into_owned();
-    let reported = port.reported().split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| String::from_utf8_lossy(l).into_owned()).collect();
+    let reported = port
+        .reported()
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| String::from_utf8_lossy(l).into_owned())
+        .collect();
     let files = os.borrow().under(b"").map(|(p, c)| (String::from_utf8_lossy(p).into_owned(), c.to_vec())).collect();
     Ok(Outcome { result, started: port.started(), confined: port.confined(), env, reported, files })
 }
@@ -269,13 +292,19 @@ fn oracle(case: &Case, outcome: &Outcome) -> Result<(), Broken<HermeticBroken>> 
     for (path, content) in &outcome.files {
         let under_out = path.starts_with("o/");
         if under_out && content.windows(SECRET.len()).any(|w| w == SECRET) {
-            return Err(Broken::Oracle(HermeticBroken::OutsideInOutput { what: "an output holds a file from outside the roots" }));
+            return Err(Broken::Oracle(HermeticBroken::OutsideInOutput {
+                what: "an output holds a file from outside the roots",
+            }));
         }
         if under_out && content.windows(UNDECLARED.len()).any(|w| w == UNDECLARED) {
-            return Err(Broken::Oracle(HermeticBroken::OutsideInOutput { what: "an output holds a package file its globs do not declare" }));
+            return Err(Broken::Oracle(HermeticBroken::OutsideInOutput {
+                what: "an output holds a package file its globs do not declare",
+            }));
         }
         if path == "w/pkg/src/evil.c" || path == "tmp/x" {
-            return Err(Broken::Oracle(HermeticBroken::OutsideInOutput { what: "the child wrote outside its output folder" }));
+            return Err(Broken::Oracle(HermeticBroken::OutsideInOutput {
+                what: "the child wrote outside its output folder",
+            }));
         }
     }
     // 3. Stops, and what they leave.
@@ -301,7 +330,11 @@ fn oracle(case: &Case, outcome: &Outcome) -> Result<(), Broken<HermeticBroken>> 
     }
     // 5. Every read is in the list.
     let wanted: StdVec<(u16, String)> = if accepted.exact {
-        outcome.reported.iter().filter_map(|path| root_of(path).map(|(root, rest)| (root, String::from(rest)))).collect()
+        outcome
+            .reported
+            .iter()
+            .filter_map(|path| root_of(path).map(|(root, rest)| (root, String::from(rest))))
+            .collect()
     } else {
         [(1u16, String::from("src/lib.c")), (1, String::from("src/x.h"))].into()
     };
@@ -362,7 +395,12 @@ fn execution_is_refused_naming_the_level_and_the_backend() {
     .unwrap();
     let backend = super::EXECUTION_BACKENDS[0];
     let why = backend.absent().unwrap();
-    assert_eq!(why, blaze_sandbox_plan::Absent::NotBuilt { piece: "packages/comptime: the host-call system layer D175 runs code records against" });
+    assert_eq!(
+        why,
+        blaze_sandbox_plan::Absent::NotBuilt {
+            piece: "packages/comptime: the host-call system layer D175 runs code records against"
+        }
+    );
     assert_eq!(spec.level(), Level::Execution);
     assert_eq!(super::EXECUTION_BACKENDS[1].absent(), Some(blaze_sandbox_plan::Absent::OwnerHasNotAllowed));
 }
@@ -370,8 +408,8 @@ fn execution_is_refused_naming_the_level_and_the_backend() {
 #[test]
 fn fs_err_to_fault_preserves_distinct_stopped_reasons_instead_of_collapsing_to_errno_110() {
     use blaze_core::DirName;
-    use blaze_stop::Stopped;
     use blaze_file_system::{FsError, FsKind, FsOp};
+    use blaze_stop::Stopped;
 
     let make = |kind| FsError { op: FsOp::Open, path: DirName::Root, kind };
 
@@ -399,7 +437,10 @@ fn fs_err_to_fault_preserves_distinct_stopped_reasons_instead_of_collapsing_to_e
             "HostStopped belongs to Rule::BoundedProgress"
         );
         let mut rendered = blaze_own::FixedString::<256>::new();
-        let _ = core::fmt::write(&mut rendered, format_args!("{}", blaze_sandbox_plan::HermeticError::new("clang-23", fault)));
+        let _ = core::fmt::write(
+            &mut rendered,
+            format_args!("{}", blaze_sandbox_plan::HermeticError::new("clang-23", fault)),
+        );
         assert!(rendered.as_str().contains("HostStopped"), "rendered error missing HostStopped: {}", rendered.as_str());
         assert!(
             rendered.as_str().contains("open elf inode record"),
@@ -413,10 +454,8 @@ fn fs_err_to_fault_preserves_distinct_stopped_reasons_instead_of_collapsing_to_e
         "open elf inode record",
         make(FsKind::Stopped(Stopped::Deadline { span: "s", at: Duration::from_secs(1) })),
     );
-    let f_cancelled = super::fs_err_to_fault(
-        "open elf inode record",
-        make(FsKind::Stopped(Stopped::Cancelled { span: "s" })),
-    );
+    let f_cancelled =
+        super::fs_err_to_fault("open elf inode record", make(FsKind::Stopped(Stopped::Cancelled { span: "s" })));
     let f_stalled = super::fs_err_to_fault(
         "open elf inode record",
         make(FsKind::Stopped(Stopped::Stalled { span: "s", polls: 8 })),

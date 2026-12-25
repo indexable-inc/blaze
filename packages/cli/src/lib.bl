@@ -32,8 +32,7 @@ pub mod man;
 mod suggest;
 
 pub use suggest::{
-    MAX_SUGGEST_TOKEN_LEN, damerau_levenshtein, suggest_long_option, suggest_short_option,
-    suggest_subcommand,
+    MAX_SUGGEST_TOKEN_LEN, damerau_levenshtein, suggest_long_option, suggest_short_option, suggest_subcommand,
 };
 
 use core::alloc::Allocator;
@@ -42,8 +41,8 @@ use core::str::FromStr;
 
 use blaze_own::{AllocFailure, String, Vec};
 
-use blaze_terminal::ansi::{Color, Style};
 use blaze_own::BTreeSet;
+use blaze_terminal::ansi::{Color, Style};
 
 /// Maximum nested subcommand depth walked during parsing, man-page generation, and completions.
 pub const MAX_SUBCOMMAND_DEPTH: usize = 16;
@@ -358,16 +357,12 @@ impl<A: Allocator> fmt::Debug for ParseOutcome<'_, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ParseOutcome::Matched(m) => f.debug_tuple("Matched").field(m).finish(),
-            ParseOutcome::Help { command, path } => f
-                .debug_struct("Help")
-                .field("command", command)
-                .field("path", &path.as_slice())
-                .finish(),
-            ParseOutcome::Version { name, version } => f
-                .debug_struct("Version")
-                .field("name", name)
-                .field("version", version)
-                .finish(),
+            ParseOutcome::Help { command, path } => {
+                f.debug_struct("Help").field("command", command).field("path", &path.as_slice()).finish()
+            }
+            ParseOutcome::Version { name, version } => {
+                f.debug_struct("Version").field("name", name).field("version", version).finish()
+            }
         }
     }
 }
@@ -376,26 +371,15 @@ impl<A: Allocator> PartialEq for ParseOutcome<'_, A> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (ParseOutcome::Matched(a), ParseOutcome::Matched(b)) => a == b,
-            (
-                ParseOutcome::Help { command: a, path: pa },
-                ParseOutcome::Help { command: b, path: pb },
-            ) => a == b && pa.as_slice() == pb.as_slice(),
-            (
-                ParseOutcome::Version { name: na, version: va },
-                ParseOutcome::Version { name: nb, version: vb },
-            ) => na == nb && va == vb,
-            (
-                ParseOutcome::Matched(_),
-                ParseOutcome::Help { .. } | ParseOutcome::Version { .. },
-            )
-            | (
-                ParseOutcome::Help { .. },
-                ParseOutcome::Matched(_) | ParseOutcome::Version { .. },
-            )
-            | (
-                ParseOutcome::Version { .. },
-                ParseOutcome::Matched(_) | ParseOutcome::Help { .. },
-            ) => false,
+            (ParseOutcome::Help { command: a, path: pa }, ParseOutcome::Help { command: b, path: pb }) => {
+                a == b && pa.as_slice() == pb.as_slice()
+            }
+            (ParseOutcome::Version { name: na, version: va }, ParseOutcome::Version { name: nb, version: vb }) => {
+                na == nb && va == vb
+            }
+            (ParseOutcome::Matched(_), ParseOutcome::Help { .. } | ParseOutcome::Version { .. })
+            | (ParseOutcome::Help { .. }, ParseOutcome::Matched(_) | ParseOutcome::Version { .. })
+            | (ParseOutcome::Version { .. }, ParseOutcome::Matched(_) | ParseOutcome::Help { .. }) => false,
         }
     }
 }
@@ -509,11 +493,7 @@ impl<'a, A: Allocator> Matches<'a, A> {
 
     /// Collect all matched values for option `long` in encounter order (or `[default]` when none
     /// were supplied and the active command defines a default).
-    pub fn opt_all<B: Allocator>(
-        &self,
-        long: &str,
-        alloc: B,
-    ) -> Result<Vec<&'a str, B>, AllocFailure> {
+    pub fn opt_all<B: Allocator>(&self, long: &str, alloc: B) -> Result<Vec<&'a str, B>, AllocFailure> {
         let mut out = Vec::new_in(alloc);
         for &(name, val) in self.opts.as_slice() {
             if name == long {
@@ -584,11 +564,7 @@ impl<'a, A: Allocator> Matches<'a, A> {
     #[inline]
     #[must_use]
     pub fn subcommand(&self) -> Option<&'a str> {
-        if self.command_path.len() > 1 {
-            self.command_path.as_slice().last().copied()
-        } else {
-            None
-        }
+        if self.command_path.len() > 1 { self.command_path.as_slice().last().copied() } else { None }
     }
 
     /// Active [`CommandSpec`] after subcommand dispatch.
@@ -707,9 +683,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                     if let Some(v) = inline_val {
                         validate_possible_value(opt_spec.long, v, opt_spec.possible_values)?;
                         opts.try_push((opt_spec.long, v)).map_err(|r| CliError::Alloc(r.why))?;
-                        opt_spans
-                            .try_push((opt_spec.long, (idx, idx + 1)))
-                            .map_err(|r| CliError::Alloc(r.why))?;
+                        opt_spans.try_push((opt_spec.long, (idx, idx + 1))).map_err(|r| CliError::Alloc(r.why))?;
                         idx += 1;
                     } else {
                         let start = idx + 1;
@@ -718,18 +692,11 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                             if tok.starts_with("--") {
                                 break;
                             }
-                            validate_possible_value(
-                                opt_spec.long,
-                                tok,
-                                opt_spec.possible_values,
-                            )?;
-                            opts.try_push((opt_spec.long, tok))
-                                .map_err(|r| CliError::Alloc(r.why))?;
+                            validate_possible_value(opt_spec.long, tok, opt_spec.possible_values)?;
+                            opts.try_push((opt_spec.long, tok)).map_err(|r| CliError::Alloc(r.why))?;
                             end += 1;
                         }
-                        opt_spans
-                            .try_push((opt_spec.long, (start, end)))
-                            .map_err(|r| CliError::Alloc(r.why))?;
+                        opt_spans.try_push((opt_spec.long, (start, end))).map_err(|r| CliError::Alloc(r.why))?;
                         idx = end;
                     }
                     if before != opts.len() {
@@ -783,16 +750,9 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                             return Err(CliError::DuplicateOpt { opt: opt_spec.long });
                         }
                         if !tail.is_empty() {
-                            validate_possible_value(
-                                opt_spec.long,
-                                tail,
-                                opt_spec.possible_values,
-                            )?;
-                            opts.try_push((opt_spec.long, tail))
-                                .map_err(|r| CliError::Alloc(r.why))?;
-                            opt_spans
-                                .try_push((opt_spec.long, (idx, idx + 1)))
-                                .map_err(|r| CliError::Alloc(r.why))?;
+                            validate_possible_value(opt_spec.long, tail, opt_spec.possible_values)?;
+                            opts.try_push((opt_spec.long, tail)).map_err(|r| CliError::Alloc(r.why))?;
+                            opt_spans.try_push((opt_spec.long, (idx, idx + 1))).map_err(|r| CliError::Alloc(r.why))?;
                             idx += 1;
                         } else {
                             let start = idx + 1;
@@ -801,18 +761,11 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                                 if tok.starts_with("--") {
                                     break;
                                 }
-                                validate_possible_value(
-                                    opt_spec.long,
-                                    tok,
-                                    opt_spec.possible_values,
-                                )?;
-                                opts.try_push((opt_spec.long, tok))
-                                    .map_err(|r| CliError::Alloc(r.why))?;
+                                validate_possible_value(opt_spec.long, tok, opt_spec.possible_values)?;
+                                opts.try_push((opt_spec.long, tok)).map_err(|r| CliError::Alloc(r.why))?;
                                 end += 1;
                             }
-                            opt_spans
-                                .try_push((opt_spec.long, (start, end)))
-                                .map_err(|r| CliError::Alloc(r.why))?;
+                            opt_spans.try_push((opt_spec.long, (start, end))).map_err(|r| CliError::Alloc(r.why))?;
                             idx = end;
                         }
                         if before != opts.len() {
@@ -865,8 +818,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                             command_path.try_push(sub.name).map_err(|r| CliError::Alloc(r.why))?;
                             look += 1;
                         } else if let Some(ren) = find_renamed(target, tok) {
-                            let instead =
-                                if !ren.message.is_empty() { ren.message } else { ren.new_cmd };
+                            let instead = if !ren.message.is_empty() { ren.message } else { ren.new_cmd };
                             return Err(CliError::RenamedCommand { old: ren.old, instead });
                         } else {
                             let suggestion = suggest_subcommand(target, tok);
@@ -957,10 +909,7 @@ pub fn find_short_opt<'a>(spec: &'a CommandSpec<'a>, ch: char) -> Option<&'a Opt
 }
 
 /// Find a subcommand by name or alias.
-pub fn find_subcommand<'a>(
-    spec: &'a CommandSpec<'a>,
-    name: &str,
-) -> Option<&'a SubcommandSpec<'a>> {
+pub fn find_subcommand<'a>(spec: &'a CommandSpec<'a>, name: &str) -> Option<&'a SubcommandSpec<'a>> {
     for sub in spec.subcommands {
         if sub.name == name || sub.aliases.iter().any(|&a| a == name) {
             return Some(sub);
@@ -1082,11 +1031,7 @@ fn validate_required_opts<'a, A: Allocator>(
 }
 
 /// Format a `--help` page for `spec` into `out`, with optional ANSI coloring.
-pub fn format_help_into<W: fmt::Write>(
-    spec: &CommandSpec<'_>,
-    color: bool,
-    out: &mut W,
-) -> fmt::Result {
+pub fn format_help_into<W: fmt::Write>(spec: &CommandSpec<'_>, color: bool, out: &mut W) -> fmt::Result {
     format_help_with_path_into(spec, &[spec.name], color, out)
 }
 
@@ -1122,11 +1067,7 @@ pub fn format_help_with_path_into<W: fmt::Write>(
         for pos in spec.positionals {
             out.write_char(' ')?;
             let (left, right) = if pos.required { ("<", ">") } else { ("[", "]") };
-            write!(
-                out,
-                "{}",
-                palette.placeholder.paint(Bracketed { left, mid: pos.name, right })
-            )?;
+            write!(out, "{}", palette.placeholder.paint(Bracketed { left, mid: pos.name, right }))?;
             if pos.multiple {
                 write!(out, "{}", palette.placeholder.paint("..."))?;
             }
@@ -1186,11 +1127,7 @@ pub fn format_help_with_path_into<W: fmt::Write>(
         for pos in spec.positionals {
             out.write_str("  ")?;
             let (left, right) = if pos.required { ("<", ">") } else { ("[", "]") };
-            write!(
-                out,
-                "{}",
-                palette.placeholder.paint(Bracketed { left, mid: pos.name, right })
-            )?;
+            write!(out, "{}", palette.placeholder.paint(Bracketed { left, mid: pos.name, right }))?;
             if pos.multiple {
                 write!(out, "{}", palette.placeholder.paint("..."))?;
             }
@@ -1379,12 +1316,7 @@ impl HelpPalette {
                 dim: Style::new().dim(),
             }
         } else {
-            Self {
-                heading: Style::PLAIN,
-                literal: Style::PLAIN,
-                placeholder: Style::PLAIN,
-                dim: Style::PLAIN,
-            }
+            Self { heading: Style::PLAIN, literal: Style::PLAIN, placeholder: Style::PLAIN, dim: Style::PLAIN }
         }
     }
 }
@@ -1428,11 +1360,7 @@ pub(crate) fn has_visible_possible_values(values: &[PossibleValue<'_>]) -> bool 
     values.iter().any(|pv| !pv.hidden)
 }
 
-fn write_possible_values_tag<W: fmt::Write>(
-    out: &mut W,
-    values: &[PossibleValue<'_>],
-    dim: Style,
-) -> fmt::Result {
+fn write_possible_values_tag<W: fmt::Write>(out: &mut W, values: &[PossibleValue<'_>], dim: Style) -> fmt::Result {
     write!(out, "{}", dim.paint("[possible values: "))?;
     let mut first = true;
     for pv in values {
@@ -1481,22 +1409,13 @@ fn write_option_row<W: fmt::Write>(
         Some(ch) => write!(out, "{}, ", palette.literal.paint(ShortFlag(ch)))?,
         None => out.write_str("    ")?,
     }
-    write!(
-        out,
-        "{}",
-        palette.literal.paint(Bracketed { left: "--", mid: row.long, right: "" })
-    )?;
+    write!(out, "{}", palette.literal.paint(Bracketed { left: "--", mid: row.long, right: "" }))?;
     if let Some(val) = row.value_name {
-        write!(
-            out,
-            " {}",
-            palette.placeholder.paint(Bracketed { left: "<", mid: val, right: ">" })
-        )?;
+        write!(out, " {}", palette.placeholder.paint(Bracketed { left: "<", mid: val, right: ">" }))?;
     }
     let col_w = option_col_len(row.long, row.value_name);
     let has_pv = has_visible_possible_values(row.possible_values);
-    let has_right =
-        !row.help.is_empty() || row.default.is_some() || row.env.is_some() || has_pv || row.required;
+    let has_right = !row.help.is_empty() || row.default.is_some() || row.env.is_some() || has_pv || row.required;
     if has_right {
         write_spaces(out, max_col_w.saturating_sub(col_w).saturating_add(2))?;
         let mut wrote_any = false;
@@ -1515,22 +1434,14 @@ fn write_option_row<W: fmt::Write>(
             if wrote_any {
                 out.write_char(' ')?;
             }
-            write!(
-                out,
-                "{}",
-                palette.dim.paint(Bracketed { left: "[default: ", mid: def, right: "]" })
-            )?;
+            write!(out, "{}", palette.dim.paint(Bracketed { left: "[default: ", mid: def, right: "]" }))?;
             wrote_any = true;
         }
         if let Some(env_var) = row.env {
             if wrote_any {
                 out.write_char(' ')?;
             }
-            write!(
-                out,
-                "{}",
-                palette.dim.paint(Bracketed { left: "[env: ", mid: env_var, right: "]" })
-            )?;
+            write!(out, "{}", palette.dim.paint(Bracketed { left: "[env: ", mid: env_var, right: "]" }))?;
             wrote_any = true;
         }
         if row.required {
@@ -1581,9 +1492,8 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{
-        CliError, CommandSpec, FlagSpec, OptSpec, ParseOutcome, PositionalSpec, PossibleValue,
-        RenamedSpec, SubcommandSpec, format_help_in, format_help_with_path_in, parse_in,
-        parse_in_planted,
+        CliError, CommandSpec, FlagSpec, OptSpec, ParseOutcome, PositionalSpec, PossibleValue, RenamedSpec,
+        SubcommandSpec, format_help_in, format_help_with_path_in, parse_in, parse_in_planted,
     };
 
     const GC_SPEC: CommandSpec<'static> = CommandSpec {
@@ -1608,12 +1518,7 @@ mod tests {
         name: "cache",
         about: "Manage the local record store",
         flags: &[FlagSpec { long: "quiet", short: Some('q'), help: "Suppress progress output", .. }],
-        subcommands: &[SubcommandSpec {
-            name: "gc",
-            about: "Reclaim unreferenced records",
-            spec: &GC_SPEC,
-            ..
-        }],
+        subcommands: &[SubcommandSpec { name: "gc", about: "Reclaim unreferenced records", spec: &GC_SPEC, .. }],
         ..
     };
 
@@ -1635,13 +1540,7 @@ mod tests {
                 help: "Output artifact path",
                 ..
             },
-            OptSpec {
-                long: "jobs",
-                short: Some('j'),
-                value_name: "N",
-                help: "Worker thread count",
-                ..
-            },
+            OptSpec { long: "jobs", short: Some('j'), value_name: "N", help: "Worker thread count", .. },
             OptSpec {
                 long: "include",
                 short: Some('I'),
@@ -1651,18 +1550,8 @@ mod tests {
                 ..
             },
         ],
-        positionals: &[PositionalSpec {
-            name: "FILES",
-            multiple: true,
-            help: "Input source files",
-            ..
-        }],
-        subcommands: &[SubcommandSpec {
-            name: "cache",
-            about: "Inspect or prune local cache",
-            spec: &CACHE_SPEC,
-            ..
-        }],
+        positionals: &[PositionalSpec { name: "FILES", multiple: true, help: "Input source files", .. }],
+        subcommands: &[SubcommandSpec { name: "cache", about: "Inspect or prune local cache", spec: &CACHE_SPEC, .. }],
         ..
     };
 
@@ -1679,21 +1568,14 @@ mod tests {
             help: "Target environment",
             ..
         }],
-        positionals: &[PositionalSpec {
-            name: "ARTIFACT",
-            required: true,
-            help: "Artifact path",
-            ..
-        }],
+        positionals: &[PositionalSpec { name: "ARTIFACT", required: true, help: "Artifact path", .. }],
         ..
     };
 
     #[test]
     fn flags_short_bundles_and_counts() {
         let h = heap();
-        let outcome =
-            parse_in(&ROOT_SPEC, &["-vvv", "-ac", "--verbose", "main.rs"], h.alloc())
-                .expect("parse");
+        let outcome = parse_in(&ROOT_SPEC, &["-vvv", "-ac", "--verbose", "main.rs"], h.alloc()).expect("parse");
         let ParseOutcome::Matched(m) = outcome else {
             panic!("expected Matched");
         };
@@ -1711,12 +1593,8 @@ mod tests {
     #[test]
     fn options_long_short_multiple_default_and_parse() {
         let h = heap();
-        let outcome = parse_in(
-            &ROOT_SPEC,
-            &["--jobs=16", "-Isrc", "-I", "vendor", "-obuild.bin"],
-            h.alloc(),
-        )
-        .expect("parse");
+        let outcome =
+            parse_in(&ROOT_SPEC, &["--jobs=16", "-Isrc", "-I", "vendor", "-obuild.bin"], h.alloc()).expect("parse");
         let ParseOutcome::Matched(m) = outcome else {
             panic!("expected Matched");
         };
@@ -1740,18 +1618,14 @@ mod tests {
         let ParseOutcome::Matched(bm) = bad else {
             panic!("expected Matched");
         };
-        assert_eq!(
-            bm.opt_parse::<usize>("jobs"),
-            Err(CliError::InvalidValue { opt: "jobs", value: "abc" })
-        );
+        assert_eq!(bm.opt_parse::<usize>("jobs"), Err(CliError::InvalidValue { opt: "jobs", value: "abc" }));
     }
 
     #[test]
     fn double_dash_terminator_and_nested_subcommands() {
         let h = heap();
         let outcome =
-            parse_in(&ROOT_SPEC, &["-v", "--", "--help", "-V", "--unknown", "cache"], h.alloc())
-                .expect("parse");
+            parse_in(&ROOT_SPEC, &["-v", "--", "--help", "-V", "--unknown", "cache"], h.alloc()).expect("parse");
         let ParseOutcome::Matched(m) = outcome else {
             panic!("expected Matched");
         };
@@ -1763,12 +1637,8 @@ mod tests {
         assert!(m.saw_passthrough());
 
         // Deep subcommand dispatch (iterative).
-        let sub = parse_in(
-            &ROOT_SPEC,
-            &["-v", "cache", "-q", "gc", "-nf", "--older-than", "30"],
-            h.alloc(),
-        )
-        .expect("subcommand parse");
+        let sub = parse_in(&ROOT_SPEC, &["-v", "cache", "-q", "gc", "-nf", "--older-than", "30"], h.alloc())
+            .expect("subcommand parse");
         let ParseOutcome::Matched(sm) = sub else {
             panic!("expected Matched");
         };
@@ -1837,13 +1707,7 @@ mod tests {
             name: "bgit",
             about: "Fast VCS",
             subcommands: &[
-                SubcommandSpec {
-                    name: "status",
-                    aliases: &["st"],
-                    about: "Show status",
-                    spec: &STATUS_SPEC,
-                    ..
-                },
+                SubcommandSpec { name: "status", aliases: &["st"], about: "Show status", spec: &STATUS_SPEC, .. },
                 SubcommandSpec { name: "__internal", spec: &INTERNAL_SPEC, hidden: true, .. },
             ],
             ..
@@ -1905,24 +1769,15 @@ mod tests {
             parse_in(&STRICT_SPEC, &["--verbose=1"], h.alloc()),
             Err(CliError::UnexpectedValue { flag: "verbose" })
         );
-        assert_eq!(
-            parse_in(&STRICT_SPEC, &["--target"], h.alloc()),
-            Err(CliError::MissingValue { opt: "target" })
-        );
+        assert_eq!(parse_in(&STRICT_SPEC, &["--target"], h.alloc()), Err(CliError::MissingValue { opt: "target" }));
 
         let typo = parse_in(&ROOT_SPEC, &["--verbos"], h.alloc());
-        assert_eq!(
-            typo,
-            Err(CliError::UnknownFlag { flag: "verbos", suggestion: Some("verbose") })
-        );
+        assert_eq!(typo, Err(CliError::UnknownFlag { flag: "verbos", suggestion: Some("verbose") }));
         let msg = format_in!(h.alloc(), "{}", typo.expect_err("err"));
         assert!(msg.as_str().contains("did you mean `--verbose`?"));
 
         let sub_typo = parse_in(&CACHE_SPEC, &["g"], h.alloc());
-        assert_eq!(
-            sub_typo,
-            Err(CliError::UnknownSubcommand { name: "g", suggestion: Some("gc") })
-        );
+        assert_eq!(sub_typo, Err(CliError::UnknownSubcommand { name: "g", suggestion: Some("gc") }));
         let sub_msg = format_in!(h.alloc(), "{}", sub_typo.expect_err("err"));
         assert!(sub_msg.as_str().contains("did you mean 'gc'?"));
     }
@@ -1952,13 +1807,7 @@ mod tests {
                     help: "Color policy",
                     ..
                 },
-                OptSpec {
-                    long: "fix",
-                    value_name: "SELECTOR",
-                    rest_until_flag: true,
-                    help: "Apply lint fixes",
-                    ..
-                },
+                OptSpec { long: "fix", value_name: "SELECTOR", rest_until_flag: true, help: "Apply lint fixes", .. },
             ],
             positionals: &[PositionalSpec { name: "TARGET", .. }],
             ..
@@ -1967,11 +1816,7 @@ mod tests {
             name: "blaze",
             about: "Blaze CLI",
             subcommands: &[SubcommandSpec { name: "check", spec: &CHECK_SPEC, .. }],
-            renamed: &[RenamedSpec {
-                old: "lint",
-                new_cmd: "check",
-                message: "use `blaze check` instead",
-            }],
+            renamed: &[RenamedSpec { old: "lint", new_cmd: "check", message: "use `blaze check` instead" }],
             ..
         };
 
@@ -1995,12 +1840,9 @@ mod tests {
         );
 
         // rest_until_flag consumes until next `--` flag and records span.
-        let ParseOutcome::Matched(m) = parse_in(
-            &APP,
-            &["check", "--color=always", "--fix", "lint::a", "lint::b", "--stats", "pkg"],
-            h.alloc(),
-        )
-        .expect("parse")
+        let ParseOutcome::Matched(m) =
+            parse_in(&APP, &["check", "--color=always", "--fix", "lint::a", "lint::b", "--stats", "pkg"], h.alloc())
+                .expect("parse")
         else {
             panic!("expected Matched");
         };
@@ -2022,8 +1864,7 @@ mod tests {
         assert_eq!(m_empty.opt_span("fix"), Some((2, 2)));
 
         // Extended help fields render cleanly.
-        let help = format_help_with_path_in(&CHECK_SPEC, &["blaze", "check"], false, h.alloc())
-            .expect("help");
+        let help = format_help_with_path_in(&CHECK_SPEC, &["blaze", "check"], false, h.alloc()).expect("help");
         assert!(help.as_str().contains("Type-check and lint the workspace."));
         assert!(help.as_str().contains("Usage: blaze check [OPTIONS] [TARGET]"));
         assert!(help.as_str().contains("[possible values: auto, always, never]"));
@@ -2058,31 +1899,9 @@ mod tests {
 
     fn draw_argv<'a>(tape: &Tape, buf: &'a mut [&'static str]) -> &'a [&'static str] {
         const POOL: &[&str] = &[
-            "-v",
-            "-vvv",
-            "-ac",
-            "--verbose",
-            "--verbose=bad",
-            "--verbos",
-            "--output",
-            "--output=foo.o",
-            "-o",
-            "-ofile.o",
-            "-I",
-            "-Iinc",
-            "--jobs=4",
-            "--unknown-flag",
-            "-z",
-            "-",
-            "--",
-            "--help",
-            "-h",
-            "--version",
-            "-V",
-            "cache",
-            "gc",
-            "pos1",
-            "pos2",
+            "-v", "-vvv", "-ac", "--verbose", "--verbose=bad", "--verbos", "--output", "--output=foo.o", "-o",
+            "-ofile.o", "-I", "-Iinc", "--jobs=4", "--unknown-flag", "-z", "-", "--", "--help", "-h", "--version",
+            "-V", "cache", "gc", "pos1", "pos2",
         ];
         let count = tape.int_in(0..=buf.len(), "argc");
         let argv = &mut buf[..count];
@@ -2136,9 +1955,7 @@ mod tests {
                 .map_err(|e| Broke::Oracle(format_in!(h.alloc(), "unexpected err: {e}").as_str().into()))?;
             let ParseOutcome::Matched(m) = parsed else {
                 return Err(Broke::Oracle(
-                    format_in!(h.alloc(), "expected Matched after --, got {parsed:?}")
-                        .as_str()
-                        .into(),
+                    format_in!(h.alloc(), "expected Matched after --, got {parsed:?}").as_str().into(),
                 ));
             };
             if m.positionals() != expected {
@@ -2161,14 +1978,21 @@ mod tests {
     fn the_last_of_several_options_is_known() {
         const SPEC: CommandSpec<'static> = CommandSpec {
             name: "size",
-            flags: &[FlagSpec { long: "human", short: Some('h'), .. }, FlagSpec { long: "bytes", short: Some('b'), .. }],
+            flags: &[
+                FlagSpec { long: "human", short: Some('h'), .. },
+                FlagSpec { long: "bytes", short: Some('b'), .. },
+            ],
             opts: &[OptSpec { long: "unit", short: Some('u'), multiple: true, .. }],
             ..
         };
         let names = ["human", "bytes", "unit"];
         for (args, last) in [
-            (&["-hb"][..], Some("bytes")), (&["-bh"], Some("human")), (&["-b", "-uK", "-b"], Some("bytes")),
-            (&["--human", "--unit=M"], Some("unit")), (&[], None), (&["--", "-h"], None),
+            (&["-hb"][..], Some("bytes")),
+            (&["-bh"], Some("human")),
+            (&["-b", "-uK", "-b"], Some("bytes")),
+            (&["--human", "--unit=M"], Some("unit")),
+            (&[], None),
+            (&["--", "-h"], None),
         ] {
             let Ok(ParseOutcome::Matched(found)) = parse_in(&SPEC, args, Alloc::global()) else { panic!("{args:?}") };
             assert_eq!(found.last_of(&names), last, "{args:?}");
@@ -2196,5 +2020,4 @@ mod tests {
         let over = "a".repeat(MAX_SUGGEST_TOKEN_LEN + 1);
         assert_eq!(damerau_levenshtein(&over, &over), None);
     }
-
 }

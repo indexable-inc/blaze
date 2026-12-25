@@ -19,11 +19,7 @@
 //! Shared-stack pops serialize per stack. Pushes are lock-free. Carving is one
 //! compare-and-swap, plus a commit system call every quarter of what is committed.
 
-use core::{
-    cell::Cell,
-    ops::Range,
-    ptr::NonNull,
-};
+use core::{cell::Cell, ops::Range, ptr::NonNull};
 use std::thread;
 
 use blaze_own::blaze_int::{Cast, Int, idx};
@@ -34,8 +30,8 @@ use blaze_own::blaze_int::{Cast, Int, idx};
 use crate::{
     MemError, Region, Tag,
     stack::{LinkTable, Links, Stack},
-    sync::{Once, once, once_value},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::{Once, once, once_value},
     tag,
 };
 
@@ -192,11 +188,7 @@ impl<const N: usize> Segments<N> {
 
 /// Coalesces ascending chunk local indices `sorted_locals` (all belonging to one segment of `per`
 /// chunks) into merged byte-offset ranges in `out`. Returns the number of merged ranges written.
-pub(crate) fn coalesce_chunk_ranges(
-    sorted_locals: &[u32],
-    per: u32,
-    out: &mut [Range<usize>],
-) -> usize {
+pub(crate) fn coalesce_chunk_ranges(sorted_locals: &[u32], per: u32, out: &mut [Range<usize>]) -> usize {
     let Some((&first, rest)) = sorted_locals.split_first() else {
         return 0;
     };
@@ -271,11 +263,7 @@ struct ChunkMagazine {
 
 impl ChunkMagazine {
     const fn empty() -> ChunkMagazine {
-        ChunkMagazine {
-            chunks: [const { Cell::new(0) }; MAG_CAP],
-            len: Cell::new(0),
-            place: Cell::new(0),
-        }
+        ChunkMagazine { chunks: [const { Cell::new(0) }; MAG_CAP], len: Cell::new(0), place: Cell::new(0) }
     }
 
     fn drain(&self) -> (usize, [u32; MAG_CAP], usize) {
@@ -593,12 +581,7 @@ fn carve<const N: usize>(space: &Space<N>) -> Result<u32, MemError> {
         // for retry, and a losing thread must never overwrite the winner's link.
         space.segments.ensure(local)?;
         space.links.ensure(local)?;
-        match space.carved.0.compare_exchange_weak(
-            local,
-            local + 1,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
+        match space.carved.0.compare_exchange_weak(local, local + 1, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => {
                 // SAFETY: ensure committed this slot. The monotone CAS grants it once,
                 // and no stack or owner sees its index until after initialization.
@@ -695,9 +678,7 @@ pub(crate) fn give_all(chunks: &[u32], owner: Tag) {
                     }
                     if usize::from(mag.place.get()) == place && len < MAG_CAP {
                         let take_n = (MAG_CAP - len).min(run);
-                        if let (Some(dsts), Some(srcs)) =
-                            (mag.chunks.get(len..len + take_n), locals.get(..take_n))
-                        {
+                        if let (Some(dsts), Some(srcs)) = (mag.chunks.get(len..len + take_n), locals.get(..take_n)) {
                             for (dst, &src) in dsts.iter().zip(srcs.iter()) {
                                 dst.set(index(place, src));
                             }
@@ -788,10 +769,11 @@ pub struct Cached {
 
 /// [`Cached`] now: two loads a place made.
 pub fn cached() -> Cached {
-    SPACES.iter().filter_map(|space| space.get()).map(Space::cached).fold(
-        Cached::default(),
-        |sum, it| Cached { warm: sum.warm + it.warm, cold: sum.cold + it.cold },
-    )
+    SPACES
+        .iter()
+        .filter_map(|space| space.get())
+        .map(Space::cached)
+        .fold(Cached::default(), |sum, it| Cached { warm: sum.warm + it.warm, cold: sum.cold + it.cold })
 }
 
 /// Bytes of chunks carved so far (held or cached), over every place.
@@ -900,12 +882,7 @@ impl<const N: usize> Space<N> {
     /// Single-trimmer non-blocking trim: returns 0 immediately if another thread is already
     /// trimming this space.
     fn try_trim_to(&self, keep: u32) -> usize {
-        if self
-            .trimming
-            .0
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if self.trimming.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             return 0;
         }
         let _guard = TrimGuard(&self.trimming.0);
@@ -918,12 +895,7 @@ impl<const N: usize> Space<N> {
     /// starving the active trimmer. Returns how many chunks it purged.
     fn trim_to(&self, keep: u32) -> usize {
         loop {
-            if self
-                .trimming
-                .0
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
+            if self.trimming.0.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
                 break;
             }
             let mut spins = 0u32;
@@ -984,9 +956,7 @@ impl<const N: usize> Space<N> {
         while let Some(&first) = rest.first() {
             let segment = idx(first / per);
             let max_len = PURGE_BATCH.min(rest.len());
-            let seg_len = rest
-                .get(..max_len)
-                .map_or(0, |s| s.iter().take_while(|&&c| idx(c / per) == segment).count());
+            let seg_len = rest.get(..max_len).map_or(0, |s| s.iter().take_while(|&&c| idx(c / per) == segment).count());
             let (seg_locals, tail) = rest.split_at(seg_len);
             rest = tail;
             const EMPTY_RANGE: Range<usize> = 0..0;
@@ -1003,16 +973,12 @@ impl<const N: usize> Space<N> {
             let purged_chunks = crate::align::units_for(given, CHUNK).min(seg_locals.len());
             let (purged_slice, kept_slice) = seg_locals.split_at(purged_chunks);
             if !purged_slice.is_empty() {
-                self.cold_count
-                    .0
-                    .fetch_add(purged_slice.len().narrow_or_stop::<u32>(), Ordering::Relaxed);
+                self.cold_count.0.fetch_add(purged_slice.len().narrow_or_stop::<u32>(), Ordering::Relaxed);
                 self.cold.push_all(purged_slice, &self.links);
                 total_purged += purged_slice.len();
             }
             if !kept_slice.is_empty() {
-                self.warm_count
-                    .0
-                    .fetch_add(kept_slice.len().narrow_or_stop::<u32>(), Ordering::Relaxed);
+                self.warm_count.0.fetch_add(kept_slice.len().narrow_or_stop::<u32>(), Ordering::Relaxed);
                 self.warm.push_all(kept_slice, &self.links);
             }
         }
@@ -1040,10 +1006,7 @@ impl<const N: usize> Space<N> {
         // A chunk is aligned to a huge page and committed whole, so a purge gives back all of it
         // or none. A part given back would still go cold, never warm: a warm take skips `reuse`,
         // which the given pages need (Windows decommitted them).
-        debug_assert!(
-            given == 0 || given == CHUNK,
-            "a purge of a {CHUNK}-byte chunk gave back {given} bytes"
-        );
+        debug_assert!(given == 0 || given == CHUNK, "a purge of a {CHUNK}-byte chunk gave back {given} bytes");
         if given == 0 {
             self.warm_count.0.fetch_add(1, Ordering::Relaxed);
             self.warm.push(local, &self.links);
@@ -1060,8 +1023,8 @@ impl<const N: usize> Space<N> {
 #[cfg(all(test, not(blaze_check)))]
 pub(crate) mod test_support {
     use super::{
-        AtomicBool, AtomicU32, ChunkMagazine, Int, LinkTable, MAG_BATCH, MAG_CAP, MemError,
-        Ordering, Padded, Segments, Space, Stack, Tag,
+        AtomicBool, AtomicU32, ChunkMagazine, Int, LinkTable, MAG_BATCH, MAG_CAP, MemError, Ordering, Padded, Segments,
+        Space, Stack, Tag,
     };
     use crate::ok;
 
@@ -1180,8 +1143,7 @@ pub(crate) mod test_support {
         let _ = space.trim_to(0);
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), carved);
-        let mut recovered: Vec<u32> =
-            (0..carved).map(|_| ok(space.take())).collect();
+        let mut recovered: Vec<u32> = (0..carved).map(|_| ok(space.take())).collect();
         assert_eq!(space.carved.0.load(Ordering::Relaxed), carved, "no extra chunks carved");
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), 0);
@@ -1227,14 +1189,10 @@ pub(crate) mod test_support {
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), CHUNKS - 4);
         // 20 contiguous chunks sorted and coalesced into at most a couple of purge syscalls
         // (far fewer than 20 per-chunk madvise calls).
-        assert!(
-            purge_calls < 20,
-            "coalesced purge of 20 chunks made {purge_calls} calls (expected < 20)"
-        );
+        assert!(purge_calls < 20, "coalesced purge of 20 chunks made {purge_calls} calls (expected < 20)");
 
         // Every chunk is recovered intact with zero extra carving.
-        let mut recovered: Vec<u32> =
-            (0..CHUNKS).map(|_| ok(space.take())).collect();
+        let mut recovered: Vec<u32> = (0..CHUNKS).map(|_| ok(space.take())).collect();
         assert_eq!(space.carved.0.load(Ordering::Relaxed), CHUNKS);
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), 0);
@@ -1246,8 +1204,8 @@ pub(crate) mod test_support {
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
     use super::{
-        AtomicBool, AtomicU32, CHUNK, Cached, Chunk, LinkTable, MemError, Ordering, Padded,
-        Segments, Space, Stack, Tag, cached, carved_bytes, give, take, trim,
+        AtomicBool, AtomicU32, CHUNK, Cached, Chunk, LinkTable, MemError, Ordering, Padded, Segments, Space, Stack,
+        Tag, cached, carved_bytes, give, take, trim,
     };
     use crate::ok;
 
@@ -1278,23 +1236,11 @@ mod tests {
             space.give(&[local]);
             seen.push(warm());
         }
-        assert_eq!(
-            seen,
-            [1, 2, 3, 4, 2, 3, 4, 2],
-            "one at a time: up to most, then trimmed to keep"
-        );
+        assert_eq!(seen, [1, 2, 3, 4, 2, 3, 4, 2], "one at a time: up to most, then trimmed to keep");
         let cold = || space.cold_count.0.load(Ordering::Relaxed);
-        assert_eq!(
-            cold(),
-            6,
-            "each purged chunk counts cold, so the memory line can say it is not resident"
-        );
+        assert_eq!(cold(), 6, "each purged chunk counts cold, so the memory line can say it is not resident");
         let again: Vec<u32> = (0..CHUNKS).map(|_| ok(space.take())).collect();
-        assert_eq!(
-            space.carved.0.load(Ordering::Relaxed),
-            CHUNKS,
-            "the purged chunks are taken again, none carved"
-        );
+        assert_eq!(space.carved.0.load(Ordering::Relaxed), CHUNKS, "the purged chunks are taken again, none carved");
         assert_eq!(warm(), 0);
         assert_eq!(cold(), 0, "a cold chunk taken again counts cold no more");
         space.give(&again);
@@ -1331,10 +1277,7 @@ mod tests {
         taken.push(ok(space.take()));
         assert_eq!(reserved(), 2, "the fifth chunk reserves the second segment");
         taken.extend((PER + 1..CHUNKS).map(|_| ok(space.take())));
-        assert!(
-            matches!(space.take(), Err(MemError::Exhausted { .. })),
-            "past the space's count a carve is refused"
-        );
+        assert!(matches!(space.take(), Err(MemError::Exhausted { .. })), "past the space's count a carve is refused");
         let mut at: Vec<usize> = taken.iter().map(|local| space.segments.at(*local).as_ptr().addr()).collect();
         assert!(at.iter().all(|a| a % crate::os::RESERVE_ALIGN == 0));
         for &local in &taken {
@@ -1367,10 +1310,7 @@ mod tests {
         };
         let kept = ok(space.take());
         let given = ok(space.take());
-        assert!(
-            !space.cache_purged(kept, 0),
-            "a purge that gave nothing back leaves the chunk warm"
-        );
+        assert!(!space.cache_purged(kept, 0), "a purge that gave nothing back leaves the chunk warm");
         assert_eq!(
             space.cached(),
             Cached { warm: crate::tag::as_u64(CHUNK), cold: 0 },
@@ -1378,16 +1318,8 @@ mod tests {
         );
         assert!(space.cache_purged(given, CHUNK), "a purge that gave the chunk back makes it cold");
         assert_eq!(space.cached(), Cached { warm: crate::tag::as_u64(CHUNK), cold: crate::tag::as_u64(CHUNK) });
-        assert_eq!(
-            ok(space.take()),
-            kept,
-            "the warm chunk is taken first, with no reuse"
-        );
-        assert_eq!(
-            ok(space.take()),
-            given,
-            "then the cold one, made the process's again"
-        );
+        assert_eq!(ok(space.take()), kept, "the warm chunk is taken first, with no reuse");
+        assert_eq!(ok(space.take()), given, "then the cold one, made the process's again");
         assert_eq!(space.cached(), Cached::default());
         assert_eq!(space.carved.0.load(Ordering::Relaxed), 2, "both were taken again, none carved");
     }

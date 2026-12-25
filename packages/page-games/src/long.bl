@@ -1,7 +1,7 @@
 //! Continuous steering with a rope of half-unit segments.
 use super::*;
 
-const COLORS: [&str;7] = [ORANGE, SKY, LILAC, PEACH, BONE, "#e0566f", "#57a773"];
+const COLORS: [&str; 7] = [ORANGE, SKY, LILAC, PEACH, BONE, "#e0566f", "#57a773"];
 
 #[derive(Default, Clone, Copy)]
 type Point(x: f64, y: f64)
@@ -10,52 +10,59 @@ type Point(x: f64, y: f64)
 type Snack(x: f64, y: f64, value: f64, phase: f64, color: usize)
 
 #[derive(Default)]
-type Food(items: [[Snack;20];24], count: usize)
+type Food(items: [[Snack; 20]; 24], count: usize)
 
 impl Food {
     fn add(mut self, mut s: Turn, p: Point, value: f64) {
-        if self.count >= 480 { return; }
-        let color = (s.random()*7.0) as usize;
-        self.items[self.count/20%24][self.count%20] = Snack(x:p.x,y:p.y,value:value,phase:s.random()*TAU,color:color);
+        if self.count >= 480 {
+            return;
+        }
+        let color = (s.random() * 7.0) as usize;
+        self.items[self.count / 20 % 24][self.count % 20] =
+            Snack(x: p.x, y: p.y, value: value, phase: s.random() * TAU, color: color);
         self.count += 1;
     }
 
     fn refill(mut self, mut s: Turn) {
         while self.count < 170 {
             let p = spot(mut s);
-            self.add(mut s,p,1.0);
+            self.add(mut s, p, 1.0);
         }
     }
 }
 
 fn spot(mut s: Turn) -> Point {
-    let a = s.random()*TAU;
-    let r = math::sqrt(s.random())*43.0;
-    Point(x: math::cos(a)*r, y: math::sin(a)*r)
+    let a = s.random() * TAU;
+    let r = math::sqrt(s.random()) * 43.0;
+    Point(x: math::cos(a) * r, y: math::sin(a) * r)
 }
 
 #[derive(Default)]
-type Worm(
-    body: [[Point;32];7], angle: f64, want: f64, think: f64, len: f64, count: usize, dead: bool,
-)
+type Worm(body: [[Point; 32]; 7], angle: f64, want: f64, think: f64, len: f64, count: usize, dead: bool)
 
 impl Worm {
-    fn wide(self) -> f64 { 0.42+self.len.min(220.0)*0.0032 }
-    fn at(self, j: usize) -> Point { self.body[j/32%7][j%32] }
-    fn put(mut self, j: usize, p: Point) { self.body[j/32%7][j%32] = p; }
+    fn wide(self) -> f64 {
+        0.42 + self.len.min(220.0) * 0.0032
+    }
+    fn at(self, j: usize) -> Point {
+        self.body[j / 32 % 7][j % 32]
+    }
+    fn put(mut self, j: usize, p: Point) {
+        self.body[j / 32 % 7][j % 32] = p;
+    }
     fn near(self, h: Point, r: f64) -> bool {
         for j in 0..self.count {
             let p = self.at(j);
-            if (p.x-h.x)*(p.x-h.x)+(p.y-h.y)*(p.y-h.y) < r*r { return true; }
+            if (p.x - h.x) * (p.x - h.x) + (p.y - h.y) * (p.y - h.y) < r * r {
+                return true;
+            }
         }
         false
     }
 }
 
 #[derive(Default)]
-type Pit(
-    worms: [Worm;7], food: Food, cx: f64, cy: f64, zoom: f64,
-)
+type Pit(worms: [Worm; 7], food: Food, cx: f64, cy: f64, zoom: f64)
 
 impl Pit {
     fn hatch(mut self, mut s: Turn, i: usize, count: usize) {
@@ -63,13 +70,18 @@ impl Pit {
         for _ in 0..9 {
             let mut free = true;
             for k in 0..7 {
-                if k != i && self.worms[k].near(p,7.0) { free = false; break; }
+                if k != i && self.worms[k].near(p, 7.0) {
+                    free = false;
+                    break;
+                }
             }
-            if free { break; }
+            if free {
+                break;
+            }
             p = spot(mut s);
         }
-        let a = s.random()*TAU;
-        let w = &mut self.worms[i%7];
+        let a = s.random() * TAU;
+        let w = &mut self.worms[i % 7];
         w.dead = false;
         w.angle = a;
         w.want = a;
@@ -77,42 +89,56 @@ impl Pit {
         w.len = count as f64;
         w.count = count;
         for j in 0..count {
-            w.put(j,p);
-            p.x -= math::cos(a)*0.5;
-            p.y -= math::sin(a)*0.5;
+            w.put(j, p);
+            p.x -= math::cos(a) * 0.5;
+            p.y -= math::sin(a) * 0.5;
         }
     }
 
     fn seek(self, i: usize) -> f64 {
-        let h = self.worms[i%7].at(0);
+        let h = self.worms[i % 7].at(0);
         let mut best = -1.0e9;
-        let mut want = self.worms[i%7].angle;
+        let mut want = self.worms[i % 7].angle;
         for k in -4..=4 {
-            let a = self.worms[i%7].angle + k as f64*0.34;
+            let a = self.worms[i % 7].angle + k as f64 * 0.34;
             let c = math::cos(a);
             let n = math::sin(a);
-            let mut v = -(k as f64).abs()*0.12;
-            if norm(h.x+c*6.0,h.y+n*6.0) > 44.5 { v -= 40.0; }
+            let mut v = -(k as f64).abs() * 0.12;
+            if norm(h.x + c * 6.0, h.y + n * 6.0) > 44.5 {
+                v -= 40.0;
+            }
             for m in 0..7 {
-                if m == i { continue; }
+                if m == i {
+                    continue;
+                }
                 let o = &self.worms[m];
                 for j in 0..o.count.div_ceil(2) {
-                    let p = o.at(j*2);
-                    let x = p.x-h.x;
-                    let y = p.y-h.y;
-                    let t = x*c+y*n;
-                    if t > 0.0 && t < 7.0 && (y*c-x*n).abs() < 1.4 { v -= (8.0-t)*3.0; break; }
+                    let p = o.at(j * 2);
+                    let x = p.x - h.x;
+                    let y = p.y - h.y;
+                    let t = x * c + y * n;
+                    if t > 0.0 && t < 7.0 && (y * c - x * n).abs() < 1.4 {
+                        v -= (8.0 - t) * 3.0;
+                        break;
+                    }
                 }
             }
             for j in 0..self.food.count {
-                let p = self.food.items[j/20%24][j%20];
-                if p.value == 0.0 { continue; }
-                let x = p.x-h.x;
-                let y = p.y-h.y;
-                let d = norm(x,y);
-                if d < 12.0 && x*c+y*n > d*0.9 { v += p.value/(1.0+d*0.5); }
+                let p = self.food.items[j / 20 % 24][j % 20];
+                if p.value == 0.0 {
+                    continue;
+                }
+                let x = p.x - h.x;
+                let y = p.y - h.y;
+                let d = norm(x, y);
+                if d < 12.0 && x * c + y * n > d * 0.9 {
+                    v += p.value / (1.0 + d * 0.5);
+                }
             }
-            if v > best { best = v; want = a; }
+            if v > best {
+                best = v;
+                want = a;
+            }
         }
         want
     }
@@ -120,130 +146,183 @@ impl Pit {
     fn step(mut self, mut s: Turn, f: Frame, i: usize, mut effects: Effects) {
         let player = i == 0 && !f.demo;
         if player {
-            if s.horizontal() != 0.0 { self.worms[i%7].want = self.worms[i%7].angle + s.horizontal()*0.9; }
-            else if s.moved || s.held { self.worms[i%7].want = math::atan2(f.y,f.x); }
+            if s.horizontal() != 0.0 {
+                self.worms[i % 7].want = self.worms[i % 7].angle + s.horizontal() * 0.9;
+            } else if s.moved || s.held {
+                self.worms[i % 7].want = math::atan2(f.y, f.x);
+            }
         } else {
-            self.worms[i%7].think -= f.dt;
-            if self.worms[i%7].think <= 0.0 {
-                self.worms[i%7].want = self.seek(i);
-                self.worms[i%7].think = 0.09;
+            self.worms[i % 7].think -= f.dt;
+            if self.worms[i % 7].think <= 0.0 {
+                self.worms[i % 7].want = self.seek(i);
+                self.worms[i % 7].think = 0.09;
             }
         }
-        let w = &mut self.worms[i%7];
+        let w = &mut self.worms[i % 7];
         let fast = player && s.down() && w.len > 14.0;
-        w.angle += direction(w.angle,w.want).clamp(-f.dt*4.6,f.dt*4.6);
+        w.angle += direction(w.angle, w.want).clamp(-f.dt * 4.6, f.dt * 4.6);
         if fast {
-            w.len -= f.dt*4.0;
-            if s.random() < f.dt*4.0 {
-                self.food.add(mut s,w.at(w.count-1),1.0);
+            w.len -= f.dt * 4.0;
+            if s.random() < f.dt * 4.0 {
+                self.food.add(mut s, w.at(w.count - 1), 1.0);
             }
         }
         let speed = if fast { 14.0 } else { 7.6 };
         let mut h = w.at(0);
-        h.x += math::cos(w.angle)*speed*f.dt;
-        h.y += math::sin(w.angle)*speed*f.dt;
-        w.put(0,h);
+        h.x += math::cos(w.angle) * speed * f.dt;
+        h.y += math::sin(w.angle) * speed * f.dt;
+        w.put(0, h);
         for j in 1..w.count {
-            let a = w.at(j-1);
+            let a = w.at(j - 1);
             let mut b = w.at(j);
-            let d = norm(b.x-a.x,b.y-a.y);
+            let d = norm(b.x - a.x, b.y - a.y);
             if d > 0.5 {
-                b.x = a.x+(b.x-a.x)*0.5/d;
-                b.y = a.y+(b.y-a.y)*0.5/d;
-                w.put(j,b);
+                b.x = a.x + (b.x - a.x) * 0.5 / d;
+                b.y = a.y + (b.y - a.y) * 0.5 / d;
+                w.put(j, b);
             }
         }
         // Keep an extra tail segment only when shrinking, then apply this tick's food.
         while (w.count as f64) < w.len && w.count < 224 {
-            let tail = w.at(w.count-1);
+            let tail = w.at(w.count - 1);
             let k = w.count;
-            w.put(k,tail);
+            w.put(k, tail);
             w.count += 1;
         }
-        while (w.count as f64) > w.len+1.0 { w.count -= 1; }
+        while (w.count as f64) > w.len + 1.0 {
+            w.count -= 1;
+        }
         for j in (0..self.food.count).rev() {
-            let p = &mut self.food.items[j/20%24][j%20];
-            let d = norm(p.x-h.x,p.y-h.y);
+            let p = &mut self.food.items[j / 20 % 24][j % 20];
+            let d = norm(p.x - h.x, p.y - h.y);
             let r = w.wide();
-            if d < r+1.3 { p.x += (h.x-p.x)*f.dt*14.0; p.y += (h.y-p.y)*f.dt*14.0; }
-            if d < r+0.2 {
-                w.len += p.value*0.7;
-                if player { effects.beep(500.0+w.len.min(200.0)*3.0,0.06,0.05); }
+            if d < r + 1.3 {
+                p.x += (h.x - p.x) * f.dt * 14.0;
+                p.y += (h.y - p.y) * f.dt * 14.0;
+            }
+            if d < r + 0.2 {
+                w.len += p.value * 0.7;
+                if player {
+                    effects.beep(500.0 + w.len.min(200.0) * 3.0, 0.06, 0.05);
+                }
                 self.food.count -= 1;
                 let last = self.food.count;
-                self.food.items[j/20%24][j%20] = self.food.items[last/20%24][last%20];
+                self.food.items[j / 20 % 24][j % 20] = self.food.items[last / 20 % 24][last % 20];
             }
         }
         let r = w.wide();
-        let mut dead = norm(h.x,h.y) > 46.0-r;
+        let mut dead = norm(h.x, h.y) > 46.0 - r;
         for k in 0..7 {
-            if i != k && !self.worms[k].dead && self.worms[k].near(h,(r+self.worms[k].wide())*0.86) { dead = true; break; }
+            if i != k && !self.worms[k].dead && self.worms[k].near(h, (r + self.worms[k].wide()) * 0.86) {
+                dead = true;
+                break;
+            }
         }
         if dead {
-            self.worms[i%7].dead = true;
-            for j in 0..self.worms[i%7].count.div_ceil(2) {
-                let mut p = self.worms[i%7].at(j*2);
-                p.x += s.random()-0.5;
-                p.y += s.random()-0.5;
-                self.food.add(mut s,p,2.0);
+            self.worms[i % 7].dead = true;
+            for j in 0..self.worms[i % 7].count.div_ceil(2) {
+                let mut p = self.worms[i % 7].at(j * 2);
+                p.x += s.random() - 0.5;
+                p.y += s.random() - 0.5;
+                self.food.add(mut s, p, 2.0);
             }
-            if i == 0 { s.over = 0.001; effects.beep(70.0,0.3,0.6); }
+            if i == 0 {
+                s.over = 0.001;
+                effects.beep(70.0, 0.3, 0.6);
+            }
         }
     }
 
-    fn run(mut self, mut s: Turn, f: Frame, mut effects: Effects, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    fn run(
+        mut self,
+        mut s: Turn,
+        f: Frame,
+        mut effects: Effects,
+        out: &mut impl core::fmt::Write,
+    ) -> core::fmt::Result {
         if f.first {
             self = Self::default();
             self.food.refill(mut s);
             for i in 0..7 {
-                let n = if i == 0 { 18 } else { 12+(s.random()*38.0) as usize };
-                self.hatch(mut s,i,n);
+                let n = if i == 0 { 18 } else { 12 + (s.random() * 38.0) as usize };
+                self.hatch(mut s, i, n);
             }
             self.zoom = 1.0;
         }
         // Opponents and food stay live under the player's loss message.
         for i in 0..7 {
-            if i > 0 || s.over == 0.0 { self.step(mut s,f,i,mut effects); }
+            if i > 0 || s.over == 0.0 {
+                self.step(mut s, f, i, mut effects);
+            }
         }
         for i in 1..7 {
-            if self.worms[i].dead { self.hatch(mut s,i,14); }
+            if self.worms[i].dead {
+                self.hatch(mut s, i, 14);
+            }
         }
         self.food.refill(mut s);
         let me = &self.worms[0];
         s.points = me.len as u32;
         if s.over == 0.0 {
-            let ease = physics::response(7.0,f.dt);
-            self.cx += (me.at(0).x-self.cx)*ease;
-            self.cy += (me.at(0).y-self.cy)*ease;
-            self.zoom += (1.0/(1.0+me.len.min(300.0)*0.0022)-self.zoom)*f.dt;
+            let ease = physics::response(7.0, f.dt);
+            self.cx += (me.at(0).x - self.cx) * ease;
+            self.cy += (me.at(0).y - self.cy) * ease;
+            self.zoom += (1.0 / (1.0 + me.len.min(300.0) * 0.0022) - self.zoom) * f.dt;
         }
-        if f.skip { return Ok(()); }
+        if f.skip {
+            return Ok(());
+        }
         let id = if f.demo { "preview-dots" } else { "dots" };
-        write!(out,r##"<g transform="scale({:.3}) translate({:.2} {:.2})"><defs><pattern id="{id}" x="-.05" y="-.05" width="2" height="2" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#1d1d1f"/><rect width=".1" height=".1" fill="#2a2a2d"/></pattern></defs><circle r="46" fill="url(#{id})" stroke="{ORANGE}" stroke-width=".3"/>"##,self.zoom,-self.cx,-self.cy)?;
+        write!(
+            out,
+            r##"<g transform="scale({:.3}) translate({:.2} {:.2})"><defs><pattern id="{id}" x="-.05" y="-.05" width="2" height="2" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#1d1d1f"/><rect width=".1" height=".1" fill="#2a2a2d"/></pattern></defs><circle r="46" fill="url(#{id})" stroke="{ORANGE}" stroke-width=".3"/>"##,
+            self.zoom, -self.cx, -self.cy
+        )?;
         for j in 0..self.food.count {
-            let p = self.food.items[j/20%24][j%20];
-            if p.value > 0.0 && (p.x-self.cx).abs() < f.w*0.5/self.zoom+2.0 && (p.y-self.cy).abs() < f.h*0.5/self.zoom+2.0 {
-                dot(mut out,p.x,p.y,0.14+p.value*0.07+math::sin(s.t*2.5+p.phase)*0.03,COLORS[p.color%7])?;
+            let p = self.food.items[j / 20 % 24][j % 20];
+            if p.value > 0.0
+                && (p.x - self.cx).abs() < f.w * 0.5 / self.zoom + 2.0
+                && (p.y - self.cy).abs() < f.h * 0.5 / self.zoom + 2.0
+            {
+                dot(
+                    mut out,
+                    p.x,
+                    p.y,
+                    0.14 + p.value * 0.07 + math::sin(s.t * 2.5 + p.phase) * 0.03,
+                    COLORS[p.color % 7],
+                )?;
             }
         }
         for i in (0..7).rev() {
-            if i == 0 && s.over > 0.0 { continue; }
-            let w = &self.worms[i%7];
+            if i == 0 && s.over > 0.0 {
+                continue;
+            }
+            let w = &self.worms[i % 7];
             let r = w.wide();
-            write!(out,r#"<g fill="none" stroke-linecap="round" stroke-linejoin="round"><defs><path id="{id}-{i}" d="M"#)?;
+            write!(
+                out,
+                r#"<g fill="none" stroke-linecap="round" stroke-linejoin="round"><defs><path id="{id}-{i}" d="M"#
+            )?;
             for j in 0..w.count {
                 let p = w.at(j);
-                write!(out,"{:.2} {:.2} ",p.x,p.y)?;
+                write!(out, "{:.2} {:.2} ", p.x, p.y)?;
             }
-            write!(out,r##""/></defs><use href="#{id}-{i}" stroke="{INK}" stroke-width="{:.2}"/><use href="#{id}-{i}" stroke="{}" stroke-width="{:.2}"/><use href="#{id}-{i}" stroke="#0002" stroke-width="{:.2}" stroke-dasharray=".001 2.2"/></g>"##,2.0*r+0.28,COLORS[i%7],2.0*r,r*1.1)?;
+            write!(
+                out,
+                r##""/></defs><use href="#{id}-{i}" stroke="{INK}" stroke-width="{:.2}"/><use href="#{id}-{i}" stroke="{}" stroke-width="{:.2}"/><use href="#{id}-{i}" stroke="#0002" stroke-width="{:.2}" stroke-dasharray=".001 2.2"/></g>"##,
+                2.0 * r + 0.28,
+                COLORS[i % 7],
+                2.0 * r,
+                r * 1.1
+            )?;
             let h = w.at(0);
             let c = math::cos(w.angle);
             let n = math::sin(w.angle);
-            for side in [-1.0,1.0] {
-                let x = h.x+c*r*0.3-n*side*r*0.48;
-                let y = h.y+n*r*0.3+c*side*r*0.48;
-                dot(mut out,x,y,r*0.36,"white")?;
-                dot(mut out,x+math::cos(w.want)*r*0.12,y+math::sin(w.want)*r*0.12,r*0.19,INK)?;
+            for side in [-1.0, 1.0] {
+                let x = h.x + c * r * 0.3 - n * side * r * 0.48;
+                let y = h.y + n * r * 0.3 + c * side * r * 0.48;
+                dot(mut out, x, y, r * 0.36, "white")?;
+                dot(mut out, x + math::cos(w.want) * r * 0.12, y + math::sin(w.want) * r * 0.12, r * 0.19, INK)?;
             }
         }
         out.write_str("</g>")

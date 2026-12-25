@@ -9,8 +9,8 @@ use crate::flecs::Cleanup;
 use crate::script::{Prop, PropDef, PropValues, SetPropsError, TemplateApplyFn};
 use crate::system::{Event, Phase};
 use crate::{ComponentId, EntityView, WorldRef};
-use blaze_ecs::{ComponentId as EcsCompId, EcsError, Entity as EcsEntity, Id as EcsId, OnDeletePolicy, OnInstantiate};
 use blaze_ecs::guarded::{GuardedIn, guard_in};
+use blaze_ecs::{ComponentId as EcsCompId, EcsError, Entity as EcsEntity, Id as EcsId, OnDeletePolicy, OnInstantiate};
 use blaze_own::Alloc;
 use blaze_safety::ScopeGuard;
 use core::any::{Any, TypeId};
@@ -90,7 +90,9 @@ pub(crate) struct CompEntry {
 }
 
 fn comp_set_default<T: ComponentId>(
-    ecs: &mut blaze_ecs::World<'static>, e: EcsEntity, alloc: Alloc<'static>,
+    ecs: &mut blaze_ecs::World<'static>,
+    e: EcsEntity,
+    alloc: Alloc<'static>,
 ) -> Result<(), EcsError> {
     with alloc = alloc {
         ecs.set::<T>(e, T::default())
@@ -158,13 +160,15 @@ fn comp_set_on_instantiate<T: ComponentId>(
 }
 
 fn comp_mark_sparse<T: ComponentId>(
-    ecs: &mut blaze_ecs::World<'static>, alloc: Alloc<'static>,
+    ecs: &mut blaze_ecs::World<'static>,
+    alloc: Alloc<'static>,
 ) -> Result<EcsCompId, EcsError> {
     with alloc = alloc { ecs.mark_component_sparse::<T>() }
 }
 
 fn comp_mark_toggleable<T: ComponentId>(
-    ecs: &mut blaze_ecs::World<'static>, alloc: Alloc<'static>,
+    ecs: &mut blaze_ecs::World<'static>,
+    alloc: Alloc<'static>,
 ) -> Result<EcsCompId, EcsError> {
     with alloc = alloc { ecs.mark_component_toggleable::<T>() }
 }
@@ -265,8 +269,11 @@ pub(crate) struct PendingObserver {
 
 impl PendingObserver {
     pub(crate) fn deliver(
-        world: &RefCell<WorldCore>, runner: Weak<ObserverRunner>, entity: EcsEntity,
-        event: Event, target: Option<EcsEntity>,
+        world: &RefCell<WorldCore>,
+        runner: Weak<ObserverRunner>,
+        entity: EcsEntity,
+        event: Event,
+        target: Option<EcsEntity>,
     ) {
         let depth = world.borrow().observer_depth;
         Self { runner, entity, event, target, depth }.run(world);
@@ -351,7 +358,8 @@ impl Drop for WorldCore {
 impl WorldCore {
     pub(crate) fn try_new(alloc: Alloc<'static>) -> Result<Box<RefCell<Self>>, crate::FlecsError> {
         let ecs = with alloc = alloc {
-            blaze_ecs::World::new().map_err(|error| crate::FlecsError::new(-1, &format!("blaze-ecs World::new: {error}")))?
+            blaze_ecs::World::new()
+                .map_err(|error| crate::FlecsError::new(-1, &format!("blaze-ecs World::new: {error}")))?
         };
         let mut core = Self {
             alloc,
@@ -437,12 +445,7 @@ impl WorldCore {
         if !self.is_alive(parent) {
             return Vec::new();
         }
-        self.ecs()
-            .children_slice(parent)
-            .iter()
-            .copied()
-            .filter(|&c| self.is_alive(c))
-            .collect()
+        self.ecs().children_slice(parent).iter().copied().filter(|&c| self.is_alive(c)).collect()
     }
 
     /// Normalize a path written with `.` or `::` into segments.
@@ -484,7 +487,9 @@ impl WorldCore {
                     if let Err(error) = self.ecs_mut().add_pair(e, child_of, parent) {
                         match self.ecs_mut().despawn(e) {
                             Ok(()) => record_error(-1, &format!("register child of {path}: {error}")),
-                            Err(cleanup) => record_error(-1, &format!("register child of {path}: {error}, cleanup: {cleanup}")),
+                            Err(cleanup) => {
+                                record_error(-1, &format!("register child of {path}: {error}, cleanup: {cleanup}"))
+                            }
                         }
                         return EcsEntity::NULL;
                     }
@@ -534,10 +539,7 @@ impl WorldCore {
         if !self.is_alive(parent) || name.is_empty() || name.as_bytes().contains(&0) {
             return None;
         }
-        self.children_by_name
-            .get(&(parent, name.to_owned()))
-            .copied()
-            .filter(|&c| self.is_alive(c))
+        self.children_by_name.get(&(parent, name.to_owned())).copied().filter(|&c| self.is_alive(c))
     }
 
     pub(crate) fn set_entity_name(&mut self, e: EcsEntity, name: &str) {
@@ -698,7 +700,10 @@ impl WorldCore {
         }
         // An erased getter returns a pointer to the registered Rust type. A
         // matching component name alone cannot justify casting it to T.
-        self.comps_by_name.get(T::NAME).copied().filter(|&idx| self.comps.get(idx).is_some_and(|entry| entry.type_id == tid))
+        self.comps_by_name
+            .get(T::NAME)
+            .copied()
+            .filter(|&idx| self.comps.get(idx).is_some_and(|entry| entry.type_id == tid))
     }
 
     pub(crate) fn resolve_entity_id(&self, e: EcsEntity) -> ResolvedId {
@@ -979,12 +984,7 @@ impl WorldCore {
         Self::instantiate_from_prefab_depth(ptr, dst, prefab, 0);
     }
 
-    fn instantiate_from_prefab_depth(
-        ptr: &RefCell<WorldCore>,
-        dst: EcsEntity,
-        prefab: EcsEntity,
-        depth: usize,
-    ) {
+    fn instantiate_from_prefab_depth(ptr: &RefCell<WorldCore>, dst: EcsEntity, prefab: EcsEntity, depth: usize) {
         if depth >= MAX_ISA_DEPTH || dst == prefab {
             return;
         }
@@ -1026,8 +1026,7 @@ impl WorldCore {
                             EcsId::Component(cid) => {
                                 if let Some(&idx) = core.comps_by_cid.get(&cid) {
                                     let Some(entry) = core.comps.get(idx) else { return };
-                                    if entry.on_instantiate == OnInstantiate::Copy
-                                        && !(entry.has_comp)(core.ecs(), dst)
+                                    if entry.on_instantiate == OnInstantiate::Copy && !(entry.has_comp)(core.ecs(), dst)
                                     {
                                         comps.push(idx);
                                     }
@@ -1084,10 +1083,7 @@ impl WorldCore {
             }
             for (idx, target) in data_pairs_to_copy {
                 let core_mut = &mut *ptr.borrow_mut();
-                let already = core_mut
-                    .data_pairs
-                    .get(&dst)
-                    .is_some_and(|list| list.contains(&(idx, target)));
+                let already = core_mut.data_pairs.get(&dst).is_some_and(|list| list.contains(&(idx, target)));
                 if already {
                     continue;
                 }
@@ -1146,7 +1142,9 @@ impl WorldCore {
                     if let Err(error) = setup {
                         match with alloc = alloc { core_mut.ecs_mut().despawn(e) } {
                             Ok(()) => record_error(-1, &format!("instantiate child {name}: {error}")),
-                            Err(cleanup) => record_error(-1, &format!("instantiate child {name}: {error}, cleanup: {cleanup}")),
+                            Err(cleanup) => {
+                                record_error(-1, &format!("instantiate child {name}: {error}, cleanup: {cleanup}"))
+                            }
                         }
                         return;
                     }
@@ -1193,10 +1191,10 @@ impl WorldCore {
             ResolvedId::Entity(tag) => {
                 let as_comp = {
                     let core = ptr.borrow();
-                    core.comps_by_entity.get(&tag).and_then(|&idx| core.comps.get(idx)).map(|entry| ResolvedId::Component {
-                        cid: entry.cid,
-                        entity: tag,
-                    })
+                    core.comps_by_entity
+                        .get(&tag)
+                        .and_then(|&idx| core.comps.get(idx))
+                        .map(|entry| ResolvedId::Component { cid: entry.cid, entity: tag })
                 };
                 if let Some(comp_id) = as_comp {
                     Self::remove_id(ptr, entity, comp_id);
@@ -1429,7 +1427,8 @@ impl WorldCore {
     // Only the ECS knows the committed cascade, including non-ChildOf relations
     // such as RibbonFrom. A deferred delete can still be refused at flush.
     pub(crate) fn reap_despawned(
-        &mut self, live_before_single_delete: Option<usize>,
+        &mut self,
+        live_before_single_delete: Option<usize>,
     ) -> (Vec<SystemEntry>, Vec<ObserverEntry>) {
         if self.pending_despawns.is_empty() || self.ecs().is_deferred() {
             return (Vec::new(), Vec::new());
@@ -1513,10 +1512,7 @@ impl WorldCore {
             }
             retired
         }
-        (
-            retire(systems, |s| !ecs.is_alive(s.entity)),
-            retire(observers, |o| !ecs.is_alive(o.entity)),
-        )
+        (retire(systems, |s| !ecs.is_alive(s.entity)), retire(observers, |o| !ecs.is_alive(o.entity)))
     }
 
     pub(crate) fn matches_filter(&self, entity: EcsEntity, term: FilterTerm) -> bool {
@@ -1592,11 +1588,7 @@ impl WorldCore {
         for phase in phases {
             let sys_entities: Vec<EcsEntity> = {
                 let core = ptr.borrow();
-                core.systems
-                    .iter()
-                    .filter(|s| !s.manual && s.phase == phase)
-                    .map(|s| s.entity)
-                    .collect()
+                core.systems.iter().filter(|s| !s.manual && s.phase == phase).map(|s| s.entity).collect()
             };
             for sys_ent in sys_entities {
                 Self::run_system(ptr, sys_ent, dt);
@@ -1607,8 +1599,7 @@ impl WorldCore {
     }
 
     pub(crate) fn run_system(ptr: &RefCell<WorldCore>, sys_ent: EcsEntity, dt: f32) {
-        let runner = ptr.borrow().systems.iter()
-            .find(|s| s.entity == sys_ent).map(|s| Rc::clone(&s.runner));
+        let runner = ptr.borrow().systems.iter().find(|s| s.entity == sys_ent).map(|s| Rc::clone(&s.runner));
         if let Some(handle) = runner {
             // A recursive invocation of the running system is a no-op.
             if let Ok(mut run) = handle.try_borrow_mut() {
@@ -1627,7 +1618,8 @@ impl WorldCore {
         let matching_obs: Vec<_> = {
             let core = ptr.borrow();
             let wc = core.ecs().wildcard();
-            core.observers.iter()
+            core.observers
+                .iter()
                 .filter(|o| {
                     o.events.contains(&event)
                         && o.trigger_ids.iter().any(|&tid| Self::trigger_matches(tid, changed_id, wc))
@@ -1646,17 +1638,19 @@ impl WorldCore {
             (ResolvedId::Entity(a), ResolvedId::Entity(b)) => a == b,
             (ResolvedId::Entity(a), ResolvedId::Component { entity: b, .. })
             | (ResolvedId::Component { entity: a, .. }, ResolvedId::Entity(b)) => a == b,
-            (ResolvedId::Pair(pr, pt), ResolvedId::Pair(cr, ct)) => {
-                (pr == wc || pr == cr) && (pt == wc || pt == ct)
-            }
-            (ResolvedId::Null, _) | (_, ResolvedId::Null)
+            (ResolvedId::Pair(pr, pt), ResolvedId::Pair(cr, ct)) => (pr == wc || pr == cr) && (pt == wc || pt == ct),
+            (ResolvedId::Null, _)
+            | (_, ResolvedId::Null)
             | (ResolvedId::Pair(_, _), ResolvedId::Entity(_) | ResolvedId::Component { .. })
             | (ResolvedId::Entity(_) | ResolvedId::Component { .. }, ResolvedId::Pair(_, _)) => false,
         }
     }
 
     pub(crate) fn define_var<T: Layout + Clone + 'static>(
-        &mut self, name: &str, value: T, mutable: bool,
+        &mut self,
+        name: &str,
+        value: T,
+        mutable: bool,
     ) -> Option<VarEntry> {
         self.vars.insert(
             name.to_owned(),
@@ -1743,11 +1737,7 @@ impl WorldCore {
         Self::add_id(ptr, entity, ResolvedId::Entity(template));
         let view = EntityView::new(ptr, entity);
         apply(view, &merged);
-        if refused == 0 && !more {
-            Ok(())
-        } else {
-            Err(SetPropsError::Refused { props, refused, more })
-        }
+        if refused == 0 && !more { Ok(()) } else { Err(SetPropsError::Refused { props, refused, more }) }
     }
 
     pub(crate) fn apply_cleanup(policy: Cleanup) -> OnDeletePolicy {

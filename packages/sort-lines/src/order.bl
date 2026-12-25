@@ -44,7 +44,8 @@ impl Filter {
     fn each<'a>(self, bytes: &'a [u8]) -> impl Iterator<Item = u8> + use<'a> {
         let filter = self;
         let counts = move |byte: &u8| {
-            !(filter.dictionary && !byte.is_ascii_alphanumeric() && !blank(*byte)) && !(filter.printable && !(b' '..=b'~').contains(byte))
+            !(filter.dictionary && !byte.is_ascii_alphanumeric() && !blank(*byte))
+                && !(filter.printable && !(b' '..=b'~').contains(byte))
         };
         bytes.iter().copied().filter(counts).map(move |byte| if filter.fold { byte.to_ascii_uppercase() } else { byte })
     }
@@ -161,12 +162,12 @@ impl Place {
                     let len = memchr::memchr(byte, rest).unwrap_or(rest.len());
                     // The separator belongs to neither field.
                     len + usize::from(len < rest.len() && (inside || field + 1 < self.fields))
-                },
+                }
                 None => {
                     let text = unblank(rest);
                     let len = text.iter().take_while(|&&byte| !blank(byte)).count();
                     rest.len() - text.len() + len
-                },
+                }
             };
         }
         if inside {

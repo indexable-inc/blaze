@@ -80,7 +80,13 @@ fn pairs(v: &Value) -> Option<Vec<[f64; 2]>> {
 }
 
 fn with_unit(v: f64, unit: &str) -> String {
-    if unit.is_empty() { short(v) } else if unit == "%" { format!("{}%", short(v)) } else { format!("{} {unit}", short(v)) }
+    if unit.is_empty() {
+        short(v)
+    } else if unit == "%" {
+        format!("{}%", short(v))
+    } else {
+        format!("{} {unit}", short(v))
+    }
 }
 
 /// A chart's data, read: a pie's slices, or a plot's series.
@@ -101,33 +107,45 @@ fn read(world: WorldRef<'_>, node: &Value) -> Result<(String, Vec<String>, Strin
         k => k.to_owned(),
     };
     let unit = words(node, "unit");
-    let labels: Vec<String> = prop(node, "labels")
-        .as_list()
-        .map(|a| a.iter().map(super::super::cell_text).collect())
-        .unwrap_or_default();
+    let labels: Vec<String> =
+        prop(node, "labels").as_list().map(|a| a.iter().map(super::super::cell_text).collect()).unwrap_or_default();
     let tone = words(node, "tone");
     if kind == "pie" || kind == "donut" || kind == "segments" {
         let slices = slices_of(node, &kind, &labels)?;
         return Ok((kind, labels, unit, Data::Pie(slices)));
     }
     if !["bar", "line", "area", "scatter", "stacked"].contains(&kind.as_str()) {
-        return Err(format!("<Chart kind=\"{kind}\">: the kinds are bar, line, area, scatter, stacked, pie, donut, segments"));
+        return Err(format!(
+            "<Chart kind=\"{kind}\">: the kinds are bar, line, area, scatter, stacked, pie, donut, segments"
+        ));
     }
     // Its series: `series`, or `data` as one.
     let mut series = Vec::new(); // alloc: this frame's series, laid onto the chart and dropped
     let given = prop(node, "series");
     if let Some(list) = given.as_list() {
         if list.len() > MAX_SERIES {
-            return Err(format!("<Chart> has {} series: it draws at most {MAX_SERIES} (fold the rest into one)", list.len()));
+            return Err(format!(
+                "<Chart> has {} series: it draws at most {MAX_SERIES} (fold the rest into one)",
+                list.len()
+            ));
         }
         for (i, s) in list.iter().enumerate() {
             let name = at(s, "name").as_str().map_or_else(|| format!("series {}", i + 1), str::to_owned);
             let t = at(s, "tone").as_str().map_or_else(|| format!("series{}", i + 1), str::to_owned);
             let ink = ink(world, &t, 1.0)?.ok_or_else(|| format!("<Chart> series \u{201C}{name}\u{201D} has no ink"))?;
             let (v, xy) = if kind == "scatter" {
-                (Vec::new(), pairs(at(s, "data")).ok_or_else(|| format!("<Chart> series \u{201C}{name}\u{201D}: data is not [x, y] pairs"))?)
+                (
+                    Vec::new(),
+                    pairs(at(s, "data"))
+                        .ok_or_else(|| format!("<Chart> series \u{201C}{name}\u{201D}: data is not [x, y] pairs"))?,
+                )
             } else {
-                (nums(at(s, "data")).ok_or_else(|| format!("<Chart> series \u{201C}{name}\u{201D}: data is not a list of numbers"))?, Vec::new())
+                (
+                    nums(at(s, "data")).ok_or_else(|| {
+                        format!("<Chart> series \u{201C}{name}\u{201D}: data is not a list of numbers")
+                    })?,
+                    Vec::new(),
+                )
             };
             series.push(Series { name, ink, v, xy });
         }
@@ -138,9 +156,17 @@ fn read(world: WorldRef<'_>, node: &Value) -> Result<(String, Vec<String>, Strin
         let ink = ink(world, t, 1.0)?.ok_or("<Chart> tone none draws nothing")?;
         let data = prop(node, "data");
         let (v, xy) = if kind == "scatter" {
-            (Vec::new(), pairs(data).ok_or("<Chart kind=\"scatter\"> data is not [x, y] pairs: data={[[1, 2], [3, 5]]}")?)
+            (
+                Vec::new(),
+                pairs(data).ok_or("<Chart kind=\"scatter\"> data is not [x, y] pairs: data={[[1, 2], [3, 5]]}")?,
+            )
         } else {
-            (nums(data).ok_or_else(|| format!("<Chart kind=\"{kind}\"> data is not a list of numbers: data={{[3, 1, 4]}}"))?, Vec::new())
+            (
+                nums(data).ok_or_else(|| {
+                    format!("<Chart kind=\"{kind}\"> data is not a list of numbers: data={{[3, 1, 4]}}")
+                })?,
+                Vec::new(),
+            )
         };
         series.push(Series { name: String::new(), ink, v, xy });
     }
@@ -223,7 +249,8 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
     let scatter = kind == "scatter";
     // The value range.
     let (lo, hi) = if kind == "stacked" {
-        let top = (0..n).map(|i| series.iter().map(|s| s.v.get(i).copied().unwrap_or(0.0)).sum::<f64>()).fold(0.0, f64::max);
+        let top =
+            (0..n).map(|i| series.iter().map(|s| s.v.get(i).copied().unwrap_or(0.0)).sum::<f64>()).fold(0.0, f64::max);
         (0.0, top)
     } else {
         let all = series.iter().flat_map(|s| s.v.iter().copied().chain(s.xy.iter().map(|[_, y]| *y)));
@@ -243,7 +270,10 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
     let y = |x: f64| scalar(hi - x);
     // x of a scatter's points.
     let (xlo, xhi, xstep) = if scatter {
-        let (a, z) = series.iter().flat_map(|s| s.xy.iter().map(|[x, _]| *x)).fold((f64::MAX, f64::MIN), |(a, z), x| (a.min(x), z.max(x)));
+        let (a, z) = series
+            .iter()
+            .flat_map(|s| s.xy.iter().map(|[x, _]| *x))
+            .fold((f64::MAX, f64::MIN), |(a, z), x| (a.min(x), z.max(x)));
         nice(a, z)
     } else {
         (0.0, 0.0, 1.0)
@@ -277,7 +307,11 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
         let head = label(i);
         let vals: Vec<String> = series
             .iter()
-            .filter_map(|s| s.v.get(i).map(|x| if s.name.is_empty() { with_unit(*x, unit) } else { format!("{} {}", s.name, with_unit(*x, unit)) }))
+            .filter_map(|s| {
+                s.v.get(i).map(|x| {
+                    if s.name.is_empty() { with_unit(*x, unit) } else { format!("{} {}", s.name, with_unit(*x, unit)) }
+                })
+            })
             .collect();
         if head.is_empty() { vals.join(" · ") } else { format!("{head}: {}", vals.join(" · ")) }
     };
@@ -292,7 +326,8 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
         "bar" | "stacked" => {
             let stack = kind == "stacked";
             for i in 0..n {
-                let vals: Vec<(f32, Rgba2)> = series.iter().map(|s| (scalar(s.v.get(i).copied().unwrap_or(0.0)), s.ink)).collect();
+                let vals: Vec<(f32, Rgba2)> =
+                    series.iter().map(|s| (scalar(s.v.get(i).copied().unwrap_or(0.0)), s.ink)).collect();
                 let h = if stack { frac(vals.iter().map(|p| f64::from(p.0)).sum()) } else { 1.0 };
                 let parts = if stack {
                     // Top first, down a column: the first series sits on the baseline.
@@ -304,7 +339,9 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
             }
         }
         "line" | "area" => {
-            let fo = prop(node, "fillOpacity").as_f64().map_or(if series.len() > 1 { 0.14 } else { 0.22 }, |f| scalar(f.clamp(0.0, 1.0)));
+            let fo = prop(node, "fillOpacity")
+                .as_f64()
+                .map_or(if series.len() > 1 { 0.14 } else { 0.22 }, |f| scalar(f.clamp(0.0, 1.0)));
             for s in series {
                 if s.v.is_empty() {
                     continue;
@@ -364,9 +401,13 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
         if axis.entity().try_cloned::<&harness_native_ui_layout_api::Padding>() != Some(pad) {
             axis.set(pad);
         }
-        view::for_each_of(axis, ticks.iter().enumerate().map(|(i, t)| (format!("t{i}"), "hn.GenChartTick", t)), |tv, t, _| {
-            tv.text(t);
-        });
+        view::for_each_of(
+            axis,
+            ticks.iter().enumerate().map(|(i, t)| (format!("t{i}"), "hn.GenChartTick", t)),
+            |tv, t, _| {
+                tv.text(t);
+            },
+        );
     }
     let Some(body) = v.part("body") else { return Ok(()) };
     if let Some(area) = body.part("area") {
@@ -378,32 +419,42 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
             Item::Group { .. } => "hn.GenChartGroup",
             Item::Hit(_) => "hn.GenChartHit",
         };
-        view::for_each_of(area, items.iter().enumerate().map(|(i, it)| (format!("i{i}"), pf(it), it)), |iv, it, _| match it {
-            Item::Back(s) | Item::Over(s) => put_shape(iv, s),
-            Item::Bar { h, ink, tip: t } => {
-                bar(iv, *h, *ink);
-                tip(iv, t);
-            }
-            Item::Group { stack, h, parts, tip: t } => {
-                let want = Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Percent, value: *h, min: 0.0, max: 0.0 } };
-                if iv.entity().try_cloned::<&Size>() != Some(want) {
-                    iv.set(want);
+        view::for_each_of(area, items.iter().enumerate().map(|(i, it)| (format!("i{i}"), pf(it), it)), |iv, it, _| {
+            match it {
+                Item::Back(s) | Item::Over(s) => put_shape(iv, s),
+                Item::Bar { h, ink, tip: t } => {
+                    bar(iv, *h, *ink);
+                    tip(iv, t);
                 }
-                tip(iv, t);
-                view::for_each_of(iv, parts.iter().enumerate().map(|(i, p)| (format!("p{i}"), "hn.GenChartBar", p)), |pv, &(x, k), _| {
-                    if *stack {
-                        // A share of the stack, by its value.
-                        let want = Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Grow, value: x.max(1e-6), min: 0.0, max: 0.0 } };
-                        if pv.entity().try_cloned::<&Size>() != Some(want) {
-                            pv.set(want);
-                        }
-                        ink_on(pv, k);
-                    } else {
-                        bar(pv, x, k);
+                Item::Group { stack, h, parts, tip: t } => {
+                    let want =
+                        Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Percent, value: *h, min: 0.0, max: 0.0 } };
+                    if iv.entity().try_cloned::<&Size>() != Some(want) {
+                        iv.set(want);
                     }
-                });
+                    tip(iv, t);
+                    view::for_each_of(
+                        iv,
+                        parts.iter().enumerate().map(|(i, p)| (format!("p{i}"), "hn.GenChartBar", p)),
+                        |pv, &(x, k), _| {
+                            if *stack {
+                                // A share of the stack, by its value.
+                                let want = Size {
+                                    w: Sizing::GROW,
+                                    h: Sizing { kind: SizeKind::Grow, value: x.max(1e-6), min: 0.0, max: 0.0 },
+                                };
+                                if pv.entity().try_cloned::<&Size>() != Some(want) {
+                                    pv.set(want);
+                                }
+                                ink_on(pv, k);
+                            } else {
+                                bar(pv, x, k);
+                            }
+                        },
+                    );
+                }
+                Item::Hit(t) => tip(iv, t),
             }
-            Item::Hit(t) => tip(iv, t),
         });
     }
     if let Some(row) = body.part("labels") {
@@ -423,20 +474,32 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
         };
         let spread = scatter || n > MAX_LABELS;
         let mut f = row.entity().try_cloned::<&harness_native_ui_layout_api::Flex>().unwrap_or_default();
-        let j = if spread { harness_native_ui_layout_api::Justify::SpaceBetween } else { harness_native_ui_layout_api::Justify::Start };
+        let j = if spread {
+            harness_native_ui_layout_api::Justify::SpaceBetween
+        } else {
+            harness_native_ui_layout_api::Justify::Start
+        };
         if f.justify != j {
             f.justify = j;
             row.set(f);
         }
-        view::for_each_of(row, shown.iter().enumerate().map(|(i, s)| (format!("x{i}"), "hn.GenChartLabel", s)), |lv, s, _| {
-            let want = if spread { Size { w: Sizing::FIT, h: Sizing::GROW } } else { Size { w: Sizing::GROW, h: Sizing::GROW } };
-            if lv.entity().try_cloned::<&Size>() != Some(want) {
-                lv.set(want);
-            }
-            if let Some(t) = lv.part("text") {
-                t.text(s);
-            }
-        });
+        view::for_each_of(
+            row,
+            shown.iter().enumerate().map(|(i, s)| (format!("x{i}"), "hn.GenChartLabel", s)),
+            |lv, s, _| {
+                let want = if spread {
+                    Size { w: Sizing::FIT, h: Sizing::GROW }
+                } else {
+                    Size { w: Sizing::GROW, h: Sizing::GROW }
+                };
+                if lv.entity().try_cloned::<&Size>() != Some(want) {
+                    lv.set(want);
+                }
+                if let Some(t) = lv.part("text") {
+                    t.text(s);
+                }
+            },
+        );
     }
     Ok(())
 }
@@ -466,24 +529,28 @@ fn bar(v: View<'_>, h: f32, k: Rgba2) {
 fn keys(v: View<'_>, entries: Vec<(String, Rgba2, String)>, b: &mut Budget<'_, '_>) {
     let entries: Vec<_> = entries.into_iter().take(b.left).collect();
     b.left -= entries.len();
-    view::for_each_of(v, entries.iter().enumerate().map(|(i, e)| (format!("k{i}"), "hn.GenChartKey", e)), |kv, (name, k, value), _| {
-        if let Some(s) = kv.part("swatch") {
-            ink_on(s, *k);
-        }
-        if let Some(t) = kv.part("label") {
-            t.text(name);
-        }
-        if let Some(t) = kv.part("value") {
-            t.text(value);
-            // No value: it takes no room.
-            let none = Size { w: Sizing::fixed(0.0), h: Sizing::FIT };
-            if value.is_empty() && t.entity().try_cloned::<&Size>() != Some(none) {
-                t.set(none);
-            } else if !value.is_empty() && t.entity().has(Size::id()) {
-                t.entity().remove(Size::id());
+    view::for_each_of(
+        v,
+        entries.iter().enumerate().map(|(i, e)| (format!("k{i}"), "hn.GenChartKey", e)),
+        |kv, (name, k, value), _| {
+            if let Some(s) = kv.part("swatch") {
+                ink_on(s, *k);
             }
-        }
-    });
+            if let Some(t) = kv.part("label") {
+                t.text(name);
+            }
+            if let Some(t) = kv.part("value") {
+                t.text(value);
+                // No value: it takes no room.
+                let none = Size { w: Sizing::fixed(0.0), h: Sizing::FIT };
+                if value.is_empty() && t.entity().try_cloned::<&Size>() != Some(none) {
+                    t.set(none);
+                } else if !value.is_empty() && t.entity().has(Size::id()) {
+                    t.entity().remove(Size::id());
+                }
+            }
+        },
+    );
 }
 
 /// Parts of a whole as one bar (a disk's volumes, a budget's lines): each part a segment as long as its share, in a
@@ -516,14 +583,21 @@ fn segments(v: View<'_>, slices: Vec<(String, f64)>, unit: &str, b: &mut Budget<
     }
     b.left -= parts.len();
     if let Some(bar) = v.part("bar") {
-        view::for_each_of(bar, parts.iter().enumerate().map(|(i, p)| (format!("s{i}"), "hn.GenSegment", p)), |sv, (_, value, k), _| {
-            ink_on(sv, *k);
-            // As long as its share; a sliver keeps a hairline of weight so it still shows.
-            let w = Size { w: Sizing { value: scalar(*value / total).max(0.002), min: 3.0, ..Sizing::GROW }, h: Sizing::GROW };
-            if sv.entity().try_cloned::<&Size>() != Some(w) {
-                sv.set(w);
-            }
-        });
+        view::for_each_of(
+            bar,
+            parts.iter().enumerate().map(|(i, p)| (format!("s{i}"), "hn.GenSegment", p)),
+            |sv, (_, value, k), _| {
+                ink_on(sv, *k);
+                // As long as its share; a sliver keeps a hairline of weight so it still shows.
+                let w = Size {
+                    w: Sizing { value: scalar(*value / total).max(0.002), min: 3.0, ..Sizing::GROW },
+                    h: Sizing::GROW,
+                };
+                if sv.entity().try_cloned::<&Size>() != Some(w) {
+                    sv.set(w);
+                }
+            },
+        );
     }
     if let Some(legend) = v.part("legend") {
         keys(legend, parts.into_iter().map(|(l, value, k)| (l, k, with_unit(value, unit))).collect(), b);
@@ -535,20 +609,28 @@ fn segments(v: View<'_>, slices: Vec<(String, f64)>, unit: &str, b: &mut Budget<
 /// a legend beside with each slice's value and share, a donut's total (or `center`) in its middle.
 /// A pie's slices, largest first, one called `other...` last, past the palette's slots the smallest folded into it.
 fn slices_of(node: &Value, kind: &str, labels: &[String]) -> Result<Vec<(String, f64)>, String> {
-    let data = prop(node, "data").as_list().ok_or_else(|| format!("<Chart kind=\"{kind}\"> data is not a list: data={{[{{label: 'a', value: 3}}]}}"))?;
+    let data = prop(node, "data")
+        .as_list()
+        .ok_or_else(|| format!("<Chart kind=\"{kind}\"> data is not a list: data={{[{{label: 'a', value: 3}}]}}"))?;
     let mut slices: Vec<(String, f64)> = Vec::new(); // alloc: this frame's slices of one pie
     for (i, d) in data.iter().enumerate() {
         let (label, value) = if let Value::Map(o) = d {
             (
-                o.get("label").and_then(Value::as_str).map_or_else(|| labels.get(i).cloned().unwrap_or_default(), str::to_owned),
+                o.get("label")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| labels.get(i).cloned().unwrap_or_default(), str::to_owned),
                 o.get("value").and_then(Value::as_f64),
             )
         } else {
             (labels.get(i).cloned().unwrap_or_default(), d.as_f64())
         };
-        let value = value.filter(|x| x.is_finite()).ok_or_else(|| format!("<Chart kind=\"{kind}\"> slice {i} has no number value: {{label, value}}"))?;
+        let value = value
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| format!("<Chart kind=\"{kind}\"> slice {i} has no number value: {{label, value}}"))?;
         if value < 0.0 {
-            return Err(format!("<Chart kind=\"{kind}\"> slice \u{201C}{label}\u{201D} is {value}: a slice is 0 or more"));
+            return Err(format!(
+                "<Chart kind=\"{kind}\"> slice \u{201C}{label}\u{201D} is {value}: a slice is 0 or more"
+            ));
         }
         slices.push((label, value));
     }
@@ -566,7 +648,14 @@ fn slices_of(node: &Value, kind: &str, labels: &[String]) -> Result<Vec<(String,
     Ok(slices)
 }
 
-fn pie(v: View<'_>, node: &Value, kind: &str, slices: Vec<(String, f64)>, unit: &str, b: &mut Budget<'_, '_>) -> Result<(), String> {
+fn pie(
+    v: View<'_>,
+    node: &Value,
+    kind: &str,
+    slices: Vec<(String, f64)>,
+    unit: &str,
+    b: &mut Budget<'_, '_>,
+) -> Result<(), String> {
     let world = v.entity().world();
     let total: f64 = slices.iter().map(|s| s.1).sum();
     let other = |l: &str| l.to_lowercase().starts_with("other");
@@ -615,7 +704,11 @@ fn pie(v: View<'_>, node: &Value, kind: &str, slices: Vec<(String, f64)>, unit: 
         s.even_odd = slices.len() == 1 && donut;
         shapes.push(s);
         let share = value / total * 100.0;
-        let said = if unit == "%" { with_unit(*value, unit) } else { format!("{}  {}%", with_unit(*value, unit), short(share.round())) };
+        let said = if unit == "%" {
+            with_unit(*value, unit)
+        } else {
+            format!("{}  {}%", with_unit(*value, unit), short(share.round()))
+        };
         keys_in.push((if label.is_empty() { format!("slice {}", i + 1) } else { label.clone() }, k, said));
         a0 = a1;
     }

@@ -12,12 +12,7 @@
 //! - Invariant `'io` branding (`blaze_own::Brand<'io>`) statically prevents mixing handles across
 //!   two driver or `Sim` instances.
 
-use core::{
-    fmt,
-    marker::PhantomData,
-    mem::size_of,
-    num::NonZeroU32,
-};
+use core::{fmt, marker::PhantomData, mem::size_of, num::NonZeroU32};
 
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, Brand, DropWith, cap::Vec, replace_linear};
@@ -440,11 +435,7 @@ pub struct LeakedHandles {
 
 impl fmt::Display for LeakedHandles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "task {:?} left {} handle(s) open or without confirmed cleanup",
-            self.task, self.count
-        )
+        write!(f, "task {:?} left {} handle(s) open or without confirmed cleanup", self.task, self.count)
     }
 }
 
@@ -523,18 +514,11 @@ impl<'io, K, V> HandleTable<'io, K, V, NoPlant> {
     }
 
     /// Creates a bounded handle table pre-seeded with one initial entry at slot 0 (e.g. root dir).
-    pub(crate) fn with_initial(
-        opts: HandleTableOpts<'io, 'io>,
-        owner: TaskId,
-        value: V,
-    ) -> (Self, Handle<'io, K>) {
+    pub(crate) fn with_initial(opts: HandleTableOpts<'io, 'io>, owner: TaskId, value: V) -> (Self, Handle<'io, K>) {
         let brand = opts.brand;
         let mut table = Self::new(opts);
         with alloc = table.alloc {
-            table.slots.push(Slot {
-                generation: NonZeroU32::MIN,
-                state: SlotState::Live { owner, value },
-            });
+            table.slots.push(Slot { generation: NonZeroU32::MIN, state: SlotState::Live { owner, value } });
         }
         table.live_count = 1;
         (table, Handle::new(0, NonZeroU32::MIN, brand))
@@ -614,22 +598,23 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
             entry.state = SlotState::Live { owner, value };
             self.live_count += 1;
             if self.plant.has(HandleTablePlant::ReclaimStaleSlotWithoutOwnerCheck) {
-                with alloc = self.alloc { self.planted_task_slots.push((owner, slot_idx)); }
+                with alloc = self.alloc {
+                    self.planted_task_slots.push((owner, slot_idx));
+                }
             }
             return Ok(Handle::new(slot_idx, entry.generation, self.brand));
         }
 
-        let slot_idx = u32::try_from(self.slots.len())
-            .map_err(|_| HandleError::TableFull { max_slots: self.max_slots })?;
+        let slot_idx =
+            u32::try_from(self.slots.len()).map_err(|_| HandleError::TableFull { max_slots: self.max_slots })?;
         with alloc = self.alloc {
-            self.slots.push(Slot {
-                generation: initial_gen,
-                state: SlotState::Live { owner, value },
-            });
+            self.slots.push(Slot { generation: initial_gen, state: SlotState::Live { owner, value } });
         }
         self.live_count += 1;
         if self.plant.has(HandleTablePlant::ReclaimStaleSlotWithoutOwnerCheck) {
-            with alloc = self.alloc { self.planted_task_slots.push((owner, slot_idx)); }
+            with alloc = self.alloc {
+                self.planted_task_slots.push((owner, slot_idx));
+            }
         }
         Ok(Handle::new(slot_idx, initial_gen, self.brand))
     }
@@ -655,9 +640,11 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
         };
         match &entry.state {
             SlotState::Live { value, .. } if entry.generation == handle.generation => Ok(value),
-            SlotState::Live { .. } => {
-                Err(HandleError::Stale { slot: handle.slot, expected: Some(entry.generation), found: handle.generation })
-            }
+            SlotState::Live { .. } => Err(HandleError::Stale {
+                slot: handle.slot,
+                expected: Some(entry.generation),
+                found: handle.generation,
+            }),
             SlotState::Vacant | SlotState::Retired => {
                 Err(HandleError::Stale { slot: handle.slot, expected: None, found: handle.generation })
             }
@@ -671,9 +658,11 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
         };
         match &mut entry.state {
             SlotState::Live { value, .. } if entry.generation == handle.generation => Ok(value),
-            SlotState::Live { .. } => {
-                Err(HandleError::Stale { slot: handle.slot, expected: Some(entry.generation), found: handle.generation })
-            }
+            SlotState::Live { .. } => Err(HandleError::Stale {
+                slot: handle.slot,
+                expected: Some(entry.generation),
+                found: handle.generation,
+            }),
             SlotState::Vacant | SlotState::Retired => {
                 Err(HandleError::Stale { slot: handle.slot, expected: None, found: handle.generation })
             }
@@ -693,7 +682,11 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
                 }
             }
             SlotState::Live { .. } => {
-                return Err(HandleError::Stale { slot: handle.slot, expected: Some(entry.generation), found: handle.generation });
+                return Err(HandleError::Stale {
+                    slot: handle.slot,
+                    expected: Some(entry.generation),
+                    found: handle.generation,
+                });
             }
             SlotState::Vacant | SlotState::Retired => {
                 return Err(HandleError::Stale { slot: handle.slot, expected: None, found: handle.generation });
@@ -723,7 +716,9 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
         let prev = core::mem::replace(&mut entry.state, next_state);
         self.live_count -= 1;
         if push_free {
-            with alloc = self.alloc { self.free_list.push(slot_idx); }
+            with alloc = self.alloc {
+                self.free_list.push(slot_idx);
+            }
         }
         match prev {
             SlotState::Live { value, .. } => Some(value),
@@ -733,11 +728,7 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
 
     /// Reclaims every handle currently owned by `task` as a cancellation sweep, returning the
     /// number of reclaimed handles without failing.
-    pub fn reclaim_cancelled(
-        &mut self,
-        task: TaskId,
-        mut on_reclaim: impl FnMut(V),
-    ) -> u32 {
+    pub fn reclaim_cancelled(&mut self, task: TaskId, mut on_reclaim: impl FnMut(V)) -> u32 {
         let mut reclaimed: u32 = 0;
 
         if self.plant.has(HandleTablePlant::ReclaimStaleSlotWithoutOwnerCheck) {
@@ -802,8 +793,7 @@ mod tests {
     use blaze_sim::{Broke, Config};
 
     use super::{
-        ExitKind, FileKind, Handle, HandleError, HandleTable, HandleTableOpts, HandleTablePlant,
-        LeakedHandles, TaskId,
+        ExitKind, FileKind, Handle, HandleError, HandleTable, HandleTableOpts, HandleTablePlant, LeakedHandles, TaskId,
     };
 
     /// The invariant: across arbitrary interleaved opens, reads, closes, and task cancellations
@@ -817,11 +807,9 @@ mod tests {
             with_brand(|brand| {
                 let alloc = h.alloc();
                 let mut table: HandleTable<'_, FileKind, u64, HandleTablePlant> =
-                    HandleTable::with_plant(
-                        HandleTableOpts { brand, max_slots: 16, alloc },
-                        plant,
-                    );
-                let mut live = LinearGuard::new(Vec::<(TaskId, Handle<'_, FileKind>, u64)>::new(), |v| v.drop_with(alloc));
+                    HandleTable::with_plant(HandleTableOpts { brand, max_slots: 16, alloc }, plant);
+                let mut live =
+                    LinearGuard::new(Vec::<(TaskId, Handle<'_, FileKind>, u64)>::new(), |v| v.drop_with(alloc));
                 let mut dead = LinearGuard::new(Vec::<Handle<'_, FileKind>>::new(), |v| v.drop_with(alloc));
                 let mut next_val: u64 = 1;
 
@@ -843,7 +831,9 @@ mod tests {
                                         ));
                                         return;
                                     }
-                                    with alloc = alloc { live.push((task, hdl, val)); }
+                                    with alloc = alloc {
+                                        live.push((task, hdl, val));
+                                    }
                                 }
                                 Err(HandleError::TableFull { .. }) => {}
                                 Err(e) => {
@@ -860,15 +850,11 @@ mod tests {
                                 match table.remove(hdl, owner) {
                                     Ok(got) if got == val => with alloc = alloc { dead.push(hdl) },
                                     Ok(got) => {
-                                        result = Err(Broke::Oracle(format!(
-                                            "close returned {got}, expected {val}"
-                                        )));
+                                        result = Err(Broke::Oracle(format!("close returned {got}, expected {val}")));
                                         return;
                                     }
                                     Err(e) => {
-                                        result = Err(Broke::Oracle(format!(
-                                            "live handle close failed: {e}"
-                                        )));
+                                        result = Err(Broke::Oracle(format!("live handle close failed: {e}")));
                                         return;
                                     }
                                 }
@@ -882,7 +868,9 @@ mod tests {
                                     return true;
                                 }
                                 expected_reclaimed += 1;
-                                with alloc = alloc { dead.push(*hdl); }
+                                with alloc = alloc {
+                                    dead.push(*hdl);
+                                }
                                 false
                             });
                             let mut actual = 0u32;
@@ -904,14 +892,14 @@ mod tests {
                                     return true;
                                 }
                                 task_owned += 1;
-                                with alloc = alloc { dead.push(*hdl); }
+                                with alloc = alloc {
+                                    dead.push(*hdl);
+                                }
                                 false
                             });
                             let res = table.reclaim_task(task, ExitKind::Normal, |_| {});
                             if task_owned == 0 && res != Ok(0) {
-                                result = Err(Broke::Oracle(format!(
-                                    "clean normal exit reported {res:?}"
-                                )));
+                                result = Err(Broke::Oracle(format!("clean normal exit reported {res:?}")));
                                 return;
                             }
                             if task_owned > 0 && res != Err(LeakedHandles { task, count: task_owned }) {
@@ -945,9 +933,7 @@ mod tests {
                             }
                             for &old in dead.as_slice() {
                                 if table.get(old).is_ok() {
-                                    result = Err(Broke::Oracle(format!(
-                                        "stale handle {old:?} unexpectedly resolved!"
-                                    )));
+                                    result = Err(Broke::Oracle(format!("stale handle {old:?} unexpectedly resolved!")));
                                     return;
                                 }
                             }
@@ -955,11 +941,7 @@ mod tests {
                     }
                 }
                 if u32::try_from(live.len()) != Ok(table.live_count()) {
-                    result = Err(Broke::Oracle(format!(
-                        "live_count {} != model {}",
-                        table.live_count(),
-                        live.len()
-                    )));
+                    result = Err(Broke::Oracle(format!("live_count {} != model {}", table.live_count(), live.len())));
                 }
             });
             result

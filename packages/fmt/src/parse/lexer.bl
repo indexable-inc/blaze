@@ -88,10 +88,7 @@ impl<'src> Lexer<'src> {
 
     fn err(&mut self, span: Span, message: impl Into<String>) {
         if self.error.is_none() {
-            self.error = Some(LexError {
-                span,
-                message: message.into(),
-            });
+            self.error = Some(LexError { span, message: message.into() });
         }
     }
 
@@ -137,10 +134,7 @@ impl<'src> Lexer<'src> {
                     let content = self.str_from(content_start);
                     self.cook_doc_comment(content_start, content, CommentKind::Line, doc_style)
                 }
-                rustc_lexer::TokenKind::BlockComment {
-                    doc_style,
-                    terminated,
-                } => {
+                rustc_lexer::TokenKind::BlockComment { doc_style, terminated } => {
                     if !terminated {
                         let msg = match doc_style {
                             Some(_) => "unterminated block doc-comment",
@@ -157,15 +151,9 @@ impl<'src> Lexer<'src> {
                     let content = self.str_from_to(content_start, content_end);
                     self.cook_doc_comment(content_start, content, CommentKind::Block, doc_style)
                 }
-                rustc_lexer::TokenKind::Frontmatter {
-                    has_invalid_preceding_whitespace,
-                    ..
-                } => {
+                rustc_lexer::TokenKind::Frontmatter { has_invalid_preceding_whitespace, .. } => {
                     if has_invalid_preceding_whitespace {
-                        self.err(
-                            self.mk_sp(start, self.pos),
-                            "invalid preceding whitespace for frontmatter opening",
-                        );
+                        self.err(self.mk_sp(start, self.pos), "invalid preceding whitespace for frontmatter opening");
                     }
                     preceded_by_whitespace = true;
                     continue;
@@ -178,18 +166,12 @@ impl<'src> Lexer<'src> {
                 rustc_lexer::TokenKind::RawIdent => {
                     let sym = Symbol::intern(self.str_from(start + BytePos(2)));
                     if !sym.can_be_raw() {
-                        self.err(
-                            self.mk_sp(start, self.pos),
-                            format!("`{sym}` cannot be a raw identifier"),
-                        );
+                        self.err(self.mk_sp(start, self.pos), format!("`{sym}` cannot be a raw identifier"));
                     }
                     token::Ident(sym, IdentKind::Raw)
                 }
                 rustc_lexer::TokenKind::ForcedKeywordIdent if self.edition.at_least_rust_2021() => {
-                    token::Ident(
-                        Symbol::intern(self.str_from(start + BytePos(2))),
-                        IdentKind::ForcedKeyword,
-                    )
+                    token::Ident(Symbol::intern(self.str_from(start + BytePos(2))), IdentKind::ForcedKeyword)
                 }
                 // Before 2021 `k#fn` is the identifier `k` followed by `#fn`.
                 rustc_lexer::TokenKind::ForcedKeywordIdent => {
@@ -199,29 +181,20 @@ impl<'src> Lexer<'src> {
                 rustc_lexer::TokenKind::UnknownPrefix => {
                     let prefix = self.str_from(start);
                     if self.edition.at_least_rust_2021() {
-                        self.err(
-                            self.mk_sp(start, self.pos),
-                            format!("prefix `{prefix}` is unknown"),
-                        );
+                        self.err(self.mk_sp(start, self.pos), format!("prefix `{prefix}` is unknown"));
                     }
                     self.ident(start)
                 }
                 rustc_lexer::TokenKind::UnknownPrefixLifetime => {
                     let prefix = self.str_from(start);
                     if self.edition.at_least_rust_2021() {
-                        self.err(
-                            self.mk_sp(start, self.pos),
-                            format!("prefix `{prefix}` is unknown"),
-                        );
+                        self.err(self.mk_sp(start, self.pos), format!("prefix `{prefix}` is unknown"));
                     }
                     token::Lifetime(Symbol::intern(self.str_from(start)), IdentKind::Normal)
                 }
                 rustc_lexer::TokenKind::InvalidIdent => {
                     let sym = self.str_from(start);
-                    self.err(
-                        self.mk_sp(start, self.pos),
-                        format!("identifiers cannot contain `{sym}`"),
-                    );
+                    self.err(self.mk_sp(start, self.pos), format!("identifiers cannot contain `{sym}`"));
                     token::Ident(Symbol::intern(sym), IdentKind::Normal)
                 }
                 rustc_lexer::TokenKind::Literal {
@@ -231,8 +204,7 @@ impl<'src> Lexer<'src> {
                     // Both lexers rewind to the end of the identifier. Repeated `cr#"" `
                     // can scan to EOF at every prefix. Charge the actual bytes scanned
                     // before letting rust-analyzer repeat that work on the same file.
-                    let Some(remaining) = self.legacy_scan_budget.checked_sub(BytePos(token.len).to_usize())
-                    else {
+                    let Some(remaining) = self.legacy_scan_budget.checked_sub(BytePos(token.len).to_usize()) else {
                         let span = self.mk_sp(start, self.pos);
                         self.err(span, "pre-2021 C string rescans exceed the formatter limit");
                         return (Token::new(token::Eof, span), true);
@@ -261,10 +233,7 @@ impl<'src> Lexer<'src> {
                     let suffix = if suffix_start < self.pos {
                         let string = self.str_from(suffix_start);
                         if string == "_" {
-                            self.err(
-                                self.mk_sp(suffix_start, self.pos),
-                                "underscore literal suffix is not allowed",
-                            );
+                            self.err(self.mk_sp(suffix_start, self.pos), "underscore literal suffix is not allowed");
                             None
                         } else {
                             Some(Symbol::intern(string))
@@ -272,18 +241,11 @@ impl<'src> Lexer<'src> {
                     } else {
                         None
                     };
-                    token::Literal(token::Lit {
-                        kind,
-                        symbol,
-                        suffix,
-                    })
+                    token::Literal(token::Lit { kind, symbol, suffix })
                 }
                 rustc_lexer::TokenKind::Lifetime { starts_with_number } => {
                     if starts_with_number {
-                        self.err(
-                            self.mk_sp(start, self.pos),
-                            "lifetimes cannot start with a number",
-                        );
+                        self.err(self.mk_sp(start, self.pos), "lifetimes cannot start with a number");
                     }
                     token::Lifetime(Symbol::intern(self.str_from(start)), IdentKind::Normal)
                 }
@@ -298,10 +260,7 @@ impl<'src> Lexer<'src> {
                         }
                         let without_tick = Symbol::intern(self.str_from(ident_start));
                         if !without_tick.can_be_raw() {
-                            self.err(
-                                self.mk_sp(start, self.pos),
-                                format!("`{without_tick}` cannot be a raw lifetime"),
-                            );
+                            self.err(self.mk_sp(start, self.pos), format!("`{without_tick}` cannot be a raw lifetime"));
                         }
                         token::Lifetime(Symbol::intern(&format!("'{without_tick}")), IdentKind::Raw)
                     } else {
@@ -339,10 +298,7 @@ impl<'src> Lexer<'src> {
                 rustc_lexer::TokenKind::Percent => token::Percent,
                 rustc_lexer::TokenKind::Unknown => {
                     let c = self.str_from(start).chars().next().unwrap_or('\0');
-                    self.err(
-                        self.mk_sp(start, self.pos),
-                        format!("unknown start of token: {}", c.escape_default()),
-                    );
+                    self.err(self.mk_sp(start, self.pos), format!("unknown start of token: {}", c.escape_default()));
                     preceded_by_whitespace = true;
                     continue;
                 }
@@ -364,9 +320,7 @@ impl<'src> Lexer<'src> {
         comment_kind: CommentKind,
         doc_style: DocStyle,
     ) -> TokenKind {
-        cook::doc_comment_errors(content, comment_kind == CommentKind::Block, |e| {
-            self.cook_error(content_start, e)
-        });
+        cook::doc_comment_errors(content, comment_kind == CommentKind::Block, |e| self.cook_error(content_start, e));
         let attr_style = match doc_style {
             DocStyle::Outer => AttrStyle::Outer,
             DocStyle::Inner => AttrStyle::Inner,
@@ -375,24 +329,14 @@ impl<'src> Lexer<'src> {
     }
 
     /// `cook_lexer_literal`; where rustc stops, the literal is an error and lexing goes on.
-    fn cook_lexer_literal(
-        &mut self,
-        start: BytePos,
-        end: BytePos,
-        kind: LiteralKind,
-    ) -> (token::LitKind, Symbol) {
+    fn cook_lexer_literal(&mut self, start: BytePos, end: BytePos, kind: LiteralKind) -> (token::LitKind, Symbol) {
         let src: &'src str = self.src;
         let Some(rest) = src.get(self.src_index(start)..) else {
             self.err(self.mk_sp(start, end), "invalid literal boundary");
-            return (
-                token::Err(ErrorGuaranteed::unchecked_error_guaranteed()),
-                Symbol::intern(""),
-            );
+            return (token::Err(ErrorGuaranteed::unchecked_error_guaranteed()), Symbol::intern(""));
         };
         let (token_len, suffix_start) = ((self.pos - start).0, (end - start).0);
-        let cooked = cook::cook_lexer_literal(rest, token_len, suffix_start, kind, |e| {
-            self.cook_error(start, e)
-        });
+        let cooked = cook::cook_lexer_literal(rest, token_len, suffix_start, kind, |e| self.cook_error(start, e));
         match cooked {
             Ok((kind, symbol)) => (lit_kind(kind), Symbol::intern(symbol)),
             Err(fatal) => {
@@ -453,18 +397,12 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    fn lex_token_tree_open_delim(
-        &mut self,
-        open_delim: Delimiter,
-        depth: usize,
-    ) -> Result<TokenTree, LexError> {
+    fn lex_token_tree_open_delim(&mut self, open_delim: Delimiter, depth: usize) -> Result<TokenTree, LexError> {
         let pre_span = self.token.span;
         let (open_spacing, tts) = self.lex_token_trees(depth)?;
         let delim_span = DelimSpan::from_pair(pre_span, self.token.span);
         let close_spacing = match self.token.kind.close_delim() {
-            Some(close_delim) if close_delim == open_delim => {
-                self.bump(false).1
-            }
+            Some(close_delim) if close_delim == open_delim => self.bump(false).1,
             Some(_) | None => {
                 return Err(LexError {
                     span: self.token.span,
@@ -489,11 +427,7 @@ impl<'src> Lexer<'src> {
                     continue;
                 }
             }
-            let spacing = if spaced {
-                Spacing::Alone
-            } else {
-                self.calculate_spacing(&next)
-            };
+            let spacing = if spaced { Spacing::Alone } else { self.calculate_spacing(&next) };
             return (core::mem::replace(&mut self.token, next), spacing);
         }
     }

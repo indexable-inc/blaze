@@ -45,10 +45,10 @@ use core::{
 use blaze_int::Int;
 use blaze_own::{AllocFailure, Erased, cap::Vec, replace_linear};
 
-use blaze_own::error::{fail, overflow, refused};
-use blaze_typed_table::Id;
 #[cfg(test)]
 use blaze_collection_check::plant::{self, Plant};
+use blaze_own::error::{fail, overflow, refused};
+use blaze_typed_table::Id;
 
 /// Bits in a chunk.
 pub const CHUNK_BITS: usize = 2048;
@@ -303,7 +303,9 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
             Chunk::Zeros => false,
             Chunk::Ones => true,
             // SAFETY: a mixed chunk word points at a live block.
-            Chunk::Mixed(block) => unsafe { &(*block).words }.get(bit / 64).map_or(false, |&word| word >> (bit % 64) & 1 != 0),
+            Chunk::Mixed(block) => {
+                unsafe { &(*block).words }.get(bit / 64).map_or(false, |&word| word >> (bit % 64) & 1 != 0)
+            }
         }
     }
 
@@ -495,21 +497,23 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
             };
             let ones = range.map(|at| I::from_u32(at.truncate_to::<u32>()));
             let mixed = mixed.into_iter().flat_map(move |block| {
-                (0..WORDS).map_while(move |w| {
-                    // SAFETY: &self keeps this block live. Copy each word before yielding
-                    // so even the shared-write test plant cannot invalidate a borrowed word.
-                    let left = unsafe { &(*block).words }.get(w).copied()?;
-                    Some((w, left))
-                }).flat_map(move |(w, mut left)| {
-                    core::iter::from_fn(move || {
-                        if left == 0 {
-                            return None;
-                        }
-                        let bit = blaze_int::idx(left.trailing_zeros());
-                        left &= left - 1;
-                        Some(I::from_u32((base + w * 64 + bit).truncate_to::<u32>()))
+                (0..WORDS)
+                    .map_while(move |w| {
+                        // SAFETY: &self keeps this block live. Copy each word before yielding
+                        // so even the shared-write test plant cannot invalidate a borrowed word.
+                        let left = unsafe { &(*block).words }.get(w).copied()?;
+                        Some((w, left))
                     })
-                })
+                    .flat_map(move |(w, mut left)| {
+                        core::iter::from_fn(move || {
+                            if left == 0 {
+                                return None;
+                            }
+                            let bit = blaze_int::idx(left.trailing_zeros());
+                            left &= left - 1;
+                            Some(I::from_u32((base + w * 64 + bit).truncate_to::<u32>()))
+                        })
+                    })
             });
             ones.chain(mixed)
         })
@@ -655,12 +659,8 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
     /// A copy in a clone of the allocator, its mixed chunks shared; refused with nothing made.
     pub fn try_clone(&self) -> Result<ChunkedBitSet<I, A>, AllocFailure> {
         // Own the prefix immediately so a reference count overflow unwinds earlier shares.
-        let mut copy = ChunkedBitSet {
-            chunks: Vec::new(),
-            alloc: self.alloc.clone(),
-            domain: self.domain,
-            _id: PhantomData,
-        };
+        let mut copy =
+            ChunkedBitSet { chunks: Vec::new(), alloc: self.alloc.clone(), domain: self.domain, _id: PhantomData };
         let erased = Erased::new(&copy.alloc);
         with alloc = erased.handle() { copy.chunks.try_reserve_exact(self.chunks.len()) }?;
         for &word in self.chunks.iter() {

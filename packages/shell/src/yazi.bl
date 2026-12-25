@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 use blaze_own::Alloc;
 use blaze_preview::{
-    CodeLine, MdAlertKind, MdBlock, MdSpan, MdStyle, MdTable, PreviewBody, PreviewDoc, PreviewKv,
-    PreviewLimits, PreviewTable, TextAlign, TokenKind, build_preview,
+    CodeLine, MdAlertKind, MdBlock, MdSpan, MdStyle, MdTable, PreviewBody, PreviewDoc, PreviewKv, PreviewLimits,
+    PreviewTable, TextAlign, TokenKind, build_preview,
 };
 
 use crate::blocks::BlockStore;
@@ -24,20 +24,16 @@ use crate::svg_icons::icon_name_for_file;
 use crate::sysmon_view::{count_f32, layout_count};
 use crate::theme;
 use crate::view::{
-    CellMetrics, DirPreviewEntry, HitAction, HitRect, HoverKind, PreviewLine, PreviewSpan, Scene,
-    TextFace, truncate_chars,
+    CellMetrics, DirPreviewEntry, HitAction, HitRect, HoverKind, PreviewLine, PreviewSpan, Scene, TextFace,
+    truncate_chars,
 };
 
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_DIR_ENTRIES: usize = 512;
 const MAX_TABLE_COLUMNS: usize = 128;
 
-const YAZI_PREVIEW_LIMITS: PreviewLimits = PreviewLimits {
-    max_rows: 512,
-    max_cols: 6,
-    max_lines: 400,
-    max_cell_chars: 64,
-};
+const YAZI_PREVIEW_LIMITS: PreviewLimits =
+    PreviewLimits { max_rows: 512, max_cols: 6, max_lines: 400, max_cell_chars: 64 };
 
 fn format_size_bytes(bytes: u64) -> String {
     let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
@@ -138,18 +134,12 @@ impl YaziState {
         if let Some(parent) = self.cwd.parent() {
             self.parent_entries = read_dir_entries(parent, self.show_hidden);
             let cur_name = self.cwd.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            self.parent_selected = self
-                .parent_entries
-                .iter()
-                .position(|e| e.name == cur_name)
-                .unwrap_or(0);
+            self.parent_selected = self.parent_entries.iter().position(|e| e.name == cur_name).unwrap_or(0);
         } else {
             self.parent_entries.clear();
             self.parent_selected = 0;
         }
-        self.selected = select_name
-            .and_then(|n| self.entries.iter().position(|e| e.name == n))
-            .unwrap_or(0);
+        self.selected = select_name.and_then(|n| self.entries.iter().position(|e| e.name == n)).unwrap_or(0);
         self.scroll = 0;
         self.refresh_preview();
     }
@@ -380,12 +370,7 @@ fn load_rich_preview(path: &Path, name: &str, size: u64) -> YaziPreview {
 /// Hydrate a hovered `ls` / `git status` file or folder entry into a rich `HoverKind::DirPreview`
 /// (with SVG icons, `blaze-sniff` folder analysis, semantic tags, and right-aligned sizes) or
 /// `HoverKind::FilePreview` (syntax highlighting, rendered Markdown, tabular lockfiles).
-pub fn load_hover_preview(
-    path: &Path,
-    name: &str,
-    icon: Option<&'static str>,
-    max_lines: usize,
-) -> HoverKind {
+pub fn load_hover_preview(path: &Path, name: &str, icon: Option<&'static str>, max_lines: usize) -> HoverKind {
     if path.is_dir() {
         let (all_entries, hidden_count, markers) = read_dir_entries_detailed(path, false);
         let total_items = all_entries.len();
@@ -395,19 +380,8 @@ pub fn load_hover_preview(
             .take(max_lines)
             .map(|e| {
                 let (kind_label, muted) = entry_kind_label(&e);
-                let size_label = if e.is_dir {
-                    String::new()
-                } else {
-                    format_size_bytes(e.size)
-                };
-                DirPreviewEntry {
-                    name: e.name,
-                    icon: e.icon,
-                    is_dir: e.is_dir,
-                    size_label,
-                    kind_label,
-                    muted,
-                }
+                let size_label = if e.is_dir { String::new() } else { format_size_bytes(e.size) };
+                DirPreviewEntry { name: e.name, icon: e.icon, is_dir: e.is_dir, size_label, kind_label, muted }
             })
             .collect();
         return HoverKind::DirPreview {
@@ -434,12 +408,7 @@ pub fn load_hover_preview(
 /// Hover preview for a `git status` row: the file's diff against `HEAD`, additions and deletions
 /// coloured, with the totals in the header. An entry with no text diff (untracked, binary, a
 /// folder) previews its content like any other entry.
-pub fn load_change_preview(
-    path: &Path,
-    name: &str,
-    icon: Option<&'static str>,
-    max_lines: usize,
-) -> HoverKind {
+pub fn load_change_preview(path: &Path, name: &str, icon: Option<&'static str>, max_lines: usize) -> HoverKind {
     let line = |text: String, color: [f32; 4]| PreviewLine {
         line_no: None,
         spans: vec![PreviewSpan { text, color, bold: false, italic: false }],
@@ -637,15 +606,16 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
                                 styled_line(spans.as_slice(), None)
                             }
                             MdBlock::Alert { kind, spans } => styled_line(
-                                spans.as_slice(), Some((format!("[{}] ", kind.label()), alert_accent(*kind))),
+                                spans.as_slice(),
+                                Some((format!("[{}] ", kind.label()), alert_accent(*kind))),
                             ),
                             MdBlock::Image { alt, src, .. } => {
                                 let label = if alt.is_empty() { src.as_str() } else { alt.as_str() };
                                 plain(format!("[image: {label}]"), theme::INK_3, false)
                             }
-                            MdBlock::Bullet { marker, spans, .. } => styled_line(
-                                spans.as_slice(), Some((format!("{} ", marker.as_str()), theme::INK_3)),
-                            ),
+                            MdBlock::Bullet { marker, spans, .. } => {
+                                styled_line(spans.as_slice(), Some((format!("{} ", marker.as_str()), theme::INK_3)))
+                            }
                             MdBlock::Table(tbl) => {
                                 let summary = format!(
                                     "[table: {} cols × {} rows]",
@@ -671,7 +641,9 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
                                 }
                                 PreviewLine { line_no: None, spans: out }
                             }
-                            MdBlock::CodeFence { lang, .. } => plain(format!("[{}]", lang.as_str()), theme::INK_4, true),
+                            MdBlock::CodeFence { lang, .. } => {
+                                plain(format!("[{}]", lang.as_str()), theme::INK_4, true)
+                            }
                             MdBlock::Rule => plain("────────────────".to_owned(), theme::LINE_STRONG, false),
                             MdBlock::Blank => PreviewLine { line_no: None, spans: Vec::new() },
                         };
@@ -690,12 +662,7 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
                                 .iter()
                                 .map(|s| {
                                     let (color, bold, italic) = token_color(s.kind);
-                                    PreviewSpan {
-                                        text: s.text.as_str().replace('\t', "    "),
-                                        color,
-                                        bold,
-                                        italic,
-                                    }
+                                    PreviewSpan { text: s.text.as_str().replace('\t', "    "), color, bold, italic }
                                 })
                                 .collect(),
                         })
@@ -728,11 +695,9 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
             }
         }
         YaziPreview::Error(e) => ("error".to_owned(), vec![plain(e, theme::DANGER, false)], false),
-        YaziPreview::Empty | YaziPreview::Directory { .. } => (
-            format_size_bytes(size),
-            vec![plain("(empty)".to_owned(), theme::INK_4, true)],
-            false,
-        ),
+        YaziPreview::Empty | YaziPreview::Directory { .. } => {
+            (format_size_bytes(size), vec![plain("(empty)".to_owned(), theme::INK_4, true)], false)
+        }
     }
 }
 
@@ -740,10 +705,7 @@ fn read_dir_entries(dir: &Path, show_hidden: bool) -> Vec<YaziEntry> {
     read_dir_entries_detailed(dir, show_hidden).0
 }
 
-fn read_dir_entries_detailed(
-    dir: &Path,
-    show_hidden: bool,
-) -> (Vec<YaziEntry>, usize, blaze_sniff::DirMarkers) {
+fn read_dir_entries_detailed(dir: &Path, show_hidden: bool) -> (Vec<YaziEntry>, usize, blaze_sniff::DirMarkers) {
     let Ok(rd) = fs::read_dir(dir) else {
         return (Vec::new(), 0, blaze_sniff::DirMarkers::default());
     };
@@ -776,18 +738,12 @@ fn read_dir_entries_detailed(
         out.push(YaziEntry { name, path: entry.path(), is_dir, size, icon });
     }
     out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
     (out, hidden_count, markers)
 }
 
-fn format_dir_summary(
-    dir_name: &str,
-    entries: &[YaziEntry],
-    markers: blaze_sniff::DirMarkers,
-) -> String {
+fn format_dir_summary(dir_name: &str, entries: &[YaziEntry], markers: blaze_sniff::DirMarkers) -> String {
     let sniff = blaze_sniff::sniff_dir(dir_name, markers);
     let dirs = entries.iter().filter(|e| e.is_dir).count();
     let files = entries.len().saturating_sub(dirs);
@@ -895,7 +851,17 @@ fn layout_yazi_inner(
         let flbl = format!("/{}", yazi.filter);
         let fw = count_f32(flbl.chars().count()) * m.cw + 14.0;
         let fx0 = vw - 14.0 - fw;
-        scene.round_rect(fx0, TOP_BAR_H + 4.0, vw - 14.0, body_top - 4.0, 5.0, theme::BG_CHIP, 1.0, theme::LINE_STRONG, 0);
+        scene.round_rect(
+            fx0,
+            TOP_BAR_H + 4.0,
+            vw - 14.0,
+            body_top - 4.0,
+            5.0,
+            theme::BG_CHIP,
+            1.0,
+            theme::LINE_STRONG,
+            0,
+        );
         scene.text(fx0 + 7.0, hty, flbl, theme::INK_1, false, false, 0);
     }
 
@@ -926,7 +892,17 @@ fn layout_yazi_inner(
             let ry = body_top + 6.0 + count_f32(slot.saturating_sub(p_start)) * row_h;
             let is_cur = slot == yazi.parent_selected;
             if is_cur {
-                scene.round_rect(col1_x0 + 6.0, ry, col1_x1 - 6.0, ry + row_h, 4.0, theme::BG_CHIP, 0.0, [0.0; 4], clip1);
+                scene.round_rect(
+                    col1_x0 + 6.0,
+                    ry,
+                    col1_x1 - 6.0,
+                    ry + row_h,
+                    4.0,
+                    theme::BG_CHIP,
+                    0.0,
+                    [0.0; 4],
+                    clip1,
+                );
             }
             let ty = ry + (row_h - m.ch) * 0.5;
             scene.svg_icon_alpha(col1_x0 + 12.0, ty + (m.ch - icon_s) * 0.5, icon_s, entry.icon, 0.65, clip1);
@@ -955,19 +931,53 @@ fn layout_yazi_inner(
             let ry = body_top + 6.0 + count_f32(slot - yazi.scroll) * row_h;
             let is_sel = slot == yazi.selected;
             if is_sel {
-                scene.round_rect(col2_x0 + 6.0, ry, col2_x1 - 6.0, ry + row_h, 5.0, theme::rgb(0x1e, 0x1e, 0x22), 0.0, [0.0; 4], clip2);
-                scene.round_rect(col2_x0 + 6.0, ry + 4.0, col2_x0 + 8.0, ry + row_h - 4.0, 1.0, theme::INK_1, 0.0, [0.0; 4], clip2);
+                scene.round_rect(
+                    col2_x0 + 6.0,
+                    ry,
+                    col2_x1 - 6.0,
+                    ry + row_h,
+                    5.0,
+                    theme::rgb(0x1e, 0x1e, 0x22),
+                    0.0,
+                    [0.0; 4],
+                    clip2,
+                );
+                scene.round_rect(
+                    col2_x0 + 6.0,
+                    ry + 4.0,
+                    col2_x0 + 8.0,
+                    ry + row_h - 4.0,
+                    1.0,
+                    theme::INK_1,
+                    0.0,
+                    [0.0; 4],
+                    clip2,
+                );
             }
             let ty = ry + (row_h - m.ch) * 0.5;
             scene.svg_icon(col2_x0 + 14.0, ty + (m.ch - icon_s) * 0.5, icon_s, entry.icon, clip2);
             let sz_lbl = if entry.is_dir { String::new() } else { format_size_bytes(entry.size) };
             let sz_w = if sz_lbl.is_empty() { 0.0 } else { count_f32(sz_lbl.len()) * m.cw + 10.0 };
             if !sz_lbl.is_empty() {
-                scene.text(col2_x1 - 12.0 - count_f32(sz_lbl.len()) * m.cw, ty, &sz_lbl, theme::INK_4, false, false, clip2);
+                scene.text(
+                    col2_x1 - 12.0 - count_f32(sz_lbl.len()) * m.cw,
+                    ty,
+                    &sz_lbl,
+                    theme::INK_4,
+                    false,
+                    false,
+                    clip2,
+                );
             }
             let lbl = if entry.is_dir { format!("{}/", entry.name) } else { entry.name.clone() };
             let max_c = layout_count((col2_x1 - col2_x0 - 44.0 - sz_w) / m.cw).max(6);
-            let col = if is_sel { theme::INK_1 } else if entry.is_dir { theme::INK_2 } else { theme::INK_3 };
+            let col = if is_sel {
+                theme::INK_1
+            } else if entry.is_dir {
+                theme::INK_2
+            } else {
+                theme::INK_3
+            };
             scene.text(col2_x0 + 34.0, ty, truncate_chars(&lbl, max_c), col, is_sel, false, clip2);
         }
     }
@@ -985,7 +995,15 @@ fn layout_yazi_inner(
         YaziPreview::Directory { meta, items } => {
             let hdr_h = m.ch + 10.0;
             scene.ui_small(px, body_top + 8.0, meta.as_str(), theme::INK_4, false, false, clip3);
-            scene.line(px, body_top + hdr_h + 2.0, col3_x1 - 14.0, body_top + hdr_h + 2.0, 1.0, theme::LINE_FAINT, clip3);
+            scene.line(
+                px,
+                body_top + hdr_h + 2.0,
+                col3_x1 - 14.0,
+                body_top + hdr_h + 2.0,
+                1.0,
+                theme::LINE_FAINT,
+                clip3,
+            );
             let list_top = body_top + hdr_h + 6.0;
             let dir_vis_rows = layout_count((body_bot - list_top - 6.0) / row_h).max(1);
             let max_s = items.len().saturating_sub(dir_vis_rows);
@@ -1026,7 +1044,17 @@ fn layout_yazi_inner(
                     }
                 }
                 if max_s > 0 {
-                    draw_mini_scrollbar(&mut scene, col3_x1 - 9.0, list_top, body_bot - 8.0, sc, max_s, dir_vis_rows, items.len(), clip3);
+                    draw_mini_scrollbar(
+                        &mut scene,
+                        col3_x1 - 9.0,
+                        list_top,
+                        body_bot - 8.0,
+                        sc,
+                        max_s,
+                        dir_vis_rows,
+                        items.len(),
+                        clip3,
+                    );
                 }
             }
         }
@@ -1217,7 +1245,8 @@ fn render_rich_preview_scrolled(
             let vis = layout_count((max_y - y) / (m.ch + 2.0)).max(1).min(slice.len());
             let max_s = slice.len().saturating_sub(vis);
             let sc = scroll.min(max_s);
-            let end_y = render_code_lines(scene, slice.get(sc..).unwrap_or_default(), x0, y, w - 8.0, max_y, m, clip, true);
+            let end_y =
+                render_code_lines(scene, slice.get(sc..).unwrap_or_default(), x0, y, w - 8.0, max_y, m, clip, true);
             if max_s > 0 {
                 draw_mini_scrollbar(scene, x0 + w + 4.0, y, max_y, sc, max_s, vis, slice.len(), clip);
             }
@@ -1350,7 +1379,8 @@ fn render_preview_kv(
     scene.line(x0, y, x0 + w, y, 1.0, theme::LINE_FAINT, clip);
     y += 8.0;
 
-    let key_w = (count_f32(kv.pairs.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(8).clamp(8, 20)) + 3.0) * m.cw;
+    let key_w =
+        (count_f32(kv.pairs.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(8).clamp(8, 20)) + 3.0) * m.cw;
     let val_max_c = layout_count((w - key_w) / m.cw).max(10);
     for (k, v) in kv.pairs.iter() {
         if y + m.ch > max_y {
@@ -1371,15 +1401,12 @@ fn render_preview_kv(
 }
 
 fn is_supported_image_file(p: &Path) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "webp" | "avif" | "png" | "jpg" | "jpeg" | "gif" | "heic" | "bmp" | "tif" | "tiff"
-                    | "svg"
-            )
-        })
+    p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "webp" | "avif" | "png" | "jpg" | "jpeg" | "gif" | "heic" | "bmp" | "tif" | "tiff" | "svg"
+        )
+    })
 }
 
 fn github_slug(spans: &[MdSpan]) -> String {
@@ -1510,11 +1537,7 @@ fn render_preview_markdown(
             }
             MdBlock::Bullet { indent, marker, spans } => {
                 let ix = x0 + f32::from(*indent) * 16.0;
-                let marker_col = if marker.as_str() == "☑" {
-                    theme::rgb(0x4a, 0xde, 0x80)
-                } else {
-                    theme::INK_3
-                };
+                let marker_col = if marker.as_str() == "☑" { theme::rgb(0x4a, 0xde, 0x80) } else { theme::INK_3 };
                 scene.ui_text(ix, y, marker.as_str(), marker_col, true, false, clip);
                 let bx = ix + m.measure(marker.as_str(), TextFace::Ui) + 7.0;
                 let avail_w = (x0 + content_w - bx).max(80.0);
@@ -1602,15 +1625,7 @@ fn render_preview_markdown(
                     [red, green, blue, 0.25],
                     clip,
                 );
-                scene.over_round_rect(
-                    x0,
-                    start_y + 1.0,
-                    x0 + 3.0,
-                    start_y + box_h - 1.0,
-                    1.5,
-                    accent,
-                    clip,
-                );
+                scene.over_round_rect(x0, start_y + 1.0, x0 + 3.0, start_y + box_h - 1.0, 1.5, accent, clip);
                 scene.ui_small(x0 + 15.0, start_y + 7.0, kind.label(), accent, true, false, clip);
                 y = start_y + box_h + 7.0;
             }
@@ -1655,15 +1670,7 @@ fn render_preview_markdown(
                         theme::LINE,
                         clip,
                     );
-                    scene.ui_small(
-                        copy_x0 + 6.0,
-                        copy_y0 + 2.0,
-                        copy_lbl,
-                        theme::INK_2,
-                        false,
-                        false,
-                        clip,
-                    );
+                    scene.ui_small(copy_x0 + 6.0, copy_y0 + 2.0, copy_lbl, theme::INK_2, false, false, clip);
                     scene.push_hit(
                         HitRect::new(copy_x0, copy_y0, copy_x0 + copy_w, copy_y0 + copy_h),
                         HitAction::CopyText(code_plain),
@@ -1804,10 +1811,7 @@ fn render_md_image(
     } else {
         "image"
     };
-    let short_src = Path::new(src)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(src);
+    let short_src = Path::new(src).file_name().and_then(|s| s.to_str()).unwrap_or(src);
     let badge_w = (m.measure(caption, TextFace::UiSmall) + 38.0).max(140.0).min(max_w);
     let badge_h = m.ch + 14.0;
     let bx = match align {
@@ -1815,17 +1819,7 @@ fn render_md_image(
         TextAlign::Center => x0 + ((max_w - badge_w) * 0.5).max(0.0),
         TextAlign::Right => x0 + (max_w - badge_w).max(0.0),
     };
-    scene.round_rect(
-        bx,
-        y + 2.0,
-        bx + badge_w,
-        y + 2.0 + badge_h,
-        6.0,
-        theme::BG_POPUP,
-        1.0,
-        theme::LINE,
-        clip,
-    );
+    scene.round_rect(bx, y + 2.0, bx + badge_w, y + 2.0 + badge_h, 6.0, theme::BG_POPUP, 1.0, theme::LINE, clip);
     let ico_s = m.icon_sm();
     scene.svg_icon(bx + 9.0, y + 2.0 + (badge_h - ico_s) * 0.5, ico_s, "image_dark", clip);
     let label_max = layout_count((badge_w - 34.0) / m.measure("n", TextFace::UiSmall).max(4.5)).max(8);
@@ -1845,11 +1839,7 @@ fn render_md_table(
     m: CellMetrics,
     clip: u32,
 ) -> f32 {
-    let ncols = tbl
-        .headers
-        .len()
-        .max(tbl.rows.iter().map(|r| r.len()).max().unwrap_or(0))
-        .min(MAX_TABLE_COLUMNS);
+    let ncols = tbl.headers.len().max(tbl.rows.iter().map(|r| r.len()).max().unwrap_or(0)).min(MAX_TABLE_COLUMNS);
     if ncols == 0 {
         return y0;
     }
@@ -1886,24 +1876,11 @@ fn render_md_table(
 
     let row_h = m.ch + 9.0;
     let has_hdr = !tbl.headers.is_empty();
-    let vis_rows = tbl
-        .rows
-        .len()
-        .min(layout_count((max_y - y0 - if has_hdr { row_h } else { 0.0 }) / row_h));
+    let vis_rows = tbl.rows.len().min(layout_count((max_y - y0 - if has_hdr { row_h } else { 0.0 }) / row_h));
     let total_h = (if has_hdr { row_h } else { 0.0 }) + count_f32(vis_rows) * row_h + 2.0;
 
     // Outer table frame.
-    scene.round_rect(
-        x0,
-        y0,
-        x0 + table_w,
-        y0 + total_h,
-        7.0,
-        theme::BG_SURFACE,
-        1.0,
-        theme::LINE,
-        clip,
-    );
+    scene.round_rect(x0, y0, x0 + table_w, y0 + total_h, 7.0, theme::BG_SURFACE, 1.0, theme::LINE, clip);
 
     let mut y = y0 + 1.0;
     if has_hdr {
@@ -1994,12 +1971,7 @@ struct ShapedToken {
 
 type ShapeCacheKey = (usize, usize, u8, bool, u32, u32, usize);
 
-fn shape_md_spans(
-    spans: &[MdSpan],
-    force_bold: bool,
-    prose_face: TextFace,
-    m: CellMetrics,
-) -> Vec<ShapedToken> {
+fn shape_md_spans(spans: &[MdSpan], force_bold: bool, prose_face: TextFace, m: CellMetrics) -> Vec<ShapedToken> {
     let mut out = Vec::with_capacity(spans.len().min(1024) * 4);
     for sp in spans {
         let is_chip = matches!(sp.style, MdStyle::Code | MdStyle::Kbd);
@@ -2081,9 +2053,7 @@ fn with_shaped_md_spans<R>(
         if map.len() > 2048 {
             map.clear();
         }
-        let tokens = map
-            .entry(key)
-            .or_insert_with(|| shape_md_spans(spans, force_bold, prose_face, m));
+        let tokens = map.entry(key).or_insert_with(|| shape_md_spans(spans, force_bold, prose_face, m));
         f(tokens.as_slice())
     })
 }
@@ -2189,19 +2159,8 @@ fn render_md_spans_wrapped(
                             }
                         }
                         draw_styled_md_run(
-                            scene,
-                            &coalesced,
-                            style,
-                            href,
-                            base_dir,
-                            run_w,
-                            cx,
-                            y,
-                            base_col,
-                            force_bold,
-                            prose_face,
-                            m,
-                            clip,
+                            scene, &coalesced, style, href, base_dir, run_w, cx, y, base_col, force_bold, prose_face,
+                            m, clip,
                         );
                         cx += run_w;
                     }
@@ -2348,9 +2307,7 @@ fn draw_styled_md_run(
             let uy = y + m.ch - 1.5;
             scene.line(cx, uy, cx + sw, uy, 1.0, theme::rgba(0x79, 0xb8, 0xff, 0.38), clip);
             if let Some(url) = href.filter(|url| !url.is_empty() && sw > 2.0) {
-                let base_str = base_dir
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let base_str = base_dir.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
                 scene.push_hit(
                     HitRect::new(cx, y, cx + sw, y + m.ch + 2.0),
                     HitAction::OpenLink { href: url.to_owned(), base_dir: base_str },

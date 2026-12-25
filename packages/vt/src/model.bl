@@ -76,11 +76,7 @@ impl Model {
         let cursor_row = self.history.len() + self.y;
         self.all_rows()
             .enumerate()
-            .map(|(i, r)| LineRow {
-                text: raw(&r.cells),
-                wrap: r.wrap,
-                cursor: (i == cursor_row).then_some(self.x),
-            })
+            .map(|(i, r)| LineRow { text: raw(&r.cells), wrap: r.wrap, cursor: (i == cursor_row).then_some(self.x) })
             .collect()
     }
 }
@@ -125,12 +121,7 @@ pub(crate) enum Op {
     Awm(bool),
     Sgr(u8),
     /// SGR 38 direct colour, in the `;` form or ITU's `:` form (with the empty colour space).
-    SgrRgb {
-        r: u8,
-        g: u8,
-        b: u8,
-        colon: bool,
-    },
+    SgrRgb { r: u8, g: u8, b: u8, colon: bool },
 }
 
 impl Op {
@@ -173,9 +164,7 @@ impl Op {
         match tape.below(25, "op") {
             0..=5 => {
                 let len = tape.int_in(1..=12usize, "print length");
-                let s = (0..len)
-                    .map(|_| *tape.pick(&['a', 'b', 'X', 'Y', ' ', '#'], "char").unwrap())
-                    .collect();
+                let s = (0..len).map(|_| *tape.pick(&['a', 'b', 'X', 'Y', ' ', '#'], "char").unwrap()).collect();
                 Op::Print(s)
             }
             6 => Op::Cr,
@@ -273,11 +262,7 @@ impl Model {
                 self.pending_wrap = false;
             }
             Op::Cud(n) => {
-                let most = if self.y <= self.bottom {
-                    self.bottom - self.y
-                } else {
-                    self.rows - self.y - 1
-                };
+                let most = if self.y <= self.bottom { self.bottom - self.y } else { self.rows - self.y - 1 };
                 self.y += most.min(def1(n));
                 self.pending_wrap = false;
             }
@@ -560,11 +545,7 @@ pub(crate) fn logical_lines(rows: impl Iterator<Item = LineRow>) -> StdVec<Strin
     let mut new_rows = 0usize;
     for row in rows {
         let chars: StdVec<char> = row.text.chars().collect();
-        let mut len = if row.wrap {
-            chars.len()
-        } else {
-            chars.iter().rposition(|&c| c != '\0').map_or(0, |i| i + 1)
-        };
+        let mut len = if row.wrap { chars.len() } else { chars.iter().rposition(|&c| c != '\0').map_or(0, |i| i + 1) };
         if let Some(x) = row.cursor {
             len = len.max(x + 1);
         }
@@ -581,8 +562,7 @@ pub(crate) fn logical_lines(rows: impl Iterator<Item = LineRow>) -> StdVec<Strin
             new_rows += 1;
         }
     }
-    let mut lines: StdVec<String> =
-        out.split('\n').map(|l| l.replace('\0', " ").trim_end().into()).collect();
+    let mut lines: StdVec<String> = out.split('\n').map(|l| l.replace('\0', " ").trim_end().into()).collect();
     while lines.last().is_some_and(|l: &String| l.is_empty()) {
         lines.pop();
     }
@@ -592,8 +572,7 @@ pub(crate) fn logical_lines(rows: impl Iterator<Item = LineRow>) -> StdVec<Strin
 /// Rows each cut to `cols` and trimmed, trailing empty rows dropped: what a resize without
 /// reflow must keep.
 pub(crate) fn cut_rows<'r>(rows: impl Iterator<Item = String> + 'r, cols: usize) -> StdVec<String> {
-    let mut out: StdVec<String> =
-        rows.map(|t| t.chars().take(cols).collect::<String>().trim_end().into()).collect();
+    let mut out: StdVec<String> = rows.map(|t| t.chars().take(cols).collect::<String>().trim_end().into()).collect();
     while out.last().is_some_and(|l| l.is_empty()) {
         out.pop();
     }

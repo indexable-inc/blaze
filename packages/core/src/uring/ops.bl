@@ -528,8 +528,7 @@ mod tests {
                 if model.is_empty() || (model.len() < 128 && rng.below(3) != 0) {
                     let bytes = next.to_le_bytes().to_vec();
                     let cold = Cold { at: next * 3, ..Cold::EMPTY };
-                    let id =
-                        ops.insert(Hot::new(Tag(next), Kind::Read, next * 5), bytes.clone(), cold);
+                    let id = ops.insert(Hot::new(Tag(next), Kind::Read, next * 5), bytes.clone(), cold);
                     model.insert(next, (id, next * 5, bytes, next * 3));
                 } else {
                     let index = ok(usize::try_from(rng.below(crate::wide_len(model.len()))));

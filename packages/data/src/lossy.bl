@@ -22,11 +22,7 @@ use blaze_own::{
     planted::{NoPlant, Planted, Plants},
 };
 
-use crate::{
-    Cursor, FromValue, Map, ShapeError, Step, Value,
-    path::Asked,
-    write_step,
-};
+use crate::{Cursor, FromValue, Map, ShapeError, Step, Value, path::Asked, write_step};
 
 /// Bugs a control can plant in lossy decoding and unknown-field merging (rule 53; D165): shipped
 /// code passes [`NoPlant`], which compiles every check away.
@@ -64,11 +60,7 @@ impl<T, A: Allocator> Decoded<T, A> {
     where
         A: Clone,
     {
-        Decoded {
-            value,
-            unknown: Map::new_in(alloc.clone()),
-            defaulted: Vec::new_in(alloc),
-        }
+        Decoded { value, unknown: Map::new_in(alloc.clone()), defaulted: Vec::new_in(alloc) }
     }
 
     /// `true` when every key in the input was consumed and no field fell back to a default.
@@ -88,11 +80,7 @@ impl<T, A: Allocator> Decoded<T, A> {
 
     /// Maps the decoded `value` while preserving `unknown` and `defaulted` untouched.
     pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Decoded<U, A> {
-        Decoded {
-            value: f(self.value),
-            unknown: self.unknown,
-            defaulted: self.defaulted,
-        }
+        Decoded { value: f(self.value), unknown: self.unknown, defaulted: self.defaulted }
     }
 
     /// Dotted paths of every unknown leaf (or empty unknown map) in [`Self::unknown`], in
@@ -143,11 +131,7 @@ impl<T, A: Allocator> Decoded<T, A> {
 
 impl<T: Clone, A: Allocator + Clone> Clone for Decoded<T, A> {
     fn clone(&self) -> Decoded<T, A> {
-        Decoded {
-            value: self.value.clone(),
-            unknown: self.unknown.clone(),
-            defaulted: self.defaulted.clone(),
-        }
+        Decoded { value: self.value.clone(), unknown: self.unknown.clone(), defaulted: self.defaulted.clone() }
     }
 }
 
@@ -156,11 +140,7 @@ impl<T: PartialEq, A: Allocator> PartialEq for Decoded<T, A> {
         self.value == other.value
             && self.unknown == other.unknown
             && self.defaulted.len() == other.defaulted.len()
-            && self
-                .defaulted
-                .iter()
-                .zip(other.defaulted.iter())
-                .all(|(a, b)| a.as_str() == b.as_str())
+            && self.defaulted.iter().zip(other.defaulted.iter()).all(|(a, b)| a.as_str() == b.as_str())
     }
 }
 
@@ -185,9 +165,7 @@ pub trait FromValueLossy<A: Allocator + Clone>: Sized {
 /// Reads `T` strictly. Struct readers reject unknown keys even in nested calls to
 /// [`Cursor::fields_allowing_extra`] or [`Cursor::fields_lossy`]. A custom [`FromValue`]
 /// reading a raw map directly is responsible for validating its own schema.
-pub fn decode_strict<T: FromValue<A>, A: Allocator + Clone>(
-    cursor: &Cursor<'_, '_, A>,
-) -> Result<T, ShapeError<A>> {
+pub fn decode_strict<T: FromValue<A>, A: Allocator + Clone>(cursor: &Cursor<'_, '_, A>) -> Result<T, ShapeError<A>> {
     T::from_value(&cursor.strict())
 }
 
@@ -223,10 +201,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
         Ok(LossyFields {
             cursor,
             map,
-            state: RefCell::new(LossyState {
-                asked: Asked::new(alloc.clone()),
-                metadata: Decoded::exact((), alloc),
-            }),
+            state: RefCell::new(LossyState { asked: Asked::new(alloc.clone()), metadata: Decoded::exact((), alloc) }),
         })
     }
 
@@ -249,10 +224,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
             if let Some(Value::Map(existing)) = state.metadata.unknown.get_mut(key) {
                 merge_unknown_into(existing, &child.unknown, alloc.clone());
             } else {
-                state.metadata.unknown.insert(
-                    String::from_str_in(key, alloc),
-                    Value::Map(child.unknown),
-                );
+                state.metadata.unknown.insert(String::from_str_in(key, alloc), Value::Map(child.unknown));
             }
         }
         for path in child.defaulted {
@@ -320,10 +292,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
 
     /// An optional nested lossy struct read via [`FromValueLossy`]; returns `Ok(None)` when
     /// missing or null, otherwise merges the child's `unknown` and `defaulted`.
-    pub fn opt_lossy<T: FromValueLossy<A>>(
-        &self,
-        key: &'static str,
-    ) -> Result<Option<T>, ShapeError<A>> {
+    pub fn opt_lossy<T: FromValueLossy<A>>(&self, key: &'static str) -> Result<Option<T>, ShapeError<A>> {
         let child = match self.cursor_opt(key)? {
             Some(field) if !field.is_null() => Some(T::from_value_lossy(&field)?),
             Some(_) | None => None,
@@ -466,10 +435,7 @@ pub fn merge_unknown_into_planted<A: Allocator + Clone>(
                 } else if plant.has(LossyPlant::OverwriteOnMerge)
                     && !matches!((dst.get(key), src_val), (Some(Value::Map(_)), Value::Map(_)))
                 {
-                    dst.insert(
-                        String::from_str_in(key, output.clone()),
-                        src_val.copy_in(output.clone()),
-                    );
+                    dst.insert(String::from_str_in(key, output.clone()), src_val.copy_in(output.clone()));
                 }
             }
             dst.append_disjoint(&mut pending);
@@ -513,11 +479,7 @@ pub enum ItemOutcome<T, A: Allocator> {
     /// The item failed to decode; its index, exact path [`ShapeError`], and raw [`Value`] are
     /// preserved so callers can report, quarantine, or re-emit it without discarding healthy
     /// sibling items.
-    Degraded {
-        index: usize,
-        error: ShapeError<A>,
-        raw: Value<A>,
-    },
+    Degraded { index: usize, error: ShapeError<A>, raw: Value<A> },
 }
 
 impl<T, A: Allocator> ItemOutcome<T, A> {
@@ -555,12 +517,9 @@ impl<T: fmt::Debug, A: Allocator> fmt::Debug for ItemOutcome<T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ItemOutcome::Ok(value) => f.debug_tuple("Ok").field(value).finish(),
-            ItemOutcome::Degraded { index, error, raw } => f
-                .debug_struct("Degraded")
-                .field("index", index)
-                .field("error", error)
-                .field("raw", raw)
-                .finish(),
+            ItemOutcome::Degraded { index, error, raw } => {
+                f.debug_struct("Degraded").field("index", index).field("error", error).field("raw", raw).finish()
+            }
         }
     }
 }
@@ -642,11 +601,7 @@ where
             Ok(decoded) => items.push(ItemOutcome::Ok(decoded)),
             Err(error) => {
                 degraded_count += 1;
-                items.push(ItemOutcome::Degraded {
-                    index,
-                    error,
-                    raw: item_cursor.value().copy_in(alloc.clone()),
-                });
+                items.push(ItemOutcome::Degraded { index, error, raw: item_cursor.value().copy_in(alloc.clone()) });
             }
         }
         index += 1;

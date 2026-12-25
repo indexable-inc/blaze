@@ -18,11 +18,11 @@ use core::ops::RangeInclusive;
 use std::alloc::Global;
 
 use blaze_int::idx;
+use blaze_sim::{Broke, Config, Tape};
 use blaze_sql::Checked;
 use blaze_sql::desc::{ResultCol, Returns, Slot, Storage, Ty, ValueRef};
 use blaze_sql::infer::Plant;
 use blaze_sql::schema::{Column, Schema, Table};
-use blaze_sim::{Broke, Config, Tape};
 
 use crate::{Connection, Statement, Step};
 
@@ -31,11 +31,9 @@ const TABLES: [&str; 5] = ["apple", "birch", "cedar", "dune", "ember"];
 
 /// Column names besides each table's `id`; none is a keyword, and none looks like an alias
 /// (`r0`, `r1`, ..), so a plain column's name never meets an alias's.
-const COLUMNS: [&str; 10] =
-    ["alpha", "beta", "gamma", "delta", "kappa", "sigma", "omega", "zeta", "theta", "lambda"];
+const COLUMNS: [&str; 10] = ["alpha", "beta", "gamma", "delta", "kappa", "sigma", "omega", "zeta", "theta", "lambda"];
 
-const STORAGES: [Storage; 5] =
-    [Storage::Boolean, Storage::Integer, Storage::Real, Storage::Text, Storage::Blob];
+const STORAGES: [Storage; 5] = [Storage::Boolean, Storage::Integer, Storage::Real, Storage::Text, Storage::Blob];
 
 /// The storages `min` and `max` take.
 const ORDERED: [Storage; 4] = [Storage::Integer, Storage::Real, Storage::Text, Storage::Blob];
@@ -92,8 +90,7 @@ impl Case {
     fn schema_text(&self) -> String {
         let mut out = String::new();
         for table in &self.tables {
-            write!(out, "\n    {} (", table.name)
-                .expect("writing to a String cannot fail");
+            write!(out, "\n    {} (", table.name).expect("writing to a String cannot fail");
             for (at, column) in table.columns.iter().enumerate() {
                 let sep = if at == 0 { "" } else { ", " };
                 let null = if column.nullable { " null" } else { "" };
@@ -321,8 +318,7 @@ impl Gen<'_> {
 
     fn arithmetic(&mut self, scope: &[ColRef], storage: Storage, d: u32) -> String {
         let left = self.expr(scope, storage, d);
-        let ops: &[&str] =
-            if storage == Storage::Real { &REAL_ARITHMETIC } else { &INTEGER_ARITHMETIC };
+        let ops: &[&str] = if storage == Storage::Real { &REAL_ARITHMETIC } else { &INTEGER_ARITHMETIC };
         let op = ops[self.below(ops.len())];
         let right = self.expr(scope, storage, d);
         format!("({left} {op} {right})")
@@ -344,26 +340,22 @@ impl Gen<'_> {
         if self.chance(0.3) {
             let of = self.storage();
             let operand = self.expr(scope, of, d);
-            write!(text, " {operand}")
-                .expect("writing to a String cannot fail");
+            write!(text, " {operand}").expect("writing to a String cannot fail");
             for _ in 0..arms {
                 let when = self.operand_or_param(scope, of, d);
                 let then = self.expr(scope, storage, d);
-                write!(text, " when {when} then {then}")
-                    .expect("writing to a String cannot fail");
+                write!(text, " when {when} then {then}").expect("writing to a String cannot fail");
             }
         } else {
             for _ in 0..arms {
                 let when = self.expr(scope, Storage::Boolean, d);
                 let then = self.expr(scope, storage, d);
-                write!(text, " when {when} then {then}")
-                    .expect("writing to a String cannot fail");
+                write!(text, " when {when} then {then}").expect("writing to a String cannot fail");
             }
         }
         if self.chance(0.6) {
             let otherwise = self.expr(scope, storage, d);
-            write!(text, " else {otherwise}")
-                .expect("writing to a String cannot fail");
+            write!(text, " else {otherwise}").expect("writing to a String cannot fail");
         }
         text.push_str(" end)");
         text
@@ -503,12 +495,7 @@ impl Gen<'_> {
     }
 
     /// `count` result columns over `scope`: plain columns and aliased expressions.
-    fn result_items(
-        &mut self,
-        scope: &[ColRef],
-        count: usize,
-        used: &mut Vec<String>,
-    ) -> Vec<String> {
+    fn result_items(&mut self, scope: &[ColRef], count: usize, used: &mut Vec<String>) -> Vec<String> {
         let mut items = Vec::new();
         for _ in 0..count {
             if !scope.is_empty() && self.chance(0.45) {
@@ -542,16 +529,14 @@ impl Gen<'_> {
         if self.chance(0.5) {
             text.push_str(&self.param());
         } else {
-            write!(text, "{}", self.below(10))
-                .expect("writing to a String cannot fail");
+            write!(text, "{}", self.below(10)).expect("writing to a String cannot fail");
         }
         if self.chance(0.3) {
             text.push_str(" offset ");
             if self.chance(0.5) {
                 text.push_str(&self.param());
             } else {
-                write!(text, "{}", self.below(4))
-                    .expect("writing to a String cannot fail");
+                write!(text, "{}", self.below(4)).expect("writing to a String cannot fail");
             }
         }
         text
@@ -613,8 +598,7 @@ impl Gen<'_> {
                 let more = self.predicate(&scope, 1);
                 on = format!("({on} and {more})");
             }
-            write!(from, " {kind} {spelled}{alias_clause} on {on}")
-                .expect("writing to a String cannot fail");
+            write!(from, " {kind} {spelled}{alias_clause} on {on}").expect("writing to a String cannot fail");
             joined.push((table, alias));
         }
 
@@ -643,20 +627,15 @@ impl Gen<'_> {
             text.push_str(&self.filter(&scope));
             if !groups.is_empty() {
                 let list: Vec<&str> = groups.iter().map(|it| it.text.as_str()).collect();
-                write!(text, " group by {}", list.join(", "))
-                    .expect("writing to a String cannot fail");
+                write!(text, " group by {}", list.join(", ")).expect("writing to a String cannot fail");
             }
             if self.chance(0.3) {
-                let bound =
-                    if self.chance(0.5) { self.param() } else { format!("{}", self.below(3)) };
-                write!(text, " having (count(*) >= {bound})")
-                    .expect("writing to a String cannot fail");
+                let bound = if self.chance(0.5) { self.param() } else { format!("{}", self.below(3)) };
+                write!(text, " having (count(*) >= {bound})").expect("writing to a String cannot fail");
             }
             if !groups.is_empty() && self.chance(0.4) {
-                let terms: Vec<String> =
-                    groups.iter().map(|it| format!("{}{}", it.text, self.direction())).collect();
-                write!(text, " order by {}", terms.join(", "))
-                    .expect("writing to a String cannot fail");
+                let terms: Vec<String> = groups.iter().map(|it| format!("{}{}", it.text, self.direction())).collect();
+                write!(text, " order by {}", terms.join(", ")).expect("writing to a String cannot fail");
             }
         } else {
             let distinct = self.chance(0.15);
@@ -686,8 +665,7 @@ impl Gen<'_> {
                     let column = scope[self.below(scope.len())].text.clone();
                     terms.push(format!("{column}{}", self.direction()));
                 }
-                write!(text, " order by {}", terms.join(", "))
-                    .expect("writing to a String cannot fail");
+                write!(text, " order by {}", terms.join(", ")).expect("writing to a String cannot fail");
             }
         }
         text.push_str(&self.limit());
@@ -725,9 +703,7 @@ impl Gen<'_> {
                 let sources: Vec<&ColRef> = scope
                     .iter()
                     .filter(|it| {
-                        it.storage == target.storage
-                            && (target.nullable || !it.nullable)
-                            && it.name != target.name
+                        it.storage == target.storage && (target.nullable || !it.nullable) && it.name != target.name
                     })
                     .collect();
                 if sources.is_empty() {
@@ -851,16 +827,9 @@ fn draw_case(tape: &Tape, shape: Shape) -> Case {
                 .iter()
                 .map(|it| if shape == Shape::Any { g.spell(it.name) } else { it.name.to_owned() })
                 .collect();
-            let params: Vec<String> =
-                table.columns.iter().map(|it| format!("${}", it.name)).collect();
-            let table_name =
-                if shape == Shape::Any { g.spell(table.name) } else { table.name.to_owned() };
-            format!(
-                "insert into {} ({}) values ({})",
-                table_name,
-                names.join(", "),
-                params.join(", ")
-            )
+            let params: Vec<String> = table.columns.iter().map(|it| format!("${}", it.name)).collect();
+            let table_name = if shape == Shape::Any { g.spell(table.name) } else { table.name.to_owned() };
+            format!("insert into {} ({}) values ({})", table_name, names.join(", "), params.join(", "))
         })
         .collect();
     let statements = match shape {
@@ -940,11 +909,7 @@ impl<'t> Values<'t> {
         }
         let (logged, value) = match self.log.get(self.at) {
             Some((logged, value)) => (*logged, value.clone()),
-            None => panic!(
-                "the replayed run asked for value {} of a run that drew {}",
-                self.at,
-                self.log.len()
-            ),
+            None => panic!("the replayed run asked for value {} of a run that drew {}", self.at, self.log.len()),
         };
         assert_eq!(logged, want, "the replayed run asked value {} for something else", self.at);
         self.at += 1;
@@ -1061,9 +1026,7 @@ fn bind(statement: &mut Statement<'_>, bound: &[Bound], context: &str) -> Result
                     return Err(Failure::new(
                         Stage::Bind,
                         context,
-                        format!(
-                            "placeholder {k} binds parameter {param} whole, which is {other:?}"
-                        ),
+                        format!("placeholder {k} binds parameter {param} whole, which is {other:?}"),
                     ));
                 }
             },
@@ -1085,9 +1048,7 @@ fn bind(statement: &mut Statement<'_>, bound: &[Bound], context: &str) -> Result
                     return Err(Failure::new(
                         Stage::Bind,
                         context,
-                        format!(
-                            "placeholder {k} binds an item of parameter {param}, which is {other:?}"
-                        ),
+                        format!("placeholder {k} binds an item of parameter {param}, which is {other:?}"),
                     ));
                 }
             },
@@ -1095,15 +1056,11 @@ fn bind(statement: &mut Statement<'_>, bound: &[Bound], context: &str) -> Result
                 return Err(Failure::new(
                     Stage::Bind,
                     context,
-                    format!(
-                        "placeholder {k} binds parameter {param} as an array, which SQLite has no bind for"
-                    ),
+                    format!("placeholder {k} binds parameter {param} as an array, which SQLite has no bind for"),
                 ));
             }
         };
-        statement
-            .bind(k, value.as_ref())
-            .map_err(|error| Failure::driver(Stage::Bind, context, error))?;
+        statement.bind(k, value.as_ref()).map_err(|error| Failure::driver(Stage::Bind, context, error))?;
     }
     Ok(())
 }
@@ -1115,11 +1072,9 @@ fn admits(column: &ResultCol<'_>, value: ValueRef<'_>) -> Result<(), String> {
     let fits = match value {
         ValueRef::Null => ty.nullable,
         ValueRef::Integer(0 | 1) if ty.storage == Storage::Boolean => true,
-        ValueRef::Boolean(_)
-        | ValueRef::Integer(_)
-        | ValueRef::Real(_)
-        | ValueRef::Text(_)
-        | ValueRef::Blob(_) => value.storage() == Some(ty.storage),
+        ValueRef::Boolean(_) | ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Text(_) | ValueRef::Blob(_) => {
+            value.storage() == Some(ty.storage)
+        }
     };
     if fits {
         return Ok(());
@@ -1133,11 +1088,7 @@ fn admits(column: &ResultCol<'_>, value: ValueRef<'_>) -> Result<(), String> {
 
 /// Steps `statement` to its end, holding every value of every row to `columns`. Returns the
 /// rows it changed.
-fn drain(
-    statement: &mut Statement<'_>,
-    columns: &[ResultCol<'_>],
-    context: &str,
-) -> Result<u64, Failure> {
+fn drain(statement: &mut Statement<'_>, columns: &[ResultCol<'_>], context: &str) -> Result<u64, Failure> {
     for _ in 0..MAX_STEPS {
         match statement.step().map_err(|error| Failure::driver(Stage::Step, context, error))? {
             Step::Done { changed } => return Ok(changed),
@@ -1151,11 +1102,9 @@ fn drain(
                 }
                 for (index, column) in columns.iter().enumerate() {
                     let index = u32::try_from(index).expect("fewer than 2^32 columns");
-                    let value = statement
-                        .column(index)
-                        .map_err(|error| Failure::driver(Stage::Column, context, error))?;
-                    admits(column, value)
-                        .map_err(|why| Failure::new(Stage::Admit, context, why))?;
+                    let value =
+                        statement.column(index).map_err(|error| Failure::driver(Stage::Column, context, error))?;
+                    admits(column, value).map_err(|why| Failure::new(Stage::Admit, context, why))?;
                 }
             }
         }
@@ -1177,15 +1126,10 @@ fn fill(
     let checked = checked(schema, text, plant);
     let description = checked.description();
     if !matches!(description.returns, Returns::Count) {
-        return Err(Failure::new(
-            Stage::Prepare,
-            text,
-            "an insert without returning is described as returning rows",
-        ));
+        return Err(Failure::new(Stage::Prepare, text, "an insert without returning is described as returning rows"));
     }
-    let mut statement = connection
-        .prepare(&checked, &[])
-        .map_err(|error| Failure::driver(Stage::Prepare, text, error))?;
+    let mut statement =
+        connection.prepare(&checked, &[]).map_err(|error| Failure::driver(Stage::Prepare, text, error))?;
     for row in 0..rows {
         let mut bound = Vec::new();
         for param in &description.params {
@@ -1207,11 +1151,7 @@ fn fill(
         bind(&mut statement, &bound, &context)?;
         let changed = drain(&mut statement, &[], &context)?;
         if changed != 1 {
-            return Err(Failure::new(
-                Stage::Step,
-                &context,
-                format!("an insert of one row changed {changed}"),
-            ));
+            return Err(Failure::new(Stage::Step, &context, format!("an insert of one row changed {changed}")));
         }
         statement.reset().map_err(|error| Failure::driver(Stage::Step, &context, error))?;
     }
@@ -1244,9 +1184,8 @@ fn run_statement(
         }
     }
     let context = format!("{text}\n  bound: {bound:?}");
-    let mut statement = connection
-        .prepare(&checked, &list_lens)
-        .map_err(|error| Failure::driver(Stage::Prepare, &context, error))?;
+    let mut statement =
+        connection.prepare(&checked, &list_lens).map_err(|error| Failure::driver(Stage::Prepare, &context, error))?;
     bind(&mut statement, &bound, &context)?;
     let columns: &[ResultCol<'_>] = match &description.returns {
         Returns::Rows(columns) => columns,
@@ -1258,15 +1197,11 @@ fn run_statement(
 
 /// Runs `case` on a fresh in-memory database: the schema, the rows, then every statement.
 fn run_case(case: &Case, values: &mut Values<'_>, plant: Option<Plant>) -> Result<(), Failure> {
-    let tables: Vec<Table<'_>> = case
-        .tables
-        .iter()
-        .map(|table| Table { name: table.name, columns: &table.columns })
-        .collect();
+    let tables: Vec<Table<'_>> =
+        case.tables.iter().map(|table| Table { name: table.name, columns: &table.columns }).collect();
     let refs: Vec<&Table<'_>> = tables.iter().collect();
     let schema = Schema { tables: &refs };
-    let connection =
-        Connection::open_memory().map_err(|error| Failure::driver(Stage::Open, "", error))?;
+    let connection = Connection::open_memory().map_err(|error| Failure::driver(Stage::Open, "", error))?;
     connection.create(&schema).map_err(|error| Failure::driver(Stage::Open, "create", error))?;
     for (insert, &rows) in case.inserts.iter().zip(&case.rows) {
         if rows > 0 {
@@ -1288,8 +1223,7 @@ fn every_row_sqlite_returns_is_admitted_by_the_description() {
     blaze_sim::check(Config::cases(300), |tape| {
         let case = draw_case(tape, Shape::Any);
         let mut values = Values::drawing(tape);
-        run_case(&case, &mut values, None)
-            .map_err(|failure| format!("{failure}\n  schema:{}", case.schema_text()))
+        run_case(&case, &mut values, None).map_err(|failure| format!("{failure}\n  schema:{}", case.schema_text()))
     });
 }
 
@@ -1300,30 +1234,22 @@ fn every_row_sqlite_returns_is_admitted_by_the_description() {
 /// catch, and one refused at any other stage is the harness's fault.
 #[test]
 fn the_oracle_catches_a_left_join_kept_non_null() {
-    blaze_sim::control(
-        Config::cases(CONTROL_CASES),
-        None,
-        Some(Plant::LeftJoinKeepsNonNull),
-        "",
-        |tape, plant| {
-            let case = draw_case(tape, Shape::LeftJoinUnmatched);
-            let mut values = Values::drawing(tape);
-            run_case(&case, &mut values, None).map_err(|failure| {
-                Broke::Harness(format!(
-                    "the honest checker failed the control's case: {failure}\n  schema:{}",
-                    case.schema_text()
-                ))
-            })?;
-            let mut replay = values.replaying();
-            match run_case(&case, &mut replay, plant) {
-                Ok(()) => Ok(()),
-                Err(failure) if matches!(failure.stage, Stage::Column | Stage::Admit) => {
-                    Err(Broke::Oracle(format!("{failure}\n  schema:{}", case.schema_text())))
-                }
-                Err(failure) => Err(Broke::Harness(format!(
-                    "the planted run failed for another reason: {failure}"
-                ))),
+    blaze_sim::control(Config::cases(CONTROL_CASES), None, Some(Plant::LeftJoinKeepsNonNull), "", |tape, plant| {
+        let case = draw_case(tape, Shape::LeftJoinUnmatched);
+        let mut values = Values::drawing(tape);
+        run_case(&case, &mut values, None).map_err(|failure| {
+            Broke::Harness(format!(
+                "the honest checker failed the control's case: {failure}\n  schema:{}",
+                case.schema_text()
+            ))
+        })?;
+        let mut replay = values.replaying();
+        match run_case(&case, &mut replay, plant) {
+            Ok(()) => Ok(()),
+            Err(failure) if matches!(failure.stage, Stage::Column | Stage::Admit) => {
+                Err(Broke::Oracle(format!("{failure}\n  schema:{}", case.schema_text())))
             }
-        },
-    );
+            Err(failure) => Err(Broke::Harness(format!("the planted run failed for another reason: {failure}"))),
+        }
+    });
 }

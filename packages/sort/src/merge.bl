@@ -101,12 +101,7 @@ impl<T> Drop for Gap<T> {
 ///
 /// `T` is non-zero-sized and `0 < mid < v.len()`. The caller grants exclusive
 /// access to aligned scratch for `min(mid, v.len() - mid)` values disjoint from `v`.
-unsafe fn merge<T>(
-    v: &mut [T],
-    mid: usize,
-    scratch: *mut T,
-    is_less: &mut impl FnMut(&T, &T) -> bool,
-) {
+unsafe fn merge<T>(v: &mut [T], mid: usize, scratch: *mut T, is_less: &mut impl FnMut(&T, &T) -> bool) {
     let len = v.len();
     let base = v.as_mut_ptr();
     let end = base.wrapping_add(len);

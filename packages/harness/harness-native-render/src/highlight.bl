@@ -49,12 +49,7 @@ pub struct Highlighter {
 }
 
 impl Highlighter {
-    pub fn spans(
-        &mut self,
-        file: &str,
-        text: &str,
-        names: &[String],
-    ) -> Result<Rc<[Span]>, String> {
+    pub fn spans(&mut self, file: &str, text: &str, names: &[String]) -> Result<Rc<[Span]>, String> {
         let Some(language) = language(file) else {
             return Err(format!(
                 "Highlight {file:?}: unknown language (shell, rust, blaze, typescript, javascript, python, json)"

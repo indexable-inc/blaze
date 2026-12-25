@@ -28,7 +28,9 @@ pub(super) fn in_view(e: EntityView<'_>) -> bool {
     let Some(mut r) = e.try_cloned::<&Laid>() else { return true };
     let mut at = Some(e);
     while let Some(n) = at.filter(|n| n.has(harness_native_ui_node_api::Node::id())) {
-        if n.try_cloned::<&harness_native_ui_node_api::Layer>().is_some_and(|l| l.level > harness_native_ui_node_api::Level::Base) {
+        if n.try_cloned::<&harness_native_ui_node_api::Layer>()
+            .is_some_and(|l| l.level > harness_native_ui_node_api::Level::Base)
+        {
             break;
         }
         let p = n.parent();
@@ -65,7 +67,9 @@ fn over_pane(v: View<'_>, pane: Laid, shown: bool) {
 /// Whether the pointer is on `part` or anything in it (the app's `Hovered`, as last resolved).
 fn pointer_on(part: View<'_>) -> bool {
     let w = part.entity().world();
-    let Some(h) = w.try_lookup(harness_native_api::APP).and_then(|app| app.target(Hovered::id(), 0)) else { return false };
+    let Some(h) = w.try_lookup(harness_native_api::APP).and_then(|app| app.target(Hovered::id(), 0)) else {
+        return false
+    };
     core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| n.id().0 == part.id())
 }
 
@@ -113,18 +117,21 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
     if context {
         // A right press in it opens the menu there; a left press is its children's.
         if let Some(live) = b.live.as_deref_mut() {
-            live.regions.insert(trigger.id(), control::Region { cell: cell.to_owned(), menu: id, toggle: toggle.clone() });
+            live.regions
+                .insert(trigger.id(), control::Region { cell: cell.to_owned(), menu: id, toggle: toggle.clone() });
         }
         children(trigger, kids, depth + 1, b);
     } else {
         // A hover popover opens without a press; a click one's trigger toggles it.
-        let events: Vec<(String, Value)> = toggle.iter().filter(|_| !hover).map(|h| (h.clone(), Value::Bool(!open))).collect();
+        let events: Vec<(String, Value)> =
+            toggle.iter().filter(|_| !hover).map(|h| (h.clone(), Value::Bool(!open))).collect();
         arm(trigger, (!events.is_empty()).then(|| sends(cell, &events, b.fx.shared())).as_deref());
         b.next = Within::Trigger(events);
         children(trigger, kids.get(..1).unwrap_or_default(), depth + 1, b);
     }
     let Some(f) = v.part("float") else { return };
-    let gap = view::prefab(v.entity().world(), "hn.GenFloat").and_then(|p| p.try_cloned::<&Side>()).map_or(0.0, |s| s.dy);
+    let gap =
+        view::prefab(v.entity().world(), "hn.GenFloat").and_then(|p| p.try_cloned::<&Side>()).map_or(0.0, |s| s.dy);
     let along = if prop(node, "align").as_str() == Some("center") { Align::Center } else { Align::Start };
     let side = match (context, prop(node, "placement").as_str()) {
         // At the pointer: its corner on the point the right press was, flipped up or slid to stay on screen.
@@ -186,8 +193,11 @@ fn rows(f: View<'_>, node: &Value, cell: &str, toggle: Option<&str>, shut: Optio
             k.text(keys);
         }
         control::gap(row, prefab, keys);
-        let events: Vec<(String, Value)> =
-            pick.iter().map(|p| (p.clone(), value.clone())).chain(toggle.map(|t| (t.to_owned(), Value::Bool(false)))).collect();
+        let events: Vec<(String, Value)> = pick
+            .iter()
+            .map(|p| (p.clone(), value.clone()))
+            .chain(toggle.map(|t| (t.to_owned(), Value::Bool(false))))
+            .collect();
         let takes = !*disabled && pick.is_some();
         let action = || match shut {
             Some(el) => control::then(cell, &events, None, Some(el), a),
@@ -204,16 +214,22 @@ fn modal(v: View<'_>, node: &Value, sheet: bool, kids: &[&Value], depth: usize, 
     let cell = b.cell;
     let open = prop(node, "open") == &Value::Bool(true);
     over_pane(v, b.pane, open);
-    let (scrim, plate) = if sheet { ("hn.GenScrimFoot", "hn.GenSheetPlate") } else { ("hn.GenScrim", "hn.GenDialogPlate") };
+    let (scrim, plate) =
+        if sheet { ("hn.GenScrimFoot", "hn.GenSheetPlate") } else { ("hn.GenScrim", "hn.GenDialogPlate") };
     view::for_each_of(v, open.then_some(("scrim", scrim, ())), |_, (), _| {});
     let Some(s) = v.part("scrim") else { return };
     let dismissable = prop(node, "dismissable") != &Value::Bool(false);
-    let close: Vec<(String, Value)> = handler(node, "onClose").filter(|_| dismissable).map(|h| (h, Value::Bool(false))).into_iter().collect();
+    let close: Vec<(String, Value)> =
+        handler(node, "onClose").filter(|_| dismissable).map(|h| (h, Value::Bool(false))).into_iter().collect();
     arm(s, (!close.is_empty()).then(|| sends(cell, &close, b.fx.shared())).as_deref());
     view::for_each_of(s, [("plate", plate, ())], |_, (), _| {});
     let Some(p) = s.part("plate") else { return };
     let title = words(node, "title");
-    let parts: &[(&str, &str)] = if title.is_empty() { &[("body", "hn.GenFloatBody")] } else { &[("title", "hn.GenFloatTitle"), ("body", "hn.GenFloatBody")] };
+    let parts: &[(&str, &str)] = if title.is_empty() {
+        &[("body", "hn.GenFloatBody")]
+    } else {
+        &[("title", "hn.GenFloatTitle"), ("body", "hn.GenFloatBody")]
+    };
     view::for_each_of(p, parts.iter().map(|(k, pf)| (*k, *pf, *k)), |part, k, _| {
         if k == "title" {
             part.text(&title);
@@ -263,7 +279,8 @@ fn toast(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     }
     let tone = words(node, "tone");
     let world = v.entity().world();
-    let ink = view::prefab(world, &format!("hn.GenTone.{}", if tone.is_empty() { "ink" } else { &tone })).and_then(|e| e.try_cloned::<&Fill>());
+    let ink = view::prefab(world, &format!("hn.GenTone.{}", if tone.is_empty() { "ink" } else { &tone }))
+        .and_then(|e| e.try_cloned::<&Fill>());
     if let Some(m) = p.part("mark") {
         media::filled(m, ink);
     }

@@ -179,7 +179,11 @@ pub fn walk_with<B: Allocator + Copy>(
     mut visit: impl FnMut(&str, Mode, Oid) -> Result<(), TreeError>,
 ) -> Result<(), TreeError> {
     walk(
-        &mut (), commit, limits, alloc, blaze_own::planted::NoPlant,
+        &mut (),
+        commit,
+        limits,
+        alloc,
+        blaze_own::planted::NoPlant,
         |_, oid, kind, path, out| {
             read_object(oid, kind, path, out)?;
             if crate::oid_of(kind, out) != oid {
@@ -251,10 +255,8 @@ fn walk<S, B: Allocator + Clone>(
             if path.len() + usize::from(!path.is_empty()) + bytes.len() > usize::from(limits.most_path) {
                 return Err(refuse(TreeWhy::PathOver { most: limits.most_path }));
             }
-            let name = core::str::from_utf8(bytes).map_err(|cause| TreeError {
-                utf8: Some(cause),
-                ..refuse(TreeWhy::Name)
-            })?;
+            let name =
+                core::str::from_utf8(bytes).map_err(|cause| TreeError { utf8: Some(cause), ..refuse(TreeWhy::Name) })?;
             if !good_name(name, plant) {
                 return Err(refuse(TreeWhy::Name));
             }
@@ -262,14 +264,13 @@ fn walk<S, B: Allocator + Clone>(
                 if depth >= usize::from(limits.most_depth) {
                     return Err(refuse(TreeWhy::DepthOver { most: limits.most_depth }));
                 }
-                dirs_left = dirs_left.checked_sub(1)
-                    .ok_or_else(|| refuse(TreeWhy::FilesOver { most: limits.most_files }))?;
+                dirs_left =
+                    dirs_left.checked_sub(1).ok_or_else(|| refuse(TreeWhy::FilesOver { most: limits.most_files }))?;
             } else {
-                files_left = files_left.checked_sub(1)
-                    .ok_or_else(|| refuse(TreeWhy::FilesOver { most: limits.most_files }))?;
+                files_left =
+                    files_left.checked_sub(1).ok_or_else(|| refuse(TreeWhy::FilesOver { most: limits.most_files }))?;
             }
-            with alloc = storage.handle() { names.try_push(name) }
-                .map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
+            with alloc = storage.handle() { names.try_push(name) }.map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
         }
         // Check every sibling before delivering any, including symlink/directory
         // conflicts. Keep the original bytes in Git order for the actual walk.
@@ -283,8 +284,7 @@ fn walk<S, B: Allocator + Clone>(
         Ok(Open { tree, pos: 0, path_len: path.len() })
     };
     let first = open(source, root, b"", 0)?;
-    with alloc = storage.handle() { stack.try_push(first) }
-        .map_err(|r| at_root(TreeWhy::Alloc(r.why)))?;
+    with alloc = storage.handle() { stack.try_push(first) }.map_err(|r| at_root(TreeWhy::Alloc(r.why)))?;
     while let Some(top) = stack.as_mut_slice().last_mut() {
         if top.pos == top.tree.len() {
             drop(stack.pop());
@@ -292,8 +292,8 @@ fn walk<S, B: Allocator + Clone>(
         }
         let base = top.path_len;
         path.truncate(base);
-        let (mode, name, oid, next) = entry(&top.tree[top.pos..])
-            .ok_or_else(|| TreeError::new(path.as_slice(), TreeWhy::Entry))?;
+        let (mode, name, oid, next) =
+            entry(&top.tree[top.pos..]).ok_or_else(|| TreeError::new(path.as_slice(), TreeWhy::Entry))?;
         top.pos += next;
         if base > 0 {
             with alloc = storage.handle() { path.try_push(b'/') }
@@ -305,8 +305,7 @@ fn walk<S, B: Allocator + Clone>(
         let mode = match mode {
             0o040000 => {
                 let child = open(source, oid, path.as_slice(), stack.len())?;
-                with alloc = storage.handle() { stack.try_push(child) }
-                    .map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
+                with alloc = storage.handle() { stack.try_push(child) }.map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
                 continue;
             }
             0o100644 | 0o100664 => Mode::File,
@@ -315,10 +314,8 @@ fn walk<S, B: Allocator + Clone>(
             0o160000 => Mode::Submodule,
             mode => return Err(refuse(TreeWhy::Mode { mode })),
         };
-        let text = core::str::from_utf8(path.as_slice()).map_err(|cause| TreeError {
-            utf8: Some(cause),
-            ..refuse(TreeWhy::Name)
-        })?;
+        let text = core::str::from_utf8(path.as_slice())
+            .map_err(|cause| TreeError { utf8: Some(cause), ..refuse(TreeWhy::Name) })?;
         visit(source, text, mode, oid)?;
     }
     Ok(())
@@ -377,16 +374,21 @@ fn good_name(name: &str, plant: impl Planted<GitFetchPlant>) -> bool {
         || name.ends_with('.')
         || name.ends_with(' ')
         || name.eq_ignore_ascii_case("git~1")
-        || name.bytes().any(|b| b.is_ascii_control() || matches!(b, b'/' | b'\\' | b':' | b'"' | b'*' | b'?' | b'<' | b'>' | b'|'))
+        || name
+            .bytes()
+            .any(|b| b.is_ascii_control() || matches!(b, b'/' | b'\\' | b':' | b'"' | b'*' | b'?' | b'<' | b'>' | b'|'))
     {
         return false;
     }
     // Strip ignorable characters only when checking for aliases of Git's metadata directory.
-    if name.chars()
-        .filter(|&c| !matches!(c,
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
-        ))
+    if name
+        .chars()
+        .filter(|&c| {
+            !matches!(c,
+                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            )
+        })
         .map(|c| c.to_ascii_lowercase())
         .eq(".git".chars())
     {
@@ -415,8 +417,8 @@ mod tests {
         let plant = blaze_own::planted::NoPlant;
         for name in [
             "C:dir", "foo:bar", ".git.", "GIT~1", ".GiT", ".G\u{200c}it", "\u{feff}.git", ".git\u{202e}",
-            ".g\u{2060}it", ".gi\u{ad}t", ".\u{34f}git", ".git\u{61c}", ".g\u{fe0f}it",
-            "NUL.txt", "com1", "COM¹.txt", "lpt²", "LpT³", "a\0b", "a\x7fb", ".. ",
+            ".g\u{2060}it", ".gi\u{ad}t", ".\u{34f}git", ".git\u{61c}", ".g\u{fe0f}it", "NUL.txt", "com1", "COM¹.txt",
+            "lpt²", "LpT³", "a\0b", "a\x7fb", ".. ",
         ] {
             assert!(!good_name(name, plant), "{name:?}");
         }

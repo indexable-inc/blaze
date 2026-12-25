@@ -37,11 +37,7 @@ impl<'a> Gunzip<'a> {
 
     /// What `bytes`, the body's next piece, decode to. An error says why they are not gzip,
     /// that they go on past the end of the stream, or that the body decodes past its bound.
-    pub(crate) fn feed(
-        &mut self,
-        bytes: &[u8],
-        alloc: SharedAlloc<'a>,
-    ) -> Result<Vec<u8, SharedAlloc<'a>>, Kind<'a>> {
+    pub(crate) fn feed(&mut self, bytes: &[u8], alloc: SharedAlloc<'a>) -> Result<Vec<u8, SharedAlloc<'a>>, Kind<'a>> {
         // The decoder writes directly into the caller's Event::Body buffer.
         let mut out = Vec::new_in(alloc);
         let fed = match self.decoder.feed(bytes, &mut out) {
@@ -53,7 +49,9 @@ impl<'a> Gunzip<'a> {
             Err(error) => return Err(Kind::Gzip(error)),
         };
         let too_big = || Kind::TooBig { most: self.most, said: None, decoded: false };
-        let extra = bytes.len().checked_sub(fed.consumed)
+        let extra = bytes
+            .len()
+            .checked_sub(fed.consumed)
             .and_then(|left| left.checked_add(self.decoder.over().len()))
             .ok_or_else(too_big)?;
         let Ok(extra) = u64::try_from(extra) else { return Err(too_big()) };
@@ -93,9 +91,7 @@ mod tests {
         for width in [1, compressed.len()] {
             let mut decoder = Gunzip::new(u64::MAX, alloc);
             let result = compressed.chunks(width).try_for_each(|piece| decoder.feed(piece, alloc).map(drop));
-            assert!(matches!(result, Err(Kind::Gzip(Error {
-                why: Why::RatioOver { most_ratio: 256, .. }, ..
-            }))));
+            assert!(matches!(result, Err(Kind::Gzip(Error { why: Why::RatioOver { most_ratio: 256, .. }, .. }))));
         }
     }
 }

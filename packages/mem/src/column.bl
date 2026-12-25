@@ -83,23 +83,20 @@ impl<T> Column<T> {
     /// the kernel offers them.
     pub fn new(max: usize, tag: Tag) -> Result<Column<T>, MemError> {
         let max = max.min(crate::index(u32::MAX));
-        let bytes = max.checked_mul(Self::SIZE).ok_or(MemError::TooLarge {
-            tag,
-            what: "a column's length",
-            wanted: max,
-        })?;
+        let bytes =
+            max.checked_mul(Self::SIZE).ok_or(MemError::TooLarge { tag, what: "a column's length", wanted: max })?;
         Ok(Column {
             values: Region::reserve_huge(bytes, tag)?,
             ready: Region::reserve(max.max(1), tag)?,
             claimed: Padded(AtomicUsize::new(0)),
             max,
-            id: NEXT_ID
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .map_err(|last| MemError::TooLarge {
+            id: NEXT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).map_err(|last| {
+                MemError::TooLarge {
                     tag,
                     what: "the number of column IDs",
                     wanted: usize::try_from(last).unwrap_or(usize::MAX),
-                })?,
+                }
+            })?,
             _owns: PhantomData,
         })
     }
@@ -141,14 +138,12 @@ impl<T> Column<T> {
         self.claim_with(crate::index(count), |_| Ok(()))
     }
 
-    fn claim_with(
-        &self,
-        count: usize,
-        prepare: impl Fn(usize) -> Result<(), MemError>,
-    ) -> Result<Block, MemError> {
+    fn claim_with(&self, count: usize, prepare: impl Fn(usize) -> Result<(), MemError>) -> Result<Block, MemError> {
         let mut start = self.claimed.0.load(Ordering::Relaxed);
         loop {
-            let end = start.checked_add(count).filter(|&end| end <= self.max)
+            let end = start
+                .checked_add(count)
+                .filter(|&end| end <= self.max)
                 .ok_or_else(|| self.exhausted(start.saturating_add(count)))?;
             let block = Block {
                 column: self.id,
@@ -158,9 +153,7 @@ impl<T> Column<T> {
             // A single push cannot return a retryable block on commit failure. Prepare
             // its pages first. Losing the CAS only leaves those pages warm for the winner.
             prepare(end)?;
-            match self.claimed.0.compare_exchange_weak(
-                start, end, Ordering::Relaxed, Ordering::Relaxed,
-            ) {
+            match self.claimed.0.compare_exchange_weak(start, end, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => return Ok(block),
                 Err(now) => start = now,
             }

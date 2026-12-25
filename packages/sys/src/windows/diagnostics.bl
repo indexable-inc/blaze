@@ -806,10 +806,7 @@ pub unsafe fn flush_instruction_cache(
 /// # Safety
 ///
 /// `[base, base + bytes)` names a valid mapped code range in this process (or null with 0).
-pub unsafe fn flush_current_instruction_cache(
-    base: *const c_void,
-    bytes: usize,
-) -> Result<(), super::WinError> {
+pub unsafe fn flush_current_instruction_cache(base: *const c_void, bytes: usize) -> Result<(), super::WinError> {
     // SAFETY: `Handle::INVALID` is the current-process pseudo-handle; caller validates range.
     unsafe { flush_instruction_cache(Handle::INVALID, base, bytes) }
 }
@@ -845,9 +842,7 @@ pub unsafe fn add_function_table(
 /// lookup and unwind and retiring all frames that depend on this table. Failure keeps the
 /// registration lifetime obligations in force.
 #[cfg(target_arch = "x86_64")]
-pub unsafe fn delete_function_table(
-    entries: *mut IMAGE_RUNTIME_FUNCTION_ENTRY,
-) -> Result<(), super::WinError> {
+pub unsafe fn delete_function_table(entries: *mut IMAGE_RUNTIME_FUNCTION_ENTRY) -> Result<(), super::WinError> {
     // SAFETY: caller exclusively retires this exact live table after all users have quiesced.
     if unsafe { RtlDeleteFunctionTable(entries) } != 0 {
         Ok(())
@@ -887,9 +882,7 @@ pub unsafe fn add_function_table(
 /// lookup and unwind and retiring all frames that depend on this table. Failure keeps the
 /// registration lifetime obligations in force.
 #[cfg(target_arch = "aarch64")]
-pub unsafe fn delete_function_table(
-    entries: *mut IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY,
-) -> Result<(), super::WinError> {
+pub unsafe fn delete_function_table(entries: *mut IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY) -> Result<(), super::WinError> {
     // SAFETY: caller exclusively retires this exact live table after all users have quiesced.
     if unsafe { RtlDeleteFunctionTable(entries) } != 0 {
         Ok(())

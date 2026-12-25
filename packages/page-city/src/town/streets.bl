@@ -1,250 +1,340 @@
 //! City furniture is placed in order along the two curbs of each street.
 //! A single seeded stream feeds the pavements, lamps, trees and then lots.
-use super::super::district::{Plan, Pos, COLS, ROWS, ZERO, sample, slope, water};
-use super::{Town, Color, CELL, LAMP_COLUMNS, LAMP_START};
+use super::super::district::{COLS, Plan, Pos, ROWS, ZERO, sample, slope, water};
 use super::lots::tall;
+use super::{CELL, Color, LAMP_COLUMNS, LAMP_START, Town};
 
-#[derive(Clone,Copy)]
-type Strip(p:Pos,q:Pos,r:f64)
-const BLANK:Strip=Strip {p:ZERO,q:ZERO,r:0.0};
+#[derive(Clone, Copy)]
+type Strip(p: Pos, q: Pos, r: f64)
+const BLANK: Strip = Strip { p: ZERO, q: ZERO, r: 0.0 };
 
 impl Strip {
-    fn clear(self,m:Pos,gap:f64)->bool {
-        let r=self.r+gap;
-        let (a,b)=(self.p,self.q);
-        if m.x<a.x.min(b.x)-r || m.x>a.x.max(b.x)+r || m.y<a.y.min(b.y)-r || m.y>a.y.max(b.y)+r {return true;}
-        let (x,y)=(b.x-a.x,b.y-a.y);
-        let t=((m.x-a.x)*x+(m.y-a.y)*y)/(x*x+y*y);
-        m.distance(a.mix(b,t.clamp(0.0,1.0)))>r
-    }
-
-    fn cross(self)->Strip? {
-        if self.p.bank()==self.q.bank() && !self.p.wet(0.067) && !self.q.wet(0.067) && !self.p.mix(self.q,0.5).wet(0.062) { return None; }
-        let (mut lo,mut hi)=(81,0);
-        for i in 0..=80 {
-            if self.p.mix(self.q,i as f64/80.0).wet(0.063) {lo=lo.min(i);hi=i;}
+    fn clear(self, m: Pos, gap: f64) -> bool {
+        let r = self.r + gap;
+        let (a, b) = (self.p, self.q);
+        if m.x < a.x.min(b.x) - r || m.x > a.x.max(b.x) + r || m.y < a.y.min(b.y) - r || m.y > a.y.max(b.y) + r {
+            return true;
         }
-        if lo>=hi {return None;}
-        Some(Strip(p:self.p.mix(self.q,lo as f64/80.0),q:self.p.mix(self.q,hi as f64/80.0),r:self.r))
+        let (x, y) = (b.x - a.x, b.y - a.y);
+        let t = ((m.x - a.x) * x + (m.y - a.y) * y) / (x * x + y * y);
+        m.distance(a.mix(b, t.clamp(0.0, 1.0))) > r
     }
 
-    fn on(self,d:f64,side:f64)->Pos {
-        let len=self.p.distance(self.q);
-        let (dx,dy)=((self.q.x-self.p.x)/len,(self.q.y-self.p.y)/len);
-        Pos(x:self.p.x+dx*d-dy*side,y:self.p.y+dy*d+dx*side)
+    fn cross(self) -> Strip? {
+        if self.p.bank() == self.q.bank()
+            && !self.p.wet(0.067)
+            && !self.q.wet(0.067)
+            && !self.p.mix(self.q, 0.5).wet(0.062)
+        {
+            return None;
+        }
+        let (mut lo, mut hi) = (81, 0);
+        for i in 0..=80 {
+            if self.p.mix(self.q, i as f64 / 80.0).wet(0.063) {
+                lo = lo.min(i);
+                hi = i;
+            }
+        }
+        if lo >= hi {
+            return None;
+        }
+        Some(Strip(p: self.p.mix(self.q, lo as f64 / 80.0), q: self.p.mix(self.q, hi as f64 / 80.0), r: self.r))
     }
 
-    fn rails(self,mut town:Town)->core::fmt::Result {
-        let len=self.p.distance(self.q);
-        let turn=math::atan2(self.q.y-self.p.y,self.q.x-self.p.x);
-        for side in [-1.0,1.0] {
-            let offset=side*(self.r+0.0052);
-            let m=self.on(len*0.5,offset);
-            town.object(m,0.0,[len,0.0014,0.0034],turn,0,[0.21,0.205,0.20],0.0)?;
-            let mut d=0.012;
-            while d<len {
-                town.object(self.on(d,offset),0.0,[0.0026,0.0026,0.0048],turn,0,[0.24,0.235,0.225],0.0)?;
-                d+=0.024;
+    fn on(self, d: f64, side: f64) -> Pos {
+        let len = self.p.distance(self.q);
+        let (dx, dy) = ((self.q.x - self.p.x) / len, (self.q.y - self.p.y) / len);
+        Pos(x: self.p.x + dx * d - dy * side, y: self.p.y + dy * d + dx * side)
+    }
+
+    fn rails(self, mut town: Town) -> core::fmt::Result {
+        let len = self.p.distance(self.q);
+        let turn = math::atan2(self.q.y - self.p.y, self.q.x - self.p.x);
+        for side in [-1.0, 1.0] {
+            let offset = side * (self.r + 0.0052);
+            let m = self.on(len * 0.5, offset);
+            town.object(m, 0.0, [len, 0.0014, 0.0034], turn, 0, [0.21, 0.205, 0.20], 0.0)?;
+            let mut d = 0.012;
+            while d < len {
+                town.object(self.on(d, offset), 0.0, [0.0026, 0.0026, 0.0048], turn, 0, [0.24, 0.235, 0.225], 0.0)?;
+                d += 0.024;
             }
         }
         Ok(())
     }
 }
 
-#[derive(Clone,Copy)]
-type Junction(degree:usize,broad:f64,diagonal:bool)
-const NONE:Junction=Junction {degree:0,broad:0.0,diagonal:false};
+#[derive(Clone, Copy)]
+type Junction(degree: usize, broad: f64, diagonal: bool)
+const NONE: Junction = Junction { degree: 0, broad: 0.0, diagonal: false };
 
 impl Junction {
-    fn back(self,r:f64)->f64 {
-        if self.degree<=2 {0.0}
-        else if self.diagonal && r<0.0245 {0.038}
-        else {self.broad.max(r*0.7)+0.0075}
+    fn back(self, r: f64) -> f64 {
+        if self.degree <= 2 {
+            0.0
+        } else if self.diagonal && r < 0.0245 {
+            0.038
+        } else {
+            self.broad.max(r * 0.7) + 0.0075
+        }
     }
 }
 
-type Plant = (Pos,f64);
-const N:usize=COLS*ROWS;
-type Garden(a:f64,seed:u32,trees:[Plant;2048],count:usize,
-    road:[Strip;2*N],len:usize,bridges:[Strip;24],spans:usize,
-    parked:[Plant;1024],cars:usize)
+type Plant = (Pos, f64);
+const N: usize = COLS * ROWS;
+type Garden(
+    a: f64,
+    seed: u32,
+    trees: [Plant; 2048],
+    count: usize,
+    road: [Strip; 2 * N],
+    len: usize,
+    bridges: [Strip; 24],
+    spans: usize,
+    parked: [Plant; 1024],
+    cars: usize,
+)
 
-fn luck(i:usize)->f64 {
-    let v=math::sin(i as f64*12.9898+4.1)*43758.5453;
-    v-math::floor(v)
+fn luck(i: usize) -> f64 {
+    let v = math::sin(i as f64 * 12.9898 + 4.1) * 43758.5453;
+    v - math::floor(v)
 }
 
-fn width(f:i32)->f64 {
-    if f==3 {0.0245} else if f==2 {0.018} else {0.0115}
+fn width(f: i32) -> f64 {
+    if f == 3 {
+        0.0245
+    } else if f == 2 {
+        0.018
+    } else {
+        0.0115
+    }
 }
 
 impl Garden {
-    fn new(plan:Plan)->Self {
-        Self(a:plan.a,seed:plan.seed,trees:[(ZERO,0.0);2048],count:0,
-            road:[BLANK;2*N],len:0,bridges:[BLANK;24],spans:0,parked:[(ZERO,0.0);1024],cars:0)
+    fn new(plan: Plan) -> Self {
+        Self(
+            a: plan.a,
+            seed: plan.seed,
+            trees: [(ZERO, 0.0); 2048],
+            count: 0,
+            road: [BLANK; 2 * N],
+            len: 0,
+            bridges: [BLANK; 24],
+            spans: 0,
+            parked: [(ZERO, 0.0); 1024],
+            cars: 0,
+        )
     }
 
-    fn free(self,p:Pos)->bool { p.x.abs()<self.a-0.055/2.25-0.006 && p.y> -0.93/2.25+0.006 && p.y<0.80/2.25-0.006 }
-    fn open(self,p:Pos,gap:f64)->bool {self.road[..self.len].iter().all(|road|road.clear(p,gap))}
+    fn free(self, p: Pos) -> bool {
+        p.x.abs() < self.a - 0.055 / 2.25 - 0.006 && p.y > -0.93 / 2.25 + 0.006 && p.y < 0.80 / 2.25 - 0.006
+    }
+    fn open(self, p: Pos, gap: f64) -> bool {
+        self.road[..self.len].iter().all(|road| road.clear(p, gap))
+    }
 
-    fn plant(mut self,p:Pos,r:f64)->core::fmt::Result {
-        if !self.free(p) {return Ok(());}
-        let Some(slot)=self.trees.get_mut(self.count) else {return Err(core::fmt::Error);};
-        *slot=(p,r);
-        self.count+=1;
+    fn plant(mut self, p: Pos, r: f64) -> core::fmt::Result {
+        if !self.free(p) {
+            return Ok(());
+        }
+        let Some(slot) = self.trees.get_mut(self.count) else {
+            return Err(core::fmt::Error);
+        };
+        *slot = (p, r);
+        self.count += 1;
         Ok(())
     }
 
-    fn lamp(mut self,mut town:Town,p:Pos,power:f64)->core::fmt::Result {
-        if !self.free(p) {return Ok(());}
-        let light=(power*(0.85+sample(mut self.seed)*0.3)) as f32;
-        let seed=sample(mut self.seed);
-        let x=((p.x+self.a)/CELL) as usize;
-        let y=((p.y+1.0/2.25)/CELL) as usize;
-        let index=LAMP_START+(y*LAMP_COLUMNS+2*x)*4;
-        let Some(cell)=town.data.get_mut(index..index+8) else {return Err(core::fmt::Error);};
+    fn lamp(mut self, mut town: Town, p: Pos, power: f64) -> core::fmt::Result {
+        if !self.free(p) {
+            return Ok(());
+        }
+        let light = (power * (0.85 + sample(mut self.seed) * 0.3)) as f32;
+        let seed = sample(mut self.seed);
+        let x = ((p.x + self.a) / CELL) as usize;
+        let y = ((p.y + 1.0 / 2.25) / CELL) as usize;
+        let index = LAMP_START + (y * LAMP_COLUMNS + 2 * x) * 4;
+        let Some(cell) = town.data.get_mut(index..index + 8) else {
+            return Err(core::fmt::Error);
+        };
         for bulb in cell.chunks_exact_mut(4) {
-            if bulb.len()==4 && bulb[2]==0.0 {
-                bulb.copy_from_slice(&[p.x as f32,p.y as f32,light,seed as f32]);
+            if bulb.len() == 4 && bulb[2] == 0.0 {
+                bulb.copy_from_slice(&[p.x as f32, p.y as f32, light, seed as f32]);
                 break;
             }
         }
-        town.object(p,0.0,[0.0006,0.0006,0.0112],0.0,0,[0.10,0.10,0.11],seed)?;
-        town.object(p,0.0112,[0.0012,0.0012,0.0008],0.0,9,[light,0.95*light,0.86*light],seed)
+        town.object(p, 0.0, [0.0006, 0.0006, 0.0112], 0.0, 0, [0.10, 0.10, 0.11], seed)?;
+        town.object(p, 0.0112, [0.0012, 0.0012, 0.0008], 0.0, 9, [light, 0.95 * light, 0.86 * light], seed)
     }
 
-    fn curb(mut self,mut town:Town,e:Strip,j:usize,index:usize,u:Junction,v:Junction)->core::fmt::Result {
-        let (r,l)=(e.r,e.p.distance(e.q));
-        let (start,end)=(u.back(r),l-v.back(r));
-        if end-start<0.02 { return Ok(()); }
-        let m=e.p.mix(e.q,0.5);
-        let wet=m.wet(0.060);
-        let h=luck(j);
-        let power=if wet {0.8} else if r>0.012 {0.45+0.3*h}
-            else { (if h<0.3 {0.12} else {0.30+0.25*luck(index)})+0.3*tall(m,self.a) };
-        let few=power<0.45;
-        let mut d=if few {0.03+sample(mut self.seed)*0.03} else {start+0.004};
-        while d<end {
+    fn curb(mut self, mut town: Town, e: Strip, j: usize, index: usize, u: Junction, v: Junction) -> core::fmt::Result {
+        let (r, l) = (e.r, e.p.distance(e.q));
+        let (start, end) = (u.back(r), l - v.back(r));
+        if end - start < 0.02 {
+            return Ok(());
+        }
+        let m = e.p.mix(e.q, 0.5);
+        let wet = m.wet(0.060);
+        let h = luck(j);
+        let power = if wet {
+            0.8
+        } else if r > 0.012 {
+            0.45 + 0.3 * h
+        } else {
+            (if h < 0.3 { 0.12 } else { 0.30 + 0.25 * luck(index) }) + 0.3 * tall(m, self.a)
+        };
+        let few = power < 0.45;
+        let mut d = if few { 0.03 + sample(mut self.seed) * 0.03 } else { start + 0.004 };
+        while d < end {
             if few {
-                let side=if sample(mut self.seed)<0.5 {-1.0} else {1.0};
-                self.lamp(mut town,e.on(d,side*(r+0.0032)),power)?;
+                let side = if sample(mut self.seed) < 0.5 { -1.0 } else { 1.0 };
+                self.lamp(mut town, e.on(d, side * (r + 0.0032)), power)?;
             } else {
-                self.lamp(mut town,e.on(d,-r-0.0032),power)?;
-                self.lamp(mut town,e.on(d+0.023,r+0.0032),power)?;
+                self.lamp(mut town, e.on(d, -r - 0.0032), power)?;
+                self.lamp(mut town, e.on(d + 0.023, r + 0.0032), power)?;
             }
-            d+=if few {0.072} else {0.046};
+            d += if few { 0.072 } else { 0.046 };
         }
-        if wet {return Ok(());}
-        let mut d=start+0.010;
-        while d<end-0.008 {
-            for side in [-1.0,1.0] {
-                let m=e.on(d+(sample(mut self.seed)-0.5)*0.002,side*(r-0.0027));
-                if self.free(m) && sample(mut self.seed)<if r>0.012 {0.12} else {0.42} {
-                    let Some(slot)=self.parked.get_mut(self.cars) else {return Err(core::fmt::Error);};
-                    let turn=math::atan2(e.q.y-e.p.y,e.q.x-e.p.x);
-                    *slot=(m,if side>0.0 {turn} else {turn+core::f64::consts::PI});
-                    self.cars+=1;
+        if wet {
+            return Ok(());
+        }
+        let mut d = start + 0.010;
+        while d < end - 0.008 {
+            for side in [-1.0, 1.0] {
+                let m = e.on(d + (sample(mut self.seed) - 0.5) * 0.002, side * (r - 0.0027));
+                if self.free(m) && sample(mut self.seed) < if r > 0.012 { 0.12 } else { 0.42 } {
+                    let Some(slot) = self.parked.get_mut(self.cars) else {
+                        return Err(core::fmt::Error);
+                    };
+                    let turn = math::atan2(e.q.y - e.p.y, e.q.x - e.p.x);
+                    *slot = (m, if side > 0.0 { turn } else { turn + core::f64::consts::PI });
+                    self.cars += 1;
                 }
             }
-            d+=0.0104;
+            d += 0.0104;
         }
-        let mut d=start+0.010+sample(mut self.seed)*0.01;
-        while d<end-0.006 {
-            for side in [-1.0,1.0] {
-                if sample(mut self.seed)>=if r>0.020 {0.85} else {0.55} {continue;}
-                let m=e.on(d,side*(r+0.0052));
+        let mut d = start + 0.010 + sample(mut self.seed) * 0.01;
+        while d < end - 0.006 {
+            for side in [-1.0, 1.0] {
+                if sample(mut self.seed) >= if r > 0.020 { 0.85 } else { 0.55 } {
+                    continue;
+                }
+                let m = e.on(d, side * (r + 0.0052));
                 if !m.wet(0.062) {
-                    let size=0.005+math::pow(sample(mut self.seed),1.5)*0.0046;
-                    self.plant(m,size)?;
+                    let size = 0.005 + math::pow(sample(mut self.seed), 1.5) * 0.0046;
+                    self.plant(m, size)?;
                 }
             }
-            d+=0.019+sample(mut self.seed)*0.012;
+            d += 0.019 + sample(mut self.seed) * 0.012;
         }
         Ok(())
     }
 
-    fn street_side(mut self,mut town:Town,plan:Plan)->core::fmt::Result {
-        let mut corners=[NONE;N];
-        let mut endpoints=[(0usize,0usize);2*N];
-        for (i,cell) in plan.grid.iter().enumerate() {
-            for (offset,kind) in [(1,cell.east),(COLS,cell.north),(COLS+1,cell.diagonal)] {
-                if kind<1 {continue;}
-                let p=cell.at;
-                let q=plan.grid.get(i+offset).ok_or(core::fmt::Error)?.at;
-                let r=width(kind);
-                for j in [i,i+offset] {
-                    let Some(c)=corners.get_mut(j) else {return Err(core::fmt::Error);};
-                    c.degree+=1;
-                    c.broad=c.broad.max(r);
-                    if kind==3 && p.inside(plan.a) && q.inside(plan.a) {c.diagonal=true;}
+    fn street_side(mut self, mut town: Town, plan: Plan) -> core::fmt::Result {
+        let mut corners = [NONE; N];
+        let mut endpoints = [(0usize, 0usize); 2 * N];
+        for (i, cell) in plan.grid.iter().enumerate() {
+            for (offset, kind) in [(1, cell.east), (COLS, cell.north), (COLS + 1, cell.diagonal)] {
+                if kind < 1 {
+                    continue;
                 }
-                if self.len>=2*N {return Err(core::fmt::Error);}
-                endpoints[self.len]=(i,i+offset);
-                let e=Strip(p:p,q:q,r:r);
-                self.road[self.len]=e;
-                self.len+=1;
-                if let Some(span)=e.cross() {
-                    if self.spans>=24 {return Err(core::fmt::Error);}
-                    self.bridges[self.spans]=span;
-                    self.spans+=1;
+                let p = cell.at;
+                let q = plan.grid.get(i + offset).ok_or(core::fmt::Error)?.at;
+                let r = width(kind);
+                for j in [i, i + offset] {
+                    let Some(c) = corners.get_mut(j) else {
+                        return Err(core::fmt::Error);
+                    };
+                    c.degree += 1;
+                    c.broad = c.broad.max(r);
+                    if kind == 3 && p.inside(plan.a) && q.inside(plan.a) {
+                        c.diagonal = true;
+                    }
+                }
+                if self.len >= 2 * N {
+                    return Err(core::fmt::Error);
+                }
+                endpoints[self.len] = (i, i + offset);
+                let e = Strip(p: p, q: q, r: r);
+                self.road[self.len] = e;
+                self.len += 1;
+                if let Some(span) = e.cross() {
+                    if self.spans >= 24 {
+                        return Err(core::fmt::Error);
+                    }
+                    self.bridges[self.spans] = span;
+                    self.spans += 1;
                 }
             }
         }
-        for (k,&(p,q)) in endpoints[..self.len].iter().enumerate() {
-            if p>=N || q>=N || k>=2*N {return Err(core::fmt::Error);}
-            let e=self.road[k];
-            let start=corners[p].back(e.r);
-            let end=corners[q].back(e.r);
-            town.strip(e.p,e.q,1.0,e.r,[start as f32,end as f32,0.0,0.0])?;
+        for (k, &(p, q)) in endpoints[..self.len].iter().enumerate() {
+            if p >= N || q >= N || k >= 2 * N {
+                return Err(core::fmt::Error);
+            }
+            let e = self.road[k];
+            let start = corners[p].back(e.r);
+            let end = corners[q].back(e.r);
+            town.strip(e.p, e.q, 1.0, e.r, [start as f32, end as f32, 0.0, 0.0])?;
         }
         for e in &self.road[..self.len] {
             for _ in 0..5 {
-                if sample(mut self.seed)>=0.6 {continue;}
-                let p=e.p.mix(e.q,sample(mut self.seed));
-                let q=p.mix(e.p.mix(e.q,sample(mut self.seed)),0.3);
-                let r=0.0015+sample(mut self.seed)*0.003;
-                let g=if sample(mut self.seed)<0.5 {0.32} else {0.37};
-                town.strip(p,q,1.0,r,[g,g-0.004,g-0.012,1.0])?;
-            }
-        }
-        town.data[0]=town.used as f32;
-        for span in &self.bridges[..self.spans] {
-            if span.p.x.abs().max(span.q.x.abs())<=self.a-0.055/2.25-0.02 {span.rails(mut town)?;}
-        }
-        for (k,&(p,q)) in endpoints[..self.len].iter().enumerate() {
-            if p>=N || q>=N || k>=2*N {return Err(core::fmt::Error);}
-            let j=if q==p+1 { p/COLS } else { 50+p%COLS };
-            let index=3*(p/COLS*plan.cols+p%COLS)+q/COLS*plan.cols+q%COLS;
-            let road=self.road[k];
-            self.curb(mut town,road,j,index,corners[p],corners[q])?;
-        }
-        for o in [-1.0,1.0] {
-            let mut x= -self.a;
-            while x<self.a {
-                let s=slope(x);
-                let y=water(x)+o*0.062*math::sqrt(1.0+s*s);
-                if self.open(Pos(x:x,y:y),0.008) {
-                    if sample(mut self.seed)<0.65 {
-                        let p=Pos(x:x+sample(mut self.seed)*0.006,y:y);
-                        let size=0.0066+sample(mut self.seed)*0.004;
-                        self.plant(p,size)?;
-                    } else {self.lamp(mut town,Pos(x:x,y:y-o*0.006),0.3)?;}
+                if sample(mut self.seed) >= 0.6 {
+                    continue;
                 }
-                x+=0.020;
+                let p = e.p.mix(e.q, sample(mut self.seed));
+                let q = p.mix(e.p.mix(e.q, sample(mut self.seed)), 0.3);
+                let r = 0.0015 + sample(mut self.seed) * 0.003;
+                let g = if sample(mut self.seed) < 0.5 { 0.32 } else { 0.37 };
+                town.strip(p, q, 1.0, r, [g, g - 0.004, g - 0.012, 1.0])?;
             }
         }
-        for &(p,t) in &self.parked[..self.cars] {
-            let k=super::motion::paint(mut self.seed);
-            town.car(p,t,k,sample(mut self.seed),1.0,false)?;
+        town.data[0] = town.used as f32;
+        for span in &self.bridges[..self.spans] {
+            if span.p.x.abs().max(span.q.x.abs()) <= self.a - 0.055 / 2.25 - 0.02 {
+                span.rails(mut town)?;
+            }
+        }
+        for (k, &(p, q)) in endpoints[..self.len].iter().enumerate() {
+            if p >= N || q >= N || k >= 2 * N {
+                return Err(core::fmt::Error);
+            }
+            let j = if q == p + 1 { p / COLS } else { 50 + p % COLS };
+            let index = 3 * (p / COLS * plan.cols + p % COLS) + q / COLS * plan.cols + q % COLS;
+            let road = self.road[k];
+            self.curb(mut town, road, j, index, corners[p], corners[q])?;
+        }
+        for o in [-1.0, 1.0] {
+            let mut x = -self.a;
+            while x < self.a {
+                let s = slope(x);
+                let y = water(x) + o * 0.062 * math::sqrt(1.0 + s * s);
+                if self.open(Pos(x: x, y: y), 0.008) {
+                    if sample(mut self.seed) < 0.65 {
+                        let p = Pos(x: x + sample(mut self.seed) * 0.006, y: y);
+                        let size = 0.0066 + sample(mut self.seed) * 0.004;
+                        self.plant(p, size)?;
+                    } else {
+                        self.lamp(mut town, Pos(x: x, y: y - o * 0.006), 0.3)?;
+                    }
+                }
+                x += 0.020;
+            }
+        }
+        for &(p, t) in &self.parked[..self.cars] {
+            let k = super::motion::paint(mut self.seed);
+            town.car(p, t, k, sample(mut self.seed), 1.0, false)?;
         }
         Ok(())
     }
 }
 
 impl Town {
-    fn object(mut self,p:Pos,z:f64,size:[f64;3],turn:f64,kind:u32,k:Color,s:f64)->core::fmt::Result {
-        self.push([p.x as f32,p.y as f32,(z+size[2]*0.5) as f32,turn as f32],
-            [size[0] as f32,size[1] as f32,size[2] as f32,kind as f32],
-            [k[0],k[1],k[2],s as f32],[k[0],k[1],k[2],kind as f32])
+    fn object(mut self, p: Pos, z: f64, size: [f64; 3], turn: f64, kind: u32, k: Color, s: f64) -> core::fmt::Result {
+        self.push(
+            [p.x as f32, p.y as f32, (z + size[2] * 0.5) as f32, turn as f32],
+            [size[0] as f32, size[1] as f32, size[2] as f32, kind as f32],
+            [k[0], k[1], k[2], s as f32],
+            [k[0], k[1], k[2], kind as f32],
+        )
     }
 }

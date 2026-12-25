@@ -57,9 +57,7 @@ pub(crate) fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     let mut chunks = haystack.chunks_exact(8);
     let mut base = 0usize;
     for chunk in &mut chunks {
-        let word = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+        let word = u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
         let x = word ^ splat;
         let hit = x.wrapping_sub(LO) & !x & HI;
         if hit != 0 {

@@ -20,8 +20,8 @@
 
 use blaze_own::{Alloc, ParseIn, cap::Vec};
 
-use crate::float::parse::{EXP_CLAMP, Number};
 use crate::float::Float;
+use crate::float::parse::{EXP_CLAMP, Number};
 
 /// Where a text stopped parsing and what was wanted there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,12 +278,10 @@ impl<'a> Parse<'a> for char {
 fn parse_float<F: Float>(text: &str) -> Result<(F, &str), ParseError> {
     match scan_float::<F>(text)? {
         Scanned::Special(x, rest) => Ok((x, rest)),
-        Scanned::Number(number, end) => {
-            match crate::float::parse::value::<F>(&number) {
-                Some(x) => Ok((x, &text[end..])),
-                None => Err(ParseError { at: 0, expected: F::IN_RANGE }),
-            }
-        }
+        Scanned::Number(number, end) => match crate::float::parse::value::<F>(&number) {
+            Some(x) => Ok((x, &text[end..])),
+            None => Err(ParseError { at: 0, expected: F::IN_RANGE }),
+        },
     }
 }
 
@@ -511,8 +509,7 @@ pub fn sep_by<'a, T>(
     // A parser may return a literal empty string when it consumes everything.
     let is_suffix = |input: &str, tail: &str| {
         tail.is_empty()
-            || (tail.len() <= input.len()
-                && input.as_ptr().wrapping_add(input.len() - tail.len()) == tail.as_ptr())
+            || (tail.len() <= input.len() && input.as_ptr().wrapping_add(input.len() - tail.len()) == tail.as_ptr())
     };
     let (first, mut rest) = match item(text) {
         Ok(it) => it,

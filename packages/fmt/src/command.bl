@@ -47,10 +47,7 @@ fn names_files(args: &[String]) -> bool {
 
 /// Keep the separator at the start of the second slice when present.
 fn split_args(args: &[String]) -> (&[String], &[String]) {
-    args.iter()
-        .position(|word| word == "--")
-        .map(|at| args.split_at(at))
-        .unwrap_or((args, &[]))
+    args.iter().position(|word| word == "--").map(|at| args.split_at(at)).unwrap_or((args, &[]))
 }
 
 fn is_file(word: &str) -> bool {
@@ -61,10 +58,7 @@ fn is_file(word: &str) -> bool {
 /// rustfmt reads it as it is.
 fn picks_edition(args: &[String]) -> bool {
     split_args(args).0.iter().any(|it| {
-        it == "--edition"
-            || it.starts_with("--edition=")
-            || it == "--print-config"
-            || it.starts_with("--print-config=")
+        it == "--edition" || it.starts_with("--edition=") || it == "--print-config" || it.starts_with("--print-config=")
     })
 }
 
@@ -89,9 +83,9 @@ pub(crate) fn by_edition<'a>(
     let mut groups: BTreeMap<Option<Edition>, Vec<String>> = BTreeMap::new();
     for file in files {
         let edition = packages.edition_of(Path::new(file), alloc).map_err(|error| match error {
-            EditionError::Input { path, error } => std::io::Error::new(
-                error.kind(), format!("blaze fmt: resolving {}: {error}", path.display()),
-            ),
+            EditionError::Input { path, error } => {
+                std::io::Error::new(error.kind(), format!("blaze fmt: resolving {}: {error}", path.display()))
+            }
             EditionError::Workspace(error) => std::io::Error::other(error),
         })?;
         groups.entry(edition).or_default().push(file.to_owned()); // alloc: the file's name
@@ -119,10 +113,7 @@ impl Members {
     }
 
     fn owner_edition(&self, file: &Path) -> Option<Edition> {
-        self.targets
-            .get(file)
-            .or_else(|| file.ancestors().find_map(|dir| self.dirs.get(dir)))
-            .copied()
+        self.targets.get(file).or_else(|| file.ancestors().find_map(|dir| self.dirs.get(dir))).copied()
     }
 }
 
@@ -143,9 +134,9 @@ impl Packages {
         let Some(dir) = file.parent() else {
             return Ok(None);
         };
-        let Some(manifest) = workspace::nearest_manifest(dir).map_err(|error| {
-            EditionError::Workspace(FmtError::Workspace { manifest: dir.join("Cargo.toml"), error })
-        })? else {
+        let Some(manifest) = workspace::nearest_manifest(dir)
+            .map_err(|error| EditionError::Workspace(FmtError::Workspace { manifest: dir.join("Cargo.toml"), error }))?
+        else {
             return Ok(None);
         };
         let members = self.members(&manifest, alloc).map_err(EditionError::Workspace)?;
@@ -154,15 +145,14 @@ impl Packages {
 
     /// The members of the workspace `manifest` is in, each workspace read once, in `alloc`.
     fn members(&mut self, manifest: &Path, alloc: Alloc<'_>) -> Result<&Members, FmtError> {
-        let workspace_error = |error| FmtError::Workspace {
-            manifest: manifest.to_owned(),
-            error,
-        };
+        let workspace_error = |error| FmtError::Workspace { manifest: manifest.to_owned(), error };
         if let Some(root) = self.roots.get(manifest) {
-            return self.read.get(root).ok_or_else(|| workspace_error(workspace::WorkspaceError::Layout {
-                manifest: manifest.to_owned(),
-                message: format!("missing cached workspace at {}", root.display()),
-            }));
+            return self.read.get(root).ok_or_else(|| {
+                workspace_error(workspace::WorkspaceError::Layout {
+                    manifest: manifest.to_owned(),
+                    message: format!("missing cached workspace at {}", root.display()),
+                })
+            });
         }
         let (root, packages) = workspace::read(manifest, alloc).map_err(workspace_error)?;
         let mut members = Members::default();

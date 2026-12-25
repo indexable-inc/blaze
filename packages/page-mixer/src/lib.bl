@@ -7,11 +7,11 @@ pub mod stage;
 
 #[cfg(test)]
 extern crate std;
-#[cfg(test)]
-mod tests;
 mod decks;
 mod playback;
 pub mod processor;
+#[cfg(test)]
+mod tests;
 pub use playback::{GRAPH, drive};
 
 #[derive(Default)]
@@ -38,11 +38,20 @@ pub type Mixer(
 )
 
 // Controls accept only internal selectors and fixed labels.
-fn attr(mut out: impl core::fmt::Write, target: impl core::fmt::Display, name: &str, value: impl core::fmt::Display) -> core::fmt::Result {
+fn attr(
+    mut out: impl core::fmt::Write,
+    target: impl core::fmt::Display,
+    name: &str,
+    value: impl core::fmt::Display,
+) -> core::fmt::Result {
     write!(out, r##"<template data-target="#audio {target}" data-attr="{name}">{value}</template>"##)
 }
 
-fn text(mut out: impl core::fmt::Write, target: impl core::fmt::Display, value: impl core::fmt::Display) -> core::fmt::Result {
+fn text(
+    mut out: impl core::fmt::Write,
+    target: impl core::fmt::Display,
+    value: impl core::fmt::Display,
+) -> core::fmt::Result {
     write!(out, r##"<template data-target="#audio {target}">{value}</template>"##)
 }
 
@@ -59,7 +68,9 @@ impl core::fmt::Display for Reading {
         if !self.filter {
             return write!(out, "{:.1} dB", n as f64 * 0.12);
         }
-        if n == 0 { return out.write_str("Open"); }
+        if n == 0 {
+            return out.write_str("Open");
+        }
         let kind = if n < 0 { "LP" } else { "HP" };
         let hz = playback::cutoff(n);
         write!(out, "{kind} {} Hz", (hz + 0.5) as u32)
@@ -69,7 +80,9 @@ impl core::fmt::Display for Reading {
 impl Mixer {
     /// Zeroed storage is an untouched panel. The first event sets its defaults.
     pub fn update(mut self, mut out: impl core::fmt::Write, id: u32, value: f32, t: f64) -> core::fmt::Result {
-        if !value.is_finite() || !t.is_finite() { return Ok(()); }
+        if !value.is_finite() || !t.is_finite() {
+            return Ok(());
+        }
         let redraw = self.bpm == 0 || matches!(id, 206 | 207 | 230..=235 | 240..=335);
         if self.bpm == 0 {
             self.bpm = 128;
@@ -92,9 +105,15 @@ impl Mixer {
                 } else {
                     self.running = [start; 2];
                 }
-                text(mut out, ".says", if id == 398 {
-                    "Playback unavailable. Check audio permissions and press Play to retry."
-                } else { "" })?;
+                text(
+                    mut out,
+                    ".says",
+                    if id == 398 {
+                        "Playback unavailable. Check audio permissions and press Play to retry."
+                    } else {
+                        ""
+                    },
+                )?;
                 self.transport(mut out)?;
             }
             201 | 202 | 205 => {
@@ -102,7 +121,8 @@ impl Mixer {
                     201 => self.bpm - 1,
                     202 => self.bpm + 1,
                     _ => value as i32,
-                }.clamp(60, 200);
+                }
+                .clamp(60, 200);
                 self.tempo(mut out)?;
             }
             203 => {
@@ -123,7 +143,9 @@ impl Mixer {
             206 | 207 => {
                 self.pads = if id == 207 { PRESSED } else { [0; 6] };
                 attr(mut out, ".pad", "aria-pressed", false)?;
-                if id == 207 { self.reset(mut out, t)?; }
+                if id == 207 {
+                    self.reset(mut out, t)?;
+                }
             }
             208 | 209 => {
                 self.second = id == 209;
@@ -132,8 +154,10 @@ impl Mixer {
                 self.console(mut out)?;
             }
             215..=219 | 225..=229 | 236..=239 | 336..=339 => {
-                if matches!(id, 215 | 225) && value > 0.0 || matches!(id, 216 | 217 | 226 | 227) ||
-                   matches!(id, 238 | 239) && value < 0.0 {
+                if matches!(id, 215 | 225) && value > 0.0
+                    || matches!(id, 216 | 217 | 226 | 227)
+                    || matches!(id, 238 | 239) && value < 0.0
+                {
                     self.fade = 0;
                 }
                 self.file(mut out, id, value, t)?;
@@ -144,15 +168,26 @@ impl Mixer {
                 let bit = 1 << (id - 230);
                 self.muted ^= bit;
                 let muted = self.muted & bit != 0;
-                attr(mut out, format_args!(".track:nth-child({n})"), "class", if muted { "track off" } else { "track" })?;
+                attr(
+                    mut out,
+                    format_args!(".track:nth-child({n})"),
+                    "class",
+                    if muted { "track off" } else { "track" },
+                )?;
                 attr(mut out, format_args!("[data-control='{id}']"), "aria-pressed", muted)?;
             }
             240..=335 => {
                 let pad = (id - 240) as usize;
                 let row = self.pads.get_mut(pad / 16).ok_or(core::fmt::Error)?;
                 let bit = 1 << (pad % 16);
-                if value != 2.0 { self.paint = *row & bit == 0; }
-                if self.paint { *row |= bit; } else { *row &= !bit; }
+                if value != 2.0 {
+                    self.paint = *row & bit == 0;
+                }
+                if self.paint {
+                    *row |= bit;
+                } else {
+                    *row &= !bit;
+                }
                 attr(mut out, format_args!("[data-control='{id}']"), "aria-pressed", self.paint)?;
                 if self.paint && value == 1.0 && !self.active() {
                     self.running = [true; 2];
@@ -166,7 +201,9 @@ impl Mixer {
             let p = ((t - self.since) / 6.0).clamp(0.0, 1.0);
             let goal = if self.fade > 0 { 100 } else { 0 };
             let next = self.from + ((goal - self.from) as f64 * p) as i32;
-            if next != self.cross { self.move_cross(mut out, next)?; }
+            if next != self.cross {
+                self.move_cross(mut out, next)?;
+            }
             if p == 1.0 {
                 self.running[(self.fade < 0) as usize] = false;
                 self.fade = 0;
@@ -177,14 +214,19 @@ impl Mixer {
             self.clock = playback::Clock::default();
             self.restart = false;
         }
-        if id == 396 { return Ok(()); }
+        if id == 396 {
+            return Ok(());
+        }
         self.frame(mut out, redraw)
     }
 
     fn tempo(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
-        for (button, limit) in [(".minus",60), (".plus",200)] {
-            if self.bpm == limit { attr(mut out, button, "disabled", "disabled")?; }
-            else { write!(out, r##"<template data-target="#audio {button}" data-remove="disabled"></template>"##)?; }
+        for (button, limit) in [(".minus", 60), (".plus", 200)] {
+            if self.bpm == limit {
+                attr(mut out, button, "disabled", "disabled")?;
+            } else {
+                write!(out, r##"<template data-target="#audio {button}" data-remove="disabled"></template>"##)?;
+            }
         }
         text(mut out, ".bpm", self.bpm)?;
         attr(mut out, "[data-control='205']", "aria-valuenow", self.bpm)?;
@@ -199,14 +241,18 @@ impl Mixer {
         self.level = [85; 2];
         self.restart = self.active();
         self.clock = playback::Clock::default();
-        if self.active() { self.running = [true; 2]; }
+        if self.active() {
+            self.running = [true; 2];
+        }
         attr(mut out, ".mute", "aria-pressed", false)?;
         attr(mut out, ".track.off", "class", "track")?;
         attr(mut out, ".pad[data-default='true']", "aria-pressed", true)?;
         attr(mut out, ".channel input", "value", 85)?;
         attr(mut out, ".banks button:first-child", "aria-pressed", true)?;
         attr(mut out, ".banks button:last-child", "aria-pressed", false)?;
-        for id in [212, 213, 214, 222, 223, 224] { self.deck(mut out, id, 0.0, t)?; }
+        for id in [212, 213, 214, 222, 223, 224] {
+            self.deck(mut out, id, 0.0, t)?;
+        }
         self.adjusting = 0.0;
         attr(mut out, ".display", "class", "display")?;
         self.tempo(mut out)?;
@@ -219,7 +265,17 @@ impl Mixer {
     }
 
     fn blend(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
-        text(mut out, ".blend", if self.fade != 0 { "Cancel fade" } else if self.toward_b() { "Fade to B" } else { "Fade to A" })
+        text(
+            mut out,
+            ".blend",
+            if self.fade != 0 {
+                "Cancel fade"
+            } else if self.toward_b() {
+                "Fade to B"
+            } else {
+                "Fade to A"
+            },
+        )
     }
 
     fn console(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
@@ -240,7 +296,9 @@ impl Mixer {
 
     fn transport(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
         let active = self.running[0] || self.running[1];
-        if active { text(mut out, ".says", "")?; }
+        if active {
+            text(mut out, ".says", "")?;
+        }
         self.console(mut out)?;
         self.blend(mut out)?;
         attr(mut out, ".run", "aria-pressed", active)?;
@@ -261,7 +319,9 @@ impl Mixer {
 
     fn deck(mut self, mut out: impl core::fmt::Write, id: u32, value: f32, t: f64) -> core::fmt::Result {
         let side = ((id - 210) / 10) as usize;
-        if side >= SIDES.len() { return Ok(()); }
+        if side >= SIDES.len() {
+            return Ok(());
+        }
         let name = SIDES[side];
         match id % 10 {
             0 => {
@@ -273,13 +333,22 @@ impl Mixer {
             2..=4 => {
                 let x = (value as i32).clamp(-100, 100);
                 self.eq[side][(id % 10 - 2) as usize] = x;
-                let label = match id % 10 { 2 => "Filter", 3 => "High", _ => "Low" };
+                let label = match id % 10 {
+                    2 => "Filter",
+                    3 => "High",
+                    _ => "Low",
+                };
                 let reading = Reading { filter: id % 10 == 2, value: x };
                 let angle = x as f64 * 1.38;
                 attr(mut out, format_args!("[data-control='{id}']"), "style", format_args!("--turn:{angle:.2}deg"))?;
                 attr(mut out, format_args!("[data-control='{id}']"), "aria-valuenow", x)?;
                 attr(mut out, format_args!("[data-control='{id}']"), "aria-valuetext", &reading)?;
-                attr(mut out, format_args!("[data-control='{id}']"), "title", format_args!("{label} · {reading} · Double-click to centre"))?;
+                attr(
+                    mut out,
+                    format_args!("[data-control='{id}']"),
+                    "title",
+                    format_args!("{label} · {reading} · Double-click to centre"),
+                )?;
                 attr(mut out, ".display", "class", "display editing")?;
                 attr(mut out, ".adjust", "style", if side == 0 { "--lit:var(--amber)" } else { "--lit:var(--ice)" })?;
                 text(mut out, ".adjust span", format_args!("{name} · {label}"))?;
@@ -295,7 +364,9 @@ impl Mixer {
     // Close each shape explicitly so that the bars remain siblings.
     fn grid(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
         out.write_str(r##"<template data-target="#audio .scope"><path fill="none" stroke="#26302f" d="M0 42.5H400"##)?;
-        for col in 0..16 { write!(out, "M{}.5 0V84", col * 25)?; }
+        for col in 0..16 {
+            write!(out, "M{}.5 0V84", col * 25)?;
+        }
         out.write_str(r#""></path>"#)
     }
 
@@ -304,7 +375,9 @@ impl Mixer {
         for col in 0..16 {
             let mut count = 0;
             for (row, bits) in self.pads.iter().enumerate() {
-                if self.muted & (1 << row) == 0 && *bits & (1 << col) != 0 { count += 1; }
+                if self.muted & (1 << row) == 0 && *bits & (1 << col) != 0 {
+                    count += 1;
+                }
             }
             let color = if count == 0 { "#39413f" } else { "#ff8b35" };
             let h = 3 + 9 * count;
@@ -316,7 +389,13 @@ impl Mixer {
 
     fn frame(mut self, mut out: impl core::fmt::Write, redraw: bool) -> core::fmt::Result {
         let active = self.running[0] || self.running[1];
-        let tick = if !active { 0 } else if self.clock.head == 0 { -1 } else { self.clock.head };
+        let tick = if !active {
+            0
+        } else if self.clock.head == 0 {
+            -1
+        } else {
+            self.clock.head
+        };
         if tick == 0 && self.tick == 0 {
             return if redraw { self.idle(mut out) } else { Ok(()) };
         }
@@ -332,12 +411,19 @@ impl Mixer {
         for i in 0..2 {
             if self.running[i] && !self.files[i].loaded() {
                 let angle = self.angle[i] as i32;
-                attr(mut out, format_args!(".deck-{} .record i", SIDES[i]), "style", format_args!("transform:rotate({angle}deg)"))?;
+                attr(
+                    mut out,
+                    format_args!(".deck-{} .record i", SIDES[i]),
+                    "style",
+                    format_args!("transform:rotate({angle}deg)"),
+                )?;
             }
             let level = if active { self.scope.meter(i) } else { 0 };
             attr(mut out, format_args!(".meters div:nth-child({})", i + 1), "style", format_args!("--meter:{level}%"))?;
         }
-        if !active { return self.idle(mut out); }
+        if !active {
+            return self.idle(mut out);
+        }
         self.grid(mut out)?;
         self.scope.draw(mut out)
     }

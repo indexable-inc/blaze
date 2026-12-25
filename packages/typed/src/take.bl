@@ -110,7 +110,10 @@ impl Seen {
 ///
 /// Fields are looked for in the order of the type, which is mostly that of the text too: then each
 /// key is compared with one name.
-pub fn fill_fields<T: core::reflect::Struct, S: Source>(mut value: T, mut from: S) -> Result<(), S::Error> where each T: Take {
+pub fn fill_fields<T: core::reflect::Struct, S: Source>(mut value: T, mut from: S) -> Result<(), S::Error>
+where
+    each T: Take,
+{
     let mut seen = Seen::new();
     let mut more = from.start_map()?;
     while more {
@@ -158,7 +161,10 @@ pub fn fill_fields<T: core::reflect::Struct, S: Source>(mut value: T, mut from: 
     Ok(())
 }
 
-impl<T: Record + Default> Take for T where each T: Take {
+impl<T: Record + Default> Take for T
+where
+    each T: Take,
+{
     fn take<S: Source>(mut from: S) -> Result<T, S::Error> {
         let mut made = T::default();
         made.fill(mut from)?;

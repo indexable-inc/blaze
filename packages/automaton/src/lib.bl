@@ -470,11 +470,7 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
 /// shift-OR indexing `(state << CLASS_SHIFT) | class`.
 pub const fn byte_dfa_dims(patterns: &[Pat]) -> ByteDfaDims {
     let raw = build_byte_dfa_raw(patterns);
-    ByteDfaDims {
-        states: raw.n_states,
-        classes: raw.n_classes,
-        stride: raw.n_classes.next_power_of_two(),
-    }
+    ByteDfaDims { states: raw.n_states, classes: raw.n_classes, stride: raw.n_classes.next_power_of_two() }
 }
 
 /// Extracts the index (`0..16`) of the first non-zero byte in a non-zero `Simd<u8, 16>` lane
@@ -495,12 +491,7 @@ fn first_nonzero_lane16(v: Simd<u8, 16>) -> usize {
 /// safe SIMD/NEON nibble-mask (`Teddy`) lookups (`swizzle_dyn` -> `tbl` on AArch64, `pshufb` on
 /// SSSE3+). Never skips any byte `b` with `(teddy_lo[b & 15] & teddy_hi[b >> 4]) != 0`.
 #[inline(always)]
-fn teddy_skip_root(
-    haystack: &[u8],
-    mut pos: usize,
-    lo_tbl: Simd<u8, 16>,
-    hi_tbl: Simd<u8, 16>,
-) -> usize {
+fn teddy_skip_root(haystack: &[u8], mut pos: usize, lo_tbl: Simd<u8, 16>, hi_tbl: Simd<u8, 16>) -> usize {
     let nibble = Simd::<u8, 16>::splat(0x0F);
     let four = Simd::<u8, 16>::splat(4);
 
@@ -675,9 +666,7 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa<STATES, STRIDE> {
 
 /// Compiles `patterns` at `const` time into a flat equivalence-class-compressed, power-of-2
 /// shift-stride [`ByteDfa`] with precomputed SIMD Teddy nibble masks.
-pub const fn compile_byte_dfa<const STATES: usize, const STRIDE: usize>(
-    patterns: &[Pat],
-) -> ByteDfa<STATES, STRIDE> {
+pub const fn compile_byte_dfa<const STATES: usize, const STRIDE: usize>(patterns: &[Pat]) -> ByteDfa<STATES, STRIDE> {
     assert!(STRIDE.is_power_of_two(), "STRIDE must be a power of two (use byte_dfa_dims(patterns).stride)");
     let raw = build_byte_dfa_raw(patterns);
     assert!(raw.n_states == STATES, "STATES must equal byte_dfa_dims(patterns).states");
@@ -695,13 +684,7 @@ pub const fn compile_byte_dfa<const STATES: usize, const STRIDE: usize>(
         }
         s += 1;
     }
-    ByteDfa {
-        class_map: raw.class_map,
-        teddy_lo: raw.teddy_lo,
-        teddy_hi: raw.teddy_hi,
-        next,
-        accept,
-    }
+    ByteDfa { class_map: raw.class_map, teddy_lo: raw.teddy_lo, teddy_hi: raw.teddy_hi, next, accept }
 }
 
 /// Compact 8-bit-state variant of [`ByteDfa`] (`u8` states, power-of-2 `STRIDE` shift-OR indexing,
@@ -812,9 +795,7 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa8<STATES, STRIDE> {
 
 /// Compiles `patterns` (`<= 64` patterns, `<= 255` states) into a compact power-of-2 shift-stride
 /// [`ByteDfa8`] with precomputed SIMD Teddy nibble masks.
-pub const fn compile_byte_dfa8<const STATES: usize, const STRIDE: usize>(
-    patterns: &[Pat],
-) -> ByteDfa8<STATES, STRIDE> {
+pub const fn compile_byte_dfa8<const STATES: usize, const STRIDE: usize>(patterns: &[Pat]) -> ByteDfa8<STATES, STRIDE> {
     assert!(STRIDE.is_power_of_two(), "STRIDE must be a power of two (use byte_dfa_dims(patterns).stride)");
     assert!(patterns.len() <= 64, "ByteDfa8 supports at most 64 patterns");
     assert!(STATES <= Cast::<u8, usize>::widen(u8::MAX), "ByteDfa8 supports at most 255 states");
@@ -834,13 +815,7 @@ pub const fn compile_byte_dfa8<const STATES: usize, const STRIDE: usize>(
         }
         s += 1;
     }
-    ByteDfa8 {
-        class_map: raw.class_map,
-        teddy_lo: raw.teddy_lo,
-        teddy_hi: raw.teddy_hi,
-        next,
-        accept,
-    }
+    ByteDfa8 { class_map: raw.class_map, teddy_lo: raw.teddy_lo, teddy_hi: raw.teddy_hi, next, accept }
 }
 
 // ============================================================================
@@ -1081,9 +1056,7 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
                     let mut e1 = edge_next_sym[first_s];
                     while e1 != usize::MAX {
                         let mut e2 = edge_next_sym[first_rep];
-                        while e2 != usize::MAX
-                            && (edge_src[e2] != edge_src[e1] || edge_dst[e2] != edge_dst[e1])
-                        {
+                        while e2 != usize::MAX && (edge_src[e2] != edge_src[e1] || edge_dst[e2] != edge_dst[e1]) {
                             e2 = edge_next_sym[e2];
                         }
                         if e2 == usize::MAX {
@@ -1199,11 +1172,7 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
                 target = root[cls];
             }
             fail[v] = target;
-            out_link[v] = if first_match[target] != usize::MAX {
-                target
-            } else {
-                out_link[target]
-            };
+            out_link[v] = if first_match[target] != usize::MAX { target } else { out_link[target] };
 
             queue[q_tail] = v;
             q_tail += 1;
@@ -1341,12 +1310,7 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
 /// Computes exact compile-time dimensions for [`compile_token_dfa`].
 pub const fn token_dfa_dims<const ALPHABET: usize>(patterns: &[TokenPattern]) -> TokenDfaDims {
     let raw = build_token_dfa_raw(patterns, ALPHABET);
-    TokenDfaDims {
-        classes: raw.n_classes,
-        states: raw.n_states,
-        interior: raw.n_interior,
-        comb: raw.comb_len,
-    }
+    TokenDfaDims { classes: raw.n_classes, states: raw.n_states, interior: raw.n_interior, comb: raw.comb_len }
 }
 
 /// L1-cache-resident equivalence-class + Tarjan-Yao comb-compressed Aho-Corasick DFA-DAG
@@ -1397,11 +1361,7 @@ impl<
     #[inline(always)]
     pub const fn class(&self, sym: u8) -> u8 {
         let sym = Cast::<u8, usize>::widen(sym);
-        if sym < ALPHABET {
-            self.class_map[sym]
-        } else {
-            0
-        }
+        if sym < ALPHABET { self.class_map[sym] } else { 0 }
     }
 
     /// Direct O(1) root transition for `sym`: returns `0` with **zero** `root[]`/`base[]`/`check[]`
@@ -1409,11 +1369,7 @@ impl<
     #[inline(always)]
     pub const fn root_of_sym(&self, sym: u8) -> u16 {
         let cls = Cast::<u8, usize>::widen(self.class(sym));
-        if cls < Cast::<u8, usize>::widen(self.starter_start) {
-            0
-        } else {
-            self.root[cls]
-        }
+        if cls < Cast::<u8, usize>::widen(self.starter_start) { 0 } else { self.root[cls] }
     }
 
     /// Advances the automaton by one symbol `sym` from `state` in O(1) amortized time.
@@ -1583,8 +1539,8 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::{
-        ByteDfa, ByteDfa8, ByteDfaDims, DEAD_STATE, NO_MATCH, Pat, TokenDfa, TokenDfaDims, TokenPattern,
-        byte_dfa_dims, compile_byte_dfa, compile_byte_dfa8, compile_token_dfa, token_dfa_dims,
+        ByteDfa, ByteDfa8, ByteDfaDims, DEAD_STATE, NO_MATCH, Pat, TokenDfa, TokenDfaDims, TokenPattern, byte_dfa_dims,
+        compile_byte_dfa, compile_byte_dfa8, compile_token_dfa, token_dfa_dims,
     };
 
     const BYTE_PATS: &[Pat] = &[
@@ -1600,10 +1556,7 @@ mod tests {
     static BYTE_DFA: ByteDfa<BYTE_STATES, BYTE_STRIDE> = compile_byte_dfa(BYTE_PATS);
     static BYTE_DFA8: ByteDfa8<BYTE_STATES, BYTE_STRIDE> = compile_byte_dfa8(BYTE_PATS);
 
-    const HIGH_BYTE_PATS: &[Pat] = &[
-        Pat::lit(&[0xFF, 0x80, 0xAB]),
-        Pat::lit(b"END"),
-    ];
+    const HIGH_BYTE_PATS: &[Pat] = &[Pat::lit(&[0xFF, 0x80, 0xAB]), Pat::lit(b"END")];
     const HB_DIMS: ByteDfaDims = byte_dfa_dims(HIGH_BYTE_PATS);
     const HB_STATES: usize = HB_DIMS.states;
     const HB_STRIDE: usize = HB_DIMS.stride;
@@ -1817,9 +1770,7 @@ mod tests {
             });
             got.sort_unstable();
             if got != want {
-                return Err(Broke::Oracle(alloc::format!(
-                    "TokenDfa mismatch on {syms:?}: want={want:?} got={got:?}"
-                )));
+                return Err(Broke::Oracle(alloc::format!("TokenDfa mismatch on {syms:?}: want={want:?} got={got:?}")));
             }
             Ok(())
         });

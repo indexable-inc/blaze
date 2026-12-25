@@ -8,7 +8,8 @@
 #![blaze::limit(io)]
 
 use blaze_cad_field::{
-    CadPlant, CompileOpts, ConeOpts, CylinderOpts, Ex, Exact, Graph, Inside, Join, Placement, Scratch, Solid, compile, eval_point,
+    CadPlant, CompileOpts, ConeOpts, CylinderOpts, Ex, Exact, Graph, Inside, Join, Placement, Scratch, Solid, compile,
+    eval_point,
 };
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::Alloc;
@@ -106,7 +107,8 @@ pub fn drill<K: Join<Inside>, P: Planted<CadPlant>>(
         let over = mouth;
         let mut cut = |g: &mut Graph<'_, P>, solid: Solid<Exact>, below: Length, above: Length| {
             let middle = (above - below) * 0.5;
-            let frame = Placement::along(out, at + out * middle.as_m()).ok_or(bad("at", "a point within the nanometre grid"))?;
+            let frame =
+                Placement::along(out, at + out * middle.as_m()).ok_or(bad("at", "a point within the nanometre grid"))?;
             cutters.try_push(g.place(solid, frame)?).map_err(crate::push_failure("drill cutters"))
         };
         let hole = g.cylinder(CylinderOpts { radius, height: depth + over, .. })?;

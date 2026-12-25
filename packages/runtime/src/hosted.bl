@@ -8,9 +8,9 @@
 //!
 //! [`Refused`] is how a call on any of them fails, the one shape their per-area errors share.
 
-use core::fmt;
-use blaze_stop::Stopped;
 use crate::{cx::Cx, io::Io};
+use blaze_stop::Stopped;
+use core::fmt;
 
 /// How a call on a hosted capability failed.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: an error

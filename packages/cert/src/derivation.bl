@@ -14,12 +14,12 @@
 //! this module panics on any input.
 
 use blaze_int::{Int, idx, len32};
-use blaze_own::cap::Vec as CapVec;
 use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
+use blaze_solve::SolveError;
 use blaze_solve::canon::Canon;
 use blaze_solve::term::{Def, Pred, Ty};
 use blaze_solve::tys::Tys;
-use blaze_solve::SolveError;
 
 use crate::guarded::{Guarded, guard};
 
@@ -249,8 +249,11 @@ impl core::error::Error for BuildError {
         match self {
             Self::LengthOverflow { cause, .. } => Some(cause),
             Self::Canon(cause) => Some(cause),
-            Self::TooMany { .. } | Self::NestedForward { .. } | Self::BackEdge { .. }
-            | Self::Unclosed { .. } | Self::Empty => None,
+            Self::TooMany { .. }
+            | Self::NestedForward { .. }
+            | Self::BackEdge { .. }
+            | Self::Unclosed { .. }
+            | Self::Empty => None,
         }
     }
 }
@@ -277,7 +280,12 @@ impl<'a> RowEncoder<'a> {
     }
 
     /// Return the canonical words and the offset where argument words begin.
-    pub(crate) fn encode<T: Tys>(&mut self, tys: &T, goal: Option<Pred>, args: &[Ty]) -> Result<(&[u32], usize), SolveError> {
+    pub(crate) fn encode<T: Tys>(
+        &mut self,
+        tys: &T,
+        goal: Option<Pred>,
+        args: &[Ty],
+    ) -> Result<(&[u32], usize), SolveError> {
         self.output.clear();
         if let Some(goal) = goal {
             self.canon.pred(tys, &mut self.output, goal)?;
@@ -436,7 +444,8 @@ impl<'a> Builder<'a> {
     /// Names the ancestor `target` the back-edge `back` closes a cycle with.
     pub fn close_cycle(&mut self, back: StepId, target: StepId) -> Result<(), BuildError> {
         let b = idx(back.0);
-        let valid = self.tag.as_slice().get(b) == Some(&TAG_COINDUCTIVE) && target.0 > back.0 && idx(target.0) < self.rows();
+        let valid =
+            self.tag.as_slice().get(b) == Some(&TAG_COINDUCTIVE) && target.0 > back.0 && idx(target.0) < self.rows();
         let r = match self.payload.get_mut().get_mut(b) {
             Some(slot) if valid && *slot == UNSET => {
                 *slot = target.0;
@@ -474,7 +483,12 @@ impl<'a> Builder<'a> {
         for c in counts {
             out.extend_from_slice(&c.to_le_bytes());
         }
-        for col in [self.goal_end.as_slice(), self.arg_end.as_slice(), self.nested_end.as_slice(), self.payload.as_slice()] {
+        for col in [
+            self.goal_end.as_slice(),
+            self.arg_end.as_slice(),
+            self.nested_end.as_slice(),
+            self.payload.as_slice(),
+        ] {
             for &w in col.iter() {
                 out.extend_from_slice(&w.to_le_bytes());
             }
@@ -558,7 +572,19 @@ impl<'d> View<'d> {
         let arg_words = goal_words + 4 * idx(goals);
         let nested_at = arg_words + 4 * idx(args);
         let defs_at = nested_at + 4 * idx(nested);
-        let v = View { bytes, rows, goal_end, arg_end, nested_end, payload, tag, goal_words, arg_words, nested: nested_at, defs: defs_at };
+        let v = View {
+            bytes,
+            rows,
+            goal_end,
+            arg_end,
+            nested_end,
+            payload,
+            tag,
+            goal_words,
+            arg_words,
+            nested: nested_at,
+            defs: defs_at,
+        };
         v.check_rows(goals, args, nested, defs)?;
         Ok(v)
     }

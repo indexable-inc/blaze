@@ -210,31 +210,29 @@ impl Inline {
         let Some((op, file)) = inline_span(&effect) else { return Now::Queue(effect) };
         // Keep the span's name alive while the effect moves into the call.
         let file = file.map(|name| name.share());
-        let done = crate::lock::io_wait(op, file.as_ref().map_or(NO_ONE_FILE, FileName::as_str), || {
-            match effect {
-                Effect::Read { file, at, len, .. } => {
-                    super::require_valid_span(crate::valid_positional_span(at, len))?;
-                    let opened = self.kept.file(&self.root, &file, crate::Cache::Kept)?;
-                    crate::fs::read_file_at(&opened, at, len)
-                        .map(Done::Read)
-                        .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))
-                }
-                Effect::WriteAt { file, at, bytes, .. } => {
-                    super::require_valid_span(crate::valid_positional_span(at, bytes.len()))?;
-                    let opened = self.kept.writable(&self.root, &file, crate::Cache::Kept)?;
-                    crate::fs::write_from(&opened, &bytes, at)
-                        .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))?;
-                    Ok(Done::Written)
-                }
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                Effect::ReadAdvise { file, offset, len, .. } => {
-                    let opened = self.kept.file(&self.root, &file, crate::Cache::Kept)?;
-                    crate::fs::read_advise_fd(&opened, offset, len)
-                        .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))?;
-                    Ok(Done::Advised)
-                }
-                other => super::run(&self.root, &self.kept, other),
+        let done = crate::lock::io_wait(op, file.as_ref().map_or(NO_ONE_FILE, FileName::as_str), || match effect {
+            Effect::Read { file, at, len, .. } => {
+                super::require_valid_span(crate::valid_positional_span(at, len))?;
+                let opened = self.kept.file(&self.root, &file, crate::Cache::Kept)?;
+                crate::fs::read_file_at(&opened, at, len)
+                    .map(Done::Read)
+                    .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))
             }
+            Effect::WriteAt { file, at, bytes, .. } => {
+                super::require_valid_span(crate::valid_positional_span(at, bytes.len()))?;
+                let opened = self.kept.writable(&self.root, &file, crate::Cache::Kept)?;
+                crate::fs::write_from(&opened, &bytes, at)
+                    .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))?;
+                Ok(Done::Written)
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Effect::ReadAdvise { file, offset, len, .. } => {
+                let opened = self.kept.file(&self.root, &file, crate::Cache::Kept)?;
+                crate::fs::read_advise_fd(&opened, offset, len)
+                    .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))?;
+                Ok(Done::Advised)
+            }
+            other => super::run(&self.root, &self.kept, other),
         });
         Now::Done(self.ended(done))
     }

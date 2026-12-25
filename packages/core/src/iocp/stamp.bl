@@ -16,16 +16,14 @@ use std::{
 use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     foundation::{
-        ERROR_BAD_PATHNAME, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
-        ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND,
+        ERROR_BAD_PATHNAME, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_NO_MORE_FILES,
+        ERROR_PATH_NOT_FOUND,
     },
     fs::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
-        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileIdBothDirectoryInfo,
+        FileIdBothDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
     },
 };
 
@@ -104,8 +102,7 @@ fn trim(wide: &mut Vec<u16>) {
 /// Whether a name has a character Windows keeps out of names, so nothing is there by it: a
 /// `\` or `:` would name another file or a stream of one.
 fn unnameable(name: &str) -> bool {
-    name.bytes()
-        .any(|it| it < 0x20 || matches!(it, b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'))
+    name.bytes().any(|it| it < 0x20 || matches!(it, b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'))
 }
 
 /// The drive a name starts with, and the rest: Windows has no one root, so a name `S:/wt/x` is on
@@ -178,20 +175,13 @@ fn stamp_name(prefix: &[u16], name: &str, path: &mut Vec<u16>) -> Stamp {
         None => path.extend_from_slice(prefix),
     }
     path.push(u16::from(b'\\'));
-    path.extend(
-        name.encode_utf16().map(|it| if it == u16::from(b'/') { u16::from(b'\\') } else { it }),
-    );
+    path.extend(name.encode_utf16().map(|it| if it == u16::from(b'/') { u16::from(b'\\') } else { it }));
     path.push(0);
-    match sys::open_existing(
-        path,
-        FILE_READ_ATTRIBUTES,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-    ) {
+    match sys::open_existing(path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) {
         Ok(handle) => stamp_of(&handle).unwrap_or(Stamp::UNKNOWN),
         Err(error) => match error.raw_os_error().map(|it| u32::from_ne_bytes(it.to_ne_bytes())) {
             Some(
-                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DIRECTORY | ERROR_INVALID_NAME
-                | ERROR_BAD_PATHNAME,
+                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DIRECTORY | ERROR_INVALID_NAME | ERROR_BAD_PATHNAME,
             ) => Stamp::GONE,
             Some(_) | None => Stamp::UNKNOWN,
         },
@@ -209,15 +199,13 @@ fn sweepers(names: usize, cores: usize) -> usize {
 /// cannot be opened.
 pub(crate) fn stamps(root: &Path, names: &Names) -> io::Result<Vec<Stamp>> {
     // alloc: an error path.
-    let named =
-        |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", root.display()));
+    let named = |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", root.display()));
     let mut prefix = sys::path(root).map_err(named)?;
     sys::open_existing(&prefix, 0, FILE_FLAG_BACKUP_SEMANTICS).map_err(named)?;
     trim(&mut prefix);
     // alloc: the stamps the sweep answers with, once per sweep.
     let mut out = vec![Stamp::GONE; names.len()];
-    let threads =
-        sweepers(names.len(), std::thread::available_parallelism().map_or(1, |it| it.get()));
+    let threads = sweepers(names.len(), std::thread::available_parallelism().map_or(1, |it| it.get()));
     if threads == 1 {
         let mut path = Vec::with_capacity(prefix.len().min(4096) + 256);
         for (at, stamp) in out.iter_mut().enumerate() {
@@ -289,14 +277,12 @@ pub(crate) fn entries(dir: &Path, name: &crate::DirName) -> io::Result<crate::Li
 
 fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<crate::Listing> {
     // alloc: an error path.
-    let named =
-        |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", dir.display()));
+    let named = |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", dir.display()));
     let wide = sys::path(dir).map_err(named)?;
-    let handle = sys::open_existing(&wide, FILE_LIST_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS)
-        .map_err(named)?;
-    let buffer = buffer.get_mut(..LISTING / 8).ok_or_else(|| {
-        named(io::Error::new(io::ErrorKind::InvalidInput, "short directory buffer"))
-    })?;
+    let handle = sys::open_existing(&wide, FILE_LIST_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS).map_err(named)?;
+    let buffer = buffer
+        .get_mut(..LISTING / 8)
+        .ok_or_else(|| named(io::Error::new(io::ErrorKind::InvalidInput, "short directory buffer")))?;
     let mut class = FileIdBothDirectoryRestartInfo;
     // clone: the listing's directory, a refcount.
     let mut found = crate::ListingBuilder::new(name.clone());
@@ -322,12 +308,7 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
         class = FileIdBothDirectoryInfo;
         let bytes = crate::pod::bytes_of_slice(buffer);
         let mut rest = bytes;
-        let malformed = || {
-            named(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "an entry of the listing past its end",
-            ))
-        };
+        let malformed = || named(io::Error::new(io::ErrorKind::InvalidData, "an entry of the listing past its end"));
         loop {
             let next = word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(malformed)?.to_usize();
             let record = match next {
@@ -335,15 +316,11 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
                 n => rest.get(..n).ok_or_else(malformed)?,
             };
             let (leaf, stamp) = entry(record).ok_or_else(malformed)?;
-            let units = leaf.chunks_exact(2)
-                .filter_map(|pair| word::<2>(pair, 0).map(u16::from_le_bytes));
+            let units = leaf.chunks_exact(2).filter_map(|pair| word::<2>(pair, 0).map(u16::from_le_bytes));
             text.clear();
             for unit in char::decode_utf16(units) {
                 let Ok(unit) = unit else {
-                    return Err(named(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "a name that is not UTF-8",
-                    )));
+                    return Err(named(io::Error::new(io::ErrorKind::InvalidData, "a name that is not UTF-8")));
                 };
                 text.push(unit);
             }
@@ -360,8 +337,8 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
 #[cfg(test)]
 mod tests {
     use super::{
-        CHUNK, EPOCH, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
-        FILE_ATTRIBUTE_REPARSE_POINT, Stamp, entry, sweepers, unnameable,
+        CHUNK, EPOCH, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, Stamp, entry,
+        sweepers, unnameable,
     };
 
     fn listing_entry(next: u32, name: &str, attributes: u32, tag: u32, id: i64) -> Vec<u8> {
@@ -386,10 +363,7 @@ mod tests {
         let bytes = listing_entry(0, "lib.rs", FILE_ATTRIBUTE_READONLY, 0, 42);
         let Some((name, stamp)) = entry(&bytes) else { panic!("invalid listing entry") };
         assert_eq!(name, "lib.rs".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
-        assert_eq!(
-            stamp,
-            Stamp { ino: 42, size: 7, mtime_ns: 3000, ctime_ns: 4000, dev: 0, mode: 0o100444 }
-        );
+        assert_eq!(stamp, Stamp { ino: 42, size: 7, mtime_ns: 3000, ctime_ns: 4000, dev: 0, mode: 0o100444 });
         assert_eq!(entry(&bytes[..bytes.len() - 1]), None);
     }
 
@@ -399,13 +373,7 @@ mod tests {
         let cloud = 0x9000_001A;
         let link = listing_entry(0, "l", FILE_ATTRIBUTE_REPARSE_POINT, symlink, 1);
         assert!(entry(&link).is_some_and(|(_, stamp)| stamp.is_link()));
-        let junction = listing_entry(
-            0,
-            "j",
-            FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY,
-            0xA000_0003,
-            1,
-        );
+        let junction = listing_entry(0, "j", FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY, 0xA000_0003, 1);
         assert!(entry(&junction).is_some_and(|(_, stamp)| stamp.is_link()));
         let placeholder = listing_entry(0, "c", FILE_ATTRIBUTE_REPARSE_POINT, cloud, 1);
         assert!(entry(&placeholder).is_some_and(|(_, stamp)| stamp.is_file()));
@@ -435,9 +403,7 @@ mod tests {
 
     #[test]
     fn names_windows_keeps_out_of_names_are_gone() {
-        assert!(
-            unnameable("a\\b") && unnameable("a:b") && unnameable("x?") && unnameable("t\u{1}")
-        );
+        assert!(unnameable("a\\b") && unnameable("a:b") && unnameable("x?") && unnameable("t\u{1}"));
         assert!(!unnameable("src/lib.rs") && !unnameable("ünïcode.rs"));
     }
 }

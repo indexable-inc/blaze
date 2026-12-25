@@ -1,7 +1,7 @@
 //! Landlock policy for a detected ABI and the rules of a sandbox plan.
 
-use blaze_sys::linux::{AccessFs, AccessNet, RulesetAttr};
 use super::{Access, Fault, Why};
+use blaze_sys::linux::{AccessFs, AccessNet, RulesetAttr};
 
 /// The loader and the system libraries: read whole (and the loader run: see `prepare`).
 /// `/lib64` holds x86-64's loader (`/lib64/ld-linux-x86-64.so.2`).
@@ -34,7 +34,9 @@ fn rights(access: Access, subtree: bool) -> AccessFs {
         // A folder of programs is listed too (the file rights drop READ_DIR on one file).
         Access::Exec => AccessFs::EXECUTE.with(AccessFs::READ_FILE).with(AccessFs::READ_DIR).bits(),
         // Everything handled but running a file and making devices.
-        Access::Write => handled().bits() & !(AccessFs::EXECUTE.with(AccessFs::MAKE_CHAR).with(AccessFs::MAKE_BLOCK).bits()),
+        Access::Write => {
+            handled().bits() & !(AccessFs::EXECUTE.with(AccessFs::MAKE_CHAR).with(AccessFs::MAKE_BLOCK).bits())
+        }
     };
     AccessFs::from_bits(if subtree { rights } else { rights & file_rights().bits() })
 }

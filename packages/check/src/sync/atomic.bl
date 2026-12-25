@@ -113,11 +113,8 @@ impl<P: Plain> Loc<'_, P> {
         failure: Ordering,
         f: impl FnOnce(P::Word) -> Option<P::Word>,
     ) -> Option<Result<P::Word, P::Word>> {
-        let kind = if success == Ordering::SeqCst || failure == Ordering::SeqCst {
-            Kind::Also(FENCE)
-        } else {
-            Kind::Rmw
-        };
+        let kind =
+            if success == Ordering::SeqCst || failure == Ordering::SeqCst { Kind::Also(FENCE) } else { Kind::Rmw };
         self.run(at, what, kind, |rt, obj, real| {
             let new = Cell::new(None);
             let out = rt.rmw(obj, success, failure, at, real, |old| {
@@ -148,11 +145,8 @@ impl<P: Plain> Loc<'_, P> {
         weak: bool,
     ) -> Option<Result<P::Word, P::Word>> {
         let what = if weak { "compare_exchange_weak" } else { "compare_exchange" };
-        let kind = if success == Ordering::SeqCst || failure == Ordering::SeqCst {
-            Kind::Also(FENCE)
-        } else {
-            Kind::Rmw
-        };
+        let kind =
+            if success == Ordering::SeqCst || failure == Ordering::SeqCst { Kind::Also(FENCE) } else { Kind::Rmw };
         self.run(at, what, kind, |rt, obj, real| {
             if !matches!(failure, Relaxed | Ordering::Acquire | Ordering::SeqCst) {
                 return Err(format!("invalid failure ordering: {failure:?}"));
@@ -248,8 +242,13 @@ mod integer {
     type Cas<T> = fn(&<T as Native>::Real, T, T, Ordering, Ordering) -> Result<T, T>;
 
     pub trait Native:
-        Copy + fmt::Debug + Ord + BitAnd<Output = Self> + BitOr<Output = Self>
-        + BitXor<Output = Self> + Not<Output = Self>
+        Copy
+        + fmt::Debug
+        + Ord
+        + BitAnd<Output = Self>
+        + BitOr<Output = Self>
+        + BitXor<Output = Self>
+        + Not<Output = Self>
     {
         type Real;
         fn bits(self) -> u64;
@@ -333,17 +332,9 @@ mod integer {
         }
 
         #[track_caller]
-        pub fn compare_exchange(
-            &self,
-            current: T,
-            new: T,
-            success: Ordering,
-            failure: Ordering,
-        ) -> Result<T, T> {
+        pub fn compare_exchange(&self, current: T, new: T, success: Ordering, failure: Ordering) -> Result<T, T> {
             let at = Location::caller();
-            match self.loc().compare_exchange(
-                at, current, new, success, failure, false,
-            ) {
+            match self.loc().compare_exchange(at, current, new, success, failure, false) {
                 Some(out) => out,
                 None => (T::COMPARE_EXCHANGE)(&self.real, current, new, success, failure),
             }
@@ -351,17 +342,9 @@ mod integer {
 
         /// Like [`Self::compare_exchange`], but may also fail on a matching value.
         #[track_caller]
-        pub fn compare_exchange_weak(
-            &self,
-            current: T,
-            new: T,
-            success: Ordering,
-            failure: Ordering,
-        ) -> Result<T, T> {
+        pub fn compare_exchange_weak(&self, current: T, new: T, success: Ordering, failure: Ordering) -> Result<T, T> {
             let at = Location::caller();
-            match self.loc().compare_exchange(
-                at, current, new, success, failure, true,
-            ) {
+            match self.loc().compare_exchange(at, current, new, success, failure, true) {
                 Some(out) => out,
                 None => (T::COMPARE_EXCHANGE_WEAK)(&self.real, current, new, success, failure),
             }
@@ -441,12 +424,7 @@ mod integer {
 
         /// `std`'s loop: a load, then compare-exchanges until one succeeds or `f` gives up.
         #[track_caller]
-        pub fn fetch_update<F>(
-            &self,
-            set_order: Ordering,
-            fetch_order: Ordering,
-            mut f: F,
-        ) -> Result<T, T>
+        pub fn fetch_update<F>(&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result<T, T>
         where
             F: FnMut(T) -> Option<T>,
         {
@@ -681,8 +659,7 @@ mod integer {
         type Real = imp::AtomicUsize;
 
         fn bits(self) -> u64 {
-            let wide = u64::try_from(self)
-                .unwrap_or_else(|_| crate::fail("atomic word exceeds history width"));
+            let wide = u64::try_from(self).unwrap_or_else(|_| crate::fail("atomic word exceeds history width"));
             u64::from_ne_bytes(wide.to_ne_bytes())
         }
 
@@ -929,8 +906,7 @@ mod integer {
         type Real = imp::AtomicIsize;
 
         fn bits(self) -> u64 {
-            let wide = i64::try_from(self)
-                .unwrap_or_else(|_| crate::fail("atomic word exceeds history width"));
+            let wide = i64::try_from(self).unwrap_or_else(|_| crate::fail("atomic word exceeds history width"));
             u64::from_ne_bytes(wide.to_ne_bytes())
         }
 
@@ -1126,12 +1102,7 @@ impl AtomicBool {
     }
 
     #[track_caller]
-    pub fn fetch_update<F>(
-        &self,
-        set_order: Ordering,
-        fetch_order: Ordering,
-        mut f: F,
-    ) -> Result<bool, bool>
+    pub fn fetch_update<F>(&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result<bool, bool>
     where
         F: FnMut(bool) -> Option<bool>,
     {
@@ -1266,12 +1237,7 @@ impl<T> AtomicPtr<T> {
     }
 
     #[track_caller]
-    pub fn fetch_update<F>(
-        &self,
-        set_order: Ordering,
-        fetch_order: Ordering,
-        mut f: F,
-    ) -> Result<*mut T, *mut T>
+    pub fn fetch_update<F>(&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result<*mut T, *mut T>
     where
         F: FnMut(*mut T) -> Option<*mut T>,
     {

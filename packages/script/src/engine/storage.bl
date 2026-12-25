@@ -206,8 +206,8 @@ pub fn cannot_clone(directory: &Path) -> Result<Option<String>, std::io::Error> 
     make_dirs(&probe, false)?;
     let source = probe.join("source");
     let target = probe.join("target");
-    let written = std::fs::File::create_new(&source)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, &vec![0u8; 64 << 10]));
+    let written =
+        std::fs::File::create_new(&source).and_then(|mut f| std::io::Write::write_all(&mut f, &vec![0u8; 64 << 10]));
     let result = written.map(|()| clone_file(&source, &target).err());
     std::fs::remove_dir_all(&probe)?;
     result
@@ -329,10 +329,8 @@ pub fn empty_home(home: &Path, keep_store: bool) -> Result<(), Fault> {
 /// `_`, then `-` (blaze_manifest::home::build_dir); empty for a path with no last part.
 pub fn build_dir_name(ws: &Path) -> String {
     let last = ws.file_name().map(|it| it.to_string_lossy().into_owned()).unwrap_or_default();
-    let name: String = last
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
-        .collect();
+    let name: String =
+        last.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
     if name.is_empty() { name } else { format!("{name}-") }
 }
 
@@ -363,8 +361,10 @@ pub fn default_build_dir(home: &Path, ws: &Path) -> Result<PathBuf, Fault> {
     }
     found.sort();
     if found.len() != 1 {
-        let names: Vec<String> =
-            found.iter().map(|p| p.file_name().map(|it| it.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().map(|it| it.to_string_lossy().into_owned()).unwrap_or_default())
+            .collect();
         let listed = if names.is_empty() { "none".to_owned() } else { names.join(", ") };
         return failed(format!(
             "the build directory of {}: {} directories named `{front}<32 hex digits>` in {} ({listed}), not one; a build with no `CARGO_TARGET_DIR` makes one there (packages/manifest/src/home.rs, `build_dir`)",

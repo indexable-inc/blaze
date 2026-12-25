@@ -217,8 +217,7 @@ pub struct CursorReport {
 /// DSR 6 (CPR): `CSI row ; col R`, 1-based; in origin mode relative to the region's top-left,
 /// saturating at it (ST:388).
 pub fn cursor_position(out: Out<'_, '_>, c: CursorReport) -> Result<(), AllocFailure> {
-    let (x, y) =
-        if c.origin { (c.x.saturating_sub(c.left), c.y.saturating_sub(c.top)) } else { (c.x, c.y) };
+    let (x, y) = if c.origin { (c.x.saturating_sub(c.left), c.y.saturating_sub(c.top)) } else { (c.x, c.y) };
     emit(out, |w| {
         w.bytes(b"\x1b[");
         w.dec(u64::from(y) + 1);
@@ -621,11 +620,7 @@ pub struct Osc21Entry<'k> {
 /// An OSC 21 query's reply: `OSC 21 ; key=rgb:rr/gg/bb ; key= … T`, all keys in one reply,
 /// 8-bit channels; no entries, no reply (ST:824). Keys ghostty does not answer (special colours
 /// other than foreground, background and cursor) are the caller's to leave out.
-pub fn osc21(
-    out: Out<'_, '_>,
-    entries: &[Osc21Entry<'_>],
-    t: Terminator,
-) -> Result<(), AllocFailure> {
+pub fn osc21(out: Out<'_, '_>, entries: &[Osc21Entry<'_>], t: Terminator) -> Result<(), AllocFailure> {
     if entries.is_empty() {
         return Ok(());
     }

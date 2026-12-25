@@ -43,18 +43,17 @@
 pub mod numeric;
 
 use blaze_silicon::{
-    FRAME_RING_LEN, LiveMetalWindow, MTL_INSTANCE_OPTION_OPAQUE, MetalAccelStruct, MetalBuf,
-    MetalDevice, MetalLanguageVersion, MetalTexFormat, MetalTexture2d,
-    MtlInstanceDescriptor, RtComputePass,
+    FRAME_RING_LEN, LiveMetalWindow, MTL_INSTANCE_OPTION_OPAQUE, MetalAccelStruct, MetalBuf, MetalDevice,
+    MetalLanguageVersion, MetalTexFormat, MetalTexture2d, MtlInstanceDescriptor, RtComputePass,
 };
 use core::f32::consts::{PI, TAU};
 use gpu::diff::{EvalVal, emit_msl_symbolic_grad, eval_symbolic_grad_fn};
 use gpu::emit::{IrEntry, IrTy, ShaderModule, emit_msl};
 use gpu::math::to_usize;
 use gpu::prelude::{
-    RtHit, Texture2d, Texture2dWrite, Thread, Tlas, UVec3, UVec4, Vec2, Vec3, Vec4, abs, asfloat,
-    asuint, at, cos, cross, dot, exp, floor, fract, length, mix, normalize, pow, reflect, refract,
-    sin, smoothstep, sqrt, to_f32, to_u32, uvec2, uvec4, vec2, vec3, vec4,
+    RtHit, Texture2d, Texture2dWrite, Thread, Tlas, UVec3, UVec4, Vec2, Vec3, Vec4, abs, asfloat, asuint, at, cos,
+    cross, dot, exp, floor, fract, length, mix, normalize, pow, reflect, refract, sin, smoothstep, sqrt, to_f32,
+    to_u32, uvec2, uvec4, vec2, vec3, vec4,
 };
 use numeric::{f32_from_usize, f64_from_usize};
 use std::env;
@@ -399,8 +398,8 @@ pub fn eval_clouds(rd: Vec3, sun_dir: Vec3, time: f32) -> Vec4 {
 
     let shadow_c: Vec3 = vec3(0.46, 0.60, 0.78);
     let lit_c: Vec3 = vec3(1.52, 1.38, 1.12);
-    let col: Vec3 = mix(shadow_c, lit_c, (trans * 0.74 + 0.26).clamp(0.0, 1.0))
-        + vec3(1.4, 1.15, 0.75) * (silver * 0.35);
+    let col: Vec3 =
+        mix(shadow_c, lit_c, (trans * 0.74 + 0.26).clamp(0.0, 1.0)) + vec3(1.4, 1.15, 0.75) * (silver * 0.35);
     vec4(col.x, col.y, col.z, (density * 0.82).clamp(0.0, 0.90))
 }
 
@@ -421,9 +420,7 @@ pub fn eval_sky(rd: Vec3, sun_dir: Vec3, time: f32) -> Vec3 {
     let mie_wide: f32 = pow(sun_dot, 5.0) * 0.45;
     let mie_tight: f32 = pow(sun_dot, 48.0) * 1.65;
     let sun_disk: f32 = smoothstep(0.9982, 0.9995, sun_dot) * 18.0;
-    sky += vec3(1.05, 0.84, 0.52) * mie_wide
-        + vec3(1.15, 0.98, 0.72) * mie_tight
-        + vec3(1.20, 1.08, 0.86) * sun_disk;
+    sky += vec3(1.05, 0.84, 0.52) * mie_wide + vec3(1.15, 0.98, 0.72) * mie_tight + vec3(1.20, 1.08, 0.86) * sun_disk;
 
     let clouds: Vec4 = eval_clouds(rd, sun_dir, time);
     mix(sky, clouds.xyz(), clouds.w)
@@ -465,13 +462,7 @@ pub fn eval_caustics(bed_p: Vec3, sun_dir: Vec3, time: f32) -> f32 {
 /// Stylized Tropical Treasure Island shader (golden beaches, terracotta cliffs, lush tropical grass)
 /// powered by exact symbolic `grad_island_height_xz` + hardware-RT shadows!
 #[gpu::helper]
-pub fn shade_island(
-    p: Vec3,
-    grad_h: Vec2,
-    view_d: Vec3,
-    sun_dir: Vec3,
-    shadow: f32,
-) -> Vec3 {
+pub fn shade_island(p: Vec3, grad_h: Vec2, view_d: Vec3, sun_dir: Vec3, shadow: f32) -> Vec3 {
     let slope: f32 = length(grad_h);
     let n: Vec3 = normalize(vec3(-grad_h.x, 1.0, -grad_h.y));
     let xz: Vec2 = vec2(p.x, p.z);
@@ -570,7 +561,8 @@ pub fn shade_rt_hit(
         let seam: f32 = smoothstep(-0.92, -0.78, plank);
         let teak: Vec3 = mix(vec3(0.24, 0.13, 0.065), vec3(0.36, 0.21, 0.105), grain) * (0.72 + 0.28 * seam);
         let deck_pine: Vec3 = mix(vec3(0.46, 0.31, 0.17), vec3(0.56, 0.39, 0.22), 0.5 + 0.5 * sin(obj_p.x * 18.0));
-        let is_deck: f32 = smoothstep(0.75, 0.92, n.y) * smoothstep(0.45, 0.72, obj_p.y) * (1.0 - smoothstep(1.45, 1.65, obj_p.y));
+        let is_deck: f32 =
+            smoothstep(0.75, 0.92, n.y) * smoothstep(0.45, 0.72, obj_p.y) * (1.0 - smoothstep(1.45, 1.65, obj_p.y));
         albedo = mix(teak, deck_pine, is_deck);
         // Subtle crimson & gold gunwale trim band along the upper hull!
         let trim_band: f32 = smoothstep(1.18, 1.24, obj_p.y) * (1.0 - smoothstep(1.36, 1.44, obj_p.y));
@@ -700,11 +692,8 @@ pub fn shade_caribbean_ocean(
     let deep_teal: Vec3 = vec3(0.012, 0.17, 0.23);
     let mid_turq: Vec3 = vec3(0.022, 0.36, 0.44);
     let shallow_aqua: Vec3 = vec3(0.095, 0.66, 0.64);
-    let mut water_body: Vec3 = mix(
-        mix(shallow_aqua, mid_turq, smoothstep(0.6, 3.8, v_depth)),
-        deep_teal,
-        smoothstep(3.5, 8.2, v_depth),
-    );
+    let mut water_body: Vec3 =
+        mix(mix(shallow_aqua, mid_turq, smoothstep(0.6, 3.8, v_depth)), deep_teal, smoothstep(3.5, 8.2, v_depth));
     if v_depth < 6.5 {
         let mut refr_d: Vec3 = refract(rd, n, 0.75);
         if dot(refr_d, refr_d) < 0.001 {
@@ -738,17 +727,14 @@ pub fn shade_caribbean_ocean(
     let spec_sharp: Vec3 = ggx_spec(n, view_d, sun_dir, 0.036, Vec3::splat(0.05));
     let spec_wide: Vec3 = ggx_spec(n, view_d, sun_dir, 0.14, Vec3::splat(0.035));
     let ndl_w: f32 = dot(n, sun_dir).max(0.0);
-    col += (spec_sharp * 1.35 + spec_wide * 0.36)
-        * vec3(3.2, 2.55, 1.72)
-        * ((ndl_w * 1.15 + 0.15) * ship_shadow);
+    col += (spec_sharp * 1.35 + spec_wide * 0.36) * vec3(3.2, 2.55, 1.72) * ((ndl_w * 1.15 + 0.15) * ship_shadow);
 
     // 4. Stylized crisp white lace sea-foam (island beaches + wave crests + sloop V-wake + splashes)!
     let foam_n: f32 = value_noise_2d(xz * 1.15 + vec2(time * 0.36, -time * 0.28));
     let shore_wave: f32 = 0.5 + 0.5 * sin(v_depth * 13.0 - time * 3.6 + foam_n * 4.0);
-    let shore_foam: f32 = (1.0 - smoothstep(0.05, 0.62, v_depth))
-        * smoothstep(0.24, 0.72, shore_wave * 0.62 + foam_n * 0.55);
-    let crest_foam: f32 =
-        smoothstep(0.44, 0.80, vy * 0.78 + slope_w * 0.72 + (foam_n - 0.5) * 0.24);
+    let shore_foam: f32 =
+        (1.0 - smoothstep(0.05, 0.62, v_depth)) * smoothstep(0.24, 0.72, shore_wave * 0.62 + foam_n * 0.55);
+    let crest_foam: f32 = smoothstep(0.44, 0.80, vy * 0.78 + slope_w * 0.72 + (foam_n - 0.5) * 0.24);
     let total_foam: f32 =
         (shore_foam * 0.90 + crest_foam * 0.45 + wake_foam * 0.92 + splash_foam * 0.92).clamp(0.0, 0.95);
     let foam_col: Vec3 = vec3(1.04, 1.02, 0.96) * (0.72 + 0.28 * ship_shadow);
@@ -759,14 +745,7 @@ pub fn shade_caribbean_ocean(
 /// Stops cleanly at `max_t` (which is the hardware-RT hit distance `t_rt`)!
 /// Returns `vec4(hit_p.x, hit_p.y, hit_p.z, hit_kind)` where `0 = miss, 1 = island, 2 = ocean`.
 #[gpu::helper]
-pub fn march_above_water(
-    ro: Vec3,
-    rd: Vec3,
-    max_t: f32,
-    splash0: Vec4,
-    splash1: Vec4,
-    time: f32,
-) -> Vec4 {
+pub fn march_above_water(ro: Vec3, rd: Vec3, max_t: f32, splash0: Vec4, splash1: Vec4, time: f32) -> Vec4 {
     let mut dist: f32 = 0.18;
     let mut p: Vec3 = ro + rd * dist;
     let mut prev_p: Vec3 = p;
@@ -840,14 +819,7 @@ pub fn march_above_water(
 /// Underwater adaptive raymarcher stopping at `max_t` (so hardware-RT sloop keel & chests occlude cleanly!).
 /// Returns `vec4(hit_p.x, hit_p.y, hit_p.z, hit_kind)` where `0 = water fog, 1 = seabed, 2 = ocean underside`.
 #[gpu::helper]
-pub fn march_underwater(
-    ro: Vec3,
-    rd: Vec3,
-    max_t: f32,
-    splash0: Vec4,
-    splash1: Vec4,
-    time: f32,
-) -> Vec4 {
+pub fn march_underwater(ro: Vec3, rd: Vec3, max_t: f32, splash0: Vec4, splash1: Vec4, time: f32) -> Vec4 {
     let mut dist: f32 = 0.12;
     let mut p: Vec3 = ro + rd * dist;
     let mut prev_p: Vec3 = p;
@@ -858,9 +830,8 @@ pub fn march_underwater(
             break;
         }
         let xz: Vec2 = vec2(p.x, p.z);
-        let wy: f32 = caribbean_ocean(vec3(xz.x, xz.y, time))
-            + splash_wave_height(xz, splash0)
-            + splash_wave_height(xz, splash1);
+        let wy: f32 =
+            caribbean_ocean(vec3(xz.x, xz.y, time)) + splash_wave_height(xz, splash0) + splash_wave_height(xz, splash1);
         let under_surf: f32 = wy - p.y;
         if under_surf <= 0.0 {
             let mut lo: Vec3 = prev_p;
@@ -918,13 +889,7 @@ pub fn march_underwater(
 
 /// Volumetric underwater crepuscular sun shafts driven directly by overhead `grad_caribbean_ocean_p`!
 #[gpu::helper]
-pub fn eval_underwater_godrays(
-    ro: Vec3,
-    rd: Vec3,
-    max_t: f32,
-    sun_dir: Vec3,
-    time: f32,
-) -> Vec3 {
+pub fn eval_underwater_godrays(ro: Vec3, rd: Vec3, max_t: f32, sun_dir: Vec3, time: f32) -> Vec3 {
     let march_len: f32 = max_t.min(36.0);
     if march_len < 0.6 {
         return Vec3::splat(0.0);
@@ -951,13 +916,7 @@ pub fn eval_underwater_godrays(
 
 /// Shimmering vertical golden treasure glint beacon rising from each unplundered Gold Chest!
 #[gpu::helper]
-pub fn eval_treasure_beacon(
-    ro: Vec3,
-    rd: Vec3,
-    max_t: f32,
-    beacon: Vec4,
-    time: f32,
-) -> Vec3 {
+pub fn eval_treasure_beacon(ro: Vec3, rd: Vec3, max_t: f32, beacon: Vec4, time: f32) -> Vec3 {
     if beacon.w < 0.5 {
         return Vec3::splat(0.0);
     }
@@ -1266,9 +1225,7 @@ pub fn sea_world_pass(
 
     let ro: Vec3 = root.cam_pos.xyz();
     let rd: Vec3 = normalize(
-        root.cam_fwd.xyz()
-            + root.cam_right.xyz() * (ndc_x * aspect * fov_tan)
-            + root.cam_up.xyz() * (ndc_y * fov_tan),
+        root.cam_fwd.xyz() + root.cam_right.xyz() * (ndc_x * aspect * fov_tan) + root.cam_up.xyz() * (ndc_y * fov_tan),
     );
 
     // 1. Primary Hardware BVH Ray Trace across all 64 dynamic instances (ships, sails, cannons, chests, palms)!
@@ -1487,12 +1444,7 @@ pub fn sea_world_pass(
 /// Pass 2: Dual-Radius XDR HDR Bloom + Cannon Muzzle/Plunder/Victory Feedback + ACES XDR Tone
 /// Mapping + Extended Linear Display P3 + Crisp Nautical Brass HUD!
 #[gpu::kernel(threads = (8, 8), ir)]
-pub fn sea_present_pass(
-    t: Thread,
-    root: &SeaFrameRoot,
-    hdr_tex: &Texture2d,
-    out_tex: &Texture2dWrite,
-) {
+pub fn sea_present_pass(t: Thread, root: &SeaFrameRoot, hdr_tex: &Texture2d, out_tex: &Texture2dWrite) {
     let gid: UVec3 = t.global();
     let px: u32 = gid.x;
     let py: u32 = gid.y;
@@ -1572,12 +1524,7 @@ pub fn sea_present_pass(
 
 /// Unified Pure-Rust ShaderModule compiled to Metal 3.2 MSL (+ exact `gpu::diff` gradients!).
 const SEA_SHADER_MODULE: ShaderModule<'static> = ShaderModule {
-    structs: &[
-        RtVertex::IR,
-        MeshRange::IR,
-        InstanceMeta::IR,
-        SeaFrameRoot::IR,
-    ],
+    structs: &[RtVertex::IR, MeshRange::IR, InstanceMeta::IR, SeaFrameRoot::IR],
     helpers: &[
         caribbean_ocean::IR,
         island_height::IR,
@@ -1662,11 +1609,7 @@ fn oct_encode(n: Vec3) -> u32 {
 #[inline]
 fn make_vertex(pos: [f32; 3], n: [f32; 3]) -> RtVertex {
     let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-    let nn = if len > 1e-6 {
-        vec3(n[0] / len, n[1] / len, n[2] / len)
-    } else {
-        vec3(0.0, 1.0, 0.0)
-    };
+    let nn = if len > 1e-6 { vec3(n[0] / len, n[1] / len, n[2] / len) } else { vec3(0.0, 1.0, 0.0) };
     RtVertex { pos_oct: vec4(pos[0], pos[1], pos[2], asfloat(oct_encode(nn))) }
 }
 
@@ -1753,12 +1696,60 @@ fn push_box(
     let [cx, cy, cz] = center;
     let [hx, hy, hz] = half;
     let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
-        ([0.0, 1.0, 0.0], [[cx - hx, cy + hy, cz - hz], [cx - hx, cy + hy, cz + hz], [cx + hx, cy + hy, cz + hz], [cx + hx, cy + hy, cz - hz]]),
-        ([0.0, -1.0, 0.0], [[cx - hx, cy - hy, cz + hz], [cx - hx, cy - hy, cz - hz], [cx + hx, cy - hy, cz - hz], [cx + hx, cy - hy, cz + hz]]),
-        ([0.0, 0.0, 1.0], [[cx - hx, cy - hy, cz + hz], [cx + hx, cy - hy, cz + hz], [cx + hx, cy + hy, cz + hz], [cx - hx, cy + hy, cz + hz]]),
-        ([0.0, 0.0, -1.0], [[cx + hx, cy - hy, cz - hz], [cx - hx, cy - hy, cz - hz], [cx - hx, cy + hy, cz - hz], [cx + hx, cy + hy, cz - hz]]),
-        ([1.0, 0.0, 0.0], [[cx + hx, cy - hy, cz + hz], [cx + hx, cy - hy, cz - hz], [cx + hx, cy + hy, cz - hz], [cx + hx, cy + hy, cz + hz]]),
-        ([-1.0, 0.0, 0.0], [[cx - hx, cy - hy, cz - hz], [cx - hx, cy - hy, cz + hz], [cx - hx, cy + hy, cz + hz], [cx - hx, cy + hy, cz - hz]]),
+        (
+            [0.0, 1.0, 0.0],
+            [
+                [cx - hx, cy + hy, cz - hz],
+                [cx - hx, cy + hy, cz + hz],
+                [cx + hx, cy + hy, cz + hz],
+                [cx + hx, cy + hy, cz - hz],
+            ],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [
+                [cx - hx, cy - hy, cz + hz],
+                [cx - hx, cy - hy, cz - hz],
+                [cx + hx, cy - hy, cz - hz],
+                [cx + hx, cy - hy, cz + hz],
+            ],
+        ),
+        (
+            [0.0, 0.0, 1.0],
+            [
+                [cx - hx, cy - hy, cz + hz],
+                [cx + hx, cy - hy, cz + hz],
+                [cx + hx, cy + hy, cz + hz],
+                [cx - hx, cy + hy, cz + hz],
+            ],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [
+                [cx + hx, cy - hy, cz - hz],
+                [cx - hx, cy - hy, cz - hz],
+                [cx - hx, cy + hy, cz - hz],
+                [cx + hx, cy + hy, cz - hz],
+            ],
+        ),
+        (
+            [1.0, 0.0, 0.0],
+            [
+                [cx + hx, cy - hy, cz + hz],
+                [cx + hx, cy - hy, cz - hz],
+                [cx + hx, cy + hy, cz - hz],
+                [cx + hx, cy + hy, cz + hz],
+            ],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [
+                [cx - hx, cy - hy, cz - hz],
+                [cx - hx, cy - hy, cz + hz],
+                [cx - hx, cy + hy, cz + hz],
+                [cx - hx, cy + hy, cz - hz],
+            ],
+        ),
     ];
     for (n, corners) in faces {
         let lb = mesh_offset(verts.len())? - base_v;
@@ -1894,61 +1885,16 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Re
     push_box(verts, idxs, v0, [0.0, 1.56, 2.38], [0.22, 0.36, 0.20])?;
 
     // 4. Angled Carved Bowsprit Spar pointing forward & up over the bow (`-Z`)!
-    push_tapered_cyl(
-        verts,
-        idxs,
-        v0,
-        vec3(0.0, 1.32, -4.15),
-        vec3(0.0, 2.42, -7.85),
-        0.16,
-        0.075,
-        8,
-    )?;
+    push_tapered_cyl(verts, idxs, v0, vec3(0.0, 1.32, -4.15), vec3(0.0, 2.42, -7.85), 0.16, 0.075, 8)?;
 
     // 5. Tall Tapered Mainmast + Crow's Nest Basket + Horizontal Yardarm + Lower Boom!
-    push_tapered_cyl(
-        verts,
-        idxs,
-        v0,
-        vec3(0.0, 0.55, -0.45),
-        vec3(0.0, 10.2, -0.45),
-        0.24,
-        0.10,
-        10,
-    )?;
+    push_tapered_cyl(verts, idxs, v0, vec3(0.0, 0.55, -0.45), vec3(0.0, 10.2, -0.45), 0.24, 0.10, 10)?;
     // Horizontal Yardarm (`y = 6.75`, `z = -0.68`, spans `x = -3.2 .. +3.2`)
-    push_tapered_cyl(
-        verts,
-        idxs,
-        v0,
-        vec3(-3.25, 6.75, -0.68),
-        vec3(3.25, 6.75, -0.68),
-        0.08,
-        0.08,
-        8,
-    )?;
+    push_tapered_cyl(verts, idxs, v0, vec3(-3.25, 6.75, -0.68), vec3(3.25, 6.75, -0.68), 0.08, 0.08, 8)?;
     // Lower Boom spar (`y = 2.48`, `z = -0.68`)
-    push_tapered_cyl(
-        verts,
-        idxs,
-        v0,
-        vec3(-2.75, 2.48, -0.68),
-        vec3(2.75, 2.48, -0.68),
-        0.07,
-        0.07,
-        8,
-    )?;
+    push_tapered_cyl(verts, idxs, v0, vec3(-2.75, 2.48, -0.68), vec3(2.75, 2.48, -0.68), 0.07, 0.07, 8)?;
     // Crow's Nest wooden basket at `y = 7.85`
-    push_tapered_cyl(
-        verts,
-        idxs,
-        v0,
-        vec3(0.0, 7.62, -0.45),
-        vec3(0.0, 8.28, -0.45),
-        0.54,
-        0.64,
-        12,
-    )?;
+    push_tapered_cyl(verts, idxs, v0, vec3(0.0, 7.62, -0.45), vec3(0.0, 8.28, -0.45), 0.54, 0.64, 12)?;
     push_box(verts, idxs, v0, [0.0, 7.60, -0.45], [0.52, 0.07, 0.52])?;
 
     // 6. Masthead Crimson Pennant Flag waving aft (`+Z`) at top of mainmast!
@@ -2052,16 +1998,8 @@ fn build_pirate_cannon(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result
 
     // 1. Lathe-turned tapered cannon barrel centered at `y = 0.24` (`z = +0.65` breech -> `-1.05` muzzle!)
     let profile: [(f32, f32); 10] = [
-        (0.72, 0.06),
-        (0.60, 0.11),
-        (0.54, 0.23),
-        (0.32, 0.22),
-        (0.28, 0.25),
-        (-0.15, 0.19),
-        (-0.20, 0.21),
-        (-0.88, 0.155),
-        (-0.98, 0.205),
-        (-1.05, 0.165),
+        (0.72, 0.06), (0.60, 0.11), (0.54, 0.23), (0.32, 0.22), (0.28, 0.25), (-0.15, 0.19), (-0.20, 0.21),
+        (-0.88, 0.155), (-0.98, 0.205), (-1.05, 0.165),
     ];
     const RAD_S: u32 = 14;
     for &(pz, pr) in &profile {
@@ -2144,9 +2082,7 @@ fn build_palm_tree(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<Mes
 
     // 1. Curved leaning segmented trunk (`y = 0.0 -> 4.95`, curving toward `+X = 0.82`)
     const TRUNK_SEGS: u8 = 8;
-    let trunk_center = |t: f32| -> Vec3 {
-        vec3(0.82 * (t * t * 0.7 + t * 0.3), t * 4.95, 0.14 * (t * PI).sin())
-    };
+    let trunk_center = |t: f32| -> Vec3 { vec3(0.82 * (t * t * 0.7 + t * 0.3), t * 4.95, 0.14 * (t * PI).sin()) };
     for s in 0..TRUNK_SEGS {
         let t0 = f32::from(s) / f32::from(TRUNK_SEGS);
         let t1 = f32::from(s + 1) / f32::from(TRUNK_SEGS);
@@ -2192,10 +2128,7 @@ fn build_palm_tree(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<Mes
 }
 
 /// Mesh 6 — Smooth UV Sphere (`20 x 12`) reused for flying iron cannonballs, explosions & lanterns!
-fn build_uv_sphere(
-    verts: &mut Vec<RtVertex>,
-    idxs: &mut Vec<u32>,
-) -> Result<MeshRange, String> {
+fn build_uv_sphere(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<MeshRange, String> {
     const SEG_U: u32 = 20;
     const SEG_V: u32 = 12;
     let v0 = mesh_offset(verts.len())?;
@@ -2247,13 +2180,7 @@ struct ShipBuoyancy {
 
 /// Evaluates TRUE 4-point naval buoyancy directly on the exact symbolic `caribbean_ocean` surface
 /// (bow `+4.2m`, stern `-4.2m`, port `-1.8m`, starboard `+1.8m`) + cross-check with `grad_caribbean_ocean_p`!
-fn eval_ship_buoyancy(
-    pos_xz: Vec2,
-    yaw: f32,
-    scale: f32,
-    turn_heel: f32,
-    time: f32,
-) -> ShipBuoyancy {
+fn eval_ship_buoyancy(pos_xz: Vec2, yaw: f32, scale: f32, turn_heel: f32, time: f32) -> ShipBuoyancy {
     let fwd = vec2(yaw.sin(), -yaw.cos());
     let right = vec2(yaw.cos(), yaw.sin());
     let l_half = 4.2 * scale;
@@ -2271,14 +2198,9 @@ fn eval_ship_buoyancy(
     let g_mid = grad_caribbean_ocean_p(vec3(pos_xz.x, pos_xz.y, time));
 
     let avg_y = (h_bow + h_stern + h_port + h_stbd) * 0.25;
-    let pitch = ((h_bow - h_stern) / (2.0 * l_half)).atan() * 0.85
-        + (g_mid.x * fwd.x + g_mid.y * fwd.y) * 0.15;
+    let pitch = ((h_bow - h_stern) / (2.0 * l_half)).atan() * 0.85 + (g_mid.x * fwd.x + g_mid.y * fwd.y) * 0.15;
     let roll = ((h_port - h_stbd) / (2.0 * w_half)).atan() * 0.85 + turn_heel;
-    ShipBuoyancy {
-        y: avg_y + 0.08 * scale,
-        pitch: pitch.clamp(-0.32, 0.32),
-        roll: roll.clamp(-0.42, 0.42),
-    }
+    ShipBuoyancy { y: avg_y + 0.08 * scale, pitch: pitch.clamp(-0.32, 0.32), roll: roll.clamp(-0.42, 0.42) }
 }
 
 #[derive(Clone, Copy)]
@@ -2327,11 +2249,11 @@ struct PalmTreePlacement {
 fn build_island_chests() -> [(Vec3, bool); 5] {
     // Place 1 ornate Gold Treasure Chest on the sunlit golden sandy beach of each island!
     let offsets: [(f32, f32); 5] = [
-        (-10.5, 6.8),  // Smuggler's Cove beach facing the spawn sea!
-        (10.8, 6.2),   // Golden Sandbar facing center sea
-        (-9.6, -7.8),  // Skull Spire south cove
-        (10.5, -6.8),  // Emerald Lagoon east sandbar
-        (-2.5, 11.4),  // Captain's Reef south beach facing origin!
+        (-10.5, 6.8), // Smuggler's Cove beach facing the spawn sea!
+        (10.8, 6.2),  // Golden Sandbar facing center sea
+        (-9.6, -7.8), // Skull Spire south cove
+        (10.5, -6.8), // Emerald Lagoon east sandbar
+        (-2.5, 11.4), // Captain's Reef south beach facing origin!
     ];
     let mut out = [(Vec3::splat(0.0), false); 5];
     for i in 0..5 {
@@ -2428,17 +2350,11 @@ fn build_skeleton_galleons() -> [SkeletonGalleon; 3] {
 }
 
 fn alloc_hdr_texture(metal: &MetalDevice, w: u32, h: u32) -> Result<MetalTexture2d, String> {
-    metal
-        .new_texture_2d(w, h, MetalTexFormat::Rgba16Float)
-        .map_err(|e| format!("hdr_tex alloc ({w}x{h}) failed: {e}"))
+    metal.new_texture_2d(w, h, MetalTexFormat::Rgba16Float).map_err(|e| format!("hdr_tex alloc ({w}x{h}) failed: {e}"))
 }
 
 fn format_gold(g: u32) -> String {
-    if g >= 1000 {
-        format!("{},{:03}", g / 1000, g % 1000)
-    } else {
-        format!("{g}")
-    }
+    if g >= 1000 { format!("{},{:03}", g / 1000, g % 1000) } else { format!("{g}") }
 }
 
 fn run() -> Result<(), String> {
@@ -2463,8 +2379,7 @@ fn run() -> Result<(), String> {
 
     // 1. Compile pure-Rust Shader IR -> Metal 3.2 MSL + synthesize exact symbolic ocean & island gradients!
     let mut msl_src = String::with_capacity(64 * 1024);
-    emit_msl(&SEA_SHADER_MODULE, &mut msl_src)
-        .map_err(|e| format!("Rust -> MSL emission failed: {e}"))?;
+    emit_msl(&SEA_SHADER_MODULE, &mut msl_src).map_err(|e| format!("Rust -> MSL emission failed: {e}"))?;
 
     let mut diff_msl = String::with_capacity(12 * 1024);
     emit_msl_symbolic_grad(&caribbean_ocean::IR, "p", &mut diff_msl)
@@ -2483,9 +2398,7 @@ fn run() -> Result<(), String> {
 
     let kernel_world = metal
         .compile_msl_with_version(&msl_src, sea_world_pass::ENTRY.name, MetalLanguageVersion::V3_2)
-        .map_err(|e| {
-            format!("Metal 3.2 sea_world_pass compile failed: {e}\n--- emitted MSL ---\n{msl_src}")
-        })?;
+        .map_err(|e| format!("Metal 3.2 sea_world_pass compile failed: {e}\n--- emitted MSL ---\n{msl_src}"))?;
     let kernel_present = metal
         .compile_msl_with_version(&msl_src, sea_present_pass::ENTRY.name, MetalLanguageVersion::V3_2)
         .map_err(|e| format!("Metal 3.2 sea_present_pass compile failed: {e}"))?;
@@ -2504,33 +2417,28 @@ fn run() -> Result<(), String> {
     let meshes = [m_hull, m_sail, m_wheel, m_cannon, m_chest, m_palm, m_sphere];
 
     let vtx_stride = core::mem::size_of::<RtVertex>();
-    let vtx_buf: MetalBuf<RtVertex> = metal
-        .new_typed_buffer_from_slice(&vertices)
-        .map_err(|e| format!("vertex buffer alloc failed: {e}"))?;
-    let idx_buf: MetalBuf<u32> = metal
-        .new_typed_buffer_from_slice(&indices)
-        .map_err(|e| format!("index buffer alloc failed: {e}"))?;
-    let mesh_buf: MetalBuf<MeshRange> = metal
-        .new_typed_buffer_from_slice(&meshes)
-        .map_err(|e| format!("mesh buffer alloc failed: {e}"))?;
+    let vtx_buf: MetalBuf<RtVertex> =
+        metal.new_typed_buffer_from_slice(&vertices).map_err(|e| format!("vertex buffer alloc failed: {e}"))?;
+    let idx_buf: MetalBuf<u32> =
+        metal.new_typed_buffer_from_slice(&indices).map_err(|e| format!("index buffer alloc failed: {e}"))?;
+    let mesh_buf: MetalBuf<MeshRange> =
+        metal.new_typed_buffer_from_slice(&meshes).map_err(|e| format!("mesh buffer alloc failed: {e}"))?;
 
     let build_blas = |mr: MeshRange| -> Result<(MetalAccelStruct, usize), String> {
         let tris = to_usize(mr.offsets.z);
         let i_start = to_usize(mr.offsets.y);
-        let mesh_indices = tris.checked_mul(3)
+        let mesh_indices = tris
+            .checked_mul(3)
             .and_then(|n| indices.get(i_start..)?.get(..n))
             .ok_or_else(|| format!("invalid BLAS index range at {i_start} for {tris} triangles"))?;
         let v_start = to_usize(mr.offsets.x);
         let max_v = to_usize(*mesh_indices.iter().max().ok_or("empty BLAS mesh")?);
-        let mesh_vertices = vertices.get(v_start..)
+        let mesh_vertices = vertices
+            .get(v_start..)
             .and_then(|vs| vs.get(..=max_v))
             .ok_or_else(|| format!("invalid BLAS vertex {max_v} relative to {v_start}"))?;
-        let vb = metal
-            .new_typed_buffer_from_slice(mesh_vertices)
-            .map_err(|e| format!("BLAS vb alloc failed: {e}"))?;
-        let ib = metal
-            .new_typed_buffer_from_slice(mesh_indices)
-            .map_err(|e| format!("BLAS ib alloc failed: {e}"))?;
+        let vb = metal.new_typed_buffer_from_slice(mesh_vertices).map_err(|e| format!("BLAS vb alloc failed: {e}"))?;
+        let ib = metal.new_typed_buffer_from_slice(mesh_indices).map_err(|e| format!("BLAS ib alloc failed: {e}"))?;
         metal
             .build_compacted_triangle_blas(vb.raw_buffer_ref(), vtx_stride, ib.raw_buffer_ref(), tris)
             .map_err(|e| format!("build_compacted_triangle_blas failed: {e}"))
@@ -2543,15 +2451,7 @@ fn run() -> Result<(), String> {
     let (blas_chest, raw_4) = build_blas(m_chest)?;
     let (blas_palm, raw_5) = build_blas(m_palm)?;
     let (blas_sphere, raw_6) = build_blas(m_sphere)?;
-    let blas_refs = [
-        &blas_hull,
-        &blas_sail,
-        &blas_wheel,
-        &blas_cannon,
-        &blas_chest,
-        &blas_palm,
-        &blas_sphere,
-    ];
+    let blas_refs = [&blas_hull, &blas_sail, &blas_wheel, &blas_cannon, &blas_chest, &blas_palm, &blas_sphere];
     let total_raw = [raw_0, raw_1, raw_2, raw_3, raw_4, raw_5, raw_6]
         .into_iter()
         .try_fold(0usize, usize::checked_add)
@@ -2590,9 +2490,7 @@ fn run() -> Result<(), String> {
         acceleration_structure_index: 6,
     };
     for (slot, buffer) in inst_desc_ring.iter_mut().enumerate() {
-        buffer.try_as_mut_slice()
-            .map_err(|e| format!("inst_desc[{slot}] init failed: {e}"))?
-            .fill(hidden_desc);
+        buffer.try_as_mut_slice().map_err(|e| format!("inst_desc[{slot}] init failed: {e}"))?.fill(hidden_desc);
     }
 
     let (tlas0, scratch0) = metal
@@ -2652,13 +2550,9 @@ fn run() -> Result<(), String> {
 
     let mut island_chests = build_island_chests();
     let mut galleons = build_skeleton_galleons();
-    let mut cannonballs = [Cannonball {
-        active: false,
-        from_enemy: false,
-        pos: Vec3::splat(0.0),
-        vel: Vec3::splat(0.0),
-        age: 0.0,
-    }; MAX_CANNONBALLS];
+    let mut cannonballs =
+        [Cannonball { active: false, from_enemy: false, pos: Vec3::splat(0.0), vel: Vec3::splat(0.0), age: 0.0 };
+            MAX_CANNONBALLS];
     let mut puffs = [BlastPuff {
         active: false,
         pos: Vec3::splat(0.0),
@@ -2833,8 +2727,8 @@ fn run() -> Result<(), String> {
             if input.move_back {
                 sail_trim = (sail_trim - 0.65 * dt).clamp(0.0, 1.0);
             }
-            let steer_in = (if input.move_right { 1.0_f32 } else { 0.0 })
-                - (if input.move_left { 1.0_f32 } else { 0.0 });
+            let steer_in =
+                (if input.move_right { 1.0_f32 } else { 0.0 }) - (if input.move_left { 1.0_f32 } else { 0.0 });
             rudder_ang += (steer_in - rudder_ang) * (dt * 4.5).min(1.0);
             wheel_spin += rudder_ang * dt * 4.8;
 
@@ -2877,10 +2771,8 @@ fn run() -> Result<(), String> {
         let cam_pos = if overboard {
             let flat_fwd = vec3(sy, 0.0, -cy);
             let flat_right = vec3(cy, 0.0, sy);
-            let mf = (if input.move_fwd { 1.0_f32 } else { 0.0 })
-                - (if input.move_back { 1.0_f32 } else { 0.0 });
-            let mr = (if input.move_right { 1.0_f32 } else { 0.0 })
-                - (if input.move_left { 1.0_f32 } else { 0.0 });
+            let mf = (if input.move_fwd { 1.0_f32 } else { 0.0 }) - (if input.move_back { 1.0_f32 } else { 0.0 });
+            let mr = (if input.move_right { 1.0_f32 } else { 0.0 }) - (if input.move_left { 1.0_f32 } else { 0.0 });
             let swim_xz = vec2(swimmer_pos.x, swimmer_pos.z);
             let wy = caribbean_ocean(vec3(swim_xz.x, swim_xz.y, sim_time));
             let gh = island_height(swim_xz);
@@ -2935,9 +2827,7 @@ fn run() -> Result<(), String> {
             // Iconic 3rd-Person Chase Sloop Camera orbiting freely 360° around your ship!
             let focus = ship_pos + vec3(0.0, 3.65, 0.0);
             let mut eye = focus - cam_fwd * 15.8 + vec3(0.0, 0.95, 0.0);
-            let min_eye_y = caribbean_ocean(vec3(eye.x, eye.z, sim_time))
-                .max(island_height(vec2(eye.x, eye.z)))
-                + 1.35;
+            let min_eye_y = caribbean_ocean(vec3(eye.x, eye.z, sim_time)).max(island_height(vec2(eye.x, eye.z))) + 1.35;
             if eye.y < min_eye_y {
                 eye.y = min_eye_y;
             }
@@ -3017,13 +2907,7 @@ fn run() -> Result<(), String> {
                     );
                     for cb in &mut cannonballs {
                         if !cb.active {
-                            *cb = Cannonball {
-                                active: true,
-                                from_enemy: true,
-                                pos: g_origin,
-                                vel,
-                                age: 0.0,
-                            };
+                            *cb = Cannonball { active: true, from_enemy: true, pos: g_origin, vel, age: 0.0 };
                             break;
                         }
                     }
@@ -3143,10 +3027,8 @@ fn run() -> Result<(), String> {
                 progress_bits |= 1u32 << (8 + j);
             }
             if g.captain_chest_active {
-                let d_cap = length(vec2(
-                    collect_origin.x - g.captain_chest_pos.x,
-                    collect_origin.z - g.captain_chest_pos.z,
-                ));
+                let d_cap =
+                    length(vec2(collect_origin.x - g.captain_chest_pos.x, collect_origin.z - g.captain_chest_pos.z));
                 if d_cap < collect_rad {
                     g.captain_chest_active = false;
                     gold += 500;
@@ -3228,10 +3110,10 @@ fn run() -> Result<(), String> {
 
         // Populate all 64 Hardware-RT TLAS Instance Descriptors + Material Metadata for this ring slot!
         {
-            let descs = inst_desc_ring[slot].try_as_mut_slice()
-                .map_err(|e| format!("inst_desc[{slot}] mapping failed: {e}"))?;
-            let metas = inst_meta_ring[slot].try_as_mut_slice()
-                .map_err(|e| format!("inst_meta[{slot}] mapping failed: {e}"))?;
+            let descs =
+                inst_desc_ring[slot].try_as_mut_slice().map_err(|e| format!("inst_desc[{slot}] mapping failed: {e}"))?;
+            let metas =
+                inst_meta_ring[slot].try_as_mut_slice().map_err(|e| format!("inst_meta[{slot}] mapping failed: {e}"))?;
             descs.fill(hidden_desc);
             metas.fill(InstanceMeta::default());
 
@@ -3261,44 +3143,119 @@ fn run() -> Result<(), String> {
             };
 
             // 0..6: Player Pirate Sloop (Hull, Billowing Sail, Spinning Helm Wheel, Port/Stbd Cannons, Stern Lantern)
-            put_inst(0, 0, [ship_pos.x, ship_pos.y, ship_pos.z], ship_q, [1.0, 1.0, 1.0], [0.34, 0.20, 0.10], 0.58, [0.0; 3], 0.0, 0);
+            put_inst(
+                0,
+                0,
+                [ship_pos.x, ship_pos.y, ship_pos.z],
+                ship_q,
+                [1.0, 1.0, 1.0],
+                [0.34, 0.20, 0.10],
+                0.58,
+                [0.0; 3],
+                0.0,
+                0,
+            );
 
             let sail_unfurl = 0.14 + 0.86 * sail_trim;
             let sail_billow = 0.24 + 0.88 * sail_trim + 0.06 * (sim_time * 3.8).sin() * sail_trim;
             let sail_pos = ship_pos + quat_rotate(ship_q, vec3(0.0, 6.68, -0.74));
-            put_inst(1, 1, [sail_pos.x, sail_pos.y, sail_pos.z], ship_q, [1.0, sail_unfurl, sail_billow], [0.95, 0.88, 0.72], 0.78, [0.0; 3], 0.0, 1);
+            put_inst(
+                1,
+                1,
+                [sail_pos.x, sail_pos.y, sail_pos.z],
+                ship_q,
+                [1.0, sail_unfurl, sail_billow],
+                [0.95, 0.88, 0.72],
+                0.78,
+                [0.0; 3],
+                0.0,
+                1,
+            );
 
             let wheel_pos = ship_pos + quat_rotate(ship_q, vec3(0.0, 1.92, 2.22));
             let wheel_q = normalize(quat_mul(ship_q, quat_axis_angle(vec3(0.0, 0.0, 1.0), wheel_spin)));
-            put_inst(2, 2, [wheel_pos.x, wheel_pos.y, wheel_pos.z], wheel_q, [0.85, 0.85, 0.85], [0.42, 0.24, 0.11], 0.45, [0.0; 3], 0.0, 0);
+            put_inst(
+                2,
+                2,
+                [wheel_pos.x, wheel_pos.y, wheel_pos.z],
+                wheel_q,
+                [0.85, 0.85, 0.85],
+                [0.42, 0.24, 0.11],
+                0.45,
+                [0.0; 3],
+                0.0,
+                0,
+            );
 
             // Port broadside cannon (faces `-X`, recoils inward when fired!)
             let port_pos = ship_pos + quat_rotate(ship_q, vec3(-1.45 + port_recoil * 0.35, 1.15, -0.35));
             let port_q = normalize(quat_mul(ship_q, quat_axis_angle(vec3(0.0, 1.0, 0.0), PI * 0.5)));
-            put_inst(3, 3, [port_pos.x, port_pos.y, port_pos.z], port_q, [0.92, 0.92, 0.92], [0.14, 0.15, 0.17], 0.24, [0.0; 3], 0.0, 2);
+            put_inst(
+                3,
+                3,
+                [port_pos.x, port_pos.y, port_pos.z],
+                port_q,
+                [0.92, 0.92, 0.92],
+                [0.14, 0.15, 0.17],
+                0.24,
+                [0.0; 3],
+                0.0,
+                2,
+            );
 
             // Starboard broadside cannon (faces `+X`, recoils inward when fired!)
             let stbd_pos = ship_pos + quat_rotate(ship_q, vec3(1.45 - stbd_recoil * 0.35, 1.15, -0.35));
             let stbd_q = normalize(quat_mul(ship_q, quat_axis_angle(vec3(0.0, 1.0, 0.0), -PI * 0.5)));
-            put_inst(4, 3, [stbd_pos.x, stbd_pos.y, stbd_pos.z], stbd_q, [0.92, 0.92, 0.92], [0.14, 0.15, 0.17], 0.24, [0.0; 3], 0.0, 2);
+            put_inst(
+                4,
+                3,
+                [stbd_pos.x, stbd_pos.y, stbd_pos.z],
+                stbd_q,
+                [0.92, 0.92, 0.92],
+                [0.14, 0.15, 0.17],
+                0.24,
+                [0.0; 3],
+                0.0,
+                2,
+            );
 
             // Warm glowing Pirate Sloop stern lantern
             let lant_pos = ship_pos + quat_rotate(ship_q, vec3(0.0, 2.38, 4.48));
-            put_inst(5, 6, [lant_pos.x, lant_pos.y, lant_pos.z], ship_q, [0.22, 0.26, 0.22], [1.0, 0.82, 0.35], 0.1, [3.2, 2.0, 0.55], 0.0, 5);
+            put_inst(
+                5,
+                6,
+                [lant_pos.x, lant_pos.y, lant_pos.z],
+                ship_q,
+                [0.22, 0.26, 0.22],
+                [1.0, 0.82, 0.35],
+                0.1,
+                [3.2, 2.0, 0.55],
+                0.0,
+                5,
+            );
 
             // 6..11: Visibly Stacked Plundered Gold Treasure Chests right on your Sloop's deck (1..5)!
-            let deck_slots: [[f32; 3]; 5] = [
-                [-0.68, 0.68, 0.68],
-                [0.68, 0.68, 0.68],
-                [0.0, 0.68, 0.82],
-                [-0.36, 0.68, -1.55],
-                [0.36, 0.68, -1.55],
-            ];
+            let deck_slots: [[f32; 3]; 5] =
+                [[-0.68, 0.68, 0.68], [0.68, 0.68, 0.68], [0.0, 0.68, 0.82], [-0.36, 0.68, -1.55], [0.36, 0.68, -1.55]];
             for k in 0..5 {
                 if k < to_usize(chests_plundered) {
                     let dp = ship_pos + quat_rotate(ship_q, vec3(deck_slots[k][0], deck_slots[k][1], deck_slots[k][2]));
-                    let dq = normalize(quat_mul(ship_q, quat_axis_angle(vec3(0.0, 1.0, 0.0), f32_from_usize(k) * 0.35 - 0.5)));
-                    put_inst(6 + k, 4, [dp.x, dp.y, dp.z], dq, [0.76, 0.76, 0.76], [0.92, 0.70, 0.22], 0.18, [0.0; 3], 0.0, 3);
+                    let dq = normalize(quat_mul(
+                        ship_q,
+                        quat_axis_angle(vec3(0.0, 1.0, 0.0), f32_from_usize(k) * 0.35 - 0.5),
+                    ));
+                    put_inst(
+                        6 + k,
+                        4,
+                        [dp.x, dp.y, dp.z],
+                        dq,
+                        [0.76, 0.76, 0.76],
+                        [0.92, 0.70, 0.22],
+                        0.18,
+                        [0.0; 3],
+                        0.0,
+                        3,
+                    );
                 }
             }
 
@@ -3312,11 +3269,44 @@ fn run() -> Result<(), String> {
                     let g_pos = vec3(g.pos_xz.x, gb.y - sink_drop, g.pos_xz.y);
                     let g_q = quat_from_ypr(g.yaw, gb.pitch - g.sink_progress * 0.45, gb.roll);
                     let gs = 1.35_f32;
-                    put_inst(base_idx, 0, [g_pos.x, g_pos.y, g_pos.z], g_q, [gs, gs, gs], [0.08, 0.08, 0.10], 0.55, [0.0; 3], 0.0, 6);
+                    put_inst(
+                        base_idx,
+                        0,
+                        [g_pos.x, g_pos.y, g_pos.z],
+                        g_q,
+                        [gs, gs, gs],
+                        [0.08, 0.08, 0.10],
+                        0.55,
+                        [0.0; 3],
+                        0.0,
+                        6,
+                    );
                     let gs_pos = g_pos + quat_rotate(g_q, vec3(0.0, 6.68 * gs, -0.74 * gs));
-                    put_inst(base_idx + 1, 1, [gs_pos.x, gs_pos.y, gs_pos.z], g_q, [gs, gs * 0.96, gs * 1.05], [0.12, 0.06, 0.08], 0.78, [0.0; 3], 1.0, 1);
+                    put_inst(
+                        base_idx + 1,
+                        1,
+                        [gs_pos.x, gs_pos.y, gs_pos.z],
+                        g_q,
+                        [gs, gs * 0.96, gs * 1.05],
+                        [0.12, 0.06, 0.08],
+                        0.78,
+                        [0.0; 3],
+                        1.0,
+                        1,
+                    );
                     let gl_pos = g_pos + quat_rotate(g_q, vec3(0.0, 2.45 * gs, 4.55 * gs));
-                    put_inst(base_idx + 2, 6, [gl_pos.x, gl_pos.y, gl_pos.z], g_q, [0.34, 0.40, 0.34], [0.2, 1.0, 0.6], 0.1, [0.35, 3.4, 1.65], 0.0, 5);
+                    put_inst(
+                        base_idx + 2,
+                        6,
+                        [gl_pos.x, gl_pos.y, gl_pos.z],
+                        g_q,
+                        [0.34, 0.40, 0.34],
+                        [0.2, 1.0, 0.6],
+                        0.1,
+                        [0.35, 3.4, 1.65],
+                        0.0,
+                        5,
+                    );
                 }
             }
 
@@ -3324,7 +3314,18 @@ fn run() -> Result<(), String> {
             for (i, &(c_pos, collected)) in island_chests.iter().enumerate() {
                 if !collected {
                     let cq = quat_axis_angle(vec3(0.0, 1.0, 0.0), f32_from_usize(i) * 1.1 + 0.4);
-                    put_inst(20 + i, 4, [c_pos.x, c_pos.y, c_pos.z], cq, [1.18, 1.18, 1.18], [0.96, 0.74, 0.24], 0.16, [0.0; 3], 0.0, 3);
+                    put_inst(
+                        20 + i,
+                        4,
+                        [c_pos.x, c_pos.y, c_pos.z],
+                        cq,
+                        [1.18, 1.18, 1.18],
+                        [0.96, 0.74, 0.24],
+                        0.16,
+                        [0.0; 3],
+                        0.0,
+                        3,
+                    );
                 }
             }
 
@@ -3332,8 +3333,23 @@ fn run() -> Result<(), String> {
             for (j, g) in galleons.iter().enumerate() {
                 if g.captain_chest_active {
                     let cy = caribbean_ocean(vec3(g.captain_chest_pos.x, g.captain_chest_pos.z, sim_time)) - 0.10;
-                    let cq = quat_from_ypr(sim_time * 0.7 + f32_from_usize(j), 0.12 * (sim_time * 2.0).sin(), 0.12 * (sim_time * 1.7).cos());
-                    put_inst(25 + j, 4, [g.captain_chest_pos.x, cy, g.captain_chest_pos.z], cq, [1.28, 1.28, 1.28], [0.98, 0.78, 0.26], 0.14, [0.15, 0.65, 0.35], 0.0, 3);
+                    let cq = quat_from_ypr(
+                        sim_time * 0.7 + f32_from_usize(j),
+                        0.12 * (sim_time * 2.0).sin(),
+                        0.12 * (sim_time * 1.7).cos(),
+                    );
+                    put_inst(
+                        25 + j,
+                        4,
+                        [g.captain_chest_pos.x, cy, g.captain_chest_pos.z],
+                        cq,
+                        [1.28, 1.28, 1.28],
+                        [0.98, 0.78, 0.26],
+                        0.14,
+                        [0.15, 0.65, 0.35],
+                        0.0,
+                        3,
+                    );
                 }
             }
 
@@ -3341,16 +3357,49 @@ fn run() -> Result<(), String> {
             for (i, palm) in palms.iter().enumerate() {
                 let sway = 0.038 * (sim_time * 1.45 + f32_from_usize(i) * 0.9).sin();
                 let pq = quat_from_ypr(palm.yaw, sway, sway * 0.7);
-                put_inst(28 + i, 5, palm.pos, pq, [palm.scale, palm.scale, palm.scale], [0.22, 0.52, 0.16], 0.62, [0.0; 3], 0.0, 4);
+                put_inst(
+                    28 + i,
+                    5,
+                    palm.pos,
+                    pq,
+                    [palm.scale, palm.scale, palm.scale],
+                    [0.22, 0.52, 0.16],
+                    0.62,
+                    [0.0; 3],
+                    0.0,
+                    4,
+                );
             }
 
             // 46..58: 12 Live Arcing Iron & Fiery Cannonballs!
             for (i, cb) in cannonballs.iter().enumerate() {
                 if cb.active {
                     if cb.from_enemy {
-                        put_inst(46 + i, 6, [cb.pos.x, cb.pos.y, cb.pos.z], hidden_q, [0.36, 0.36, 0.36], [1.0, 0.4, 0.1], 0.2, [3.8, 1.15, 0.22], 0.0, 5);
+                        put_inst(
+                            46 + i,
+                            6,
+                            [cb.pos.x, cb.pos.y, cb.pos.z],
+                            hidden_q,
+                            [0.36, 0.36, 0.36],
+                            [1.0, 0.4, 0.1],
+                            0.2,
+                            [3.8, 1.15, 0.22],
+                            0.0,
+                            5,
+                        );
                     } else {
-                        put_inst(46 + i, 6, [cb.pos.x, cb.pos.y, cb.pos.z], hidden_q, [0.32, 0.32, 0.32], [0.12, 0.13, 0.15], 0.22, [0.85, 0.42, 0.12], 0.0, 2);
+                        put_inst(
+                            46 + i,
+                            6,
+                            [cb.pos.x, cb.pos.y, cb.pos.z],
+                            hidden_q,
+                            [0.32, 0.32, 0.32],
+                            [0.12, 0.13, 0.15],
+                            0.22,
+                            [0.85, 0.42, 0.12],
+                            0.0,
+                            2,
+                        );
                     }
                 }
             }
@@ -3362,7 +3411,18 @@ fn run() -> Result<(), String> {
                     let r = pf.max_radius * (0.28 + 0.72 * frac.sqrt()) * (1.0 - 0.55 * frac * frac);
                     let fade = (1.0 - frac).max(0.0);
                     let ec = [pf.color[0] * fade, pf.color[1] * fade, pf.color[2] * fade];
-                    put_inst(58 + i, 6, [pf.pos.x, pf.pos.y + frac * 1.4, pf.pos.z], hidden_q, [r, r, r], pf.color, 0.5, ec, 0.0, 5);
+                    put_inst(
+                        58 + i,
+                        6,
+                        [pf.pos.x, pf.pos.y + frac * 1.4, pf.pos.z],
+                        hidden_q,
+                        [r, r, r],
+                        pf.color,
+                        0.5,
+                        ec,
+                        0.0,
+                        5,
+                    );
                 }
             }
         }
@@ -3386,9 +3446,11 @@ fn run() -> Result<(), String> {
         let is_underwater_f = if cam_pos.y < cam_water_y { 1.0_f32 } else { 0.0 };
         let aspect = to_f32(w) / to_f32(h);
 
-        let root = root_ring[slot].try_as_mut_slice()
+        let root = root_ring[slot]
+            .try_as_mut_slice()
             .map_err(|e| format!("root_ring[{slot}] mapping failed: {e}"))?
-            .first_mut().ok_or("empty frame root buffer")?;
+            .first_mut()
+            .ok_or("empty frame root buffer")?;
         *root = SeaFrameRoot {
             cam_pos: vec4(cam_pos.x, cam_pos.y, cam_pos.z, 0.56),
             cam_right: vec4(cam_right.x, cam_right.y, cam_right.z, aspect),
@@ -3492,7 +3554,9 @@ fn run() -> Result<(), String> {
         }
 
         if smoke_frames > 0 && total_frames >= smoke_frames {
-            println!("SEA OF BLAZE smoke test complete ({total_frames} live hybrid hardware-RT + symbolic frames rendered).");
+            println!(
+                "SEA OF BLAZE smoke test complete ({total_frames} live hybrid hardware-RT + symbolic frames rendered)."
+            );
             break;
         }
     }

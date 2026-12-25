@@ -13,19 +13,27 @@ const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
     flags: &[
         cli::FlagSpec { long: "blake3", help: "BLAKE3, which is also the default", .. },
         cli::FlagSpec { long: "sha256", help: "SHA-256", .. },
-        cli::FlagSpec { long: "check", short: Some('c'), help: "read lists of checksums and check the files they name", .. },
+        cli::FlagSpec {
+            long: "check",
+            short: Some('c'),
+            help: "read lists of checksums and check the files they name",
+            ..
+        },
         cli::FlagSpec { long: "tag", help: "name the algorithm in each line", .. },
         cli::FlagSpec { long: "binary", short: Some('b'), help: "mark each name with `*`", .. },
-        cli::FlagSpec { long: "zero", short: Some('z'), help: "end each line with a zero byte, and escape no name", .. },
+        cli::FlagSpec {
+            long: "zero",
+            short: Some('z'),
+            help: "end each line with a zero byte, and escape no name",
+            ..
+        },
         cli::FlagSpec { long: "quiet", short: Some('q'), help: "with -c: say nothing of files that are right", .. },
         cli::FlagSpec { long: "status", help: "with -c: say nothing, the exit status says it", .. },
         cli::FlagSpec { long: "strict", help: "with -c: a line that is no checksum is a failure", .. },
         cli::FlagSpec { long: "warn", short: Some('w'), help: "with -c: say which lines are no checksums", .. },
         cli::FlagSpec { long: "ignore-missing", help: "with -c: pass over files that are not there", .. },
     ],
-    opts: &[cli::OptSpec {
-        long: "algorithm", short: Some('a'), value_name: "NAME", help: "blake3 or sha256", ..
-    }],
+    opts: &[cli::OptSpec { long: "algorithm", short: Some('a'), value_name: "NAME", help: "blake3 or sha256", .. }],
     positionals: &[cli::PositionalSpec { name: "FILE", multiple: true, help: "a file; `-` is the standard input", .. }],
     after_help: "A list is what this program, sha256sum or b3sum printed. A line with a tag names its own algorithm.",
     ..
@@ -69,7 +77,8 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
             good &= checker.list(name, &mut out)?;
         }
     } else {
-        let style = lines::Style { tagged: matches.flag("tag"), binary: matches.flag("binary"), zero: matches.flag("zero") };
+        let style =
+            lines::Style { tagged: matches.flag("tag"), binary: matches.flag("binary"), zero: matches.flag("zero") };
         for name in names {
             match tool::open(Some(name)).and_then(|file| checksum::sum(algorithm, move file)) {
                 Ok(sum) => out.put(lines::write(algorithm, sum, name, style).as_bytes())?,
@@ -147,7 +156,13 @@ impl Checker<'_> {
     }
 
     /// The outer error is one of writing, the inner one of reading the list.
-    fn entries(self, name: &str, shown: &str, tally: &mut Tally, out: &mut Gather<StdoutLock<'_>>) -> Result<Result<()>> {
+    fn entries(
+        self,
+        name: &str,
+        shown: &str,
+        tally: &mut Tally,
+        out: &mut Gather<StdoutLock<'_>>,
+    ) -> Result<Result<()>> {
         let mut pieces = match tool::open(Some(name)) {
             Ok(file) => Pieces::new(move file),
             Err(error) => return Ok(Err(error)),

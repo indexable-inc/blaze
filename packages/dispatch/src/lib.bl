@@ -47,7 +47,9 @@ pub unsafe fn enqueue_main(block: Object, delay: core::time::Duration) -> Result
 }
 
 pub struct Gate(core::ptr::NonNull<core::ffi::c_void>);
-pub struct Permit { gate: Gate }
+pub struct Permit {
+    gate: Gate,
+}
 
 #[derive(Debug)]
 pub struct WaitError(pub isize);

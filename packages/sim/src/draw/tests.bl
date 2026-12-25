@@ -2,10 +2,7 @@
 //! draw's plain behaviour. Each invariant's check also runs on a planted wrong draw defined
 //! here, since the draws have no state to plant a bug in.
 
-#![expect(
-    blaze::error_debug,
-    reason = "a test's failure message shows the values it compared as they are"
-)]
+#![expect(blaze::error_debug, reason = "a test's failure message shows the values it compared as they are")]
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,20 +26,14 @@ const CALM: &[Calm] = &[
     ("text from 0 is empty", |t: &Tape| t.text(0..=8, "text").is_empty()),
     ("text from 2 is two spaces", |t: &Tape| t.text(2..=8, "text") == "  "),
     ("text_from from 0 is empty", |t: &Tape| t.text_from("qrs", 0..=3, "text_from").is_empty()),
-    ("text_from from 3 is the first letter thrice", |t: &Tape| {
-        t.text_from("qrs", 3..=5, "text_from") == "qqq"
-    }),
+    ("text_from from 3 is the first letter thrice", |t: &Tape| t.text_from("qrs", 3..=5, "text_from") == "qqq"),
     ("f64 is 0.0", |t: &Tape| t.f64("f64").to_bits() == 0.0f64.to_bits()),
     ("f64_finite is 0.0", |t: &Tape| t.f64_finite("f64_finite").to_bits() == 0.0f64.to_bits()),
-    ("f64_in is its start", |t: &Tape| {
-        t.f64_in(-2.5..=7.0, "f64_in").to_bits() == (-2.5f64).to_bits()
-    }),
+    ("f64_in is its start", |t: &Tape| t.f64_in(-2.5..=7.0, "f64_in").to_bits() == (-2.5f64).to_bits()),
     ("f64_in of one value is it", |t: &Tape| t.f64_in(1.0..=1.0, "f64_in") == 1.0),
     ("f32 is 0.0", |t: &Tape| t.f32("f32").to_bits() == 0.0f32.to_bits()),
     ("f32_finite is 0.0", |t: &Tape| t.f32_finite("f32_finite").to_bits() == 0.0f32.to_bits()),
-    ("f32_in is its start", |t: &Tape| {
-        t.f32_in(-2.5..=7.0, "f32_in").to_bits() == (-2.5f32).to_bits()
-    }),
+    ("f32_in is its start", |t: &Tape| t.f32_in(-2.5..=7.0, "f32_in").to_bits() == (-2.5f32).to_bits()),
     ("u128 is 0", |t: &Tape| t.u128("u128") == 0),
     ("i128 is 0", |t: &Tape| t.i128("i128") == 0),
     ("weighted is the first with a weight", |t: &Tape| t.weighted(&[0, 0, 4, 1], "weighted") == 2),
@@ -54,8 +45,7 @@ const CALM: &[Calm] = &[
         )
     }),
     ("btree_map from 1 is 0 to 0", |t: &Tape| {
-        t.btree_map(1..=5, "map", |t| t.int::<u8>("key"), |t| t.int::<u8>("value"))
-            == Ok(BTreeMap::from([(0, 0)]))
+        t.btree_map(1..=5, "map", |t| t.int::<u8>("key"), |t| t.int::<u8>("value")) == Ok(BTreeMap::from([(0, 0)]))
     }),
     ("any u64 is 0", |t: &Tape| t.any::<u64>("any") == 0),
 ];
@@ -144,10 +134,7 @@ fn replays(seed: u64, mix: fn(&Tape) -> Vec<u64>) -> Result<(), String> {
         return Err(format!("seed {seed}: drew {first:?}, replayed {again:?}"));
     }
     if replayed.clamped != 0 || replayed.unused != 0 {
-        return Err(format!(
-            "seed {seed}: the replay clamped {} and left {} unused",
-            replayed.clamped, replayed.unused
-        ));
+        return Err(format!("seed {seed}: the replay clamped {} and left {} unused", replayed.clamped, replayed.unused));
     }
     if replayed.choices != recorded.choices {
         return Err(format!("seed {seed}: the replay recorded other choices"));
@@ -195,9 +182,7 @@ fn finite_and_in(what: &str, x: f64, range: Option<(f64, f64)>) -> Result<(), St
         return Err(format!("{what} gave {x:?}, which is not finite"));
     }
     match range {
-        Some((lo, hi)) if !(lo <= x && x <= hi) => {
-            Err(format!("{what} gave {x:?}, outside {lo:?}..={hi:?}"))
-        }
+        Some((lo, hi)) if !(lo <= x && x <= hi) => Err(format!("{what} gave {x:?}, outside {lo:?}..={hi:?}")),
         Some(_) | None => Ok(()),
     }
 }
@@ -214,9 +199,9 @@ fn reaches_both_ends(lo: f64, hi: f64, draw: impl Fn(&Tape) -> f64) -> Result<()
     }
     match (low, high) {
         (true, true) => Ok(()),
-        (false, false) | (false, true) | (true, false) => Err(format!(
-            "in 2,000 draws over {lo:?}..={hi:?}: start reached {low}, end reached {high}"
-        )),
+        (false, false) | (false, true) | (true, false) => {
+            Err(format!("in 2,000 draws over {lo:?}..={hi:?}: start reached {low}, end reached {high}"))
+        }
     }
 }
 
@@ -232,11 +217,7 @@ fn floats_stay_finite_and_in_range() {
         finite_and_in("f64_in", t.f64_in(lo..=hi, "in"), Some((lo, hi)))?;
         let (a, b) = (t.f32_finite("a"), t.f32_finite("b"));
         let (lo, hi) = (a.min(b), a.max(b));
-        finite_and_in(
-            "f32_in",
-            f64::from(t.f32_in(lo..=hi, "in")),
-            Some((f64::from(lo), f64::from(hi))),
-        )?;
+        finite_and_in("f32_in", f64::from(t.f32_in(lo..=hi, "in")), Some((f64::from(lo), f64::from(hi))))?;
         Ok(())
     });
     if let Err(error) = reaches_both_ends(-1.5, 3.25, |t| t.f64_in(-1.5..=3.25, "in")) {
@@ -287,12 +268,7 @@ struct Seen {
 
 impl Seen {
     fn all(&self) -> bool {
-        self.nan
-            && self.infinity
-            && self.neg_infinity
-            && self.zero
-            && self.neg_zero
-            && self.subnormal
+        self.nan && self.infinity && self.neg_infinity && self.zero && self.neg_zero && self.subnormal
     }
 }
 
@@ -436,10 +412,7 @@ fn btree_map_has_a_size_in_its_sizes() {
 #[test]
 fn btree_map_refuses_when_keys_cannot_be_distinct() {
     let result = Tape::seeded(1).btree_map(2..=2, "m", |_| 0u8, |t| t.bool("v"));
-    assert_eq!(
-        result,
-        Err(crate::draw::MapError::DuplicateKeys { label: "m", entries: 1, attempts: 64 })
-    );
+    assert_eq!(result, Err(crate::draw::MapError::DuplicateKeys { label: "m", entries: 1, attempts: 64 }));
 }
 
 #[test]

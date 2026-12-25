@@ -1,56 +1,64 @@
 use super::*;
 
-const SAMPLE:Panel = Panel {
-    width:Length::nm(560_000_000), height:Length::nm(380_000_000),
-    thickness:Length::nm(36_000_000), rim:Length::nm(35_000_000),
-    slope:Length::nm(25_000_000), rise:Length::nm(15_000_000),
+const SAMPLE: Panel = Panel {
+    width: Length::nm(560_000_000),
+    height: Length::nm(380_000_000),
+    thickness: Length::nm(36_000_000),
+    rim: Length::nm(35_000_000),
+    slope: Length::nm(25_000_000),
+    rise: Length::nm(15_000_000),
 };
 
 #[test]
 fn watertight_panel_has_outward_normals_and_a_recessed_bevel() {
-    let mut vertices = [Vec3::ZERO;SAMPLE.vertices()];
+    let mut vertices = [Vec3::ZERO; SAMPLE.vertices()];
     let mut count = 0;
     let mut bevel = 0;
-    let emitted = SAMPLE.triangles(|p,n,surface| {
-        vertices[count] = p;
-        assert!((n.length()-1.0).abs()<1e-12);
-        if count%3==2 {
-            let a = vertices[count-2];
-            let b = vertices[count-1];
-            assert!((b-a).cross(p-a).dot(n)>0.0);
-        }
-        let radial = p.x*n.x+p.y*n.y;
-        match surface {
-            Surface::Back => assert!(p.z==0.0 && n.z<0.0),
-            Surface::Edge => assert!(radial>0.0 && n.z==0.0),
-            Surface::Rebate => assert!(radial<0.0 && n.z==0.0),
-            Surface::Face | Surface::Rim => assert!(p.z==SAMPLE.thickness.as_m() && n.z>0.0),
-            Surface::Bevel => {
-                assert!(radial>0.0 && n.z>0.0);
-                assert!(((p.z-0.021).abs()<1e-12) || ((p.z-0.036).abs()<1e-12));
-                bevel += 1;
+    let emitted = SAMPLE
+        .triangles(|p, n, surface| {
+            vertices[count] = p;
+            assert!((n.length() - 1.0).abs() < 1e-12);
+            if count % 3 == 2 {
+                let a = vertices[count - 2];
+                let b = vertices[count - 1];
+                assert!((b - a).cross(p - a).dot(n) > 0.0);
             }
-        }
-        count += 1;
-    }).unwrap();
-    assert_eq!(count,emitted);
-    assert_eq!(emitted,vertices.len());
-    assert_eq!(bevel,24);
-    let next = |i:usize| if i%3==2 { i-2 } else { i+1 };
+            let radial = p.x * n.x + p.y * n.y;
+            match surface {
+                Surface::Back => assert!(p.z == 0.0 && n.z < 0.0),
+                Surface::Edge => assert!(radial > 0.0 && n.z == 0.0),
+                Surface::Rebate => assert!(radial < 0.0 && n.z == 0.0),
+                Surface::Face | Surface::Rim => assert!(p.z == SAMPLE.thickness.as_m() && n.z > 0.0),
+                Surface::Bevel => {
+                    assert!(radial > 0.0 && n.z > 0.0);
+                    assert!(((p.z - 0.021).abs() < 1e-12) || ((p.z - 0.036).abs() < 1e-12));
+                    bevel += 1;
+                }
+            }
+            count += 1;
+        })
+        .unwrap();
+    assert_eq!(count, emitted);
+    assert_eq!(emitted, vertices.len());
+    assert_eq!(bevel, 24);
+    let next = |i: usize| if i % 3 == 2 { i - 2 } else { i + 1 };
     for i in 0..count {
-        assert_eq!((0..count).filter(|&j| vertices[i]==vertices[next(j)] && vertices[next(i)]==vertices[j]).count(),1);
+        assert_eq!(
+            (0..count).filter(|&j| vertices[i] == vertices[next(j)] && vertices[next(i)] == vertices[j]).count(),
+            1
+        );
     }
 }
 
 #[test]
 fn reject_collapsed_rims_and_through_cuts_before_emitting() {
-    for (panel,error) in [
-        (Panel { slope:Length::ZERO,..SAMPLE },Error::NonPositive),
-        (Panel { height:Length::mm(-1.0),..SAMPLE },Error::NonPositive),
-        (Panel { rise:SAMPLE.thickness,..SAMPLE },Error::ThroughBack),
-        (Panel { width:Length::mm(100.0),..SAMPLE },Error::NoField),
-        (Panel { rim:Length::mm(170.0),..SAMPLE },Error::NoField),
+    for (panel, error) in [
+        (Panel { slope: Length::ZERO, ..SAMPLE }, Error::NonPositive),
+        (Panel { height: Length::mm(-1.0), ..SAMPLE }, Error::NonPositive),
+        (Panel { rise: SAMPLE.thickness, ..SAMPLE }, Error::ThroughBack),
+        (Panel { width: Length::mm(100.0), ..SAMPLE }, Error::NoField),
+        (Panel { rim: Length::mm(170.0), ..SAMPLE }, Error::NoField),
     ] {
-        assert_eq!(panel.triangles(|_,_,_| panic!()),Err(error));
+        assert_eq!(panel.triangles(|_, _, _| panic!()), Err(error));
     }
 }

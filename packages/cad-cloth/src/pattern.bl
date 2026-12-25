@@ -18,9 +18,9 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_text::Writes;
 use blaze_units::Length;
 
-use crate::{BytePut, MAX_ELEMENTS, Scratch};
 use crate::fabric::Fabric;
 use crate::grain::FabricGrain;
+use crate::{BytePut, MAX_ELEMENTS, Scratch};
 
 /// Identifies one of the four topological sides of a curvilinear Coons pattern panel.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,12 +60,7 @@ impl Curve2D {
 
     #[inline]
     pub const fn cubic(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> Self {
-        Self::Cubic {
-            p0: Self::point(p0),
-            p1: Self::point(p1),
-            p2: Self::point(p2),
-            p3: Self::point(p3),
-        }
+        Self::Cubic { p0: Self::point(p0), p1: Self::point(p1), p2: Self::point(p2), p3: Self::point(p3) }
     }
 
     /// Evaluate the curve at `t in [0, 1]`.
@@ -138,9 +133,7 @@ impl Curve2D {
             }
             Self::Cubic { p0, p1, p2, p3 } => {
                 let scale = 1.0 / extent(p0).max(extent(p1)).max(extent(p2)).max(extent(p3));
-                (Self::Cubic {
-                    p0: p0 * scale, p1: p1 * scale, p2: p2 * scale, p3: p3 * scale,
-                }, scale)
+                (Self::Cubic { p0: p0 * scale, p1: p1 * scale, p2: p2 * scale, p3: p3 * scale }, scale)
             }
         };
         const LUT: u32 = 32;
@@ -234,11 +227,7 @@ pub enum Wrap3D {
         arc_radius: f64,
     },
     /// Flat planar placement in 3D: `origin + u_axis * u + v_axis * v`.
-    Planar {
-        origin: Vec3,
-        u_axis: Vec3,
-        v_axis: Vec3,
-    },
+    Planar { origin: Vec3, u_axis: Vec3, v_axis: Vec3 },
 }
 
 impl Wrap3D {
@@ -456,7 +445,9 @@ impl<'a> PanelSpec<'a> {
         // Count the endpoint in the same u32 domain as grid vertices. A saturated
         // segment total cannot represent a full side, even on a 64-bit host.
         let count = self.side_segments(side);
-        let vertices = count.checked_add(1).filter(|&n| idx(n) <= MAX_ELEMENTS)
+        let vertices = count
+            .checked_add(1)
+            .filter(|&n| idx(n) <= MAX_ELEMENTS)
             .ok_or(AllocFailure::CapacityOverflow { what: "panel side", len: idx(count), additional: 1 })?;
         points.try_reserve_exact(idx(vertices))?;
         for edge in self.side_edges(side) {
@@ -588,16 +579,19 @@ impl DropWith<Alloc<'_>> for PatternColumns<'_> {
 
 impl<'a> PatternSet<'a> {
     pub fn new(alloc: Alloc<'a>) -> Self {
-        Self(crate::owned(PatternColumns {
-            fabrics: cap::Vec::new(),
-            panels: cap::Vec::new(),
-            seams: cap::Vec::new(),
-            internal_seams: cap::Vec::new(),
-            pins: cap::Vec::new(),
-            elastics: cap::Vec::new(),
-            patches: cap::Vec::new(),
-            hardware: cap::Vec::new(),
-        }, alloc))
+        Self(crate::owned(
+            PatternColumns {
+                fabrics: cap::Vec::new(),
+                panels: cap::Vec::new(),
+                seams: cap::Vec::new(),
+                internal_seams: cap::Vec::new(),
+                pins: cap::Vec::new(),
+                elastics: cap::Vec::new(),
+                patches: cap::Vec::new(),
+                hardware: cap::Vec::new(),
+            },
+            alloc,
+        ))
     }
 
     pub fn get(&self) -> &PatternColumns<'a> {
@@ -677,7 +671,9 @@ impl<'a> PatternIndex<'a> {
     pub(crate) fn new(patterns: &'a PatternSet<'_>, alloc: Alloc<'a>) -> Result<Self, SeamEaseFinding> {
         if patterns.get().panels.len() > MAX_ELEMENTS {
             return Err(SeamEaseFinding::Alloc(AllocFailure::CapacityOverflow {
-                what: "pattern panels", len: 0, additional: patterns.get().panels.len(),
+                what: "pattern panels",
+                len: 0,
+                additional: patterns.get().panels.len(),
             }));
         }
         let mut index = Self { panels: Scratch::new(alloc), edges: Scratch::new(alloc) };
@@ -688,15 +684,19 @@ impl<'a> PatternIndex<'a> {
                 let edges = panel.side_edges(side);
                 if edges.len() > MAX_ELEMENTS - index.edges.len() {
                     return Err(SeamEaseFinding::Alloc(AllocFailure::CapacityOverflow {
-                        what: "pattern edges", len: index.edges.len(), additional: edges.len(),
+                        what: "pattern edges",
+                        len: index.edges.len(),
+                        additional: edges.len(),
                     }));
                 }
                 for edge in edges {
                     if edge.segments == 0 {
                         return Err(SeamEaseFinding::InvalidEdge { panel: panel.name, edge: edge.name });
                     }
-                    crate::push(&mut index.edges, ((i, edge.name), side, offset, edge)).map_err(SeamEaseFinding::Alloc)?;
-                    offset = offset.checked_add(edge.segments)
+                    crate::push(&mut index.edges, ((i, edge.name), side, offset, edge))
+                        .map_err(SeamEaseFinding::Alloc)?;
+                    offset = offset
+                        .checked_add(edge.segments)
                         .ok_or(SeamEaseFinding::InvalidEdge { panel: panel.name, edge: edge.name })?;
                 }
             }
@@ -737,14 +737,20 @@ impl<'a> PatternIndex<'a> {
 pub fn seam_ease_check(patterns: &PatternSet<'_>) -> Result<(), SeamEaseFinding> {
     let index = PatternIndex::new(patterns, patterns.0.1)?;
     for seam in patterns.get().seams.iter() {
-        let pa = index.panel(seam.panel_a)
-            .ok_or(SeamEaseFinding::MissingPanel { seam: seam.name, panel: seam.panel_a })?;
-        let pb = index.panel(seam.panel_b)
-            .ok_or(SeamEaseFinding::MissingPanel { seam: seam.name, panel: seam.panel_b })?;
-        let (_, _, ea) = index.edge(pa, seam.edge_a)
-            .ok_or(SeamEaseFinding::MissingEdge { seam: seam.name, panel: seam.panel_a, edge: seam.edge_a })?;
-        let (_, _, eb) = index.edge(pb, seam.edge_b)
-            .ok_or(SeamEaseFinding::MissingEdge { seam: seam.name, panel: seam.panel_b, edge: seam.edge_b })?;
+        let pa =
+            index.panel(seam.panel_a).ok_or(SeamEaseFinding::MissingPanel { seam: seam.name, panel: seam.panel_a })?;
+        let pb =
+            index.panel(seam.panel_b).ok_or(SeamEaseFinding::MissingPanel { seam: seam.name, panel: seam.panel_b })?;
+        let (_, _, ea) = index.edge(pa, seam.edge_a).ok_or(SeamEaseFinding::MissingEdge {
+            seam: seam.name,
+            panel: seam.panel_a,
+            edge: seam.edge_a,
+        })?;
+        let (_, _, eb) = index.edge(pb, seam.edge_b).ok_or(SeamEaseFinding::MissingEdge {
+            seam: seam.name,
+            panel: seam.panel_b,
+            edge: seam.edge_b,
+        })?;
         if ea.segments != eb.segments {
             return Err(SeamEaseFinding::SegmentCountMismatch {
                 seam: seam.name,
@@ -756,8 +762,13 @@ pub fn seam_ease_check(patterns: &PatternSet<'_>) -> Result<(), SeamEaseFinding>
         let lb = eb.curve.arc_length();
         // Length::m requires the scaled value to be strictly inside its nanometre grid.
         const GRID_END: f64 = 9.223_372_036_854_775e18;
-        if !la.is_finite() || !lb.is_finite() || la <= 1e-12 || lb <= 1e-12
-            || la.max(lb) * 1e9 >= GRID_END || !seam.max_ease.is_finite() || seam.max_ease < 0.0
+        if !la.is_finite()
+            || !lb.is_finite()
+            || la <= 1e-12
+            || lb <= 1e-12
+            || la.max(lb) * 1e9 >= GRID_END
+            || !seam.max_ease.is_finite()
+            || seam.max_ease < 0.0
         {
             return Err(SeamEaseFinding::InvalidGeometry { seam: seam.name });
         }
@@ -801,7 +812,9 @@ pub fn export_pattern_svg<'a>(
     let margin = 45.0f64; // mm
     let Ok(count) = u32::try_from(patterns.get().panels.len()) else {
         return Err(AllocFailure::CapacityOverflow {
-            what: "SVG panels", len: 0, additional: patterns.get().panels.len(),
+            what: "SVG panels",
+            len: 0,
+            additional: patterns.get().panels.len(),
         });
     };
     let rows = count / cols + u32::from(count % cols != 0);
@@ -823,13 +836,17 @@ pub fn export_pattern_svg<'a>(
     let mut remaining = MAX_ELEMENTS;
     for (index, panel) in (0..count).zip(patterns.get().panels.iter()) {
         name_bytes = name_bytes.checked_sub(panel.name.len()).ok_or(AllocFailure::CapacityOverflow {
-            what: "SVG panel names", len: MAX_ELEMENTS - name_bytes, additional: panel.name.len(),
+            what: "SVG panel names",
+            len: MAX_ELEMENTS - name_bytes,
+            additional: panel.name.len(),
         })?;
         for side in [Side::Bottom, Side::Right, Side::Top, Side::Left] {
             let count = idx(panel.side_segments(side));
-            remaining = remaining.checked_sub(count).and_then(|n| n.checked_sub(1))
-                .ok_or(AllocFailure::CapacityOverflow {
-                    what: "SVG pattern samples", len: MAX_ELEMENTS - remaining, additional: count.saturating_add(1),
+            remaining =
+                remaining.checked_sub(count).and_then(|n| n.checked_sub(1)).ok_or(AllocFailure::CapacityOverflow {
+                    what: "SVG pattern samples",
+                    len: MAX_ELEMENTS - remaining,
+                    additional: count.saturating_add(1),
                 })?;
         }
         let col = index % cols;
@@ -850,7 +867,13 @@ pub fn export_pattern_svg<'a>(
         // Leave room for centring, pixel scaling and rounding to hundredths.
         let limit = f64::MAX / (scale * 400.0);
         let mut valid = false;
-        for p in bottom.as_slice().iter().chain(right.as_slice().iter()).chain(top.as_slice().iter()).chain(left.as_slice().iter()) {
+        for p in bottom
+            .as_slice()
+            .iter()
+            .chain(right.as_slice().iter())
+            .chain(top.as_slice().iter())
+            .chain(left.as_slice().iter())
+        {
             valid = p.x.abs() <= limit && p.y.abs() <= limit;
             if !valid {
                 break;
@@ -882,8 +905,12 @@ pub fn export_pattern_svg<'a>(
             o.push_f64(y);
             o.push_str(" ");
         };
-        for &p in bottom.as_slice().iter().chain(right.as_slice().iter().skip(1))
-            .chain(top.as_slice().iter().rev().skip(1)).chain(left.as_slice().iter().rev().skip(1))
+        for &p in bottom
+            .as_slice()
+            .iter()
+            .chain(right.as_slice().iter().skip(1))
+            .chain(top.as_slice().iter().rev().skip(1))
+            .chain(left.as_slice().iter().rev().skip(1))
         {
             emit_pt(p, &mut first, &mut out);
         }

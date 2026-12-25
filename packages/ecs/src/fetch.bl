@@ -6,18 +6,15 @@ use core::any::TypeId;
 use core::marker::PhantomData;
 use core::ops::Range;
 
-use blaze_own::cap::{self, BitCol as CapBitCol};
 use blaze_own::Alloc;
+use blaze_own::cap::{self, BitCol as CapBitCol};
 
 use super::column::{downcast_slice_and_enabled, downcast_slice_mut_and_enabled};
 use super::error::EcsError;
 use super::guarded::{dismiss, guard};
 use super::id::{ComponentId, Entity, Id};
 use super::query::{CachedQuery, QuerySpec, QueryTerm};
-use super::table::{
-    Table, column_index_in, pick_ref_around_1, pick_ref_around_2, split_1mut, split_2mut,
-    split_3mut,
-};
+use super::table::{Table, column_index_in, pick_ref_around_1, pick_ref_around_2, split_1mut, split_2mut, split_3mut};
 use super::typed::Relation;
 use super::world::World;
 
@@ -57,12 +54,7 @@ impl FetchIds {
     }
 
     #[inline]
-    pub(crate) fn from_4(
-        c0: ComponentId,
-        c1: ComponentId,
-        c2: ComponentId,
-        c3: ComponentId,
-    ) -> Self {
+    pub(crate) fn from_4(c0: ComponentId, c1: ComponentId, c2: ComponentId, c3: ComponentId) -> Self {
         Self { ids: [c0, c1, c2, c3], len: 4 }
     }
 
@@ -84,7 +76,9 @@ fn add_spec_unique<const N: usize>(
     #[blaze::consumes] spec: QuerySpec,
     cids: &[ComponentId; N],
 ) -> Result<QuerySpec, EcsError> using alloc: Alloc<'_> {
-    const { assert!(N <= 4); }
+    const {
+        assert!(N <= 4);
+    }
     let mut out = spec;
     for (i, &cid) in cids.iter().enumerate() {
         let seen_before = cids.get(..i).is_some_and(|prefix| prefix.contains(&cid));
@@ -111,8 +105,7 @@ pub trait QueryFetch {
         world: &mut World<'a>,
         reads: &mut cap::Vec<Id>,
         writes: &mut cap::Vec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a>;
+    ) -> Result<(), EcsError> using alloc: Alloc<'a>;
 
     /// Build a [`QuerySpec`] requiring all components in `Self`.
     fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a>;
@@ -201,10 +194,7 @@ impl<T: 'static> FetchSlot for &T {
 }
 
 impl<'r, T: 'static> Split<'r, &'r [T], 1> for &T {
-    fn split(
-        table: &'r mut Table<'_>,
-        [cid]: [ComponentId; 1],
-    ) -> Result<Columns<'r, &'r [T], 1>, EcsError> {
+    fn split(table: &'r mut Table<'_>, [cid]: [ComponentId; 1]) -> Result<Columns<'r, &'r [T], 1>, EcsError> {
         let (entities, cols) = table.entities_and_columns_mut();
         let i = column_index_in(cols, cid).ok_or(EcsError::MissingComponent(cid))?;
         let entry = cols.get(i).ok_or(EcsError::MissingComponent(cid))?;
@@ -225,10 +215,7 @@ impl<T: 'static> FetchSlot for &mut T {
 }
 
 impl<'r, T: 'static> Split<'r, &'r mut [T], 1> for &mut T {
-    fn split(
-        table: &'r mut Table<'_>,
-        [cid]: [ComponentId; 1],
-    ) -> Result<Columns<'r, &'r mut [T], 1>, EcsError> {
+    fn split(table: &'r mut Table<'_>, [cid]: [ComponentId; 1]) -> Result<Columns<'r, &'r mut [T], 1>, EcsError> {
         let (entities, cols) = table.entities_and_columns_mut();
         let i = column_index_in(cols, cid).ok_or(EcsError::MissingComponent(cid))?;
         let entry = cols.get_mut(i).ok_or(EcsError::MissingComponent(cid))?;
@@ -242,10 +229,7 @@ impl<'r, T: 'static> Split<'r, &'r mut [T], 1> for &mut T {
 type Columns<'r, S, const N: usize> = (&'r [Entity], S, [Option<&'r CapBitCol>; N]);
 
 trait Split<'r, S, const N: usize> {
-    fn split(
-        table: &'r mut Table<'_>,
-        ids: [ComponentId; N],
-    ) -> Result<Columns<'r, S, N>, EcsError>;
+    fn split(table: &'r mut Table<'_>, ids: [ComponentId; N]) -> Result<Columns<'r, S, N>, EcsError>;
 }
 
 fn visit_runs<const N: usize>(
@@ -296,10 +280,7 @@ fn register_ids<const N: usize>(
     Ok(())
 }
 
-fn checked_ids<const N: usize>(
-    ids: &[ComponentId],
-    writes: [bool; N],
-) -> Result<[ComponentId; N], EcsError> {
+fn checked_ids<const N: usize>(ids: &[ComponentId], writes: [bool; N]) -> Result<[ComponentId; N], EcsError> {
     let mut input = ids.iter().copied();
     let mut access = writes.map(|write| (ComponentId(u32::MAX), write));
     for (id, _) in &mut access {
@@ -314,7 +295,9 @@ fn checked_ids<const N: usize>(
 #[inline]
 fn conflicting_write<T: Copy + Eq, const N: usize>(access: &[(T, bool); N]) -> Option<T> {
     // FetchIds holds at most four columns, so there are at most twelve comparisons.
-    const { assert!(N <= 4); }
+    const {
+        assert!(N <= 4);
+    }
     for (i, &(id, write)) in access.iter().enumerate() {
         if write && access.iter().enumerate().any(|(j, &(other, _))| i != j && id == other) {
             return Some(id);
@@ -332,10 +315,7 @@ fn check_ids<const N: usize>(access: &[(ComponentId, bool); N]) -> Result<(), Ec
 }
 
 #[inline]
-fn check_types<const N: usize>(
-    world: &World<'_>,
-    access: &[(TypeId, bool); N],
-) -> Result<(), EcsError> {
+fn check_types<const N: usize>(world: &World<'_>, access: &[(TypeId, bool); N]) -> Result<(), EcsError> {
     if let Some(id) = conflicting_write(access) {
         let cid = world.component_id_for(id).unwrap_or(ComponentId(u32::MAX));
         return Err(EcsError::ConflictingAccess { id: Id::Component(cid) });
@@ -383,12 +363,18 @@ where
         let cids = checked_ids(ids, [A::WRITE])?;
         let tid = table.id();
         let (entities, mut slices, masks) = Self::split(table, cids)?;
-        visit_runs(entities.len(), range, masks, |run| {
-            let err = EcsError::InvalidTable(tid);
-            let values = A::view(&mut slices, run.clone()).ok_or(err)?;
-            f(values);
-            Ok(())
-        }, tid)
+        visit_runs(
+            entities.len(),
+            range,
+            masks,
+            |run| {
+                let err = EcsError::InvalidTable(tid);
+                let values = A::view(&mut slices, run.clone()).ok_or(err)?;
+                f(values);
+                Ok(())
+            },
+            tid,
+        )
     }
 
     fn for_each_with_row_in_table_range<F: FnMut(usize, Entity, Self::Item<'_>)>(
@@ -400,16 +386,22 @@ where
         let cids = checked_ids(ids, [A::WRITE])?;
         let tid = table.id();
         let (entities, mut slices, masks) = Self::split(table, cids)?;
-        visit_runs(entities.len(), range, masks, |run| {
-            let err = EcsError::InvalidTable(tid);
-            let values = A::view(&mut slices, run.clone()).ok_or(err)?;
-            let rows = values.into_iter();
-            let selected = entities.get(run.clone()).ok_or(err)?;
-            for (row, (&entity, v0)) in run.zip(selected.iter().zip(rows)) {
-                f(row, entity, v0);
-            }
-            Ok(())
-        }, tid)
+        visit_runs(
+            entities.len(),
+            range,
+            masks,
+            |run| {
+                let err = EcsError::InvalidTable(tid);
+                let values = A::view(&mut slices, run.clone()).ok_or(err)?;
+                let rows = values.into_iter();
+                let selected = entities.get(run.clone()).ok_or(err)?;
+                for (row, (&entity, v0)) in run.zip(selected.iter().zip(rows)) {
+                    f(row, entity, v0);
+                }
+                Ok(())
+            },
+            tid,
+        )
     }
 }
 
@@ -425,35 +417,23 @@ where
         reads: &mut cap::Vec<Id>,
         writes: &mut cap::Vec<Id>,
     ) -> Result<(), EcsError> using alloc: Alloc<'a> {
-        let access = [
-            (world.component::<A::Component>()?, A::WRITE),
-            (world.component::<B::Component>()?, B::WRITE),
-        ];
+        let access = [(world.component::<A::Component>()?, A::WRITE), (world.component::<B::Component>()?, B::WRITE)];
         register_ids(&access, reads, writes)
     }
 
     fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let access = [
-            (world.component::<A::Component>()?, A::WRITE),
-            (world.component::<B::Component>()?, B::WRITE),
-        ];
+        let access = [(world.component::<A::Component>()?, A::WRITE), (world.component::<B::Component>()?, B::WRITE)];
         check_ids(&access)?;
         add_spec_unique(QuerySpec::new(), &access.map(|(id, _)| id))
     }
 
     fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
-        let access = [
-            (TypeId::of::<A::Component>(), A::WRITE),
-            (TypeId::of::<B::Component>(), B::WRITE),
-        ];
+        let access = [(TypeId::of::<A::Component>(), A::WRITE), (TypeId::of::<B::Component>(), B::WRITE)];
         check_types(world, &access)
     }
 
     fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_2(
-            world.component_id::<A::Component>()?,
-            world.component_id::<B::Component>()?,
-        ))
+        Some(FetchIds::from_2(world.component_id::<A::Component>()?, world.component_id::<B::Component>()?))
     }
 
     fn for_each_chunk_in_table_range<F: FnMut(Self::Chunk<'_>)>(
@@ -472,15 +452,19 @@ where
         let cids = [first, second];
         let tid = table.id();
         let (entities, mut slices, masks) = Self::split(table, cids)?;
-        visit_runs(entities.len(), range, masks, |run| {
-            let err = EcsError::InvalidTable(tid);
-            let values = (
-                A::view(&mut slices.0, run.clone()).ok_or(err)?,
-                B::view(&mut slices.1, run.clone()).ok_or(err)?,
-            );
-            f(values);
-            Ok(())
-        }, tid)
+        visit_runs(
+            entities.len(),
+            range,
+            masks,
+            |run| {
+                let err = EcsError::InvalidTable(tid);
+                let values =
+                    (A::view(&mut slices.0, run.clone()).ok_or(err)?, B::view(&mut slices.1, run.clone()).ok_or(err)?);
+                f(values);
+                Ok(())
+            },
+            tid,
+        )
     }
 
     fn for_each_with_row_in_table_range<F: FnMut(usize, Entity, Self::Item<'_>)>(
@@ -492,19 +476,23 @@ where
         let cids = checked_ids(ids, [A::WRITE, B::WRITE])?;
         let tid = table.id();
         let (entities, mut slices, masks) = Self::split(table, cids)?;
-        visit_runs(entities.len(), range, masks, |run| {
-            let err = EcsError::InvalidTable(tid);
-            let values = (
-                A::view(&mut slices.0, run.clone()).ok_or(err)?,
-                B::view(&mut slices.1, run.clone()).ok_or(err)?,
-            );
-            let rows = values.0.into_iter().zip(values.1);
-            let selected = entities.get(run.clone()).ok_or(err)?;
-            for (row, (&entity, (v0, v1))) in run.zip(selected.iter().zip(rows)) {
-                f(row, entity, (v0, v1));
-            }
-            Ok(())
-        }, tid)
+        visit_runs(
+            entities.len(),
+            range,
+            masks,
+            |run| {
+                let err = EcsError::InvalidTable(tid);
+                let values =
+                    (A::view(&mut slices.0, run.clone()).ok_or(err)?, B::view(&mut slices.1, run.clone()).ok_or(err)?);
+                let rows = values.0.into_iter().zip(values.1);
+                let selected = entities.get(run.clone()).ok_or(err)?;
+                for (row, (&entity, (v0, v1))) in run.zip(selected.iter().zip(rows)) {
+                    f(row, entity, (v0, v1));
+                }
+                Ok(())
+            },
+            tid,
+        )
     }
 }
 
@@ -564,16 +552,22 @@ where
         let cids = checked_ids(ids, [A::WRITE, B::WRITE, C::WRITE])?;
         let tid = table.id();
         let (entities, mut slices, masks) = Self::split(table, cids)?;
-        visit_runs(entities.len(), range, masks, |run| {
-            let err = EcsError::InvalidTable(tid);
-            let values = (
-                A::view(&mut slices.0, run.clone()).ok_or(err)?,
-                B::view(&mut slices.1, run.clone()).ok_or(err)?,
-                C::view(&mut slices.2, run.clone()).ok_or(err)?,
-            );
-            f(values);
-            Ok(())
-        }, tid)
+        visit_runs(
+            entities.len(),
+            range,
+            masks,
+            |run| {
+                let err = EcsError::InvalidTable(tid);
+                let values = (
+                    A::view(&mut slices.0, run.clone()).ok_or(err)?,
+                    B::view(&mut slices.1, run.clone()).ok_or(err)?,
+                    C::view(&mut slices.2, run.clone()).ok_or(err)?,
+                );
+                f(values);
+                Ok(())
+            },
+            tid,
+        )
     }
 
     fn for_each_with_row_in_table_range<F: FnMut(usize, Entity, Self::Item<'_>)>(
@@ -585,20 +579,26 @@ where
         let cids = checked_ids(ids, [A::WRITE, B::WRITE, C::WRITE])?;
         let tid = table.id();
         let (entities, mut slices, masks) = Self::split(table, cids)?;
-        visit_runs(entities.len(), range, masks, |run| {
-            let err = EcsError::InvalidTable(tid);
-            let values = (
-                A::view(&mut slices.0, run.clone()).ok_or(err)?,
-                B::view(&mut slices.1, run.clone()).ok_or(err)?,
-                C::view(&mut slices.2, run.clone()).ok_or(err)?,
-            );
-            let rows = values.0.into_iter().zip(values.1).zip(values.2);
-            let selected = entities.get(run.clone()).ok_or(err)?;
-            for (row, (&entity, ((v0, v1), v2))) in run.zip(selected.iter().zip(rows)) {
-                f(row, entity, (v0, v1, v2));
-            }
-            Ok(())
-        }, tid)
+        visit_runs(
+            entities.len(),
+            range,
+            masks,
+            |run| {
+                let err = EcsError::InvalidTable(tid);
+                let values = (
+                    A::view(&mut slices.0, run.clone()).ok_or(err)?,
+                    B::view(&mut slices.1, run.clone()).ok_or(err)?,
+                    C::view(&mut slices.2, run.clone()).ok_or(err)?,
+                );
+                let rows = values.0.into_iter().zip(values.1).zip(values.2);
+                let selected = entities.get(run.clone()).ok_or(err)?;
+                for (row, (&entity, ((v0, v1), v2))) in run.zip(selected.iter().zip(rows)) {
+                    f(row, entity, (v0, v1, v2));
+                }
+                Ok(())
+            },
+            tid,
+        )
     }
 }
 
@@ -662,17 +662,23 @@ where
         let cids = checked_ids(ids, [A::WRITE, B::WRITE, C::WRITE, D::WRITE])?;
         let tid = table.id();
         let (entities, mut slices, masks) = Self::split(table, cids)?;
-        visit_runs(entities.len(), range, masks, |run| {
-            let err = EcsError::InvalidTable(tid);
-            let values = (
-                A::view(&mut slices.0, run.clone()).ok_or(err)?,
-                B::view(&mut slices.1, run.clone()).ok_or(err)?,
-                C::view(&mut slices.2, run.clone()).ok_or(err)?,
-                D::view(&mut slices.3, run.clone()).ok_or(err)?,
-            );
-            f(values);
-            Ok(())
-        }, tid)
+        visit_runs(
+            entities.len(),
+            range,
+            masks,
+            |run| {
+                let err = EcsError::InvalidTable(tid);
+                let values = (
+                    A::view(&mut slices.0, run.clone()).ok_or(err)?,
+                    B::view(&mut slices.1, run.clone()).ok_or(err)?,
+                    C::view(&mut slices.2, run.clone()).ok_or(err)?,
+                    D::view(&mut slices.3, run.clone()).ok_or(err)?,
+                );
+                f(values);
+                Ok(())
+            },
+            tid,
+        )
     }
 
     fn for_each_with_row_in_table_range<F: FnMut(usize, Entity, Self::Item<'_>)>(
@@ -684,27 +690,31 @@ where
         let cids = checked_ids(ids, [A::WRITE, B::WRITE, C::WRITE, D::WRITE])?;
         let tid = table.id();
         let (entities, mut slices, masks) = Self::split(table, cids)?;
-        visit_runs(entities.len(), range, masks, |run| {
-            let err = EcsError::InvalidTable(tid);
-            let values = (
-                A::view(&mut slices.0, run.clone()).ok_or(err)?,
-                B::view(&mut slices.1, run.clone()).ok_or(err)?,
-                C::view(&mut slices.2, run.clone()).ok_or(err)?,
-                D::view(&mut slices.3, run.clone()).ok_or(err)?,
-            );
-            let rows = values.0.into_iter().zip(values.1).zip(values.2).zip(values.3);
-            let selected = entities.get(run.clone()).ok_or(err)?;
-            for (row, (&entity, (((v0, v1), v2), v3))) in run.zip(selected.iter().zip(rows)) {
-                f(row, entity, (v0, v1, v2, v3));
-            }
-            Ok(())
-        }, tid)
+        visit_runs(
+            entities.len(),
+            range,
+            masks,
+            |run| {
+                let err = EcsError::InvalidTable(tid);
+                let values = (
+                    A::view(&mut slices.0, run.clone()).ok_or(err)?,
+                    B::view(&mut slices.1, run.clone()).ok_or(err)?,
+                    C::view(&mut slices.2, run.clone()).ok_or(err)?,
+                    D::view(&mut slices.3, run.clone()).ok_or(err)?,
+                );
+                let rows = values.0.into_iter().zip(values.1).zip(values.2).zip(values.3);
+                let selected = entities.get(run.clone()).ok_or(err)?;
+                for (row, (&entity, (((v0, v1), v2), v3))) in run.zip(selected.iter().zip(rows)) {
+                    f(row, entity, (v0, v1, v2, v3));
+                }
+                Ok(())
+            },
+            tid,
+        )
     }
 }
 
-impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r [T0], &'r [T1]), 2>
-    for (&T0, &T1)
-{
+impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r [T0], &'r [T1]), 2> for (&T0, &T1) {
     fn split(
         table: &'r mut Table<'_>,
         [c0, c1]: [ComponentId; 2],
@@ -720,9 +730,7 @@ impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r [T0], &'r [T1]), 2>
     }
 }
 
-impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r mut [T0], &'r [T1]), 2>
-    for (&mut T0, &T1)
-{
+impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r mut [T0], &'r [T1]), 2> for (&mut T0, &T1) {
     fn split(
         table: &'r mut Table<'_>,
         [c0, c1]: [ComponentId; 2],
@@ -738,9 +746,7 @@ impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r mut [T0], &'r [T1]), 2>
     }
 }
 
-impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r [T0], &'r mut [T1]), 2>
-    for (&T0, &mut T1)
-{
+impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r [T0], &'r mut [T1]), 2> for (&T0, &mut T1) {
     fn split(
         table: &'r mut Table<'_>,
         [c0, c1]: [ComponentId; 2],
@@ -756,9 +762,7 @@ impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r [T0], &'r mut [T1]), 2>
     }
 }
 
-impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r mut [T0], &'r mut [T1]), 2>
-    for (&mut T0, &mut T1)
-{
+impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r mut [T0], &'r mut [T1]), 2> for (&mut T0, &mut T1) {
     fn split(
         table: &'r mut Table<'_>,
         [c0, c1]: [ComponentId; 2],
@@ -773,9 +777,7 @@ impl<'r, T0: 'static, T1: 'static> Split<'r, (&'r mut [T0], &'r mut [T1]), 2>
     }
 }
 
-impl<'r, T0: 'static, T1: 'static, T2: 'static> Split<'r, (&'r [T0], &'r [T1], &'r [T2]), 3>
-    for (&T0, &T1, &T2)
-{
+impl<'r, T0: 'static, T1: 'static, T2: 'static> Split<'r, (&'r [T0], &'r [T1], &'r [T2]), 3> for (&T0, &T1, &T2) {
     fn split(
         table: &'r mut Table<'_>,
         [c0, c1, c2]: [ComponentId; 3],
@@ -944,8 +946,8 @@ impl<'r, T0: 'static, T1: 'static, T2: 'static, T3: 'static> Split<'r, (&'r mut 
     }
 }
 
-impl<'r, T0: 'static, T1: 'static, T2: 'static, T3: 'static> Split<'r, (&'r mut [T0], &'r mut [T1], &'r [T2], &'r [T3]), 4>
-    for (&mut T0, &mut T1, &T2, &T3)
+impl<'r, T0: 'static, T1: 'static, T2: 'static, T3: 'static>
+    Split<'r, (&'r mut [T0], &'r mut [T1], &'r [T2], &'r [T3]), 4> for (&mut T0, &mut T1, &T2, &T3)
 {
     fn split(
         table: &'r mut Table<'_>,
@@ -986,14 +988,12 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Exclude entities carrying component or typed tag `T`.
-    pub fn without<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn without<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError> using alloc: Alloc<'a> {
         self.without_component::<T>()?.without_tag::<T>()
     }
 
     /// Exclude entities carrying component `T`.
-    pub fn without_component<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn without_component<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError> using alloc: Alloc<'a> {
         let Self { world, mut spec, _marker } = self;
         if let Some(cid) = world.component_id::<T>() {
             spec = spec.without_component(cid)?;
@@ -1002,8 +1002,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Exclude entities carrying typed tag `T`.
-    pub fn without_tag<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn without_tag<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError> using alloc: Alloc<'a> {
         let Self { world, mut spec, _marker } = self;
         if let Some(tag) = world.tag_entity_id::<T>() {
             spec = spec.without_tag(tag)?;
@@ -1012,8 +1011,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Require entities carrying component `T` without fetching its data.
-    pub fn with_component<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn with_component<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError> using alloc: Alloc<'a> {
         let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         let cid = world.component::<T>()?;
@@ -1022,8 +1020,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Require entities carrying typed tag `T`.
-    pub fn with_tag<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn with_tag<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError> using alloc: Alloc<'a> {
         let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         let tag = world.tag_entity::<T>()?;
@@ -1032,10 +1029,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Require entities carrying typed relation pair `(R, target)`.
-    pub fn with_relation<R: Relation>(
-        #[blaze::consumes] self,
-        target: Entity,
-    ) -> Result<Self, EcsError>
+    pub fn with_relation<R: Relation>(#[blaze::consumes] self, target: Entity) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
         let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
@@ -1045,10 +1039,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Exclude entities carrying typed relation pair `(R, target)`.
-    pub fn without_relation<R: Relation>(
-        #[blaze::consumes] self,
-        target: Entity,
-    ) -> Result<Self, EcsError>
+    pub fn without_relation<R: Relation>(#[blaze::consumes] self, target: Entity) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
         let Self { world, mut spec, _marker } = self;
         if let Some(rel) = world.relation_entity_id::<R>() {
@@ -1058,8 +1049,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Require entities carrying any target for typed relation `(R, *)`.
-    pub fn with_any_relation<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn with_any_relation<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError> using alloc: Alloc<'a> {
         let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         let rel = world.relation_entity::<R>()?;
@@ -1069,8 +1059,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Exclude entities carrying any target for typed relation `(R, *)`.
-    pub fn without_any_relation<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn without_any_relation<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError> using alloc: Alloc<'a> {
         let Self { world, mut spec, _marker } = self;
         if let Some(rel) = world.relation_entity_id::<R>() {
             let wc = world.wildcard();
@@ -1080,8 +1069,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Enable topological parent-before-child cascade ordering over pair relation `R` (`ChildOf`).
-    pub fn cascade<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn cascade<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError> using alloc: Alloc<'a> {
         let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         let rel = world.relation_entity::<R>()?;
@@ -1097,10 +1085,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Filter to rows whose component `T` changed strictly after `since_tick`.
-    pub fn changed_since<T: 'static>(
-        #[blaze::consumes] self,
-        since_tick: u64,
-    ) -> Result<Self, EcsError>
+    pub fn changed_since<T: 'static>(#[blaze::consumes] self, since_tick: u64) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
         let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
@@ -1110,8 +1095,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Partition results by target of relation `R`.
-    pub fn group_by<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn group_by<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError> using alloc: Alloc<'a> {
         let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         let rel = world.relation_entity::<R>()?;
@@ -1127,8 +1111,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Freeze this typed query into an incrementally-synced [`CachedQuery`].
-    pub fn build_cached(#[blaze::consumes] self) -> Result<CachedQuery, EcsError>
-    using alloc: Alloc<'a> {
+    pub fn build_cached(#[blaze::consumes] self) -> Result<CachedQuery, EcsError> using alloc: Alloc<'a> {
         let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         let mut full = guard(Q::build_spec(world)?, alloc);
@@ -1173,10 +1156,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
 
     /// Iterate all matching non-empty archetype tables yielding contiguous SoA `Q::Chunk<'_>`.
     #[inline]
-    pub fn each_chunk(
-        #[blaze::consumes] self,
-        f: impl for<'r> FnMut(Q::Chunk<'r>),
-    ) -> Result<(), EcsError>
+    pub fn each_chunk(#[blaze::consumes] self, f: impl for<'r> FnMut(Q::Chunk<'r>)) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
         let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
@@ -1188,8 +1168,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     pub fn each_with_entity(
         #[blaze::consumes] self,
         f: impl for<'r> FnMut(Entity, Q::Item<'r>),
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'_> {
+    ) -> Result<(), EcsError> using alloc: Alloc<'_> {
         let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         world.each_with_entity_filtered::<Q>(&spec.0, f)
@@ -1204,8 +1183,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     }
 
     /// Return the first matching [`Entity`] for this query, if any.
-    pub fn first_entity(#[blaze::consumes] self) -> Result<Option<Entity>, EcsError>
-    using alloc: Alloc<'_> {
+    pub fn first_entity(#[blaze::consumes] self) -> Result<Option<Entity>, EcsError> using alloc: Alloc<'_> {
         let Self { world, spec, _marker } = self;
         let spec = guard(spec, alloc);
         let mut found: Option<Entity> = None;
@@ -1236,10 +1214,16 @@ fn masked_runs_resume_after_adjacent_disabled_rows() -> Result<(), EcsError> {
             bits.0.set(3, false);
             bits.0.set(5, false);
             let mut expected = [1..2, 4..5, 6..7].into_iter();
-            visit_runs(8, 1..7, [Some(&bits.0)], |run| {
-                assert_eq!(expected.next(), Some(run));
-                Ok(())
-            }, crate::id::TableId(0))?;
+            visit_runs(
+                8,
+                1..7,
+                [Some(&bits.0)],
+                |run| {
+                    assert_eq!(expected.next(), Some(run));
+                    Ok(())
+                },
+                crate::id::TableId(0),
+            )?;
             assert_eq!(expected.next(), None);
         }
         Ok(())

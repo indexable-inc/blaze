@@ -185,7 +185,9 @@ mod tests {
     #[test]
     fn records_and_a_torn_tail() -> Result<(), LogError> {
         let h = TestHeap;
-        let a = Event { ts: 1, body: Body::User { text: String::from_str_in("hi", h), images: OwnedVec::new_in(h) } }.frame(h).map_err(LogError::Frame)?;
+        let a = Event { ts: 1, body: Body::User { text: String::from_str_in("hi", h), images: OwnedVec::new_in(h) } }
+            .frame(h)
+            .map_err(LogError::Frame)?;
         let b = Event::<TestHeap> { ts: 2, body: Body::Busy { busy: true } }.frame(h).map_err(LogError::Frame)?;
         let alloc = heap().alloc();
         let mut log = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));

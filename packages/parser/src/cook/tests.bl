@@ -4,9 +4,9 @@
 //! (`invalid literal: {err:?}`, `invalid raw string literal`) and are rustc's now, so against
 //! it only the token and whether it has an error are compared.
 
+use crate::unescape::{Mode, check_for_errors};
 use blaze_sim::{Config, Tape};
 use rustc_lexer::{Base, Cursor, FrontmatterAllowed, LiteralKind, TokenKind};
-use crate::unescape::{Mode, check_for_errors};
 
 use super::{CookError, LitKind, cook_lexer_literal, doc_comment_errors};
 
@@ -74,15 +74,9 @@ mod macro_eval {
                 quoted(src, LitKind::CStr, Mode::CStr, end, 2, 1, errors)
             }
             LiteralKind::RawStr { n_hashes } => match n_hashes {
-                Some(n) => quoted(
-                    src,
-                    LitKind::StrRaw(n),
-                    Mode::RawStr,
-                    end,
-                    2 + u32::from(n),
-                    1 + u32::from(n),
-                    errors,
-                ),
+                Some(n) => {
+                    quoted(src, LitKind::StrRaw(n), Mode::RawStr, end, 2 + u32::from(n), 1 + u32::from(n), errors)
+                }
                 None => return Err(fatal(errors, raw_message(src, 1))),
             },
             LiteralKind::RawByteStr { n_hashes } => match n_hashes {
@@ -98,15 +92,9 @@ mod macro_eval {
                 None => return Err(fatal(errors, raw_message(src, 2))),
             },
             LiteralKind::RawCStr { n_hashes } => match n_hashes {
-                Some(n) => quoted(
-                    src,
-                    LitKind::CStrRaw(n),
-                    Mode::RawCStr,
-                    end,
-                    3 + u32::from(n),
-                    1 + u32::from(n),
-                    errors,
-                ),
+                Some(n) => {
+                    quoted(src, LitKind::CStrRaw(n), Mode::RawCStr, end, 3 + u32::from(n), 1 + u32::from(n), errors)
+                }
                 None => return Err(fatal(errors, raw_message(src, 2))),
             },
             LiteralKind::Int { base, empty_int } => {
@@ -149,9 +137,8 @@ mod macro_eval {
     fn raw_message(src: &str, prefix_len: u32) -> String {
         match rustc_lexer::validate_raw_str(src, prefix_len) {
             Err(RawStrError::InvalidStarter { bad_char }) => {
-                let mut message = String::from(
-                    "found invalid character; only `#` is allowed in raw string delimitation: ",
-                );
+                let mut message =
+                    String::from("found invalid character; only `#` is allowed in raw string delimitation: ");
                 escaped_char(bad_char, &mut message);
                 message
             }
@@ -181,8 +168,15 @@ mod macro_eval {
         });
         match kind {
             LitKind::Err => (kind, src[..crate::wide(end)].to_owned()),
-            LitKind::Byte | LitKind::Char | LitKind::Integer | LitKind::Float | LitKind::Str
-            | LitKind::StrRaw(_) | LitKind::ByteStr | LitKind::ByteStrRaw(_) | LitKind::CStr
+            LitKind::Byte
+            | LitKind::Char
+            | LitKind::Integer
+            | LitKind::Float
+            | LitKind::Str
+            | LitKind::StrRaw(_)
+            | LitKind::ByteStr
+            | LitKind::ByteStrRaw(_)
+            | LitKind::CStr
             | LitKind::CStrRaw(_) => (kind, lit_content.to_owned()),
         }
     }
@@ -299,10 +293,7 @@ fn agrees(src: &str) {
     let Some((cooked, errors)) = cook(src) else { panic!("expected a literal: {src:?}") };
     let messages: Vec<String> = errors.iter().map(|e| e.message.to_string()).collect();
     for e in &errors {
-        assert!(
-            e.range.start <= e.range.end && e.range.end <= len,
-            "{src:?}: {e:?} outside the token"
-        );
+        assert!(e.range.start <= e.range.end && e.range.end <= len, "{src:?}: {e:?} outside the token");
     }
 
     let mut old_errors = Vec::new();
@@ -342,70 +333,13 @@ fn agrees(src: &str) {
 }
 
 const CASES: &[&str] = &[
-    "'a'",
-    "''",
-    "'\\n'",
-    "'\\x7f'",
-    "'\\x80'",
-    "'\\u{10ffff}'",
-    "'\\u{110000}'",
-    "'\\u{d800}'",
-    "'\\u{}'",
-    "'\\u{_1}'",
-    "'\\u{1234567}'",
-    "'\\u1'",
-    "'\\u{1'",
-    "'\\q'",
-    "'\t'",
-    "'\r'",
-    "'\n'",
-    "b'a'",
-    "b'é'",
-    "b'\\u{1}'",
-    "b'\\q'",
-    "b'\\xff'",
-    "\"abc\"",
-    "\"a\\\nb\"",
-    "\"a\\\n\n b\"",
-    "\"\\\r\"",
-    "\"\r\"",
-    "\"\\z\"",
-    "\"abc",
-    "b\"\\xff\"",
-    "b\"é\"",
-    "b\"abc",
-    "c\"\\0\"",
-    "c\"a\\u{0}\"",
-    "c\"ok\"",
-    "c\"x",
-    "r\"a\rb\"",
-    "r#\"x\"#",
-    "r##\"x\"#",
-    "r#~\"x\"#",
-    "br\"é\"",
-    "br#\"ok\"#suffix",
-    "cr\"\0\"",
-    "cr##\"y\"##",
-    "\"x\"_",
-    "\"x\"suf",
-    "0b102",
-    "0o78_9",
-    "0b",
-    "0x",
-    "0xff",
-    "1e",
-    "1e+",
-    "1.0e",
-    "0b1.0",
-    "0x1.0",
-    "1.5f32",
-    "0o7e1",
-    "0b1e1",
-    "12_u8",
-    "'\\'",
-    "\"\\\"",
-    "b'\\'",
-    "'\\u{d7ff}'",
+    "'a'", "''", "'\\n'", "'\\x7f'", "'\\x80'", "'\\u{10ffff}'", "'\\u{110000}'", "'\\u{d800}'", "'\\u{}'",
+    "'\\u{_1}'", "'\\u{1234567}'", "'\\u1'", "'\\u{1'", "'\\q'", "'\t'", "'\r'", "'\n'", "b'a'", "b'é'", "b'\\u{1}'",
+    "b'\\q'", "b'\\xff'", "\"abc\"", "\"a\\\nb\"", "\"a\\\n\n b\"", "\"\\\r\"", "\"\r\"", "\"\\z\"", "\"abc",
+    "b\"\\xff\"", "b\"é\"", "b\"abc", "c\"\\0\"", "c\"a\\u{0}\"", "c\"ok\"", "c\"x", "r\"a\rb\"", "r#\"x\"#",
+    "r##\"x\"#", "r#~\"x\"#", "br\"é\"", "br#\"ok\"#suffix", "cr\"\0\"", "cr##\"y\"##", "\"x\"_", "\"x\"suf", "0b102",
+    "0o78_9", "0b", "0x", "0xff", "1e", "1e+", "1.0e", "0b1.0", "0x1.0", "1.5f32", "0o7e1", "0b1e1", "12_u8", "'\\'",
+    "\"\\\"", "b'\\'", "'\\u{d7ff}'",
 ];
 
 #[test]
@@ -424,10 +358,7 @@ fn ranges_are_rustcs() {
     let Some((_, errors)) = cook("\"a\\qb\"") else { panic!("expected a string literal") };
     assert_eq!(errors, [CookError::new(2..4, "unknown character escape: `q`")]);
     let Some((Err(error), _)) = cook("r#~\"x\"#") else { panic!("expected a raw delimiter error") };
-    assert_eq!(
-        error.message,
-        "found invalid character; only `#` is allowed in raw string delimitation: ~"
-    );
+    assert_eq!(error.message, "found invalid character; only `#` is allowed in raw string delimitation: ~");
 }
 
 #[test]
@@ -453,11 +384,7 @@ fn any_literal(tape: &Tape) -> String {
     src.push_str(tape.one_of(&["", "b", "c", "r", "br", "cr"], "prefix"));
     src.push_str(&tape.text_from("#", 0..=2, "hashes"));
     src.push(*tape.one_of(&['"', '\''], "quote"));
-    src.push_str(&tape.text_from(
-        "abcdefghijklmnopqrstuvwxyz0123456789\\\"'#{}_\r\n\téU",
-        0..=10,
-        "body",
-    ));
+    src.push_str(&tape.text_from("abcdefghijklmnopqrstuvwxyz0123456789\\\"'#{}_\r\n\téU", 0..=10, "body"));
     src.push_str(&tape.text_from("\"'#", 0..=3, "close"));
     src.push_str(&tape.text_from("abcdefghijklmnopqrstuvwxyz_", 0..=2, "suffix"));
     src

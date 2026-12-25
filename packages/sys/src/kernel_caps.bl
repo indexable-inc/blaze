@@ -1,7 +1,10 @@
 //! Boot snapshot. Filesystem capabilities still need to be checked per volume.
 
 #[cfg(target_os = "linux")]
-use crate::linux::{frontier, probe::{BootCalls, ProbeError, RingFacts, probe_ring}};
+use crate::linux::{
+    frontier,
+    probe::{BootCalls, ProbeError, RingFacts, probe_ring},
+};
 
 /// Capabilities of the running host under the startup process policy.
 #[derive(Clone, Copy, Debug)]

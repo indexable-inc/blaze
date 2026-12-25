@@ -1,18 +1,20 @@
 //! Bounded runtime GPU capability backed by shared Metal buffers and live command buffers.
 
-use blaze_gpu_device::{AccelStructId, BindingAccess, GpuBackend, GpuBufId, GpuDispatchKind, GpuDispatchNeed, GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, MAX_SAFE_BINDINGS, MAX_UNIFORM_BYTES, SafeKernelRef, SubmissionId};
+use blaze_gpu_device::{
+    AccelStructId, BindingAccess, GpuBackend, GpuBufId, GpuDispatchKind, GpuDispatchNeed, GpuDispatchOutcome,
+    GpuDispatchStatus, GpuError, GpuLimits, MAX_SAFE_BINDINGS, MAX_UNIFORM_BYTES, SafeKernelRef, SubmissionId,
+};
 use blaze_int::Int;
+use blaze_lock::Lock;
 use blaze_machine::{Handler, Perform};
 use blaze_own::FixedVec;
-use blaze_lock::Lock;
 use blaze_text::{PutDisplay, Writes};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::error::{ErrorMsg, SiliconError};
 use crate::metal::{
-    MetalBuffer, MetalDevice, MetalDispatchTiming, MetalInFlightCmd, MetalKernel,
-    MetalLanguageVersion, MetalPipelineCache, MetalPipelineCacheStats, MetalSlotBinding,
-    MetalUniformBinding,
+    MetalBuffer, MetalDevice, MetalDispatchTiming, MetalInFlightCmd, MetalKernel, MetalLanguageVersion,
+    MetalPipelineCache, MetalPipelineCacheStats, MetalSlotBinding, MetalUniformBinding,
 };
 use crate::rt::MetalAccelStruct;
 
@@ -75,11 +77,7 @@ struct AccelSlot {
 }
 
 enum SubmissionWork {
-    Command {
-        cmd: MetalInFlightCmd,
-        fuel: u64,
-        bytes: u64,
-    },
+    Command { cmd: MetalInFlightCmd, fuel: u64, bytes: u64 },
     FuelExhausted,
     Rejected(SiliconError),
 }
@@ -134,17 +132,16 @@ impl MetalBackendState {
     }
 
     fn next_id(&mut self) -> Result<u64, GpuError> {
-        self.local_seq = self.local_seq.checked_add(1).ok_or(GpuError::BackendTableFull {
-            table: "Metal resource identifiers",
-            capacity: u32::MAX.widen_to(),
-        })?;
+        self.local_seq = self
+            .local_seq
+            .checked_add(1)
+            .ok_or(GpuError::BackendTableFull { table: "Metal resource identifiers", capacity: u32::MAX.widen_to() })?;
         Ok((u64::from(self.backend_id) << 32) | u64::from(self.local_seq))
     }
 
     fn unavailable_buffer(&mut self, id: GpuBufId) -> GpuError {
         self.last_error = Some(SiliconError::MetalBufferFailed(ErrorMsg::from_text(|out| {
-            out.str("Metal buffer ").show(&id.raw())
-                .str(" is reserved for an outstanding hardware operation")
+            out.str("Metal buffer ").show(&id.raw()).str(" is reserved for an outstanding hardware operation")
         })));
         GpuError::UnknownBuffer { buf_id: id }
     }
@@ -169,9 +166,7 @@ impl MetalGpuBackend {
 
     pub fn from_device(device: MetalDevice, mut config: MetalBackendConfig) -> Result<Self, SiliconError> {
         config.limits.validate().map_err(|error| {
-            SiliconError::InvalidArgument(ErrorMsg::from_text(|out| {
-                out.str("Metal limits: ").put_display(&error)
-            }))
+            SiliconError::InvalidArgument(ErrorMsg::from_text(|out| out.str("Metal limits: ").put_display(&error)))
         })?;
         if config.fuel_per_workgroup == 0 {
             return Err(invalid("Metal fuel per workgroup must be nonzero"));
@@ -180,12 +175,12 @@ impl MetalGpuBackend {
         let has_unified_memory = device.info().has_unified_memory;
         // Zero marks exhaustion so a backend prefix is never reissued.
         let backend_id = NEXT_BACKEND_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                (id != 0).then(|| id.wrapping_add(1))
-            })
-            .map_err(|id| SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                "Metal backend identifiers exhausted at reserved ID {id}"
-            ))))?;
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| (id != 0).then(|| id.wrapping_add(1)))
+            .map_err(|id| {
+                SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                    "Metal backend identifiers exhausted at reserved ID {id}"
+                )))
+            })?;
         Ok(Self {
             #[blaze::lock_exception(
                 tried = "claimed",
@@ -221,22 +216,15 @@ impl MetalGpuBackend {
             return Err(invalid("Metal uniform slot must match the verified kernel's uniform schema"));
         }
         let mut state = self.state.lock();
-        if state.kernels.iter().flatten().any(|entry| {
-            entry.verified.kernel_id() == spec.kernel_ref.kernel_id()
-        }) {
+        if state.kernels.iter().flatten().any(|entry| entry.verified.kernel_id() == spec.kernel_ref.kernel_id()) {
             return Err(invalid("Metal kernel ID is already registered"));
         }
-        let entry = vacant(&mut state.kernels, "Metal kernels")
-            .map_err(|error| SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                "Metal kernel registration: {error}"
-            ))))?;
+        let entry = vacant(&mut state.kernels, "Metal kernels").map_err(|error| {
+            SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!("Metal kernel registration: {error}")))
+        })?;
         match self.compile_kernel(spec) {
             Ok((kernel, stats)) => {
-                *entry = Some(KernelSlot {
-                    verified: spec.kernel_ref,
-                    uniform_slot: spec.uniform_slot,
-                    kernel,
-                });
+                *entry = Some(KernelSlot { verified: spec.kernel_ref, uniform_slot: spec.uniform_slot, kernel });
                 if let Some(stats) = stats {
                     if stats.cache_hit {
                         state.archive_hits = state.archive_hits.saturating_add(1);
@@ -262,20 +250,17 @@ impl MetalGpuBackend {
                 if cache.language_version() != spec.language_version {
                     return Err(invalid("Metal pipeline cache and shader language versions differ"));
                 }
-                let (kernel, stats) =
-                    cache.compile_with_stats(&self.device, spec.msl_source, spec.entry_name)?;
+                let (kernel, stats) = cache.compile_with_stats(&self.device, spec.msl_source, spec.entry_name)?;
                 (kernel, Some(stats))
             }
-            None => (
-                self.device.compile_msl_with_version(
-                    spec.msl_source,
-                    spec.entry_name,
-                    spec.language_version,
-                )?,
-                None,
-            ),
+            None => {
+                (self.device.compile_msl_with_version(spec.msl_source, spec.entry_name, spec.language_version)?, None)
+            }
         };
-        let threads = spec.kernel_ref.workgroup_size().into_iter()
+        let threads = spec
+            .kernel_ref
+            .workgroup_size()
+            .into_iter()
             .try_fold(1u64, |count, axis| count.checked_mul(u64::from(axis)));
         let max = kernel.max_total_threads_per_threadgroup().widen_to::<u64>();
         if threads.map_or(true, |count| count > max) {
@@ -322,17 +307,12 @@ fn invalid(message: &str) -> SiliconError {
 }
 
 fn buffer(buffers: &[Option<BufferSlot>], id: GpuBufId) -> Result<&BufferSlot, GpuError> {
-    buffers.iter().flatten().find(|slot| slot.id == id)
-        .ok_or(GpuError::UnknownBuffer { buf_id: id })
+    buffers.iter().flatten().find(|slot| slot.id == id).ok_or(GpuError::UnknownBuffer { buf_id: id })
 }
 
-fn vacant<'a, T>(
-    slots: &'a mut [Option<T>],
-    table: &'static str,
-) -> Result<&'a mut Option<T>, GpuError> {
+fn vacant<'a, T>(slots: &'a mut [Option<T>], table: &'static str) -> Result<&'a mut Option<T>, GpuError> {
     let capacity = slots.len();
-    slots.iter_mut().find(|slot| slot.is_none())
-        .ok_or(GpuError::BackendTableFull { table, capacity })
+    slots.iter_mut().find(|slot| slot.is_none()).ok_or(GpuError::BackendTableFull { table, capacity })
 }
 
 fn host_len(byte_len: u64) -> Result<usize, GpuError> {
@@ -350,9 +330,7 @@ fn check_length(expected: usize, actual: usize) -> Result<(), GpuError> {
 }
 
 fn checked_vram(used: u64, asked: u64, limit: u64) -> Result<u64, GpuError> {
-    used.checked_add(asked)
-        .filter(|&next| next <= limit)
-        .ok_or(GpuError::BufferQuotaExceeded { limit, used, asked })
+    used.checked_add(asked).filter(|&next| next <= limit).ok_or(GpuError::BufferQuotaExceeded { limit, used, asked })
 }
 
 impl GpuBackend for MetalGpuBackend {
@@ -363,11 +341,7 @@ impl GpuBackend for MetalGpuBackend {
         }
         let len = host_len(byte_len)?;
         let mut state = self.state.lock();
-        let vram_bytes = checked_vram(
-            state.vram_bytes,
-            byte_len,
-            self.vram_limit(max_buffer_bytes),
-        )?;
+        let vram_bytes = checked_vram(state.vram_bytes, byte_len, self.vram_limit(max_buffer_bytes))?;
         let id = GpuBufId::from_raw(state.next_id()?);
         let entry = vacant(&mut state.buffers, "Metal buffers")?;
         match self.device.new_buffer_shared(len) {
@@ -386,7 +360,9 @@ impl GpuBackend for MetalGpuBackend {
 
     fn free_vram(&self, id: GpuBufId, byte_len: u64) -> Result<(), GpuError> {
         let mut state = self.state.lock();
-        let entry = state.buffers.iter_mut()
+        let entry = state
+            .buffers
+            .iter_mut()
             .find(|entry| matches!(entry, Some(slot) if slot.id == id))
             .ok_or(GpuError::UnknownBuffer { buf_id: id })?;
         let slot = entry.as_ref().ok_or(GpuError::UnknownBuffer { buf_id: id })?;
@@ -472,18 +448,17 @@ impl GpuBackend for MetalGpuBackend {
         }
         let limit = self.vram_limit(max_buffer_bytes);
         checked_vram(state.vram_bytes, index_bytes, limit)?;
-        let mut indices = self.device.new_buffer_shared(host_len(index_bytes)?)
-            .map_err(|error| {
+        let mut indices = self.device.new_buffer_shared(host_len(index_bytes)?).map_err(|error| {
+            state.last_error = Some(error);
+            GpuError::OutOfMemory { asked: index_bytes }
+        })?;
+        let (bvh_bytes, scratch_bytes) =
+            self.device.triangle_blas_sizes(geometry, &indices, primitive_count).map_err(|error| {
                 state.last_error = Some(error);
                 GpuError::OutOfMemory { asked: index_bytes }
             })?;
-        let (bvh_bytes, scratch_bytes) = self.device
-            .triangle_blas_sizes(geometry, &indices, primitive_count)
-            .map_err(|error| {
-                state.last_error = Some(error);
-                GpuError::OutOfMemory { asked: index_bytes }
-            })?;
-        let peak_bytes = index_bytes.checked_add(bvh_bytes.widen_to())
+        let peak_bytes = index_bytes
+            .checked_add(bvh_bytes.widen_to())
             .and_then(|bytes| bytes.checked_add(scratch_bytes.widen_to()))
             .ok_or(GpuError::OutOfMemory { asked: u64::MAX })?;
         checked_vram(state.vram_bytes, peak_bytes, limit)?;
@@ -513,11 +488,12 @@ impl GpuBackend for MetalGpuBackend {
 
     fn free_accel_struct(&self, id: AccelStructId, byte_len: u64) -> Result<(), GpuError> {
         let mut state = self.state.lock();
-        let entry = state.accels.iter_mut()
+        let entry = state
+            .accels
+            .iter_mut()
             .find(|slot| matches!(slot, Some(entry) if entry.id == id))
             .ok_or(GpuError::UnknownAccelStruct { accel_id: id })?;
-        let len = entry.as_ref().ok_or(GpuError::UnknownAccelStruct { accel_id: id })?
-            .accel.size_bytes();
+        let len = entry.as_ref().ok_or(GpuError::UnknownAccelStruct { accel_id: id })?.accel.size_bytes();
         check_length(len, host_len(byte_len)?)?;
         drop(entry.take());
         state.vram_bytes -= len.widen_to::<u64>();
@@ -554,12 +530,7 @@ impl GpuBackend for MetalGpuBackend {
     // #4004's guard constructors are private and their release hooks are
     // callable by ID. Leave both legacy acquisition and release at the trait
     // defaults. Only the scoped callbacks can pin a Metal allocation.
-    fn with_unified_bytes<R>(
-        &self,
-        id: GpuBufId,
-        byte_len: u64,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Result<R, GpuError>
+    fn with_unified_bytes<R>(&self, id: GpuBufId, byte_len: u64, f: impl FnOnce(&[u8]) -> R) -> Result<R, GpuError>
     where
         Self: Sized,
     {
@@ -618,12 +589,7 @@ impl Drop for HostLease<'_> {
 }
 
 impl MetalGpuBackend {
-    fn reserve_host(
-        &self,
-        id: GpuBufId,
-        byte_len: u64,
-        access: HostAccess,
-    ) -> Result<HostLease<'_>, GpuError> {
+    fn reserve_host(&self, id: GpuBufId, byte_len: u64, access: HostAccess) -> Result<HostLease<'_>, GpuError> {
         if !self.has_unified_memory {
             return Err(GpuError::NotUnifiedMemory);
         }
@@ -646,18 +612,13 @@ impl MetalGpuBackend {
         Ok(HostLease { backend: self, id, access, ptr, len })
     }
 
-    fn submit_locked(
-        &self,
-        state: &mut MetalBackendState,
-        need: &GpuDispatchNeed,
-    ) -> Result<SubmissionId, GpuError> {
+    fn submit_locked(&self, state: &mut MetalBackendState, need: &GpuDispatchNeed) -> Result<SubmissionId, GpuError> {
         need.validate(&self.config.limits)?;
         for (index, binding) in need.bindings.iter().enumerate() {
             let Some(binding) = binding else { continue };
             if need.bindings.iter().take(index).flatten().any(|previous| {
                 previous.buf_id == binding.buf_id
-                    && (previous.access == BindingAccess::ReadWrite
-                        || binding.access == BindingAccess::ReadWrite)
+                    && (previous.access == BindingAccess::ReadWrite || binding.access == BindingAccess::ReadWrite)
             }) {
                 return Err(GpuError::DuplicateBindingSlot { slot: binding.slot });
             }
@@ -666,9 +627,14 @@ impl MetalGpuBackend {
             return Err(GpuError::RayTracingUnsupported);
         }
         let id = SubmissionId::from_raw(state.next_id()?);
-        let kernel = state.kernels.iter().flatten()
-            .find(|entry| entry.verified.kernel_id() == need.kernel_id
-                && entry.verified.safety_cert_digest() == need.safety_cert_digest)
+        let kernel = state
+            .kernels
+            .iter()
+            .flatten()
+            .find(|entry| {
+                entry.verified.kernel_id() == need.kernel_id
+                    && entry.verified.safety_cert_digest() == need.safety_cert_digest
+            })
             .ok_or(GpuError::UnverifiedKernel { kernel_id: need.kernel_id })?;
         let schema = kernel.verified.uniform_schema_hash();
         if schema != need.uniform_schema_hash {
@@ -698,10 +664,7 @@ impl MetalGpuBackend {
             }
             None => None,
         };
-        let table_full = |capacity| GpuError::BackendTableFull {
-            table: "Metal dispatch bindings",
-            capacity,
-        };
+        let table_full = |capacity| GpuError::BackendTableFull { table: "Metal dispatch bindings", capacity };
         let mut bindings = FixedVec::<_, MAX_SAFE_BINDINGS>::new();
         let mut refs = FixedVec::<_, MAX_SAFE_BINDINGS>::new();
         let mut bytes = 0u64;
@@ -714,15 +677,15 @@ impl MetalGpuBackend {
                 return Err(GpuError::BufferHostBorrowed { buf_id: binding.buf_id });
             }
             check_length(slot.buffer.len_bytes(), host_len(binding.byte_len)?)?;
-            bindings.push(MetalSlotBinding { slot: usize::from(binding.slot), buffer: &slot.buffer })
+            bindings
+                .push(MetalSlotBinding { slot: usize::from(binding.slot), buffer: &slot.buffer })
                 .map_err(|full| table_full(full.cap))?;
             if !refs.as_slice().contains(&binding.buf_id) {
                 refs.push(binding.buf_id).map_err(|full| table_full(full.cap))?;
                 bytes = bytes.saturating_add(slot.buffer.len_bytes().widen_to());
             }
         }
-        let fuel = need.total_workgroups()
-            .and_then(|groups| groups.checked_mul(self.config.fuel_per_workgroup));
+        let fuel = need.total_workgroups().and_then(|groups| groups.checked_mul(self.config.fuel_per_workgroup));
         let entry = vacant(&mut state.submissions, "Metal submissions")?;
         let work = if let Some(fuel) = fuel.filter(|&fuel| fuel <= need.gpu_fuel_budget) {
             let submitted = self.device.submit_indexed(
@@ -747,11 +710,10 @@ impl MetalGpuBackend {
         Ok(id)
     }
 
-    fn complete_locked(
-        state: &mut MetalBackendState,
-        id: SubmissionId,
-    ) -> Result<GpuDispatchOutcome, GpuError> {
-        let entry = state.submissions.iter_mut()
+    fn complete_locked(state: &mut MetalBackendState, id: SubmissionId) -> Result<GpuDispatchOutcome, GpuError> {
+        let entry = state
+            .submissions
+            .iter_mut()
             .find(|slot| matches!(slot, Some(entry) if entry.id == id))
             .and_then(Option::take)
             .ok_or(GpuError::UnknownSubmission { sub_id: id })?;
@@ -762,17 +724,14 @@ impl MetalGpuBackend {
                 match result {
                     Ok(timing) => {
                         let byte_ns = u128::from(bytes) * u128::from(timing.gpu_elapsed_ns);
-                        let byte_ms =
-                            (byte_ns / 1_000_000 + u128::from(byte_ns % 1_000_000 != 0)).saturate();
+                        let byte_ms = (byte_ns / 1_000_000 + u128::from(byte_ns % 1_000_000 != 0)).saturate();
                         (GpuDispatchStatus::Completed, Some(timing), None, fuel, byte_ms)
                     }
                     Err(error) => (GpuDispatchStatus::DeviceRejected, None, Some(error), 0, 0),
                 }
             }
             SubmissionWork::FuelExhausted => (GpuDispatchStatus::FuelExhausted, None, None, 0, 0),
-            SubmissionWork::Rejected(error) => {
-                (GpuDispatchStatus::DeviceRejected, None, Some(error), 0, 0)
-            }
+            SubmissionWork::Rejected(error) => (GpuDispatchStatus::DeviceRejected, None, Some(error), 0, 0),
         };
         state.last_error = error;
         state.last_timing = timing;

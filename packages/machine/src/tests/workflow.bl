@@ -4,9 +4,9 @@ use core::num::NonZeroU32;
 
 use super::{ConnToken, NetErr, TransportAns, TransportReq};
 use crate::{
-    CancelAction, CompiledMachine, CompiledResultMachine, DO_STATUS_ASK, DO_STATUS_DONE, DoStatus,
-    DoStep, DoWorkflow, DriveError, DriveOpts, FnDoWorkflow, GraceBudget, RaceOutcome, RecordHandler,
-    Script, Stopped, decode_do_status, drive, drive_do, drive_do_result, must_some,
+    CancelAction, CompiledMachine, CompiledResultMachine, DO_STATUS_ASK, DO_STATUS_DONE, DoStatus, DoStep, DoWorkflow,
+    DriveError, DriveOpts, FnDoWorkflow, GraceBudget, RaceOutcome, RecordHandler, Script, Stopped, decode_do_status,
+    drive, drive_do, drive_do_result, must_some,
 };
 
 /// Models the flat zero-`Pin` state frame produced by `split_do_machine_body_bounded` for a
@@ -30,11 +30,7 @@ impl DoWorkflow for CompiledExchangeFrame {
     type Req = TransportReq;
     type Out = Result<usize, NetErr>;
 
-    fn step(
-        &mut self,
-        answer: Option<TransportAns>,
-        _cx: &mut (),
-    ) -> DoStep<TransportReq, Result<usize, NetErr>> {
+    fn step(&mut self, answer: Option<TransportAns>, _cx: &mut ()) -> DoStep<TransportReq, Result<usize, NetErr>> {
         match (self.tag, answer) {
             (0, None) => {
                 self.tag = 1;
@@ -43,10 +39,7 @@ impl DoWorkflow for CompiledExchangeFrame {
             (1, Some(TransportAns::Sent(Ok(n)))) => {
                 self.tag = 2;
                 let _ = n;
-                DoStep::ask(
-                    TransportReq::RecvWithTimeout { conn: self.conn, timeout_ms: 500 },
-                    1,
-                )
+                DoStep::ask(TransportReq::RecvWithTimeout { conn: self.conn, timeout_ms: 500 }, 1)
             }
             (1, Some(TransportAns::Sent(Err(e)))) => {
                 self.tag = 3;
@@ -132,18 +125,12 @@ fn compiled_do_workflow_drives_through_script_handler_and_cancellation() {
     // 3. Drive the same workflow on an external `Stopped` cancellation and verify LIFO `on_cancel`
     //    `Close` runs cleanly via `drive_do_result`.
     let mut cancel_script: Script<TransportReq, TransportAns> = Script::new();
-    cancel_script.expect_stop(
-        TransportReq::Send { conn, offset: 0, len: 12 },
-        Stopped::cancelled(GraceBudget::DEFAULT),
-    );
+    cancel_script
+        .expect_stop(TransportReq::Send { conn, offset: 0, len: 12 }, Stopped::cancelled(GraceBudget::DEFAULT));
     cancel_script.expect_answer(TransportReq::Close { conn }, TransportAns::Closed(Ok(())));
 
-    let cancel_res = drive_do_result(
-        &mut cancel_script,
-        &mut (),
-        CompiledExchangeFrame::new(conn, 12),
-        DriveOpts { max_steps: 8 },
-    );
+    let cancel_res =
+        drive_do_result(&mut cancel_script, &mut (), CompiledExchangeFrame::new(conn, 12), DriveOpts { max_steps: 8 });
     assert_eq!(cancel_res, Err(DriveError::Machine(NetErr::Reset)));
     assert_eq!(cancel_script.finish(), Ok(()));
 

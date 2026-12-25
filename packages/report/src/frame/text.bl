@@ -680,9 +680,9 @@ pub(crate) fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
 }
 
 pub(crate) fn is_sgr(part: &str) -> bool {
-    part.strip_prefix("\x1b[").and_then(|p| p.strip_suffix('m')).is_some_and(|params| {
-        params.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
-    })
+    part.strip_prefix("\x1b[")
+        .and_then(|p| p.strip_suffix('m'))
+        .is_some_and(|params| params.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':')))
 }
 
 /// Visible columns of rendered text. Strip controls before clustering, even when an SGR
@@ -749,31 +749,17 @@ fn row(text: &str, room: usize, wrap: Wrap) -> (usize, usize) {
 /// Lay out an already-styled line once. Decorations are indexed in plain UTF-8 bytes, so
 /// neither spaces inside OSC payloads nor ANSI bytes can become break points. End each
 /// physical row in plain ink, replaying active styles only after the next row's prefix.
-pub(crate) fn styled_rows(
-    text: &str,
-    first: usize,
-    rest: usize,
-    emit: impl FnMut(&str, usize),
-) using alloc: Alloc<'_> {
+pub(crate) fn styled_rows(text: &str, first: usize, rest: usize, emit: impl FnMut(&str, usize)) using alloc: Alloc<'_> {
     layout_rows(text, first, rest, Wrap::Words, emit);
 }
 
 /// Every space in an edit is data, including at the edges of a row.
-pub(crate) fn wrap_preserving_spaces(
-    text: &str,
-    room: usize,
-    emit: impl FnMut(&str, usize),
-) using alloc: Alloc<'_> {
+pub(crate) fn wrap_preserving_spaces(text: &str, room: usize, emit: impl FnMut(&str, usize)) using alloc: Alloc<'_> {
     layout_rows(text, room, room, Wrap::Verbatim, emit);
 }
 
-fn layout_rows(
-    text: &str,
-    first: usize,
-    rest: usize,
-    wrap: Wrap,
-    mut emit: impl FnMut(&str, usize),
-) using alloc: Alloc<'_> {
+fn layout_rows(text: &str, first: usize, rest: usize, wrap: Wrap, mut emit: impl FnMut(&str, usize))
+using alloc: Alloc<'_> {
     let mut plain = String::new();
     let mut controls = Vec::new();
     for part in chunks(text) {
@@ -794,7 +780,10 @@ fn layout_rows(
     // entire first word down when it fits there instead of cutting it at the prefix.
     if (first == 0 && !plain.is_empty())
         || (room < rest
-            && plain.split_whitespace().next().is_some_and(|word| (room + 1..=rest).contains(&blaze_unicode::str_width(word))))
+            && plain
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| (room + 1..=rest).contains(&blaze_unicode::str_width(word))))
     {
         emit("", 0);
         room = rest;

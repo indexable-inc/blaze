@@ -124,13 +124,7 @@ fn replace_requires_one_match_and_validates_the_whole_chain() {
     disk.put("a", b"x\nb\nx");
     let error = Edit::new(&disk, "src/a").replace("x", "y").write().err().unwrap().to_string();
     assert!(error.contains("src/a") && error.contains("2 matches") && error.contains("lines 1, 3"));
-    let error = Edit::new(&disk, "src/a")
-        .replace("b", "y")
-        .replace("b", "z")
-        .write()
-        .err()
-        .unwrap()
-        .to_string();
+    let error = Edit::new(&disk, "src/a").replace("b", "y").replace("b", "z").write().err().unwrap().to_string();
     assert!(error.contains("src/a") && error.contains("0 matches"));
     assert!(disk.renamed.borrow().is_empty());
     let plan = Edit::new(&disk, "src/a").replace("b", "y").replace("y", "z");

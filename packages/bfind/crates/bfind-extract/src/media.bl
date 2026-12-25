@@ -126,10 +126,7 @@ pub struct Cue<'a> {
 // ============================================================================
 
 /// Detect and extract metadata from MP4/MOV/M4V/M4A or WebM/MKV video bytes.
-pub fn extract_video_metadata<'a>(
-    data: &[u8],
-    alloc: SharedAlloc<'a>,
-) -> Result<MediaMetadata<'a>, MediaError> {
+pub fn extract_video_metadata<'a>(data: &[u8], alloc: SharedAlloc<'a>) -> Result<MediaMetadata<'a>, MediaError> {
     extract_video_prefix(data, data.len().widen_to::<u64>(), alloc)
 }
 
@@ -141,11 +138,7 @@ pub fn extract_video_prefix<'a>(
     alloc: SharedAlloc<'a>,
 ) -> Result<MediaMetadata<'a>, MediaError> {
     let input = Prefix::new(data, full_len)?;
-    if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        webm_metadata(input, alloc)
-    } else {
-        mp4_metadata(input, alloc)
-    }
+    if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) { webm_metadata(input, alloc) } else { mp4_metadata(input, alloc) }
 }
 
 /// Detect and extract metadata from PNG or JPEG image bytes.
@@ -198,8 +191,8 @@ impl<'d> Prefix<'d> {
 
     fn split(self, len: u64) -> Result<(Self, Self), MediaError> {
         let remaining = self.len.checked_sub(len).ok_or(MediaError::MalformedHeader)?;
-        let resident = len.min(self.bytes.len().widen_to::<u64>())
-            .narrow::<usize>().map_err(|_| MediaError::MalformedHeader)?;
+        let resident =
+            len.min(self.bytes.len().widen_to::<u64>()).narrow::<usize>().map_err(|_| MediaError::MalformedHeader)?;
         let (head, tail) = self.bytes.split_at_checked(resident).ok_or(MediaError::MalformedHeader)?;
         Ok((Self { bytes: head, len }, Self { bytes: tail, len: remaining }))
     }
@@ -226,25 +219,18 @@ fn box_depth_limit<T>(blaze_own::Full { .. }: blaze_own::Full<T>) -> MediaError 
 }
 
 /// Extract metadata from an ISO BMFF (MP4 / MOV / M4V / M4A) byte slice.
-pub fn extract_mp4_metadata<'a>(
-    data: &[u8],
-    alloc: SharedAlloc<'a>,
-) -> Result<MediaMetadata<'a>, MediaError> {
+pub fn extract_mp4_metadata<'a>(data: &[u8], alloc: SharedAlloc<'a>) -> Result<MediaMetadata<'a>, MediaError> {
     mp4_metadata(Prefix::new(data, data.len().widen_to::<u64>())?, alloc)
 }
 
-fn mp4_metadata<'a>(
-    data: Prefix<'_>,
-    alloc: SharedAlloc<'a>,
-) -> Result<MediaMetadata<'a>, MediaError> {
+fn mp4_metadata<'a>(data: Prefix<'_>, alloc: SharedAlloc<'a>) -> Result<MediaMetadata<'a>, MediaError> {
     if data.bytes.len() < 8 {
         return Err(MediaError::TooShort);
     }
 
     let mut meta = MediaMetadata::empty();
     let mut stack = FixedVec::<BmffFrame<'_>, MAX_BOX_DEPTH>::new();
-    stack.push(BmffFrame { rest: data, parent_fourcc: [0; 4] })
-        .map_err(box_depth_limit)?;
+    stack.push(BmffFrame { rest: data, parent_fourcc: [0; 4] }).map_err(box_depth_limit)?;
 
     let mut boxes_visited: usize = 0;
     let mut saw_valid_top_box = false;
@@ -276,8 +262,7 @@ fn mp4_metadata<'a>(
             _ => None,
         };
         if let Some(rest) = children.filter(|child| !child.bytes.is_empty()) {
-            stack.push(BmffFrame { rest, parent_fourcc: fourcc })
-                .map_err(box_depth_limit)?;
+            stack.push(BmffFrame { rest, parent_fourcc: fourcc }).map_err(box_depth_limit)?;
         }
 
         match &fourcc {
@@ -311,9 +296,7 @@ fn field<const N: usize>(input: &[u8], offset: usize) -> Option<[u8; N]> {
     }
 }
 
-fn parse_next_bmff_box<'d>(
-    input: Prefix<'d>,
-) -> Result<Option<([u8; 4], Prefix<'d>, Prefix<'d>)>, MediaError> {
+fn parse_next_bmff_box<'d>(input: Prefix<'d>) -> Result<Option<([u8; 4], Prefix<'d>, Prefix<'d>)>, MediaError> {
     if input.bytes.len() < 8 && input.len >= 8 {
         return Ok(None);
     }
@@ -408,11 +391,7 @@ fn parse_tkhd(payload: &[u8], meta: &mut MediaMetadata<'_>) {
     }
 }
 
-fn parse_stsd(
-    payload: Prefix<'_>,
-    meta: &mut MediaMetadata<'_>,
-    boxes_visited: &mut usize,
-) -> Result<(), MediaError> {
+fn parse_stsd(payload: Prefix<'_>, meta: &mut MediaMetadata<'_>, boxes_visited: &mut usize) -> Result<(), MediaError> {
     let mut rest = payload.skip(8)?;
     let Some(count) = field(payload.bytes, 4) else {
         return Ok(());
@@ -530,17 +509,11 @@ struct EbmlFrame<'d> {
 }
 
 /// Extract metadata from a WebM / Matroska (EBML) byte slice.
-pub fn extract_webm_metadata<'a>(
-    data: &[u8],
-    alloc: SharedAlloc<'a>,
-) -> Result<MediaMetadata<'a>, MediaError> {
+pub fn extract_webm_metadata<'a>(data: &[u8], alloc: SharedAlloc<'a>) -> Result<MediaMetadata<'a>, MediaError> {
     webm_metadata(Prefix::new(data, data.len().widen_to::<u64>())?, alloc)
 }
 
-fn webm_metadata<'a>(
-    data: Prefix<'_>,
-    alloc: SharedAlloc<'a>,
-) -> Result<MediaMetadata<'a>, MediaError> {
+fn webm_metadata<'a>(data: Prefix<'_>, alloc: SharedAlloc<'a>) -> Result<MediaMetadata<'a>, MediaError> {
     if !data.bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         return Err(MediaError::InvalidSignature);
     }
@@ -607,9 +580,7 @@ fn webm_metadata<'a>(
                 b"V_VP8" if meta.video_codec.is_none() => meta.video_codec = Some("vp08"),
                 b"V_AV1" if meta.video_codec.is_none() => meta.video_codec = Some("av01"),
                 b"V_MPEG4/ISO/AVC" if meta.video_codec.is_none() => meta.video_codec = Some("avc1"),
-                b"V_MPEGH/ISO/HEVC" if meta.video_codec.is_none() => {
-                    meta.video_codec = Some("hvc1")
-                }
+                b"V_MPEGH/ISO/HEVC" if meta.video_codec.is_none() => meta.video_codec = Some("hvc1"),
                 b"A_OPUS" if meta.audio_codec.is_none() => meta.audio_codec = Some("opus"),
                 b"A_AAC" if meta.audio_codec.is_none() => meta.audio_codec = Some("mp4a"),
                 b"A_FLAC" if meta.audio_codec.is_none() => meta.audio_codec = Some("fLaC"),
@@ -640,9 +611,7 @@ fn webm_metadata<'a>(
     Ok(meta)
 }
 
-fn parse_next_ebml_element<'d>(
-    input: Prefix<'d>,
-) -> Result<Option<(u32, Prefix<'d>, Prefix<'d>)>, MediaError> {
+fn parse_next_ebml_element<'d>(input: Prefix<'d>) -> Result<Option<(u32, Prefix<'d>, Prefix<'d>)>, MediaError> {
     let id_first = input.bytes.first().ok_or(MediaError::MalformedHeader)?;
     let id_width = u64::from(id_first.leading_zeros()) + 1;
     if id_width > 4 || input.len <= id_width {
@@ -734,7 +703,8 @@ fn extract_png_metadata<'a>(
                 height = Some(h);
             }
             b"tEXt" | b"zTXt" | b"iTXt"
-                if text_entries.len() < MAX_TEXT_ENTRIES && payload.len() <= 2 * MAX_PNG_TEXT_DECODED => {
+                if text_entries.len() < MAX_TEXT_ENTRIES && payload.len() <= 2 * MAX_PNG_TEXT_DECODED =>
+            {
                 let Some((kw, compressed, value)) = png_text(chunk_type, payload) else {
                     continue;
                 };
@@ -876,11 +846,7 @@ fn extract_jpeg_metadata<'a>(
     Err(MediaError::BoxLimitExceeded)
 }
 
-fn extract_xmp_text<'a>(
-    xmp: &[u8],
-    out: &mut Vec<TextEntry<'a>>,
-    alloc: SharedAlloc<'a>,
-) -> Result<(), MediaError> {
+fn extract_xmp_text<'a>(xmp: &[u8], out: &mut Vec<TextEntry<'a>>, alloc: SharedAlloc<'a>) -> Result<(), MediaError> {
     let initial_len = out.len();
     const TAGS: [(&[u8], &[u8], &[u8]); 3] = [
         (b"dc:title", b"<dc:title", b"</dc:title"),
@@ -920,11 +886,7 @@ fn push_xml_items<'a>(
     Ok(())
 }
 
-fn xml_tag_values<'d>(
-    mut xml: &'d [u8],
-    open: &'static [u8],
-    close: &'static [u8],
-) -> impl Iterator<Item = &'d [u8]> {
+fn xml_tag_values<'d>(mut xml: &'d [u8], open: &'static [u8], close: &'static [u8]) -> impl Iterator<Item = &'d [u8]> {
     core::iter::from_fn(move || {
         let start = memmem::find(xml, open)?;
         let after_open = xml.get(start..)?.strip_prefix(open)?;
@@ -951,8 +913,7 @@ fn push_xml_decoded_entry<'a>(
     decode_xml_entities_bounded(trimmed, &mut text, MAX_TAG_BYTES)?;
     if !kw.is_empty() && !text.is_empty() {
         with alloc = alloc.local() {
-            out.try_push(TextEntry { keyword: kw, text })
-                .map_err(|refused| MediaError::AllocationFailed(refused.why))?;
+            out.try_push(TextEntry { keyword: kw, text }).map_err(|refused| MediaError::AllocationFailed(refused.why))?;
         }
     }
     Ok(())
@@ -963,9 +924,8 @@ fn decode_xml_entities_bounded(
     out: &mut OwnString<SharedAlloc<'_>>,
     max_bytes: usize,
 ) -> Result<(), MediaError> {
-    const ENTITIES: [(&[u8], char); 5] = [
-        (b"&amp;", '&'), (b"&lt;", '<'), (b"&gt;", '>'), (b"&quot;", '"'), (b"&apos;", '\''),
-    ];
+    const ENTITIES: [(&[u8], char); 5] =
+        [(b"&amp;", '&'), (b"&lt;", '<'), (b"&gt;", '>'), (b"&quot;", '"'), (b"&apos;", '\'')];
     while let Some((&b, tail)) = rest.split_first() {
         if out.len() >= max_bytes {
             break;
@@ -1009,8 +969,7 @@ fn push_text_entry<'a>(
     append_lossy_utf8_bounded(val_trim, &mut text, MAX_TAG_BYTES)?;
     if !kw.is_empty() && !text.is_empty() {
         with alloc = alloc.local() {
-            out.try_push(TextEntry { keyword: kw, text })
-                .map_err(|refused| MediaError::AllocationFailed(refused.why))?;
+            out.try_push(TextEntry { keyword: kw, text }).map_err(|refused| MediaError::AllocationFailed(refused.why))?;
         }
     }
     Ok(())
@@ -1162,7 +1121,8 @@ fn parse_subtitle_ts(ts: &str) -> Option<u64> {
     if mins >= 60 || secs >= 60 {
         return None;
     }
-    hours.checked_mul(3_600_000)?
+    hours
+        .checked_mul(3_600_000)?
         .checked_add(mins.checked_mul(60_000)?)?
         .checked_add(secs.checked_mul(1_000)?)?
         .checked_add(ms)
@@ -1263,9 +1223,8 @@ pub fn visual_descriptor_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<[f
             let &[r, g, b, _] = px else {
                 return None;
             };
-            let color_bin = ((r >> 6).widen_to::<usize>() * 8)
-                + ((g >> 6).widen_to::<usize>() * 2)
-                + (b >> 7).widen_to::<usize>();
+            let color_bin =
+                ((r >> 6).widen_to::<usize>() * 8) + ((g >> 6).widen_to::<usize>() * 2) + (b >> 7).widen_to::<usize>();
             if let Some(slot) = color_hist.get_mut(color_bin) {
                 *slot += 1.0;
             }
@@ -1295,10 +1254,7 @@ pub fn visual_descriptor_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<[f
     // Compute 4×4 spatial mean luminance (scaled by 1/4 so max L2 norm is 1.0 while
     // preserving absolute brightness contrast between dark and bright images).
     let mut spatial_luma = [0.0f32; 16];
-    for (dst, (&sum, &cnt)) in spatial_luma
-        .iter_mut()
-        .zip(spatial_sum.iter().zip(spatial_cnt.iter()))
-    {
+    for (dst, (&sum, &cnt)) in spatial_luma.iter_mut().zip(spatial_sum.iter().zip(spatial_cnt.iter())) {
         if cnt > 0 {
             *dst = (sum / cnt.round_to::<f32>()) * 0.25;
         }
@@ -1306,10 +1262,7 @@ pub fn visual_descriptor_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<[f
 
     // Compute 16×16 mean luminance grid for Sobel edge orientation extraction.
     let mut luma16 = [0.0f32; 256];
-    for (dst, (&sum, &cnt)) in luma16
-        .iter_mut()
-        .zip(grid16_sum.iter().zip(grid16_cnt.iter()))
-    {
+    for (dst, (&sum, &cnt)) in luma16.iter_mut().zip(grid16_sum.iter().zip(grid16_cnt.iter())) {
         if cnt > 0 {
             *dst = sum / cnt.round_to::<f32>();
         }
@@ -1348,10 +1301,7 @@ pub fn visual_descriptor_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<[f
 
     // Assemble the 64-dim vector and L2-normalize.
     let mut out = [0.0f32; 64];
-    for (dst, &src) in out
-        .iter_mut()
-        .zip(color_hist.iter().chain(spatial_luma.iter()).chain(edge_hist.iter()))
-    {
+    for (dst, &src) in out.iter_mut().zip(color_hist.iter().chain(spatial_luma.iter()).chain(edge_hist.iter())) {
         *dst = src;
     }
     l2_normalize_slice(&mut out);
@@ -1361,9 +1311,10 @@ pub fn visual_descriptor_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<[f
 /// Cosine similarity between two 64-dim perceptual descriptors.
 #[must_use]
 pub fn cosine_similarity(a: &[f32; 64], b: &[f32; 64]) -> f32 {
-    let (dot, na, nb) = a.iter().zip(b.iter()).fold((0.0f32, 0.0f32, 0.0f32), |(d, sa, sb), (&x, &y)| {
-        (d + x * y, sa + x * x, sb + y * y)
-    });
+    let (dot, na, nb) = a
+        .iter()
+        .zip(b.iter())
+        .fold((0.0f32, 0.0f32, 0.0f32), |(d, sa, sb), (&x, &y)| (d + x * y, sa + x * x, sb + y * y));
     let denom = sqrt_f32(na * nb);
     if denom > 1e-12 { dot / denom } else { 0.0 }
 }

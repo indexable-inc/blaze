@@ -13,14 +13,13 @@ use core::time::Duration;
 use blaze_own::{Alloc, Arc, SharedAlloc, cap::Vec, testing::heap};
 use blaze_pqc::nist_ecc::{P256SigningKey, p256_scalar_from_random};
 use blaze_tls::{
-    CertVerifier, OwnedPublicKey, QuicTicketData, ServerName, TlsClientConfig,
-    TlsServerConfig, X509Error, parse_certificate,
+    CertVerifier, OwnedPublicKey, QuicTicketData, ServerName, TlsClientConfig, TlsServerConfig, X509Error,
+    parse_certificate,
 };
 
 use crate::{
-    Buffer, ClientConfig, Connection, ConnectionError, DatagramEvent, Dir, Endpoint, EndpointConfig, Event,
-    ReadError, ServerConfig, StreamEvent, TransportConfig, TransportParams, VARINT_MAX, VarInt,
-    must_err, must_ok, must_some,
+    Buffer, ClientConfig, Connection, ConnectionError, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, ReadError,
+    ServerConfig, StreamEvent, TransportConfig, TransportParams, VARINT_MAX, VarInt, must_err, must_ok, must_some,
 };
 
 const SERVER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
@@ -159,15 +158,7 @@ impl LoopbackPair {
         let mut client_ep = Endpoint::new(EndpointConfig::default(), None, [0x22; 32], alloc());
 
         let (client_handle, client_conn) = must_ok(
-            client_ep.connect(
-                Duration::ZERO,
-                client_cfg,
-                SERVER_ADDR,
-                "localhost",
-                ticket,
-                [0x33; 64],
-                NOW_UNIX_S,
-            ),
+            client_ep.connect(Duration::ZERO, client_cfg, SERVER_ADDR, "localhost", ticket, [0x33; 64], NOW_UNIX_S),
             "connect client",
         );
 
@@ -196,8 +187,7 @@ impl LoopbackPair {
     }
 
     fn deliver_to_client(&mut self, packet: &[u8]) {
-        let Some(DatagramEvent::ConnectionEvent(handle, event)) =
-            self.client_ep.handle(self.now, SERVER_ADDR, packet)
+        let Some(DatagramEvent::ConnectionEvent(handle, event)) = self.client_ep.handle(self.now, SERVER_ADDR, packet)
         else {
             panic!("expected routed client packet");
         };
@@ -247,10 +237,12 @@ impl LoopbackPair {
                 }
                 if let Some(ev) = self.route_to_server(buf.as_slice()) {
                     let sc = must_some(self.server_conn.as_mut(), "server accepted");
-                    if delay_early_data && matches!(
-                        inspect_packet(buf.as_slice(), 0),
-                        Ok(PacketHeader::Long { ty: LongPacketType::ZeroRtt, .. })
-                    ) {
+                    if delay_early_data
+                        && matches!(
+                            inspect_packet(buf.as_slice(), 0),
+                            Ok(PacketHeader::Long { ty: LongPacketType::ZeroRtt, .. })
+                        )
+                    {
                         assert!(sc.is_handshaking());
                         assert!(delayed.replace(ev).is_none());
                         continue;
@@ -421,8 +413,9 @@ fn ack_receive_budget_tracks_available_wire_bytes() {
             if ty == FRAME_ACK_ECN {
                 must_ok(bytes.try_extend_from_slice(&[0, 0, 0]), "append bytes");
             }
-            let (Frame::Ack(ack), used) = must_ok(decode_frame(bytes.as_slice(), alloc()), "decode frame")
-            else { panic!("expected ACK") };
+            let (Frame::Ack(ack), used) = must_ok(decode_frame(bytes.as_slice(), alloc()), "decode frame") else {
+                panic!("expected ACK")
+            };
             assert_eq!(ack.ranges.len(), must_ok(usize::try_from(extra), "range count") + 1);
             assert_eq!(used, bytes.len());
             let (_, truncated) = must_some(bytes.as_slice().split_last(), "nonempty frame");
@@ -489,7 +482,9 @@ fn version_negotiation_requires_an_initial_and_no_v1_echo() {
         let tx = must_some(reference.client_conn.poll_transmit(reference.now, 1, &mut initial), "outgoing packet");
         initial.truncate(tx.size);
         let PacketHeader::Long { dcid, scid, .. } = must_ok(inspect_packet(initial.as_slice(), 0), "inspect header")
-        else { panic!("expected Initial") };
+        else {
+            panic!("expected Initial")
+        };
         (dcid, scid)
     };
     with alloc = alloc().local() {
@@ -690,19 +685,15 @@ fn zero_rtt_ticket_acceptance_and_fresh_server_refusal() {
         // First connection obtains a session ticket.
         let mut first = LoopbackPair::new_with_ticket(None, ticket_key, &cert, &key, pin);
         first.pump();
-        let ticket = first
-            .client_events
-            .as_slice()
-            .iter()
-            .find_map(|e| match e {
-                Event::Ticket(t) => Some(t.data().clone_ticket()),
-                Event::HandshakeDataReady
-                | Event::Connected
-                | Event::ConnectionLost { .. }
-                | Event::Stream(_)
-                | Event::DatagramReceived
-                | Event::DatagramsUnblocked => None,
-            });
+        let ticket = first.client_events.as_slice().iter().find_map(|e| match e {
+            Event::Ticket(t) => Some(t.data().clone_ticket()),
+            Event::HandshakeDataReady
+            | Event::Connected
+            | Event::ConnectionLost { .. }
+            | Event::Stream(_)
+            | Event::DatagramReceived
+            | Event::DatagramsUnblocked => None,
+        });
         let ticket = must_some(ticket, "server emitted NewSessionTicket");
 
         // Second connection to SAME server key: 0-RTT accepted and early stream bytes arrive once!
@@ -741,10 +732,7 @@ fn zero_rtt_ticket_acceptance_and_fresh_server_refusal() {
         assert!(!refused.client_conn.accepted_0rtt(), "fresh server refused 0-RTT");
         let server = must_some(refused.server_conn.as_mut(), "server accepted");
         assert!(!server.accepted_0rtt());
-        assert!(
-            server.streams().accept(Dir::Bi).is_none(),
-            "rejected 0-RTT data was not delivered"
-        );
+        assert!(server.streams().accept(Dir::Bi).is_none(), "rejected 0-RTT data was not delivered");
         // Client stream IDs rolled back cleanly to 0; resending on 1-RTT delivers exact bytes.
         let retry_sid = must_some(refused.client_conn.streams().open(Dir::Bi), "1-RTT resend open");
         assert_eq!(retry_sid, early_sid2);
@@ -847,11 +835,13 @@ fn retry_rfc9001_appendix_a4() {
     let source = 0xf067_a550_2a42_62b5u64.to_be_bytes();
     with alloc = alloc().local() {
         let packet = retry_packet(&odcid, &[], &source, b"token");
-        assert_eq!(packet.as_slice(), &[
-            0xff, 0, 0, 0, 1, 0, 8, 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5,
-            0x74, 0x6f, 0x6b, 0x65, 0x6e, 0x04, 0xa2, 0x65, 0xba, 0x2e, 0xff, 0x4d,
-            0x82, 0x90, 0x58, 0xfb, 0x3f, 0x0f, 0x24, 0x96, 0xba,
-        ]);
+        assert_eq!(
+            packet.as_slice(),
+            &[
+                0xff, 0, 0, 0, 1, 0, 8, 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5, 0x74, 0x6f, 0x6b, 0x65, 0x6e,
+                0x04, 0xa2, 0x65, 0xba, 0x2e, 0xff, 0x4d, 0x82, 0x90, 0x58, 0xfb, 0x3f, 0x0f, 0x24, 0x96, 0xba,
+            ]
+        );
         let PacketHeader::Long { ty: LongPacketType::Retry, scid, pn_offset, packet_end, .. } =
             must_ok(inspect_packet(&packet, 0), "inspect header")
         else {
@@ -871,8 +861,7 @@ fn retry_rfc9001_appendix_a4() {
 #[test]
 fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
     use crate::wire::{
-        Frame, LongPacketType, PacketHeader, decode_frame, initial_token, inspect_packet,
-        unprotect_and_open,
+        Frame, LongPacketType, PacketHeader, decode_frame, initial_token, inspect_packet, unprotect_and_open,
     };
 
     let mut pair = LoopbackPair::new();
@@ -904,11 +893,16 @@ fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
                 }
                 assert_eq!(must_ok(initial_token(packet.as_slice()), "Initial token"), token);
                 let keys = blaze_tls::derive_initial_keys(dcid.as_bytes(), false);
-                let opened = must_ok(unprotect_and_open(packet.as_mut_slice(), pn_offset, true, None, &keys.remote), "open Initial");
+                let opened = must_ok(
+                    unprotect_and_open(packet.as_mut_slice(), pn_offset, true, None, &keys.remote),
+                    "open Initial",
+                );
                 assert_eq!(opened.pn, next_pn);
                 next_pn += 1;
-                let payload = must_some(packet.as_slice().get(opened.payload_start..opened.payload_end), "valid byte range");
-                let (Frame::Crypto { offset, data }, _) = must_ok(decode_frame(payload, self::alloc()), "decode frame") else {
+                let payload =
+                    must_some(packet.as_slice().get(opened.payload_start..opened.payload_end), "valid byte range");
+                let (Frame::Crypto { offset, data }, _) = must_ok(decode_frame(payload, self::alloc()), "decode frame")
+                else {
                     panic!("expected ClientHello CRYPTO");
                 };
                 assert_eq!(offset, must_ok(u64::try_from(flight.len()), "flight length"));
@@ -950,24 +944,34 @@ fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
 #[test]
 fn authenticated_server_initial_precludes_retry_even_with_matching_scid() {
     use crate::wire::{
-        FRAME_PING, Frame, LongPacketType, PacketHeader, decode_frame, initial_token,
-        inspect_packet, unprotect_and_open, write_long_packet,
+        FRAME_PING, Frame, LongPacketType, PacketHeader, decode_frame, initial_token, inspect_packet,
+        unprotect_and_open, write_long_packet,
     };
 
     let mut pair = LoopbackPair::new();
     let mut packet = Buffer::new(alloc());
     must_some(pair.client_conn.poll_transmit(pair.now, 1, &mut packet), "outgoing packet");
-    let PacketHeader::Long { dcid: original, scid: local, .. } = must_ok(inspect_packet(packet.as_slice(), 0), "inspect header")
+    let PacketHeader::Long { dcid: original, scid: local, .. } =
+        must_ok(inspect_packet(packet.as_slice(), 0), "inspect header")
     else {
         panic!("expected client Initial");
     };
     let server = must_some(crate::ConnectionId::from_slice(b"serverid"), "valid CID");
     let keys = blaze_tls::derive_initial_keys(original.as_bytes(), false);
     packet.clear();
-    assert_eq!(write_long_packet(
-        LongPacketType::Initial, &local, &server, 0, &[must_ok(u8::try_from(FRAME_PING), "PING")], 1200,
-        &keys.local, &mut packet,
-    ), Ok(()));
+    assert_eq!(
+        write_long_packet(
+            LongPacketType::Initial,
+            &local,
+            &server,
+            0,
+            &[must_ok(u8::try_from(FRAME_PING), "PING")],
+            1200,
+            &keys.local,
+            &mut packet,
+        ),
+        Ok(())
+    );
     pair.deliver_to_client(packet.as_slice());
     with alloc = alloc().local() {
         let retry = retry_packet(original.as_bytes(), local.as_bytes(), server.as_bytes(), b"late");
@@ -984,7 +988,8 @@ fn authenticated_server_initial_precludes_retry_even_with_matching_scid() {
     };
     assert_eq!(dcid, server);
     assert!(must_ok(initial_token(packet.as_slice()), "Initial token").is_empty());
-    let opened = must_ok(unprotect_and_open(packet.as_mut_slice(), pn_offset, true, None, &keys.remote), "open Initial");
+    let opened =
+        must_ok(unprotect_and_open(packet.as_mut_slice(), pn_offset, true, None, &keys.remote), "open Initial");
     let payload = must_some(packet.as_slice().get(opened.payload_start..opened.payload_end), "valid byte range");
     assert!(matches!(decode_frame(payload, alloc()), Ok((Frame::Ack(_), _))));
 }

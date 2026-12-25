@@ -60,11 +60,7 @@ impl Spring {
         };
         let position = target + x;
         // Extreme finite scene parameters can overflow the intermediate products.
-        *self = if position.is_finite() && v.is_finite() {
-            Self { x: position, v }
-        } else {
-            Self::at(target)
-        };
+        *self = if position.is_finite() && v.is_finite() { Self { x: position, v } } else { Self::at(target) };
     }
 
     #[must_use]

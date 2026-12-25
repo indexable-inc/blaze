@@ -5,146 +5,156 @@
 /// Relative air velocity in the plane spanned by the panel normal and
 /// one tangent. Positive normal flow pushes against the supported face.
 #[derive(Clone, Copy, Default)]
-type Airflow(normal:f64, tangent:f64)
+type Airflow(normal: f64, tangent: f64)
 
 impl Airflow {
     /// Subtract the attachment velocity, then project onto a unit normal
     /// and its perpendicular. Include gusts in the incident wind velocity.
-    fn relative(wind:[f64;2], attachment:[f64;2], normal:[f64;2]) -> Self {
-        let x = wind[0]-attachment[0];
-        let y = wind[1]-attachment[1];
-        Self(normal:x*normal[0]+y*normal[1],tangent:y*normal[0]-x*normal[1])
+    fn relative(wind: [f64; 2], attachment: [f64; 2], normal: [f64; 2]) -> Self {
+        let x = wind[0] - attachment[0];
+        let y = wind[1] - attachment[1];
+        Self(normal: x * normal[0] + y * normal[1], tangent: y * normal[0] - x * normal[1])
     }
 
     // The sheet approaches the depth allowed by its cut under increasing
     // dynamic pressure. Tension is the pressure, in Pa, for half that draft.
-    fn load(self, tension:f64) -> Load {
+    fn load(self, tension: f64) -> Load {
         let speed = self.normal.max(0.0);
-        let pressure = 0.5*1.225*speed*speed;
+        let pressure = 0.5 * 1.225 * speed * speed;
         let tension = tension.max(0.01);
-        let draft = pressure/(pressure+tension);
+        let draft = pressure / (pressure + tension);
         // Slack cloth can flap in oblique or reversed flow. The folds die
         // away under tension or as pressure fills the supported face.
-        let sweep = self.tangent.abs()+(-self.normal).max(0.0);
-        let across = self.tangent/(self.tangent.abs()+10.0);
-        let loose = sweep/(sweep+6.0)*(1.0-draft)*38.0/(38.0+tension);
-        Load(draft:draft,twist:across*(1.0-0.25*draft),loose:loose)
+        let sweep = self.tangent.abs() + (-self.normal).max(0.0);
+        let across = self.tangent / (self.tangent.abs() + 10.0);
+        let loose = sweep / (sweep + 6.0) * (1.0 - draft) * 38.0 / (38.0 + tension);
+        Load(draft: draft, twist: across * (1.0 - 0.25 * draft), loose: loose)
     }
 }
 
-type Load(draft:f64, twist:f64, loose:f64)
+type Load(draft: f64, twist: f64, loose: f64)
 
 /// Two inertial modes and a travelling fold. A new panel starts flat.
 /// Use `settled` when a first frame must already carry the load.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-type Panel(belly:crate::Motion, bias:crate::Motion, loose:f64, phase:f64)
+type Panel(belly: crate::Motion, bias: crate::Motion, loose: f64, phase: f64)
 
 impl Panel {
-    fn settled(air:Airflow, tension:f64) -> Self {
+    fn settled(air: Airflow, tension: f64) -> Self {
         let load = air.load(tension);
-        Self(belly:crate::Motion(x:load.draft,v:0.0),bias:crate::Motion(x:load.twist,v:0.0),
-            loose:load.loose,phase:0.0)
+        Self(
+            belly: crate::Motion(x: load.draft, v: 0.0),
+            bias: crate::Motion(x: load.twist, v: 0.0),
+            loose: load.loose,
+            phase: 0.0,
+        )
     }
 
     /// Advance under a constant load for this interval. A gust changes the
     /// equilibrium, preserving both positions and velocities at its onset.
-    fn step(mut self, air:Airflow, tension:f64, dt:f64) {
-        if dt<=0.0 { return; }
+    fn step(mut self, air: Airflow, tension: f64, dt: f64) {
+        if dt <= 0.0 {
+            return;
+        }
         let load = air.load(tension);
         // A taut panel responds more quickly, with modest overshoot.
-        let rate = 4.2+2.4*load.draft;
-        let decay = math::exp(-rate*dt);
-        let (s,c) = math::sin_cos(rate*dt);
-        self.belly.relax(load.draft,rate,decay,s,c);
-        self.bias.relax(load.twist,rate,decay,s,c);
-        self.loose += (load.loose-self.loose)*(1.0-decay);
+        let rate = 4.2 + 2.4 * load.draft;
+        let decay = math::exp(-rate * dt);
+        let (s, c) = math::sin_cos(rate * dt);
+        self.belly.relax(load.draft, rate, decay, s, c);
+        self.bias.relax(load.twist, rate, decay, s, c);
+        self.loose += (load.loose - self.loose) * (1.0 - decay);
         if self.loose > 0.0 {
-            self.phase = (self.phase+dt*(12.0+14.0*load.loose))%core::f64::consts::TAU;
+            self.phase = (self.phase + dt * (12.0 + 14.0 * load.loose)) % core::f64::consts::TAU;
         }
     }
 
     /// Depth as a fraction of maximum draft and signed sideways bias.
     /// The oscillating edge can reverse as the unsupported panel luffs.
-    fn shape(self) -> [f64;2] {
-        let wave = self.loose*math::sin(self.phase);
-        [self.belly.x.clamp(0.0,1.0),(self.bias.x+0.62*wave).clamp(-1.0,1.0)]
+    fn shape(self) -> [f64; 2] {
+        let wave = self.loose * math::sin(self.phase);
+        [self.belly.x.clamp(0.0, 1.0), (self.bias.x + 0.62 * wave).clamp(-1.0, 1.0)]
     }
 }
 
 impl crate::Motion {
     // Closed form of x'' + 2r x' + 2r²(x - target) = 0. Both modes share
     // the same decay and rotation. A long step needs no substep loop.
-    fn relax(mut self, target:f64, rate:f64, decay:f64, s:f64, c:f64) {
-        let offset = self.x-target;
-        let speed = self.v/rate;
-        self.x = target+decay*(offset*c+(offset+speed)*s);
-        self.v = rate*decay*(speed*c-(2.0*offset+speed)*s);
+    fn relax(mut self, target: f64, rate: f64, decay: f64, s: f64, c: f64) {
+        let offset = self.x - target;
+        let speed = self.v / rate;
+        self.x = target + decay * (offset * c + (offset + speed) * s);
+        self.v = rate * decay * (speed * c - (2.0 * offset + speed) * s);
     }
 }
 
 #[test]
 fn motion_with_the_air_removes_the_load() {
-    let air = Airflow::relative([6.0,-8.0],[6.0,-8.0],[0.6,0.8]);
+    let air = Airflow::relative([6.0, -8.0], [6.0, -8.0], [0.6, 0.8]);
     let mut panel = Panel::default();
-    panel.step(air,30.0,4.0);
-    assert_eq!(panel,Panel::default());
-    assert_eq!(panel.shape(),[0.0,0.0]);
-    let beam = Airflow::relative([0.0,10.0],[0.0,0.0],[0.0,1.0]);
-    assert_eq!(beam.normal,10.0);
-    assert_eq!(beam.tangent,0.0);
+    panel.step(air, 30.0, 4.0);
+    assert_eq!(panel, Panel::default());
+    assert_eq!(panel.shape(), [0.0, 0.0]);
+    let beam = Airflow::relative([0.0, 10.0], [0.0, 0.0], [0.0, 1.0]);
+    assert_eq!(beam.normal, 10.0);
+    assert_eq!(beam.tangent, 0.0);
 }
 
 #[test]
 fn tension_and_pressure_bound_the_draft() {
-    let shape = |speed,tension| Panel::settled(Airflow(normal:speed,tangent:0.0),tension).shape()[0];
-    let fill = shape(8.0,40.0);
+    let shape = |speed, tension| Panel::settled(Airflow(normal: speed, tangent: 0.0), tension).shape()[0];
+    let fill = shape(8.0, 40.0);
     assert!((0.49..0.50).contains(&fill));
-    assert!(shape(8.0,100.0)<fill);
-    assert!(shape(16.0,40.0)>fill);
-    assert!(shape(80.0,40.0)>0.98 && shape(80.0,40.0)<1.0);
+    assert!(shape(8.0, 100.0) < fill);
+    assert!(shape(16.0, 40.0) > fill);
+    assert!(shape(80.0, 40.0) > 0.98 && shape(80.0, 40.0) < 1.0);
 }
 
 #[test]
 fn gusts_do_not_teleport_the_panel() {
     let mut panel = Panel::default();
-    let gust = Airflow(normal:35.0,tangent:-14.0);
-    panel.step(gust,30.0,0.0);
-    assert_eq!(panel,Panel::default());
-    panel.step(gust,30.0,0.04);
-    let [fill,twist] = panel.shape();
-    assert!(fill>0.0 && fill<0.1 && twist<0.0);
-    panel.step(Airflow::default(),30.0,0.02);
-    assert!(panel.shape()[0]>fill);
-    panel.step(Airflow::default(),30.0,8.0);
-    assert!(panel.shape().iter().all(|x| x.abs()<1e-12));
+    let gust = Airflow(normal: 35.0, tangent: -14.0);
+    panel.step(gust, 30.0, 0.0);
+    assert_eq!(panel, Panel::default());
+    panel.step(gust, 30.0, 0.04);
+    let [fill, twist] = panel.shape();
+    assert!(fill > 0.0 && fill < 0.1 && twist < 0.0);
+    panel.step(Airflow::default(), 30.0, 0.02);
+    assert!(panel.shape()[0] > fill);
+    panel.step(Airflow::default(), 30.0, 8.0);
+    assert!(panel.shape().iter().all(|x| x.abs() < 1e-12));
 }
 
 #[test]
 fn reverse_wind_luffs_without_inflating_the_supported_side() {
-    let air = Airflow(normal:-12.0,tangent:0.0);
-    let mut panel = Panel::settled(air,30.0);
+    let air = Airflow(normal: -12.0, tangent: 0.0);
+    let mut panel = Panel::settled(air, 30.0);
     let mut low = 0.0_f64;
     let mut high = 0.0_f64;
     for _ in 0..60 {
-        panel.step(air,30.0,1.0/60.0);
-        let [fill,twist] = panel.shape();
-        assert_eq!(fill,0.0);
+        panel.step(air, 30.0, 1.0 / 60.0);
+        let [fill, twist] = panel.shape();
+        assert_eq!(fill, 0.0);
         low = low.min(twist);
         high = high.max(twist);
     }
-    assert!(low< -0.1 && high>0.1);
+    assert!(low < -0.1 && high > 0.1);
 }
 
 #[test]
 fn fixed_load_depends_only_on_elapsed_time() {
-    let air = Airflow(normal:5.0,tangent:13.0);
+    let air = Airflow(normal: 5.0, tangent: 13.0);
     let mut one = Panel::default();
-    one.step(air,35.0,0.3);
-    for count in [3,9,18,36] {
+    one.step(air, 35.0, 0.3);
+    for count in [3, 9, 18, 36] {
         let mut many = Panel::default();
-        for _ in 0..count { many.step(air,35.0,0.3/count as f64); }
-        assert!((one.belly.v-many.belly.v).abs()<1e-10);
-        assert!((one.bias.v-many.bias.v).abs()<1e-10);
-        for i in 0..2 { assert!((one.shape()[i]-many.shape()[i]).abs()<1e-10); }
+        for _ in 0..count {
+            many.step(air, 35.0, 0.3 / count as f64);
+        }
+        assert!((one.belly.v - many.belly.v).abs() < 1e-10);
+        assert!((one.bias.v - many.bias.v).abs() < 1e-10);
+        for i in 0..2 {
+            assert!((one.shape()[i] - many.shape()[i]).abs() < 1e-10);
+        }
     }
 }

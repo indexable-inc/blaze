@@ -4,7 +4,10 @@
 use core::mem;
 
 use super::{Links, NONE};
-use crate::{MemError, Region, Tag, sync::atomic::{AtomicU32, Ordering}};
+use crate::{
+    MemError, Region, Tag,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 pub(crate) struct LinkTable {
     region: Region,
@@ -25,13 +28,9 @@ impl LinkTable {
     /// Commit links through `index` before claiming any slots. Concurrent callers may
     /// prepare overlapping ranges because this does not initialize or overwrite links.
     pub(crate) fn ensure(&self, index: u32) -> Result<(), MemError> {
-        let end = crate::index(index).checked_add(1)
-            .and_then(|count| count.checked_mul(Self::STRIDE))
-            .ok_or(MemError::TooLarge {
-                tag: self.region.tag(),
-                what: "a link table's index",
-                wanted: crate::index(index),
-            })?;
+        let end = crate::index(index).checked_add(1).and_then(|count| count.checked_mul(Self::STRIDE)).ok_or(
+            MemError::TooLarge { tag: self.region.tag(), what: "a link table's index", wanted: crate::index(index) },
+        )?;
         self.region.ensure(end)
     }
 

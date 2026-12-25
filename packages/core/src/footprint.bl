@@ -11,9 +11,9 @@
 
 use std::{io, time::Duration};
 
+use crate::lock::{Lock, LockGuard, Signal};
 use blaze_mem::{Slab, Tag as MemTag};
 use blaze_sys::{Errno, posix::types::pid_t};
-use crate::lock::{Lock, LockGuard, Signal};
 
 /// How often the footprint is read: a process faulting pages in as fast as it can gets tens of
 /// megabytes past its limit at most before it is killed.
@@ -40,7 +40,8 @@ struct Sampler {
     wake: Signal,
 }
 
-static SAMPLER: Sampler = Sampler { entries: Lock::new("core.footprint.entries", None), wake: Signal::new("core.footprint.wake") };
+static SAMPLER: Sampler =
+    Sampler { entries: Lock::new("core.footprint.entries", None), wake: Signal::new("core.footprint.wake") };
 
 fn entries() -> LockGuard<'static, Option<Slab<Entry>>> {
     SAMPLER.entries.lock()
@@ -71,8 +72,7 @@ impl Watch {
                 absent.insert(slab)
             }
         };
-        let id = slab.try_insert(Entry { pid, limit, seen: 0, done: false })
-            .map_err(io::Error::other)?;
+        let id = slab.try_insert(Entry { pid, limit, seen: 0, done: false }).map_err(io::Error::other)?;
         drop(entries);
         SAMPLER.wake.notify_one();
         Ok(Watch { id, pid })
@@ -86,11 +86,7 @@ impl Watch {
         let seen = self.remove();
         match footprint(self.pid) {
             Ok(usage) => Ok(seen.max(usage.now).max(usage.most)),
-            Err(error) => Err(PeakUnread {
-                pid: self.pid,
-                seen,
-                code: error.raw_os_error().map(crate::OsCode),
-            }),
+            Err(error) => Err(PeakUnread { pid: self.pid, seen, code: error.raw_os_error().map(crate::OsCode) }),
         }
     }
 
@@ -193,8 +189,8 @@ fn footprint(pid: pid_t) -> io::Result<Usage> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_sys::posix::{proc, signal::SIGKILL};
     use super::{Watch, entries, pid_t};
+    use blaze_sys::posix::{proc, signal::SIGKILL};
 
     /// A shell running `script`, by its pid: a driver holds a process by its pid and reaps it
     /// ([`end`]), so no `Child` is kept.
@@ -234,8 +230,7 @@ mod tests {
     fn a_process_past_its_limit_is_killed() {
         let limit = 32 << 20;
         // Doubles a string until it is a gigabyte, unless it is stopped first.
-        let child =
-            spawn(r#"x=a; i=0; while [ $i -lt 30 ]; do x="$x$x"; i=$((i+1)); done; exit 0"#);
+        let child = spawn(r#"x=a; i=0; while [ $i -lt 30 ]; do x="$x$x"; i=$((i+1)); done; exit 0"#);
         let watch = crate::ok(Watch::start(child, limit));
         let (status, peak) = end(child, watch);
         assert!(proc::WIFSIGNALED(status), "it ran to its end: {status:#x}");
@@ -274,8 +269,7 @@ mod tests {
     /// The one thread holds each process to its own limit.
     #[test]
     fn watches_at_once_keep_their_own_limits() {
-        let grows =
-            spawn(r#"x=a; i=0; while [ $i -lt 30 ]; do x="$x$x"; i=$((i+1)); done; exit 0"#);
+        let grows = spawn(r#"x=a; i=0; while [ $i -lt 30 ]; do x="$x$x"; i=$((i+1)); done; exit 0"#);
         let small = spawn("sleep 0.3; exit 0");
         let small_watch = crate::ok(Watch::start(small, 1 << 30));
         let grows_watch = crate::ok(Watch::start(grows, 32 << 20));

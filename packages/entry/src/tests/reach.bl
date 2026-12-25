@@ -58,7 +58,10 @@ fn allowed(file: &str, reach: &str) -> bool {
             "net/local.bl" => reach == "blaze_sys::",
             "process/linked/run.bl" => reach == "blaze_sys::",
             // `sandbox/sim.bl` is the simulated side: it is not listed, so it may name none.
-            "sandbox/lib.bl" | "sandbox/inode_record.bl" | "sandbox/landlock.bl" | "sandbox/native.bl"
+            "sandbox/lib.bl"
+            | "sandbox/inode_record.bl"
+            | "sandbox/landlock.bl"
+            | "sandbox/native.bl"
             | "sandbox/seatbelt.bl" => reach == "blaze_sys::",
             _ => false,
         }
@@ -139,7 +142,9 @@ fn no_file_but_the_backends_names_a_reach() {
             checked.push(name);
         }
     }
-    for expected in ["clock", "entry", "file-system", "grant", "net", "parallel", "process", "runtime", "sandbox", "sim-test"] {
+    for expected in [
+        "clock", "entry", "file-system", "grant", "net", "parallel", "process", "runtime", "sandbox", "sim-test",
+    ] {
         assert!(checked.iter().any(|it| it == expected), "the walk did not find {expected}: {checked:?}");
     }
     assert!(found.is_empty(), "reaches outside the driver's backends: {found:?}");
@@ -153,10 +158,16 @@ fn a_bypass_put_back_is_found() {
     assert_eq!(bypasses("output/out.bl", planted), vec![("output/out.bl".to_owned(), 2, "std::io::stdout")]);
     assert_eq!(bypasses("runtime/rt.bl", planted), vec![], "the runtime is a backend");
     assert_eq!(bypasses("runtime/io.bl", "use blaze_net::Net; // std::fs::read\n"), vec![]);
-    assert_eq!(bypasses("entry/entry.bl", "let seed = std::random::random(..);\n"), vec![("entry/entry.bl".to_owned(), 1, "std::random")]);
+    assert_eq!(
+        bypasses("entry/entry.bl", "let seed = std::random::random(..);\n"),
+        vec![("entry/entry.bl".to_owned(), 1, "std::random")]
+    );
     // The sandbox's native side may name blaze-sys and nothing else; its simulated side may not.
     let sys = "let t = blaze_sys::macos::timebase();\n";
     assert_eq!(bypasses("sandbox/seatbelt.bl", sys), vec![]);
     assert_eq!(bypasses("sandbox/sim.bl", sys), vec![("sandbox/sim.bl".to_owned(), 1, "blaze_sys::")]);
-    assert_eq!(bypasses("sandbox/seatbelt.bl", "let _ = std::fs::read(p);\n"), vec![("sandbox/seatbelt.bl".to_owned(), 1, "std::fs::")]);
+    assert_eq!(
+        bypasses("sandbox/seatbelt.bl", "let _ = std::fs::read(p);\n"),
+        vec![("sandbox/seatbelt.bl".to_owned(), 1, "std::fs::")]
+    );
 }

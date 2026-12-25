@@ -31,7 +31,9 @@ pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Result<fr
     // Avoid cloning a DevTools payload already too large even without its CBOR envelope.
     let cdp_len = if let KernelDown::Cdp { message, .. } = msg { message.len() } else { 0 };
     let error = if cdp_len > frame::MAX_FRAME {
-        blaze_text::text_in(alloc, |out| out.str("DevTools response refused: ").show(&FrameError::TooLong { len: cdp_len }))
+        blaze_text::text_in(alloc, |out| {
+            out.str("DevTools response refused: ").show(&FrameError::TooLong { len: cdp_len })
+        })
     } else {
         let payload = cbor::encode(msg, alloc);
         match frame::frame(frame::T_CBOR, payload.as_slice(), alloc) {
@@ -42,8 +44,12 @@ pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Result<fr
     };
     // Only bounded numeric fields and the diagnostic above reach the replacement frame.
     let refusal = match msg {
-        KernelDown::Opened { req, .. } | KernelDown::Views { req, .. } | KernelDown::Extensions { req, .. }
-        | KernelDown::Location { req, .. } | KernelDown::Places { req, .. } | KernelDown::Done { req } => KernelDown::Error { req: Some(*req), error },
+        KernelDown::Opened { req, .. }
+        | KernelDown::Views { req, .. }
+        | KernelDown::Extensions { req, .. }
+        | KernelDown::Location { req, .. }
+        | KernelDown::Places { req, .. }
+        | KernelDown::Done { req } => KernelDown::Error { req: Some(*req), error },
         KernelDown::Error { req, .. } => KernelDown::Error { req: *req, error },
         KernelDown::Closed { view, .. } => KernelDown::Closed { view: *view, why: error },
         KernelDown::Cdp { view, .. } => match id {
@@ -80,17 +86,38 @@ fn path_text<'a, P: Put + ?Sized>(out: &'a mut P, path: &std::path::Path) -> &'a
 impl Show for KernelError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
-            Self::Lock { path, error } => path_text(out.str("locking the kernel socket "), path).str(": ").put_display(error),
-            Self::Live { path } => path_text(out.str("another harness browser host answers at "), path).str(" (one host per HARNESS_HOME)"),
-            Self::Probe { path, error } => path_text(out.str("probing the kernel socket "), path).str(": ").put_display(error),
-            Self::RemoveStale { path, error } => path_text(out.str("removing the stale socket "), path).str(": ").put_display(error),
-            Self::Bind { path, error } => path_text(out.str("binding the kernel socket "), path).str(": ").put_display(error),
+            Self::Lock { path, error } => {
+                path_text(out.str("locking the kernel socket "), path).str(": ").put_display(error)
+            }
+            Self::Live { path } => {
+                path_text(out.str("another harness browser host answers at "), path).str(" (one host per HARNESS_HOME)")
+            }
+            Self::Probe { path, error } => {
+                path_text(out.str("probing the kernel socket "), path).str(": ").put_display(error)
+            }
+            Self::RemoveStale { path, error } => {
+                path_text(out.str("removing the stale socket "), path).str(": ").put_display(error)
+            }
+            Self::Bind { path, error } => {
+                path_text(out.str("binding the kernel socket "), path).str(": ").put_display(error)
+            }
             Self::Chmod { path, error } => path_text(out.str("chmod 0600 "), path).str(": ").put_display(error),
-            Self::AtCapacity { conn, active } => out.str("refusing connection ").int(*conn).str(": already serving ").int(*active).str(" connections"),
-            Self::Spawn { what, conn, error } => out.str("connection ").int(*conn).str(": spawning ").str(what).str(": ").put_display(error),
-            Self::Clone { conn, error } => out.str("connection ").int(*conn).str(": cloning the socket for its writer: ").put_display(error),
+            Self::AtCapacity { conn, active } => {
+                out.str("refusing connection ").int(*conn).str(": already serving ").int(*active).str(" connections")
+            }
+            Self::Spawn { what, conn, error } => {
+                out.str("connection ").int(*conn).str(": spawning ").str(what).str(": ").put_display(error)
+            }
+            Self::Clone { conn, error } => {
+                out.str("connection ").int(*conn).str(": cloning the socket for its writer: ").put_display(error)
+            }
             Self::Read { conn, error } => out.str("reading connection ").int(*conn).str(": ").put_display(error),
-            Self::MidFrame { conn, have } => out.str("connection ").int(*conn).str(" closed in the middle of a frame (").int(*have).str(" bytes of it)"),
+            Self::MidFrame { conn, have } => out
+                .str("connection ")
+                .int(*conn)
+                .str(" closed in the middle of a frame (")
+                .int(*have)
+                .str(" bytes of it)"),
             Self::Frame { conn, error } => out.str("reading connection ").int(*conn).str(": ").show(error),
             Self::Type { conn, t } => out
                 .str("connection ")
@@ -100,7 +127,9 @@ impl Show for KernelError {
                 .str("; the browser socket takes only CBOR frames (type ")
                 .int(frame::T_CBOR)
                 .str(")"),
-            Self::Decode { conn, error } => out.str("connection ").int(*conn).str(" sent a message that is no KernelUp: ").show(error),
+            Self::Decode { conn, error } => {
+                out.str("connection ").int(*conn).str(" sent a message that is no KernelUp: ").show(error)
+            }
         };
     }
 }
@@ -127,7 +156,10 @@ impl Drop for SocketGuard {
 /// Another host answers there, or the socket cannot be made or set to 0600, naming the path.
 pub fn bind(dir: &[u8]) -> Result<(UnixListener, SocketGuard), KernelError> {
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(dir)).join(SOCK);
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
         .open(path.with_extension("sock.lock"))
         .map_err(|error| KernelError::Lock { path: path.clone(), error })?;
     match lock.try_lock() {
@@ -197,7 +229,10 @@ fn accept_loop(listener: &UnixListener, poster: &Poster, alloc: Al) {
                 }
                 if errors >= MAX_ERRORS_IN_A_ROW {
                     let why = blaze_text::text_in(alloc, |out| {
-                        out.str("accept on host.sock failed ").int(MAX_ERRORS_IN_A_ROW).str(" times in a row, last: ").put_display(&e)
+                        out.str("accept on host.sock failed ")
+                            .int(MAX_ERRORS_IN_A_ROW)
+                            .str(" times in a row, last: ")
+                            .put_display(&e)
                     });
                     poster.post(Cmd::Quit { why });
                     return;
@@ -239,10 +274,16 @@ fn connection_limit_recovers_exactly_one_slot_on_drop() -> Result<(), blaze_text
     for (conn, slot) in (1_u64..).zip(&mut slots) {
         *slot = Some(ConnectionPermit::acquire(conn).map_err(blaze_text::Shown)?);
     }
-    assert!(matches!(ConnectionPermit::acquire(100), Err(KernelError::AtCapacity { conn: 100, active: MAX_CONNECTIONS })));
+    assert!(matches!(
+        ConnectionPermit::acquire(100),
+        Err(KernelError::AtCapacity { conn: 100, active: MAX_CONNECTIONS })
+    ));
     drop(slots[0].take());
     let _replacement = ConnectionPermit::acquire(101).map_err(blaze_text::Shown)?;
-    assert!(matches!(ConnectionPermit::acquire(102), Err(KernelError::AtCapacity { conn: 102, active: MAX_CONNECTIONS })));
+    assert!(matches!(
+        ConnectionPermit::acquire(102),
+        Err(KernelError::AtCapacity { conn: 102, active: MAX_CONNECTIONS })
+    ));
     Ok(())
 }
 
@@ -293,7 +334,10 @@ impl Replies {
             n.checked_add(charge).filter(|total| *total <= WRITE_BUDGET)
         });
         if reserved.is_err() {
-            eprintln!("harness-browser: disconnecting connection {} exceeding {WRITE_BUDGET} bytes of queued replies", peer.conn);
+            eprintln!(
+                "harness-browser: disconnecting connection {} exceeding {WRITE_BUDGET} bytes of queued replies",
+                peer.conn
+            );
             peer.close();
         } else if self.tx.send((bytes, charge)).is_err() {
             peer.queued.fetch_sub(charge, Ordering::Relaxed);
@@ -306,7 +350,10 @@ fn start(conn: u64, stream: UnixStream, poster: &Poster, alloc: Al) -> Result<()
     let permit = ConnectionPermit::acquire(conn)?;
     let (tx, rx) = channel();
     let socket = stream.try_clone().map_err(|error| KernelError::Clone { conn, error })?;
-    let peer = Arc::new_in(Peer { conn, socket, queued: AtomicUsize::new(0), closed: AtomicBool::new(false), _permit: permit }, alloc);
+    let peer = Arc::new_in(
+        Peer { conn, socket, queued: AtomicUsize::new(0), closed: AtomicBool::new(false), _permit: permit },
+        alloc,
+    );
     let tx = Arc::new_in(Replies { peer: peer.clone(), tx }, alloc);
     std::thread::Builder::new()
         .name(format!("harness-browser.conn-{conn}.write"))
@@ -363,7 +410,11 @@ fn peek_cbor_frame(buf: &[u8], conn: u64) -> Result<Option<(&[u8], usize)>, Kern
 
 /// Compact consumed prefix bytes, releasing oversized backing buffers even when small pipelined
 /// residual bytes remain so a single large frame cannot pin a 64 MiB allocation forever.
-fn compact_buf<A: core::alloc::Allocator>(buf: &mut OwnVec<u8, A>, start: &mut usize, alloc: A) -> Result<(), AllocFailure> {
+fn compact_buf<A: core::alloc::Allocator>(
+    buf: &mut OwnVec<u8, A>,
+    start: &mut usize,
+    alloc: A,
+) -> Result<(), AllocFailure> {
     if *start == 0 {
         return Ok(());
     }
@@ -393,17 +444,17 @@ impl Frames {
         let mut chunk = [0u8; READ_CHUNK];
         // Bounded: each pass reads at least one byte or ends, and `peek_cbor_frame` refuses non-CBOR or oversized headers immediately.
         loop {
-            let rest = self.buf.as_slice().get(self.start..).ok_or(KernelError::MidFrame { conn, have: self.buf.len() })?;
+            let rest =
+                self.buf.as_slice().get(self.start..).ok_or(KernelError::MidFrame { conn, have: self.buf.len() })?;
             if let Some((payload, used)) = peek_cbor_frame(rest, conn)? {
-                let msg = cbor::decode::<KernelUp<Al>, Al>(payload, alloc).map_err(|error| KernelError::Decode { conn, error });
+                let msg = cbor::decode::<KernelUp<Al>, Al>(payload, alloc)
+                    .map_err(|error| KernelError::Decode { conn, error });
                 self.start = self.start.checked_add(used).ok_or(KernelError::MidFrame { conn, have: self.buf.len() })?;
                 return msg.map(Some);
             }
             // Compact once per read, and release oversized backing buffers when residual bytes fit a chunk.
-            compact_buf(&mut self.buf, &mut self.start, alloc).map_err(|error| KernelError::Frame {
-                conn,
-                error: FrameError::Allocation(error),
-            })?;
+            compact_buf(&mut self.buf, &mut self.start, alloc)
+                .map_err(|error| KernelError::Frame { conn, error: FrameError::Allocation(error) })?;
             // Waits for: the peer's next bytes.
             let n = match self.stream.read(&mut chunk) {
                 Ok(n) => n,
@@ -411,13 +462,17 @@ impl Frames {
                 Err(error) => return Err(KernelError::Read { conn, error }),
             };
             if n == 0 {
-                return if self.buf.is_empty() { Ok(None) } else { Err(KernelError::MidFrame { conn, have: self.buf.len() }) };
+                return if self.buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(KernelError::MidFrame { conn, have: self.buf.len() })
+                };
             }
-            let bytes = chunk.get(..n).ok_or(KernelError::Read { conn, error: std::io::ErrorKind::InvalidData.into() })?;
-            self.buf.try_extend_from_slice(bytes).map_err(|error| KernelError::Frame {
-                conn,
-                error: FrameError::Allocation(error),
-            })?;
+            let bytes =
+                chunk.get(..n).ok_or(KernelError::Read { conn, error: std::io::ErrorKind::InvalidData.into() })?;
+            self.buf
+                .try_extend_from_slice(bytes)
+                .map_err(|error| KernelError::Frame { conn, error: FrameError::Allocation(error) })?;
         }
     }
 }
@@ -434,7 +489,10 @@ fn peek_cbor_frame_rejects_wrong_type_and_oversized_on_header_alone() {
 
     // Oversized T_CBOR rejected on 5 bytes.
     let too_big = frame::head(frame::T_CBOR, frame::MAX_FRAME + 1);
-    assert!(matches!(peek_cbor_frame(&too_big, 7), Err(KernelError::Frame { conn: 7, error: FrameError::TooLong { .. } })));
+    assert!(matches!(
+        peek_cbor_frame(&too_big, 7),
+        Err(KernelError::Frame { conn: 7, error: FrameError::TooLong { .. } })
+    ));
 
     // Partial header or partial valid CBOR waits for more bytes.
     let partial_cbor = frame::head(frame::T_CBOR, 10);
@@ -519,7 +577,12 @@ fn read_loop(conn: u64, mut frames: Frames, tx: &Arc<Replies, Al>, poster: &Post
         }
         Ok(Some(other)) => {
             return refuse(blaze_text::text_in(alloc, |out| {
-                out.str("connection ").int(conn).str("'s first message must be hello (schema ").int(SCHEMA).str("), not ").str(kind(&other))
+                out.str("connection ")
+                    .int(conn)
+                    .str("'s first message must be hello (schema ")
+                    .int(SCHEMA)
+                    .str("), not ")
+                    .str(kind(&other))
             }));
         }
         Ok(None) => return,

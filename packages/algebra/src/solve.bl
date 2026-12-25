@@ -13,8 +13,7 @@ use core::alloc::Allocator;
 use blaze_own::{Alloc, Erased, cap};
 
 use crate::{
-    AlgebraError, ExprGraph, ExprId, Op, VarId, diff, filled_table, simplify, simplify_poly_expr,
-    u32_to_usize,
+    AlgebraError, ExprGraph, ExprId, Op, VarId, diff, filled_table, simplify, simplify_poly_expr, u32_to_usize,
 };
 
 /// Symbolic solution of `lhs = rhs` with respect to a target variable `x`.
@@ -60,9 +59,11 @@ fn validate_const_root<A: Allocator + Copy>(
             // Cancellation can put adjacent representable roots on opposite
             // sides of a polynomial equation. Require a finite bracket, and
             // never excuse a nonzero side rounded away by substitution.
-            if value == 0.0 || (a == 0.0 && g.const_of(lhs) != Some(0.0))
+            if value == 0.0
+                || (a == 0.0 && g.const_of(lhs) != Some(0.0))
                 || (b == 0.0 && g.const_of(rhs) != Some(0.0))
-                || !polynomial_in(g, lhs, target)? || !polynomial_in(g, rhs, target)?
+                || !polynomial_in(g, lhs, target)?
+                || !polynomial_in(g, rhs, target)?
             {
                 return Ok(false);
             }
@@ -96,15 +97,10 @@ pub fn solve_for<A: Allocator + Copy>(
         let solution = solve_candidate(g, lhs, rhs, target)?;
         match solution {
             Solution::Exact(root) => {
-                if validate_const_root(g, lhs, rhs, target, root)? {
-                    Ok(solution)
-                } else {
-                    Ok(Solution::Unsupported)
-                }
+                if validate_const_root(g, lhs, rhs, target, root)? { Ok(solution) } else { Ok(Solution::Unsupported) }
             }
             Solution::Two(first, second) => {
-                if validate_const_root(g, lhs, rhs, target, first)?
-                    && validate_const_root(g, lhs, rhs, target, second)?
+                if validate_const_root(g, lhs, rhs, target, first)? && validate_const_root(g, lhs, rhs, target, second)?
                 {
                     Ok(solution)
                 } else {
@@ -118,11 +114,8 @@ pub fn solve_for<A: Allocator + Copy>(
 
 // Children precede their parents in the interned DAG. Classify once per
 // node, treating arbitrary target-independent subexpressions as coefficients.
-fn polynomial_in<A: Allocator + Copy>(
-    g: &ExprGraph<A>,
-    root: ExprId,
-    target: VarId,
-) -> Result<bool, AlgebraError> using alloc: Alloc<'_> {
+fn polynomial_in<A: Allocator + Copy>(g: &ExprGraph<A>, root: ExprId, target: VarId) -> Result<bool, AlgebraError>
+using alloc: Alloc<'_> {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Form {
         Coefficient,
@@ -143,13 +136,12 @@ fn polynomial_in<A: Allocator + Copy>(
             Op::Fma(a, b, c) => form(a).max(form(b)).max(form(c)),
             Op::Div(a, b) if form(b) == Coefficient && g.const_of(b) != Some(0.0) => form(a),
             Op::Pow(a, b) if form(a) == Coefficient && form(b) == Coefficient => Coefficient,
-            Op::Pow(a, b) if g.const_of(b).is_some_and(|p| {
-                p.is_finite() && p >= 0.0 && blaze_math::trunc(p) == p
-            }) => form(a),
+            Op::Pow(a, b) if g.const_of(b).is_some_and(|p| p.is_finite() && p >= 0.0 && blaze_math::trunc(p) == p) => {
+                form(a)
+            }
             Op::Select(c, t, e) if form(c) == Coefficient => form(t).max(form(e)),
             Op::Div(..) | Op::Pow(..) | Op::Select(..) => Invalid,
-            Op::Sin(a) | Op::Cos(a) | Op::Tan(a) | Op::Exp(a) | Op::Ln(a)
-            | Op::Sqrt(a) | Op::Tanh(a) | Op::Abs(a) => {
+            Op::Sin(a) | Op::Cos(a) | Op::Tan(a) | Op::Exp(a) | Op::Ln(a) | Op::Sqrt(a) | Op::Tanh(a) | Op::Abs(a) => {
                 if form(a) == Coefficient { Coefficient } else { Invalid }
             }
         };
@@ -185,10 +177,16 @@ fn solve_candidate<A: Allocator + Copy>(
         let current = match g.node(ExprId(index))? {
             Op::Const(_) => false,
             Op::Var(v) => v == target,
-            Op::Neg(a) | Op::Sin(a) | Op::Cos(a) | Op::Tan(a) | Op::Exp(a)
-            | Op::Ln(a) | Op::Sqrt(a) | Op::Tanh(a) | Op::Abs(a) => has(a)?,
-            Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b)
-            | Op::Pow(a, b) => has(a)? || has(b)?,
+            Op::Neg(a)
+            | Op::Sin(a)
+            | Op::Cos(a)
+            | Op::Tan(a)
+            | Op::Exp(a)
+            | Op::Ln(a)
+            | Op::Sqrt(a)
+            | Op::Tanh(a)
+            | Op::Abs(a) => has(a)?,
+            Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => has(a)? || has(b)?,
             Op::Select(a, b, c) | Op::Fma(a, b, c) => has(a)? || has(b)? || has(c)?,
         };
         if let Some(slot) = depends.get_mut(u32_to_usize(index)) {
@@ -286,9 +284,7 @@ fn solve_candidate<A: Allocator + Copy>(
     }
     // For numeric quadratics compute the larger-magnitude root without
     // subtraction, then use the product of the roots for the smaller one.
-    if let (Some(av), Some(bv), Some(cv), Some(d)) =
-        (g.const_of(a), g.const_of(b), g.const_of(c), g.const_of(disc))
-    {
+    if let (Some(av), Some(bv), Some(cv), Some(d)) = (g.const_of(a), g.const_of(b), g.const_of(c), g.const_of(disc)) {
         if d == 0.0 {
             return Ok(Solution::Exact(g.lit((-0.5 * bv) / av)));
         }
@@ -296,11 +292,7 @@ fn solve_candidate<A: Allocator + Copy>(
         let q = if bv.is_sign_negative() { -0.5 * bv + half_root } else { -0.5 * bv - half_root };
         let large = g.lit(q / av);
         let small = g.lit(cv / q);
-        return Ok(if bv.is_sign_negative() {
-            Solution::Two(large, small)
-        } else {
-            Solution::Two(small, large)
-        });
+        return Ok(if bv.is_sign_negative() { Solution::Two(large, small) } else { Solution::Two(small, large) });
     }
     let sqrt_disc = g.sqrt(disc);
     let nb = g.neg(b);
@@ -463,9 +455,8 @@ fn try_isolate<A: Allocator + Copy>(
                     } else {
                         rhs = g.pow(rhs, inv_e);
                     }
-                    if g.const_of(rhs).is_some_and(|v| {
-                        !v.is_finite() || (v == 0.0 && value.is_some_and(|r| r != 0.0))
-                    }) {
+                    if g.const_of(rhs).is_some_and(|v| !v.is_finite() || (v == 0.0 && value.is_some_and(|r| r != 0.0)))
+                    {
                         return Ok(Some(Solution::Unsupported));
                     }
                     if even && value != Some(0.0) {
@@ -490,8 +481,15 @@ fn try_isolate<A: Allocator + Copy>(
                 }
                 (true, true) | (false, false) => return Ok(None),
             },
-            Op::Const(_) | Op::Var(_) | Op::Sin(_) | Op::Cos(_) | Op::Tan(_)
-            | Op::Tanh(_) | Op::Abs(_) | Op::Select(_, _, _) | Op::Fma(_, _, _) => return Ok(None),
+            Op::Const(_)
+            | Op::Var(_)
+            | Op::Sin(_)
+            | Op::Cos(_)
+            | Op::Tan(_)
+            | Op::Tanh(_)
+            | Op::Abs(_)
+            | Op::Select(_, _, _)
+            | Op::Fma(_, _, _) => return Ok(None),
         }
     }
     Ok(None)
@@ -634,11 +632,7 @@ pub fn solve_linear_system<A: Allocator + Copy>(
 }
 
 /// Construct the simplified symbolic Newton-Raphson update expression `x - f(x) / f'(x)`.
-pub fn newton_step<A: Allocator + Copy>(
-    g: &mut ExprGraph<A>,
-    f: ExprId,
-    var: VarId,
-) -> Result<ExprId, AlgebraError> {
+pub fn newton_step<A: Allocator + Copy>(g: &mut ExprGraph<A>, f: ExprId, var: VarId) -> Result<ExprId, AlgebraError> {
     let df = diff(g, f, var)?;
     let df = simplify_poly_expr(g, df)?;
     let x = g.intern(Op::Var(var));

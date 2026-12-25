@@ -25,8 +25,8 @@ use blaze_sim::{Broke, Tape};
 
 use super::{cases, panics_ending, same};
 use crate::{
-    AllocFailure, Arena, BindCol, BrandedAlloc, BucketBuilder, BucketCounts, DropWith, Erased,
-    Inline, LenMismatch, LinearGuard, cap, soa,
+    AllocFailure, Arena, BindCol, BrandedAlloc, BucketBuilder, BucketCounts, DropWith, Erased, Inline, LenMismatch,
+    LinearGuard, cap, soa,
     testing::{Counting, CountingBump, TestHeap, every_failure},
     with_shared_len, with_soa_branded, with_soa_branded_mut,
 };
@@ -130,7 +130,8 @@ fn cap_soa_reuses_slab_after_draining_linear_rows() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
-        let mut table = LinearGuard::new(cap::Soa::<(u32, cap::String)>::new(), |it| it.drop_with_fn(alloc, |(_, s)| s.free()));
+        let mut table =
+            LinearGuard::new(cap::Soa::<(u32, cap::String)>::new(), |it| it.drop_with_fn(alloc, |(_, s)| s.free()));
         for i in 0..6u32 {
             let mut s = cap::String::from_str("row-");
             s.push(char::from(b'0' + u8::try_from(i).unwrap()));
@@ -264,10 +265,7 @@ fn cap_soa_matches_model_under_blaze_sim() {
                     let got: StdVec<_> = soa.iter().map(|(a, b, c)| (*a, *b, *c)).collect();
                     same("cap::Soa rows", got.into_iter(), model.iter().copied())?;
                     if !soa.is_empty() && counting.live() != 1 {
-                        return Err(Broke::Oracle(format!(
-                            "cap::Soa must hold 1 slab, found {}",
-                            counting.live()
-                        )));
+                        return Err(Broke::Oracle(format!("cap::Soa must hold 1 slab, found {}", counting.live())));
                     }
                 }
                 Ok(())
@@ -287,11 +285,7 @@ fn cap_soa_matches_model_under_blaze_sim() {
 fn branded_indexing_works_with_unmanaged_soa_and_bit_col() {
     let counting = Counting::new(TestHeap);
     BrandedAlloc::scope(&counting, |alloc| {
-        let mut nodes = NodeRows::from_elem_in(
-            alloc,
-            NodeRow { id: 10, kind: 1, flags: 0 },
-            6,
-        );
+        let mut nodes = NodeRows::from_elem_in(alloc, NodeRow { id: 10, kind: 1, flags: 0 }, 6);
         let erased = Erased::new(&counting);
         let mut active = with alloc = erased.handle() { cap::BitCol::from_elem(false, 6) };
 

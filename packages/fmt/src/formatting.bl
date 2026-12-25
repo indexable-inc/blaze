@@ -2,9 +2,9 @@
 
 // High level formatting functions.
 
+use core::ops::Range;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use core::ops::Range;
 use std::time::Instant;
 
 use crate::ast;
@@ -28,11 +28,7 @@ impl<'b, T: Write + 'b> Session<'b, T> {
     /// Formats `input`. `required_version` is checked by the caller: `Session::format` for a
     /// session's input; a snippet (`format_snippet`) runs inside such a call, with a config
     /// cloned from the one already checked.
-    pub(crate) fn format_input_inner(
-        &mut self,
-        input: Input,
-        is_macro_def: bool,
-    ) -> Result<FormatReport, ErrorKind> {
+    pub(crate) fn format_input_inner(&mut self, input: Input, is_macro_def: bool) -> Result<FormatReport, ErrorKind> {
         crate::span::create_session_if_not_set_then(self.config.edition().into(), |_| {
             if self.config.disable_all_formatting() {
                 // When the input is from stdin, echo back the input.
@@ -77,9 +73,10 @@ fn should_skip_module<T: FormatHandler>(
     }
 
     let source_file = context.psess.span_to_file_contents(module.span);
-    let src = source_file.src.as_ref().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("{path}: missing module source"))
-    })?;
+    let src = source_file
+        .src
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{path}: missing module source")))?;
     Ok(!config.format_generated_files() && is_generated_file(src, config))
 }
 
@@ -166,9 +163,10 @@ fn format_project<T: FormatHandler>(
     for (path, module) in selected {
         if input_is_stdin && contains_skip(module.attrs()) {
             // Snippets are normalized for parsing. Echo the original BOM and line endings.
-            let original = context.psess.get_original_snippet(&path).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "missing stdin source")
-            })?;
+            let original = context
+                .psess
+                .get_original_snippet(&path)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing stdin source"))?;
             return context.handler.echo_back_stdin(&original);
         }
         should_emit_verbose(input_is_stdin, config, || eprintln!("Formatting {}", path));
@@ -211,13 +209,7 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
         config: &'a Config,
         handler: &'a mut T,
     ) -> Self {
-        FormatContext {
-            krate,
-            report,
-            psess,
-            config,
-            handler,
-        }
+        FormatContext { krate, report, psess, config, handler }
     }
 
     fn ignore_file(&self, path: &FileName) -> bool {
@@ -225,12 +217,7 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
     }
 
     // Formats a single file/module.
-    fn format_file(
-        &mut self,
-        path: FileName,
-        module: &Module<'_>,
-        is_macro_def: bool,
-    ) -> Result<(), ErrorKind> {
+    fn format_file(&mut self, path: FileName, module: &Module<'_>, is_macro_def: bool) -> Result<(), ErrorKind> {
         let snippet_provider = self.psess.snippet_provider(module.span);
         let mut visitor = FmtVisitor::from_psess(
             &self.psess,
@@ -246,39 +233,22 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
         visitor.format_separate_mod(module, snippet_provider.end_pos());
 
         let num_newlines = count_newlines(&visitor.buffer);
-        if self.report.internal.borrow().1.has_parsing_errors
-            || visitor.line_number != num_newlines
-        {
+        if self.report.internal.borrow().1.has_parsing_errors || visitor.line_number != num_newlines {
             return Err(ErrorKind::ParseError);
         }
 
         // For some reason, the source_map does not include terminating
         // newlines so we must add one on for each file. This is sad.
-        if self
-            .config
-            .file_lines()
-            .contains_line(&path, num_newlines + 1)
-        {
+        if self.config.file_lines().contains_line(&path, num_newlines + 1) {
             visitor.buffer.push('\n');
         }
 
-        format_lines(
-            &mut visitor.buffer,
-            &path,
-            &visitor.skipped_range.borrow(),
-            self.config,
-            &self.report,
-        );
+        format_lines(&mut visitor.buffer, &path, &visitor.skipped_range.borrow(), self.config, &self.report);
 
-        apply_newline_style(
-            self.config.newline_style(),
-            &mut visitor.buffer,
-            snippet_provider.entire_snippet(),
-        );
+        apply_newline_style(self.config.newline_style(), &mut visitor.buffer, snippet_provider.entire_snippet());
 
         if source_file::is_blaze_name(&path)
-            && let Err(difference) =
-                crate::fidelity::compare(snippet_provider.entire_snippet(), &visitor.buffer)
+            && let Err(difference) = crate::fidelity::compare(snippet_provider.entire_snippet(), &visitor.buffer)
         {
             return Err(ErrorKind::Unfaithful { file: path, difference });
         }
@@ -286,15 +256,9 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
         if visitor.macro_rewrite_failure {
             self.report.add_macro_format_failure();
         }
-        self.report
-            .add_non_formatted_ranges(core::mem::take(&mut *visitor.skipped_range.borrow_mut()));
+        self.report.add_non_formatted_ranges(core::mem::take(&mut *visitor.skipped_range.borrow_mut()));
 
-        self.handler.handle_formatted_file(
-            &self.psess,
-            path,
-            core::mem::take(&mut visitor.buffer),
-            &mut self.report,
-        )
+        self.handler.handle_formatted_file(&self.psess, path, core::mem::take(&mut visitor.buffer), &mut self.report)
     }
 }
 
@@ -486,11 +450,7 @@ struct FormatLines<'a> {
 }
 
 impl<'a> FormatLines<'a> {
-    fn new(
-        name: &'a FileName,
-        skipped_range: &'a [(usize, usize)],
-        config: &'a Config,
-    ) -> FormatLines<'a> {
+    fn new(name: &'a FileName, skipped_range: &'a [(usize, usize)], config: &'a Config) -> FormatLines<'a> {
         FormatLines {
             name,
             skipped_range,
@@ -525,9 +485,7 @@ impl<'a> FormatLines<'a> {
         if self.format_line {
             // Check for (and record) trailing whitespace.
             if let Some(whitespace_start) = self.whitespace_start {
-                if self.should_report_error(kind, &ErrorKind::TrailingWhitespace)
-                    && !self.is_skipped_line()
-                {
+                if self.should_report_error(kind, &ErrorKind::TrailingWhitespace) && !self.is_skipped_line() {
                     self.push_err(
                         ErrorKind::TrailingWhitespace,
                         kind.is_comment(),
@@ -553,10 +511,7 @@ impl<'a> FormatLines<'a> {
 
         self.line_len = 0;
         self.cur_line += 1;
-        self.format_line = self
-            .config
-            .file_lines()
-            .contains_line(self.name, self.cur_line);
+        self.format_line = self.config.file_lines().contains_line(self.name, self.cur_line);
         self.whitespace_start = None;
         self.overflow_start = None;
         self.line_buffer.clear();
@@ -569,11 +524,7 @@ impl<'a> FormatLines<'a> {
         } else if self.whitespace_start.is_none() {
             self.whitespace_start = Some(self.line_len);
         }
-        self.line_len = self.line_len.saturating_add(if c == '\t' {
-            self.config.tab_spaces()
-        } else {
-            1
-        });
+        self.line_len = self.line_len.saturating_add(if c == '\t' { self.config.tab_spaces() } else { 1 });
         if self.line_len > self.config.max_width() && self.overflow_start.is_none() {
             self.overflow_start = Some(self.line_buffer.len());
         }
@@ -583,13 +534,7 @@ impl<'a> FormatLines<'a> {
         }
     }
 
-    fn push_err(
-        &mut self,
-        kind: ErrorKind,
-        is_comment: bool,
-        is_string: bool,
-        highlight: Range<usize>,
-    ) {
+    fn push_err(&mut self, kind: ErrorKind, is_comment: bool, is_string: bool, highlight: Range<usize>) {
         self.errors.push(FormattingError {
             line: self.cur_line,
             kind,
@@ -601,19 +546,15 @@ impl<'a> FormatLines<'a> {
     }
 
     fn should_report_error(&self, char_kind: FullCodeCharKind, error_kind: &ErrorKind) -> bool {
-        let allow_error_report = if char_kind.is_comment()
-            || self.current_line_contains_string_literal
-            || error_kind.is_comment()
-        {
-            self.config.error_on_unformatted()
-        } else {
-            true
-        };
+        let allow_error_report =
+            if char_kind.is_comment() || self.current_line_contains_string_literal || error_kind.is_comment() {
+                self.config.error_on_unformatted()
+            } else {
+                true
+            };
 
         match error_kind {
-            ErrorKind::LineOverflow(..) => {
-                self.config.error_on_line_overflow() && allow_error_report
-            }
+            ErrorKind::LineOverflow(..) => self.config.error_on_line_overflow() && allow_error_report,
             ErrorKind::TrailingWhitespace | ErrorKind::LostComment => allow_error_report,
             ErrorKind::DeprecatedAttr
             | ErrorKind::BadAttr

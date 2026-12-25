@@ -62,8 +62,8 @@ use blaze_own::cap::Vec;
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard};
 
-pub use crate::table::{MatchConfidence, StaleMatchPolicy, StaleMatchStats};
 use crate::table::PgoTier;
+pub use crate::table::{MatchConfidence, StaleMatchPolicy, StaleMatchStats};
 
 /// Magic bytes for the portable join-semilattice `.blzpgo` format (`BLZPGO01`).
 pub const PORTABLE_PGO_MAGIC: [u8; 8] = *b"BLZPGO01";
@@ -120,9 +120,7 @@ impl PgoSourceBucket {
     #[inline]
     pub const fn id(self) -> u32 {
         match self {
-            PgoSourceBucket::CiShard(id)
-            | PgoSourceBucket::ReleaseAttested(id)
-            | PgoSourceBucket::LocalRun(id) => id,
+            PgoSourceBucket::CiShard(id) | PgoSourceBucket::ReleaseAttested(id) | PgoSourceBucket::LocalRun(id) => id,
         }
     }
 
@@ -427,14 +425,7 @@ impl<'id> PortablePgo<'id> {
         raw_branches: &[BranchObservation],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<PortablePgo<'id>, PortablePgoError> {
-        Self::from_observations_planted(
-            raw_bodies,
-            raw_calls,
-            raw_indirects,
-            raw_branches,
-            alloc,
-            NoPlant,
-        )
+        Self::from_observations_planted(raw_bodies, raw_calls, raw_indirects, raw_branches, alloc, NoPlant)
     }
 
     fn from_observations_planted<A: Allocator>(
@@ -506,21 +497,11 @@ impl<'id> PortablePgo<'id> {
             move |v: Vec<CallSiteObservation>| with alloc = scratch_alloc { v.free() },
         );
         let indirects = LinearGuard::new(
-            join_sorted(
-                self.indirects.as_slice(),
-                other.indirects.as_slice(),
-                alloc,
-                sum_instead_of_max,
-            )?,
+            join_sorted(self.indirects.as_slice(), other.indirects.as_slice(), alloc, sum_instead_of_max)?,
             move |v: Vec<IndirectObservation>| with alloc = scratch_alloc { v.free() },
         );
         let branches = LinearGuard::new(
-            join_sorted(
-                self.branches.as_slice(),
-                other.branches.as_slice(),
-                alloc,
-                sum_instead_of_max,
-            )?,
+            join_sorted(self.branches.as_slice(), other.branches.as_slice(), alloc, sum_instead_of_max)?,
             move |v: Vec<BranchObservation>| with alloc = scratch_alloc { v.free() },
         );
 
@@ -555,10 +536,7 @@ impl<'id> PortablePgo<'id> {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.bodies.is_empty()
-            && self.calls.is_empty()
-            && self.indirects.is_empty()
-            && self.branches.is_empty()
+        self.bodies.is_empty() && self.calls.is_empty() && self.indirects.is_empty() && self.branches.is_empty()
     }
 
     /// Consumes this profile, freeing all four observation vectors in `alloc`.
@@ -635,39 +613,27 @@ impl<'a> VerifiedPortablePgo<'a> {
 
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.body_count == 0
-            && self.call_count == 0
-            && self.indirect_count == 0
-            && self.branch_count == 0
+        self.body_count == 0 && self.call_count == 0 && self.indirect_count == 0 && self.branch_count == 0
     }
 
     /// Zero-copy iterator over verified body observations in canonical ascending order.
     #[inline]
     pub fn bodies(&self) -> VerifiedBodyIter<'a> {
-        let slice = self
-            .bytes
-            .get(PORTABLE_PGO_HEADER_SIZE..self.calls_offset)
-            .unwrap_or(&[]);
+        let slice = self.bytes.get(PORTABLE_PGO_HEADER_SIZE..self.calls_offset).unwrap_or(&[]);
         VerifiedRows::new(slice)
     }
 
     /// Zero-copy iterator over verified direct call-site observations in canonical ascending order.
     #[inline]
     pub fn calls(&self) -> VerifiedCallIter<'a> {
-        let slice = self
-            .bytes
-            .get(self.calls_offset..self.indirects_offset)
-            .unwrap_or(&[]);
+        let slice = self.bytes.get(self.calls_offset..self.indirects_offset).unwrap_or(&[]);
         VerifiedRows::new(slice)
     }
 
     /// Zero-copy iterator over verified indirect-target observations in canonical ascending order.
     #[inline]
     pub fn indirects(&self) -> VerifiedIndirectIter<'a> {
-        let slice = self
-            .bytes
-            .get(self.indirects_offset..self.branches_offset)
-            .unwrap_or(&[]);
+        let slice = self.bytes.get(self.indirects_offset..self.branches_offset).unwrap_or(&[]);
         VerifiedRows::new(slice)
     }
 
@@ -686,10 +652,10 @@ impl<'a> VerifiedPortablePgo<'a> {
     ) -> Result<PortablePgo<'id>, PortablePgoError> {
         let scratch_allocator = Erased::new(alloc.alloc());
         let scratch_alloc = scratch_allocator.handle();
-        let bodies = LinearGuard::new(
-            collect_rows(self.bodies(), self.body_count, alloc)?,
-            move |v: Vec<BodyObservation>| with alloc = scratch_alloc { v.free() },
-        );
+        let bodies =
+            LinearGuard::new(collect_rows(self.bodies(), self.body_count, alloc)?, move |v: Vec<BodyObservation>| {
+                with alloc = scratch_alloc { v.free() }
+            });
         let calls = LinearGuard::new(
             collect_rows(self.calls(), self.call_count, alloc)?,
             move |v: Vec<CallSiteObservation>| with alloc = scratch_alloc { v.free() },
@@ -779,9 +745,7 @@ pub type VerifiedBranchIter<'a> = VerifiedRows<'a, BranchObservation>;
 
 /// Encodes `pgo` into canonical, sorted, deterministic `BLZPGO01` bytes sealed with a 32-byte
 /// BLAKE3 integrity trailer.
-pub fn encode_blzpgo(
-    pgo: &PortablePgo<'_>,
-) -> Result<Vec<u8>, PortablePgoError> using alloc: Alloc<'_> {
+pub fn encode_blzpgo(pgo: &PortablePgo<'_>) -> Result<Vec<u8>, PortablePgoError> using alloc: Alloc<'_> {
     let body_count = pgo.bodies.len();
     let call_count = pgo.calls.len();
     let indirect_count = pgo.indirects.len();
@@ -833,11 +797,17 @@ pub fn encode_blzpgo(
     }
 
     for CallSiteObservation { key, source, count } in pgo.calls.as_slice().iter().copied() {
-        push_site_row(&mut out, SiteRow { caller: key.caller, site_ordinal: key.site_ordinal, target: key.callee, source, count })?;
+        push_site_row(
+            &mut out,
+            SiteRow { caller: key.caller, site_ordinal: key.site_ordinal, target: key.callee, source, count },
+        )?;
     }
 
     for IndirectObservation { key, source, count } in pgo.indirects.as_slice().iter().copied() {
-        push_site_row(&mut out, SiteRow { caller: key.caller, site_ordinal: key.site_ordinal, target: key.target, source, count })?;
+        push_site_row(
+            &mut out,
+            SiteRow { caller: key.caller, site_ordinal: key.site_ordinal, target: key.target, source, count },
+        )?;
     }
 
     for obs in pgo.branches.as_slice() {
@@ -917,10 +887,7 @@ fn decode_blzpgo_planted<'a>(
         return Err(PortablePgoError::LengthMismatch);
     }
 
-    let payload_end = bytes
-        .len()
-        .checked_sub(PORTABLE_PGO_TRAILER_SIZE)
-        .ok_or(PortablePgoError::TooShort)?;
+    let payload_end = bytes.len().checked_sub(PORTABLE_PGO_TRAILER_SIZE).ok_or(PortablePgoError::TooShort)?;
     let payload = bytes.get(..payload_end).ok_or(PortablePgoError::TooShort)?;
     let trailer = read_array_32(bytes, payload_end)?;
     let computed = ContentId::of(PORTABLE_PGO_TRAILER_DOMAIN, payload).0;
@@ -929,25 +896,13 @@ fn decode_blzpgo_planted<'a>(
         return Err(PortablePgoError::BadDigest);
     }
 
-    let bodies_bytes = body_count
-        .checked_mul(BODY_OBS_WIRE_SIZE)
-        .ok_or(PortablePgoError::LengthMismatch)?;
-    let calls_bytes = call_count
-        .checked_mul(CALL_OBS_WIRE_SIZE)
-        .ok_or(PortablePgoError::LengthMismatch)?;
-    let indirects_bytes = indirect_count
-        .checked_mul(INDIRECT_OBS_WIRE_SIZE)
-        .ok_or(PortablePgoError::LengthMismatch)?;
+    let bodies_bytes = body_count.checked_mul(BODY_OBS_WIRE_SIZE).ok_or(PortablePgoError::LengthMismatch)?;
+    let calls_bytes = call_count.checked_mul(CALL_OBS_WIRE_SIZE).ok_or(PortablePgoError::LengthMismatch)?;
+    let indirects_bytes = indirect_count.checked_mul(INDIRECT_OBS_WIRE_SIZE).ok_or(PortablePgoError::LengthMismatch)?;
 
-    let calls_offset = PORTABLE_PGO_HEADER_SIZE
-        .checked_add(bodies_bytes)
-        .ok_or(PortablePgoError::LengthMismatch)?;
-    let indirects_offset = calls_offset
-        .checked_add(calls_bytes)
-        .ok_or(PortablePgoError::LengthMismatch)?;
-    let branches_offset = indirects_offset
-        .checked_add(indirects_bytes)
-        .ok_or(PortablePgoError::LengthMismatch)?;
+    let calls_offset = PORTABLE_PGO_HEADER_SIZE.checked_add(bodies_bytes).ok_or(PortablePgoError::LengthMismatch)?;
+    let indirects_offset = calls_offset.checked_add(calls_bytes).ok_or(PortablePgoError::LengthMismatch)?;
+    let branches_offset = indirects_offset.checked_add(indirects_bytes).ok_or(PortablePgoError::LengthMismatch)?;
 
     let check_order = !plant.has(PortablePgoPlant::SkipOrderCheck);
 
@@ -971,10 +926,7 @@ fn decode_blzpgo_planted<'a>(
 
 /// Every row of a section decodes, holds an observation and, with `check_order`, comes after the
 /// row before it.
-fn verify_section<T: Observation>(
-    section: Option<&[u8]>,
-    check_order: bool,
-) -> Result<(), PortablePgoError> {
+fn verify_section<T: Observation>(section: Option<&[u8]>, check_order: bool) -> Result<(), PortablePgoError> {
     let section = section.ok_or(PortablePgoError::LengthMismatch)?;
     let mut previous = None;
     for row in section.chunks_exact(T::WIRE_SIZE) {
@@ -1001,12 +953,10 @@ pub struct SourceBucketWeights {
 
 impl SourceBucketWeights {
     /// Equal weighting (`1x` for every bucket kind).
-    pub const EQUAL: SourceBucketWeights =
-        SourceBucketWeights { ci_shard: 1, release_attested: 1, local_run: 1 };
+    pub const EQUAL: SourceBucketWeights = SourceBucketWeights { ci_shard: 1, release_attested: 1, local_run: 1 };
 
     /// Default weighting preferring local runs over attested release over CI shards.
-    pub const DEFAULT: SourceBucketWeights =
-        SourceBucketWeights { ci_shard: 1, release_attested: 2, local_run: 4 };
+    pub const DEFAULT: SourceBucketWeights = SourceBucketWeights { ci_shard: 1, release_attested: 2, local_run: 4 };
 
     #[inline]
     pub fn weight_for(self, bucket: PgoSourceBucket) -> u64 {
@@ -1206,17 +1156,13 @@ impl<'id> ProjectedPortableWeights<'id> {
                     if row.weight == 0 || row.key.cfg_shape_digest != query.key.cfg_shape_digest {
                         continue;
                     }
-                    let same_sym =
-                        row.key.item_body_digest == sym || symbol_of_key(row.key) == Some(sym);
+                    let same_sym = row.key.item_body_digest == sym || symbol_of_key(row.key) == Some(sym);
                     if !same_sym {
                         continue;
                     }
                     let replace = match best {
                         None => true,
-                        Some(prev) => {
-                            row.weight > prev.weight
-                                || (row.weight == prev.weight && row.key < prev.key)
-                        }
+                        Some(prev) => row.weight > prev.weight || (row.weight == prev.weight && row.key < prev.key),
                     };
                     if replace {
                         best = Some(row);
@@ -1227,8 +1173,7 @@ impl<'id> ProjectedPortableWeights<'id> {
                     return Some(StaleBodyMatch {
                         matched_key: row.key,
                         raw_weight: row.weight,
-                        decayed_weight: policy
-                            .decay_weight(row.weight, MatchConfidence::StaleShapeExact),
+                        decayed_weight: policy.decay_weight(row.weight, MatchConfidence::StaleShapeExact),
                         confidence: MatchConfidence::StaleShapeExact,
                     });
                 }
@@ -1256,8 +1201,7 @@ impl<'id> ProjectedPortableWeights<'id> {
                     return Some(StaleBodyMatch {
                         matched_key: row.key,
                         raw_weight: row.weight,
-                        decayed_weight: policy
-                            .decay_weight(row.weight, MatchConfidence::StaleShapeExact),
+                        decayed_weight: policy.decay_weight(row.weight, MatchConfidence::StaleShapeExact),
                         confidence: MatchConfidence::StaleShapeExact,
                     });
                 }
@@ -1273,17 +1217,14 @@ impl<'id> ProjectedPortableWeights<'id> {
                     if row.weight == 0 {
                         continue;
                     }
-                    let same_sym = row.key.item_body_digest == sym_fallback
-                        || symbol_of_key(row.key) == Some(sym_fallback);
+                    let same_sym =
+                        row.key.item_body_digest == sym_fallback || symbol_of_key(row.key) == Some(sym_fallback);
                     if !same_sym {
                         continue;
                     }
                     let replace = match best {
                         None => true,
-                        Some(prev) => {
-                            row.weight > prev.weight
-                                || (row.weight == prev.weight && row.key < prev.key)
-                        }
+                        Some(prev) => row.weight > prev.weight || (row.weight == prev.weight && row.key < prev.key),
                     };
                     if replace {
                         best = Some(row);
@@ -1294,8 +1235,7 @@ impl<'id> ProjectedPortableWeights<'id> {
                     return Some(StaleBodyMatch {
                         matched_key: row.key,
                         raw_weight: row.weight,
-                        decayed_weight: policy
-                            .decay_weight(row.weight, MatchConfidence::StaleSymbol),
+                        decayed_weight: policy.decay_weight(row.weight, MatchConfidence::StaleSymbol),
                         confidence: MatchConfidence::StaleSymbol,
                     });
                 }
@@ -1372,10 +1312,22 @@ impl<'id> ProjectedPortableWeights<'id> {
     #[inline]
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        { let scratch_alloc = Erased::new(alloc.alloc()); with alloc = scratch_alloc.handle() { self.bodies.free() } };
-        { let scratch_alloc = Erased::new(alloc.alloc()); with alloc = scratch_alloc.handle() { self.calls.free() } };
-        { let scratch_alloc = Erased::new(alloc.alloc()); with alloc = scratch_alloc.handle() { self.indirects.free() } };
-        { let scratch_alloc = Erased::new(alloc.alloc()); with alloc = scratch_alloc.handle() { self.branches.free() } };
+        {
+            let scratch_alloc = Erased::new(alloc.alloc());
+            with alloc = scratch_alloc.handle() { self.bodies.free() }
+        };
+        {
+            let scratch_alloc = Erased::new(alloc.alloc());
+            with alloc = scratch_alloc.handle() { self.calls.free() }
+        };
+        {
+            let scratch_alloc = Erased::new(alloc.alloc());
+            with alloc = scratch_alloc.handle() { self.indirects.free() }
+        };
+        {
+            let scratch_alloc = Erased::new(alloc.alloc());
+            with alloc = scratch_alloc.handle() { self.branches.free() }
+        };
     }
 }
 
@@ -1410,14 +1362,7 @@ pub fn project_verified_weights<'id, A: Allocator>(
     weights: SourceBucketWeights,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<ProjectedPortableWeights<'id>, PortablePgoError> {
-    project_iters(
-        pgo.bodies(),
-        pgo.calls(),
-        pgo.indirects(),
-        pgo.branches(),
-        weights,
-        alloc,
-    )
+    project_iters(pgo.bodies(), pgo.calls(), pgo.indirects(), pgo.branches(), weights, alloc)
 }
 
 fn project_iters<'id, A: Allocator>(
@@ -1428,12 +1373,10 @@ fn project_iters<'id, A: Allocator>(
     weights: SourceBucketWeights,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<ProjectedPortableWeights<'id>, PortablePgoError> {
-        let scratch_allocator = Erased::new(alloc.alloc());
-        let scratch_alloc = scratch_allocator.handle();
-    let mut bodies = LinearGuard::new(
-        Vec::new(),
-        move |v: Vec<ProjectedBodyWeight>| with alloc = scratch_alloc { v.free() },
-    );
+    let scratch_allocator = Erased::new(alloc.alloc());
+    let scratch_alloc = scratch_allocator.handle();
+    let mut bodies =
+        LinearGuard::new(Vec::new(), move |v: Vec<ProjectedBodyWeight>| with alloc = scratch_alloc { v.free() });
     let mut total_body_weight: u64 = 0;
     for obs in body_iter {
         let w = obs.count.saturating_mul(weights.weight_for(obs.source));
@@ -1450,10 +1393,8 @@ fn project_iters<'id, A: Allocator>(
         }
     }
 
-    let mut calls = LinearGuard::new(
-        Vec::new(),
-        move |v: Vec<ProjectedCallWeight>| with alloc = scratch_alloc { v.free() },
-    );
+    let mut calls =
+        LinearGuard::new(Vec::new(), move |v: Vec<ProjectedCallWeight>| with alloc = scratch_alloc { v.free() });
     let mut total_call_weight: u64 = 0;
     for obs in call_iter {
         let w = obs.count.saturating_mul(weights.weight_for(obs.source));
@@ -1470,10 +1411,8 @@ fn project_iters<'id, A: Allocator>(
         }
     }
 
-    let mut indirects = LinearGuard::new(
-        Vec::new(),
-        move |v: Vec<ProjectedIndirectWeight>| with alloc = scratch_alloc { v.free() },
-    );
+    let mut indirects =
+        LinearGuard::new(Vec::new(), move |v: Vec<ProjectedIndirectWeight>| with alloc = scratch_alloc { v.free() });
     for obs in indirect_iter {
         let w = obs.count.saturating_mul(weights.weight_for(obs.source));
         if w == 0 {
@@ -1488,10 +1427,8 @@ fn project_iters<'id, A: Allocator>(
         }
     }
 
-    let mut branches = LinearGuard::new(
-        Vec::new(),
-        move |v: Vec<ProjectedBranchWeight>| with alloc = scratch_alloc { v.free() },
-    );
+    let mut branches =
+        LinearGuard::new(Vec::new(), move |v: Vec<ProjectedBranchWeight>| with alloc = scratch_alloc { v.free() });
     for obs in branch_iter {
         let mult = weights.weight_for(obs.source);
         let taken = obs.taken.saturating_mul(mult);
@@ -1510,7 +1447,7 @@ fn project_iters<'id, A: Allocator>(
     }
 
     Ok(ProjectedPortableWeights {
-            brand: PhantomData,
+        brand: PhantomData,
         bodies: LinearGuard::dismiss(bodies),
         calls: LinearGuard::dismiss(calls),
         indirects: LinearGuard::dismiss(indirects),
@@ -1525,10 +1462,7 @@ fn project_iters<'id, A: Allocator>(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn alloc_vec<'id, T, A: Allocator>(
-    alloc: &BrandedAlloc<'id, A>,
-    cap: usize,
-) -> Result<Vec<T>, PortablePgoError> {
+fn alloc_vec<'id, T, A: Allocator>(alloc: &BrandedAlloc<'id, A>, cap: usize) -> Result<Vec<T>, PortablePgoError> {
     let scratch_allocator = Erased::new(alloc.alloc());
     let scratch_alloc = scratch_allocator.handle();
     let Ok(rows) = (with alloc = scratch_alloc { Vec::try_with_capacity(cap) }) else {
@@ -1547,11 +1481,7 @@ fn push_row<T: Copy>(rows: &mut Vec<T>, row: T) -> Result<(), PortablePgoError> 
 
 #[inline]
 fn combine_count(lhs: u64, rhs: u64, sum_instead_of_max: bool) -> u64 {
-    if sum_instead_of_max {
-        lhs.saturating_add(rhs)
-    } else {
-        lhs.max(rhs)
-    }
+    if sum_instead_of_max { lhs.saturating_add(rhs) } else { lhs.max(rhs) }
 }
 
 /// The observed rows of `raw`, sorted, with one row for each identity.
@@ -1564,15 +1494,18 @@ fn canonicalize<'id, T: Observation, A: Allocator>(
     let observed = raw.iter().copied().filter(T::is_observed);
     let scratch_allocator = Erased::new(alloc.alloc());
     let scratch_alloc = scratch_allocator.handle();
-    let mut out = LinearGuard::new(
-        collect_rows(observed, raw.len(), alloc)?,
-        move |v: Vec<T>| with alloc = scratch_alloc { v.free() },
-    );
+    let mut out = LinearGuard::new(collect_rows(observed, raw.len(), alloc)?, move |v: Vec<T>| {
+        with alloc = scratch_alloc { v.free() }
+    });
     if !skip_sort {
         out.sort_unstable_by(|a, b| a.identity().cmp(&b.identity()));
-        coalesce_sorted(&mut out, |a, b| a.identity() == b.identity(), |dst, src| {
-            *dst = dst.merged(*src, sum_instead_of_max);
-        });
+        coalesce_sorted(
+            &mut out,
+            |a, b| a.identity() == b.identity(),
+            |dst, src| {
+                *dst = dst.merged(*src, sum_instead_of_max);
+            },
+        );
     }
     if out.len() > T::LIMIT {
         return Err(PortablePgoError::LimitExceeded);
@@ -1588,21 +1521,15 @@ fn collect_rows<'id, T: Copy, A: Allocator>(
 ) -> Result<Vec<T>, PortablePgoError> {
     let scratch_allocator = Erased::new(alloc.alloc());
     let scratch_alloc = scratch_allocator.handle();
-    let mut out = LinearGuard::new(
-        alloc_vec(alloc, capacity)?,
-        move |v: Vec<T>| with alloc = scratch_alloc { v.free() },
-    );
+    let mut out =
+        LinearGuard::new(alloc_vec(alloc, capacity)?, move |v: Vec<T>| with alloc = scratch_alloc { v.free() });
     for row in rows {
         with alloc = scratch_alloc { push_row(&mut out, row) }?;
     }
     Ok(LinearGuard::dismiss(out))
 }
 
-fn coalesce_sorted<T: Copy>(
-    vec: &mut Vec<T>,
-    same_key: impl Fn(&T, &T) -> bool,
-    merge: impl Fn(&mut T, &T),
-) {
+fn coalesce_sorted<T: Copy>(vec: &mut Vec<T>, same_key: impl Fn(&T, &T) -> bool, merge: impl Fn(&mut T, &T)) {
     let slice = vec.as_mut_slice();
     let len = slice.len();
     if len <= 1 {
@@ -1640,13 +1567,11 @@ fn join_sorted<'id, T: Observation, A: Allocator>(
     alloc: &BrandedAlloc<'id, A>,
     sum_instead_of_max: bool,
 ) -> Result<Vec<T>, PortablePgoError> {
-        let scratch_allocator = Erased::new(alloc.alloc());
-        let scratch_alloc = scratch_allocator.handle();
+    let scratch_allocator = Erased::new(alloc.alloc());
+    let scratch_alloc = scratch_allocator.handle();
     let max_out = lhs.len().saturating_add(rhs.len()).min(T::LIMIT);
-    let mut out = LinearGuard::new(
-        alloc_vec(alloc, max_out)?,
-        move |v: Vec<T>| with alloc = scratch_alloc { v.free() },
-    );
+    let mut out =
+        LinearGuard::new(alloc_vec(alloc, max_out)?, move |v: Vec<T>| with alloc = scratch_alloc { v.free() });
     let mut i: usize = 0;
     let mut j: usize = 0;
     while let (Some(&a), Some(&b)) = (lhs.get(i), rhs.get(j)) {
@@ -1692,18 +1617,10 @@ fn compute_wire_len(
     indirect_count: usize,
     branch_count: usize,
 ) -> Result<usize, PortablePgoError> {
-    let b = body_count
-        .checked_mul(BODY_OBS_WIRE_SIZE)
-        .ok_or(PortablePgoError::LengthMismatch)?;
-    let c = call_count
-        .checked_mul(CALL_OBS_WIRE_SIZE)
-        .ok_or(PortablePgoError::LengthMismatch)?;
-    let i = indirect_count
-        .checked_mul(INDIRECT_OBS_WIRE_SIZE)
-        .ok_or(PortablePgoError::LengthMismatch)?;
-    let br = branch_count
-        .checked_mul(BRANCH_OBS_WIRE_SIZE)
-        .ok_or(PortablePgoError::LengthMismatch)?;
+    let b = body_count.checked_mul(BODY_OBS_WIRE_SIZE).ok_or(PortablePgoError::LengthMismatch)?;
+    let c = call_count.checked_mul(CALL_OBS_WIRE_SIZE).ok_or(PortablePgoError::LengthMismatch)?;
+    let i = indirect_count.checked_mul(INDIRECT_OBS_WIRE_SIZE).ok_or(PortablePgoError::LengthMismatch)?;
+    let br = branch_count.checked_mul(BRANCH_OBS_WIRE_SIZE).ok_or(PortablePgoError::LengthMismatch)?;
     PORTABLE_PGO_HEADER_SIZE
         .checked_add(b)
         .and_then(|n| n.checked_add(c))
@@ -1714,10 +1631,7 @@ fn compute_wire_len(
 }
 
 #[inline]
-fn push_bytes(
-    out: &mut Vec<u8>,
-    bytes: &[u8],
-) -> Result<(), PortablePgoError> using alloc: Alloc<'_> {
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), PortablePgoError> using alloc: Alloc<'_> {
     let Ok(()) = out.try_extend_from_slice(bytes) else {
         return Err(PortablePgoError::AllocFailure);
     };
@@ -1725,19 +1639,14 @@ fn push_bytes(
 }
 
 #[inline]
-fn push_body_key(
-    out: &mut Vec<u8>,
-    key: PortableBodyKey,
-) -> Result<(), PortablePgoError> using alloc: Alloc<'_> {
+fn push_body_key(out: &mut Vec<u8>, key: PortableBodyKey) -> Result<(), PortablePgoError> using alloc: Alloc<'_> {
     push_bytes(out, &key.item_body_digest)?;
     push_bytes(out, &key.cfg_shape_digest)
 }
 
 #[inline]
-fn push_source_bucket(
-    out: &mut Vec<u8>,
-    source: PgoSourceBucket,
-) -> Result<(), PortablePgoError> using alloc: Alloc<'_> {
+fn push_source_bucket(out: &mut Vec<u8>, source: PgoSourceBucket) -> Result<(), PortablePgoError> using alloc: Alloc<'_>
+{
     push_bytes(out, &[source.tag(), 0, 0, 0])?;
     push_bytes(out, &source.id().to_le_bytes())
 }
@@ -1776,11 +1685,7 @@ fn read_array_32(bytes: &[u8], offset: usize) -> Result<[u8; 32], PortablePgoErr
 fn check_zero_bytes(bytes: &[u8], offset: usize, len: usize) -> Result<(), PortablePgoError> {
     let end = offset.checked_add(len).ok_or(PortablePgoError::TooShort)?;
     let slice = bytes.get(offset..end).ok_or(PortablePgoError::TooShort)?;
-    if slice.iter().all(|&b| b == 0) {
-        Ok(())
-    } else {
-        Err(PortablePgoError::NonZeroReserved)
-    }
+    if slice.iter().all(|&b| b == 0) { Ok(()) } else { Err(PortablePgoError::NonZeroReserved) }
 }
 
 #[inline]
@@ -1861,13 +1766,12 @@ mod tests {
     }
 
     use super::{
-        BODY_OBS_WIRE_SIZE, BodyObservation, BranchObservation, CallSiteObservation,
-        IndirectObservation, MAX_PORTABLE_BODY_OBS, MatchConfidence, PORTABLE_PGO_HEADER_SIZE,
-        PORTABLE_PGO_MAGIC, PORTABLE_PGO_TRAILER_DOMAIN, PORTABLE_PGO_TRAILER_SIZE,
-        PORTABLE_PGO_VERSION, PgoSourceBucket, PortableBodyKey, PortableBranchKey,
-        PortableCallSiteKey, PortableIndirectKey, PortablePgo, PortablePgoError, PortablePgoPlant,
-        SourceBucketWeights, StaleBodyQuery, StaleMatchPolicy, StaleMatchStats, decode_blzpgo,
-        decode_blzpgo_planted, encode_blzpgo, project_verified_weights, project_weights,
+        BODY_OBS_WIRE_SIZE, BodyObservation, BranchObservation, CallSiteObservation, IndirectObservation,
+        MAX_PORTABLE_BODY_OBS, MatchConfidence, PORTABLE_PGO_HEADER_SIZE, PORTABLE_PGO_MAGIC,
+        PORTABLE_PGO_TRAILER_DOMAIN, PORTABLE_PGO_TRAILER_SIZE, PORTABLE_PGO_VERSION, PgoSourceBucket, PortableBodyKey,
+        PortableBranchKey, PortableCallSiteKey, PortableIndirectKey, PortablePgo, PortablePgoError, PortablePgoPlant,
+        SourceBucketWeights, StaleBodyQuery, StaleMatchPolicy, StaleMatchStats, decode_blzpgo, decode_blzpgo_planted,
+        encode_blzpgo, project_verified_weights, project_weights,
     };
     use crate::table::{BodyId, PgoTier};
 
@@ -1947,21 +1851,21 @@ mod tests {
         fn breaks(self) -> Expect<LatticeBroken> {
             match self {
                 Self::None => Expect::new("no invariant", |_| false),
-                Self::SumInsteadOfMax => Expect::new("LatticeBroken::NotIdempotent", |e| {
-                    *e == LatticeBroken::NotIdempotent
-                }),
-                Self::SkipCanonicalSort => Expect::new("LatticeBroken::PermutationDiverged", |e| {
-                    *e == LatticeBroken::PermutationDiverged
-                }),
+                Self::SumInsteadOfMax => {
+                    Expect::new("LatticeBroken::NotIdempotent", |e| *e == LatticeBroken::NotIdempotent)
+                }
+                Self::SkipCanonicalSort => {
+                    Expect::new("LatticeBroken::PermutationDiverged", |e| *e == LatticeBroken::PermutationDiverged)
+                }
                 Self::SkipDigestCheck => Expect::new("LatticeBroken::AcceptedCorruptTrailer", |e| {
                     *e == LatticeBroken::AcceptedCorruptTrailer
                 }),
-                Self::SkipOrderCheck => Expect::new("LatticeBroken::AcceptedUnsortedOrDup", |e| {
-                    *e == LatticeBroken::AcceptedUnsortedOrDup
-                }),
-                Self::SkipLimitCheck => Expect::new("LatticeBroken::AcceptedOverLimit", |e| {
-                    *e == LatticeBroken::AcceptedOverLimit
-                }),
+                Self::SkipOrderCheck => {
+                    Expect::new("LatticeBroken::AcceptedUnsortedOrDup", |e| *e == LatticeBroken::AcceptedUnsortedOrDup)
+                }
+                Self::SkipLimitCheck => {
+                    Expect::new("LatticeBroken::AcceptedOverLimit", |e| *e == LatticeBroken::AcceptedOverLimit)
+                }
             }
         }
     }
@@ -2112,11 +2016,9 @@ mod tests {
             }
 
             // 4. Associativity: (a ⊔ b) ⊔ c == a ⊔ (b ⊔ c).
-            let ab_c =
-                LinearGuard::new(must_ok(ab.join_planted(&c, alloc, plant), "(a⊔b)⊔c"), |p| p.free(alloc));
+            let ab_c = LinearGuard::new(must_ok(ab.join_planted(&c, alloc, plant), "(a⊔b)⊔c"), |p| p.free(alloc));
             let bc = LinearGuard::new(must_ok(b.join_planted(&c, alloc, plant), "b⊔c"), |p| p.free(alloc));
-            let a_bc =
-                LinearGuard::new(must_ok(a.join_planted(&bc, alloc, plant), "a⊔(b⊔c)"), |p| p.free(alloc));
+            let a_bc = LinearGuard::new(must_ok(a.join_planted(&bc, alloc, plant), "a⊔(b⊔c)"), |p| p.free(alloc));
             let ab_c_bytes = encoded(&ab_c, "enc ab_c", bytes_alloc);
             let a_bc_bytes = encoded(&a_bc, "enc a_bc", bytes_alloc);
             if ab_c_bytes.as_slice() != a_bc_bytes.as_slice() {
@@ -2140,10 +2042,7 @@ mod tests {
                 |w| w.free(alloc),
             );
             let proj_ver = LinearGuard::new(
-                must_ok(
-                    project_verified_weights(&verified, SourceBucketWeights::DEFAULT, alloc),
-                    "proj ver",
-                ),
+                must_ok(project_verified_weights(&verified, SourceBucketWeights::DEFAULT, alloc), "proj ver"),
                 |w| w.free(alloc),
             );
             if proj_owned.bodies() != proj_ver.bodies()
@@ -2274,11 +2173,7 @@ mod tests {
             let release = LinearGuard::new(
                 must_ok(
                     PortablePgo::from_observations(
-                        &[BodyObservation {
-                            key: k_hot,
-                            source: PgoSourceBucket::ReleaseAttested(7),
-                            count: 200,
-                        }],
+                        &[BodyObservation { key: k_hot, source: PgoSourceBucket::ReleaseAttested(7), count: 200 }],
                         &[],
                         &[],
                         &[],
@@ -2291,8 +2186,7 @@ mod tests {
 
             // Merge once in order (ci ⊔ local ⊔ release).
             let m1 = LinearGuard::new(must_ok(ci_shard_0.join(&local_run, alloc), "m1"), |p| p.free(alloc));
-            let baseline =
-                LinearGuard::new(must_ok(m1.join(&release, alloc), "baseline"), |p| p.free(alloc));
+            let baseline = LinearGuard::new(must_ok(m1.join(&release, alloc), "baseline"), |p| p.free(alloc));
             let base_bytes = encoded(&baseline, "encode baseline", bytes_alloc);
 
             // Re-import ci_shard_0 10 times in a row: MUST stay bit-identical (zero double-counting).
@@ -2313,10 +2207,7 @@ mod tests {
             // k_warm = 12*4 (LocalRun) = 48.
             let verified = must_ok(decode_blzpgo(base_bytes.as_slice()), "decode valid BLZPGO01");
             let proj = LinearGuard::new(
-                must_ok(
-                    project_verified_weights(&verified, SourceBucketWeights::DEFAULT, alloc),
-                    "project",
-                ),
+                must_ok(project_verified_weights(&verified, SourceBucketWeights::DEFAULT, alloc), "project"),
                 |w| w.free(alloc),
             );
             assert!(proj.body_weight(k_hot) == 700);
@@ -2330,11 +2221,7 @@ mod tests {
                 .expect("project local profile");
             assert!(site_table.body_weight(BodyId(k_hot.item_body_digest)) == 700);
             assert!(site_table.body_weight(BodyId(k_warm.item_body_digest)) == 48);
-            assert!(
-                site_table
-                    .indirect_site(BodyId(k_hot.item_body_digest), 9)
-                    .is_some_and(|e| e.total_count == 50)
-            );
+            assert!(site_table.indirect_site(BodyId(k_hot.item_body_digest), 9).is_some_and(|e| e.total_count == 50));
         });
         counting.assert_empty();
     }
@@ -2389,9 +2276,8 @@ mod tests {
         assert!(decode_blzpgo(&unsorted) == Err(PortablePgoError::UnsortedOrDuplicateEntry));
 
         // 7. Zero observation (with valid trailer)
-        let mut zero_obs = alloc::vec::Vec::with_capacity(
-            PORTABLE_PGO_HEADER_SIZE + BODY_OBS_WIRE_SIZE + PORTABLE_PGO_TRAILER_SIZE,
-        );
+        let mut zero_obs =
+            alloc::vec::Vec::with_capacity(PORTABLE_PGO_HEADER_SIZE + BODY_OBS_WIRE_SIZE + PORTABLE_PGO_TRAILER_SIZE);
         zero_obs.extend_from_slice(&PORTABLE_PGO_MAGIC);
         zero_obs.extend_from_slice(&PORTABLE_PGO_VERSION.to_le_bytes());
         zero_obs.extend_from_slice(&0u32.to_le_bytes());
@@ -2411,8 +2297,7 @@ mod tests {
         // 8. Invalid source bucket tag (with valid trailer)
         let mut bad_tag = zero_obs.clone();
         bad_tag[PORTABLE_PGO_HEADER_SIZE + 64] = 9;
-        bad_tag[PORTABLE_PGO_HEADER_SIZE + 72..PORTABLE_PGO_HEADER_SIZE + 80]
-            .copy_from_slice(&5u64.to_le_bytes());
+        bad_tag[PORTABLE_PGO_HEADER_SIZE + 72..PORTABLE_PGO_HEADER_SIZE + 80].copy_from_slice(&5u64.to_le_bytes());
         seal_bytes_with_valid_trailer(&mut bad_tag);
         assert!(decode_blzpgo(&bad_tag) == Err(PortablePgoError::InvalidSourceBucket { tag: 9 }));
 
@@ -2472,16 +2357,14 @@ mod tests {
                 ),
                 |p| p.free(alloc),
             );
-            let proj = LinearGuard::new(
-                must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, alloc), "project"),
-                |w| w.free(alloc),
-            );
+            let proj =
+                LinearGuard::new(must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, alloc), "project"), |w| {
+                    w.free(alloc)
+                });
             let caller_id = BodyId([4; 32]);
             let known_id = BodyId([5; 32]);
-            let targets = [
-                (caller_id, StaleBodyQuery::new(caller, None)),
-                (known_id, StaleBodyQuery::new(known, None)),
-            ];
+            let targets =
+                [(caller_id, StaleBodyQuery::new(caller, None)), (known_id, StaleBodyQuery::new(known, None))];
             let resolve = |key| targets.iter().find(|row| row.1.key == key).map(|row| row.0);
             let direct = proj.to_pgo_site_table(resolve, 1, TestHeap).expect("direct projection");
             let (stale, stats) = proj
@@ -2527,42 +2410,18 @@ mod tests {
                 must_ok(
                     PortablePgo::from_observations(
                         &[
-                            BodyObservation {
-                                key: foo_old,
-                                source: PgoSourceBucket::CiShard(0),
-                                count: 1000,
-                            },
-                            BodyObservation {
-                                key: bar_stale_hot,
-                                source: PgoSourceBucket::CiShard(0),
-                                count: 4000,
-                            },
-                            BodyObservation {
-                                key: bar_exact,
-                                source: PgoSourceBucket::CiShard(0),
-                                count: 200,
-                            },
-                            BodyObservation {
-                                key: baz_old,
-                                source: PgoSourceBucket::CiShard(0),
-                                count: 800,
-                            },
+                            BodyObservation { key: foo_old, source: PgoSourceBucket::CiShard(0), count: 1000 },
+                            BodyObservation { key: bar_stale_hot, source: PgoSourceBucket::CiShard(0), count: 4000 },
+                            BodyObservation { key: bar_exact, source: PgoSourceBucket::CiShard(0), count: 200 },
+                            BodyObservation { key: baz_old, source: PgoSourceBucket::CiShard(0), count: 800 },
                         ],
                         &[CallSiteObservation {
-                            key: PortableCallSiteKey {
-                                caller: foo_old,
-                                site_ordinal: 7,
-                                callee: bar_exact,
-                            },
+                            key: PortableCallSiteKey { caller: foo_old, site_ordinal: 7, callee: bar_exact },
                             source: PgoSourceBucket::CiShard(0),
                             count: 600,
                         }],
                         &[IndirectObservation {
-                            key: PortableIndirectKey {
-                                caller: foo_old,
-                                site_ordinal: 12,
-                                target: bar_exact,
-                            },
+                            key: PortableIndirectKey { caller: foo_old, site_ordinal: 12, target: bar_exact },
                             source: PgoSourceBucket::CiShard(0),
                             count: 400,
                         }],
@@ -2578,10 +2437,10 @@ mod tests {
                 ),
                 |p| p.free(alloc),
             );
-            let proj = LinearGuard::new(
-                must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, alloc), "project"),
-                |w| w.free(alloc),
-            );
+            let proj =
+                LinearGuard::new(must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, alloc), "project"), |w| {
+                    w.free(alloc)
+                });
 
             let symbol_of_key = |k: PortableBodyKey| -> Option<[u8; 32]> {
                 if k == foo_old {
@@ -2685,7 +2544,8 @@ mod tests {
             let events = blaze_own::testing::every_failure(&TestHeap, |alloc| {
                 proj.to_pgo_site_table_with_stale(&targets, symbol_of_key, StaleMatchPolicy::DEFAULT, 1, alloc)
                     .map(drop)
-            }).expect("refused projection allocations must release all columns and scratch");
+            })
+            .expect("refused projection allocations must release all columns and scratch");
             assert!(events > 0);
             assert_eq!(tbl_stats.exact_hits, 1);
             assert_eq!(tbl_stats.stale_shape_hits, 1);
@@ -2728,16 +2588,8 @@ mod tests {
                     must_ok(
                         PortablePgo::from_observations(
                             &[
-                                BodyObservation {
-                                    key: old_key,
-                                    source: PgoSourceBucket::LocalRun(0),
-                                    count: stale_w,
-                                },
-                                BodyObservation {
-                                    key: new_key,
-                                    source: PgoSourceBucket::LocalRun(0),
-                                    count: exact_w,
-                                },
+                                BodyObservation { key: old_key, source: PgoSourceBucket::LocalRun(0), count: stale_w },
+                                BodyObservation { key: new_key, source: PgoSourceBucket::LocalRun(0), count: exact_w },
                             ],
                             &[],
                             &[],
@@ -2748,10 +2600,10 @@ mod tests {
                     ),
                     |p| p.free(alloc),
                 );
-                let proj = LinearGuard::new(
-                    must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, alloc), "proj"),
-                    |w| w.free(alloc),
-                );
+                let proj =
+                    LinearGuard::new(must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, alloc), "proj"), |w| {
+                        w.free(alloc)
+                    });
                 let sym_map = |k: PortableBodyKey| {
                     if k == old_key || k == new_key { Some(sym) } else { None }
                 };

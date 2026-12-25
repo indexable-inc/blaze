@@ -14,13 +14,13 @@ extern crate alloc;
 
 use core::fmt;
 
-use blaze_url::{Scheme, Url};
 use blaze_runtime::{
     cx::Cx,
     hosted::{self, Refused},
     io::Io,
     narrow::Allowed,
 };
+use blaze_url::{Scheme, Url};
 
 /// An open that failed: the URL and how.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: an error

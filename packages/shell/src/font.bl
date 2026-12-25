@@ -5,11 +5,11 @@
 
 use std::collections::HashMap;
 
+use crate::graphics::{self as cg, CFRange, CFString, CGPoint, CGSize, CTFont, Cf};
 use blaze_ui::shaders::GlyphInst;
-use crate::graphics::{self as cg, CFRange, Cf, CFString, CGPoint, CGSize, CTFont};
 
-use crate::{count_f32, finite_f32, pixel_count};
 use crate::view::{CellMetrics, FontSetId, TextFace, TextRun};
+use crate::{count_f32, finite_f32, pixel_count};
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct LigatureKey {
@@ -22,8 +22,7 @@ struct LigatureKey {
 fn is_ligature_op(b: u8) -> bool {
     matches!(
         b,
-        b'-' | b'>' | b'<' | b'=' | b'!' | b'|' | b':' | b'&' | b'.' | b'/' | b'*' | b'~' | b'+'
-            | b'?' | b'#' | b'^'
+        b'-' | b'>' | b'<' | b'=' | b'!' | b'|' | b':' | b'&' | b'.' | b'/' | b'*' | b'~' | b'+' | b'?' | b'#' | b'^'
     )
 }
 
@@ -181,9 +180,7 @@ fn glyph_of(f: &CTFont, ch: char) -> Option<u16> {
     };
     let mut glyphs = [0u16; 2];
     // SAFETY: both buffers hold two UTF-16/glyph slots; at most `n <= 2` are read/written.
-    let found = unsafe {
-        cg::CTFontGetGlyphsForCharacters(f, units.as_ptr(), glyphs.as_mut_ptr(), n) != 0
-    };
+    let found = unsafe { cg::CTFontGetGlyphsForCharacters(f, units.as_ptr(), glyphs.as_mut_ptr(), n) != 0 };
     glyphs.first().copied().filter(|&g| found && g != 0)
 }
 
@@ -200,9 +197,7 @@ fn measure_face_metrics(f: &CTFont, mono_baseline: f64) -> FaceMetrics {
     let (ascent, descent, leading) = (cg::CTFontGetAscent(f), cg::CTFontGetDescent(f), cg::CTFontGetLeading(f));
     let h = pixel_count((ascent + descent + leading).ceil().max(1.0)).min(ATLAS);
     let baseline = (ascent + leading / 2.0).round();
-    let space_adv = glyph_of(f, ' ')
-        .map(|g| finite_f32(advance_of(f, g)))
-        .unwrap_or(count_f32(h) * 0.25);
+    let space_adv = glyph_of(f, ' ').map(|g| finite_f32(advance_of(f, g))).unwrap_or(count_f32(h) * 0.25);
     // Align proportional UI text optically onto the primary monospace cell's vertical baseline.
     let y_nudge_px = finite_f32(mono_baseline - baseline);
     FaceMetrics { h, baseline, space_adv, y_nudge_px }
@@ -301,25 +296,15 @@ impl Fonts {
         let [chrome_regular, _] = &chrome;
         let ui_m = measure_face_metrics(regular, baseline);
         let ui_small_m = measure_face_metrics(small_ui, baseline);
-        let heading_m = FaceMetrics {
-            y_nudge_px: 0.0,
-            ..measure_face_metrics(&heading, baseline)
-        };
-        let chrome_m = FaceMetrics {
-            y_nudge_px: 0.0,
-            ..measure_face_metrics(chrome_regular, baseline)
-        };
+        let heading_m = FaceMetrics { y_nudge_px: 0.0, ..measure_face_metrics(&heading, baseline) };
+        let chrome_m = FaceMetrics { y_nudge_px: 0.0, ..measure_face_metrics(chrome_regular, baseline) };
 
         let mut ui_adv_px = [0.0f32; 95];
         let mut ui_bold_adv_px = [0.0f32; 95];
         for (code, (advance, bold_advance)) in (32u8..=126).zip(ui_adv_px.iter_mut().zip(&mut ui_bold_adv_px)) {
             let ch = char::from(code);
-            *advance = glyph_of(regular, ch)
-                .map(|g| finite_f32(advance_of(regular, g)))
-                .unwrap_or(ui_m.space_adv);
-            *bold_advance = glyph_of(bold, ch)
-                .map(|g| finite_f32(advance_of(bold, g)))
-                .unwrap_or(*advance * 1.06);
+            *advance = glyph_of(regular, ch).map(|g| finite_f32(advance_of(regular, g))).unwrap_or(ui_m.space_adv);
+            *bold_advance = glyph_of(bold, ch).map(|g| finite_f32(advance_of(bold, g))).unwrap_or(*advance * 1.06);
         }
         let chrome_ratio = finite_f32(chrome_px / (px * 0.94).max(1.0));
 
@@ -396,14 +381,8 @@ impl Fonts {
         if w > ATLAS || h > ATLAS {
             return None;
         }
-        let buf = crate::image_atlas::shape_and_raster_ligature_alpha(
-            font,
-            text,
-            plain_gids,
-            w,
-            h,
-            self.metrics.baseline,
-        )?;
+        let buf =
+            crate::image_atlas::shape_and_raster_ligature_alpha(font, text, plain_gids, w, h, self.metrics.baseline)?;
 
         let (x, y) = atlas.reserve(w, h)?;
         let slot = Slot { x, y, w, h, advance: count_f32(w), x_off: 0.0 };
@@ -448,23 +427,13 @@ impl Fonts {
             let mut x = run.x;
             let (space_adv, y_nudge) = match run.face {
                 TextFace::Mono => (cw, 0.0),
-                TextFace::MonoSmall => (
-                    count_f32(self.mono_small_cell_w) * inv_scale,
-                    self.mono_small_m.y_nudge_px * inv_scale,
-                ),
+                TextFace::MonoSmall => {
+                    (count_f32(self.mono_small_cell_w) * inv_scale, self.mono_small_m.y_nudge_px * inv_scale)
+                }
                 TextFace::Ui => (self.ui_m.space_adv * inv_scale, self.ui_m.y_nudge_px * inv_scale),
-                TextFace::UiSmall => (
-                    self.ui_small_m.space_adv * inv_scale,
-                    self.ui_small_m.y_nudge_px * inv_scale,
-                ),
-                TextFace::Heading => (
-                    self.heading_m.space_adv * inv_scale,
-                    self.heading_m.y_nudge_px * inv_scale,
-                ),
-                TextFace::Chrome => (
-                    self.chrome_m.space_adv * inv_scale,
-                    self.chrome_m.y_nudge_px * inv_scale,
-                ),
+                TextFace::UiSmall => (self.ui_small_m.space_adv * inv_scale, self.ui_small_m.y_nudge_px * inv_scale),
+                TextFace::Heading => (self.heading_m.space_adv * inv_scale, self.heading_m.y_nudge_px * inv_scale),
+                TextFace::Chrome => (self.chrome_m.space_adv * inv_scale, self.chrome_m.y_nudge_px * inv_scale),
             };
             let y = run.y + y_nudge;
 
@@ -535,27 +504,17 @@ impl Fonts {
                 let f = self.mono.get(usize::from(key.bold) | (usize::from(key.italic) << 1))?;
                 (f.clone(), self.metrics.cell_h, self.metrics.baseline)
             }
-            TextFace::MonoSmall => (
-                self.mono_small.get(usize::from(key.bold))?.clone(),
-                self.mono_small_m.h,
-                self.mono_small_m.baseline,
-            ),
-            TextFace::Ui => (
-                self.ui.get(usize::from(key.bold))?.clone(),
-                self.ui_m.h,
-                self.ui_m.baseline,
-            ),
-            TextFace::UiSmall => (
-                self.ui_small.get(usize::from(key.bold))?.clone(),
-                self.ui_small_m.h,
-                self.ui_small_m.baseline,
-            ),
+            TextFace::MonoSmall => {
+                (self.mono_small.get(usize::from(key.bold))?.clone(), self.mono_small_m.h, self.mono_small_m.baseline)
+            }
+            TextFace::Ui => (self.ui.get(usize::from(key.bold))?.clone(), self.ui_m.h, self.ui_m.baseline),
+            TextFace::UiSmall => {
+                (self.ui_small.get(usize::from(key.bold))?.clone(), self.ui_small_m.h, self.ui_small_m.baseline)
+            }
             TextFace::Heading => (self.heading.clone(), self.heading_m.h, self.heading_m.baseline),
-            TextFace::Chrome => (
-                self.chrome.get(usize::from(key.bold))?.clone(),
-                self.chrome_m.h,
-                self.chrome_m.baseline,
-            ),
+            TextFace::Chrome => {
+                (self.chrome.get(usize::from(key.bold))?.clone(), self.chrome_m.h, self.chrome_m.baseline)
+            }
         };
 
         let (font, glyph) = match glyph_of(&base_font, key.ch) {
@@ -564,7 +523,11 @@ impl Fonts {
                 let s = CFString::new(key.ch.encode_utf8(&mut [0; 4]))?;
                 // SAFETY: live `CTFont` and a valid UTF-16 range inside `s`.
                 let fb = unsafe {
-                    cg::CTFontCreateForString(&base_font, &s, CFRange { location: 0, length: cg::CFStringGetLength(&s) })
+                    cg::CTFontCreateForString(
+                        &base_font,
+                        &s,
+                        CFRange { location: 0, length: cg::CFStringGetLength(&s) },
+                    )
                 };
                 let g = glyph_of(&fb, key.ch)?;
                 (fb, g)
@@ -651,10 +614,7 @@ impl FontBook {
     /// Device-pixel monospace cell of text set at `points`.
     pub fn metrics(&mut self, points: f64) -> Metrics {
         let id = self.set_id(points);
-        self.sets.get(usize::from(id.0)).map_or_else(
-            || Fonts::new(points, self.scale).metrics,
-            |(_, set)| set.metrics,
-        )
+        self.sets.get(usize::from(id.0)).map_or_else(|| Fonts::new(points, self.scale).metrics, |(_, set)| set.metrics)
     }
 
     /// Logical CSS-pixel cell metrics of text set at `points`, carrying exact CoreText advances.
@@ -671,14 +631,7 @@ impl FontBook {
     pub fn rasterize_runs(&mut self, runs: &[TextRun], viewport_h: f32) -> Vec<GlyphInst> {
         let mut glyphs = Vec::with_capacity(runs.len().min(256) * 12);
         for (id, (_, set)) in (0u8..=u8::MAX).zip(&mut self.sets) {
-            set.rasterize_runs(
-                &mut self.atlas,
-                runs,
-                FontSetId(id),
-                self.scale,
-                viewport_h,
-                &mut glyphs,
-            );
+            set.rasterize_runs(&mut self.atlas, runs, FontSetId(id), self.scale, viewport_h, &mut glyphs);
             if glyphs.len() >= MAX_GLYPHS_PER_LAYER {
                 break;
             }

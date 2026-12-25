@@ -40,11 +40,7 @@ impl HandleSlot {
     /// Single-bit mask `1u32 << self.0`, or `None` when `self.0 >= 32`.
     #[inline]
     pub const fn bit(self) -> Option<u32> {
-        if self.0 < Self::MAX_SLOTS {
-            Some(1u32 << self.0)
-        } else {
-            None
-        }
+        if self.0 < Self::MAX_SLOTS { Some(1u32 << self.0) } else { None }
     }
 }
 
@@ -148,13 +144,7 @@ impl fmt::Display for GraphError {
                 write!(f, "edge from state {} targets undeclared state {}", from.0, to.0)
             }
             GraphError::InvalidHandleSlot { from, slot } => {
-                write!(
-                    f,
-                    "edge from state {} names handle slot {} >= {}",
-                    from.0,
-                    slot.0,
-                    HandleSlot::MAX_SLOTS
-                )
+                write!(f, "edge from state {} names handle slot {} >= {}", from.0, slot.0, HandleSlot::MAX_SLOTS)
             }
             GraphError::UnreachableState(id) => {
                 write!(f, "state {} is unreachable from entry", id.0)
@@ -163,11 +153,7 @@ impl fmt::Display for GraphError {
                 write!(f, "reachable state {} has no outgoing edges", id.0)
             }
             GraphError::UnmarkedCycle(id) => {
-                write!(
-                    f,
-                    "state {} lies on an unmarked cycle that cannot reach a terminal or loop_state",
-                    id.0
-                )
+                write!(f, "state {} lies on an unmarked cycle that cannot reach a terminal or loop_state", id.0)
             }
             GraphError::HandleLeakedOnDone { from, live_mask } => {
                 write!(f, "Done edge from state {} leaks linear handle mask {live_mask:#x}", from.0)
@@ -176,25 +162,13 @@ impl fmt::Display for GraphError {
                 write!(f, "Fail edge from state {} leaks linear handle mask {live_mask:#x}", from.0)
             }
             GraphError::DoubleClose { from, slot } => {
-                write!(
-                    f,
-                    "edge from state {} closes/transfers handle slot {} which is not live",
-                    from.0, slot.0
-                )
+                write!(f, "edge from state {} closes/transfers handle slot {} which is not live", from.0, slot.0)
             }
             GraphError::DoubleOpen { from, slot } => {
-                write!(
-                    f,
-                    "edge from state {} opens handle slot {} which is already live",
-                    from.0, slot.0
-                )
+                write!(f, "edge from state {} opens handle slot {} which is already live", from.0, slot.0)
             }
             GraphError::HandleMaskConflict { state, a, b } => {
-                write!(
-                    f,
-                    "state {} reached with conflicting live handle masks {a:#x} vs {b:#x}",
-                    state.0
-                )
+                write!(f, "state {} reached with conflicting live handle masks {a:#x} vs {b:#x}", state.0)
             }
             GraphError::UnboundedCancelCleanup { start, steps, max_steps } => {
                 if steps == u32::MAX && max_steps == u32::MAX {
@@ -210,18 +184,10 @@ impl fmt::Display for GraphError {
                 write!(f, "declared terminal state {} is not in machine graph", id.0)
             }
             GraphError::TransitionFromTerminalState { from } => {
-                write!(
-                    f,
-                    "terminal state {} is absorbing and may not have outgoing transitions",
-                    from.0
-                )
+                write!(f, "terminal state {} is absorbing and may not have outgoing transitions", from.0)
             }
             GraphError::HandleLeakedOnTerminal { state, live_mask } => {
-                write!(
-                    f,
-                    "terminal state {} reached with leaked linear handle mask {live_mask:#x}",
-                    state.0
-                )
+                write!(f, "terminal state {} reached with leaked linear handle mask {live_mask:#x}", state.0)
             }
         }
     }
@@ -281,10 +247,7 @@ pub fn verify_graph(graph: &MachineGraph<'_>) -> Result<(), GraphError> {
 
 /// Verifies `graph` through the [`Planted`] seam for planted-bug controls.
 #[inline]
-pub fn verify_graph_with<P: Planted<GraphPlant>>(
-    graph: &MachineGraph<'_>,
-    plant: P,
-) -> Result<(), GraphError> {
+pub fn verify_graph_with<P: Planted<GraphPlant>>(graph: &MachineGraph<'_>, plant: P) -> Result<(), GraphError> {
     verify_graph_with_terminals_planted(graph, &[], plant)
 }
 
@@ -292,10 +255,7 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
 /// state, no non-terminal state may dead-end or trap in an unmarked cycle, and linear handles must
 /// be zero on entry into any terminal state).
 #[inline]
-pub fn verify_graph_with_terminals(
-    graph: &MachineGraph<'_>,
-    terminal_states: &[StateId],
-) -> Result<(), GraphError> {
+pub fn verify_graph_with_terminals(graph: &MachineGraph<'_>, terminal_states: &[StateId]) -> Result<(), GraphError> {
     verify_graph_with_terminals_planted(graph, terminal_states, NoPlant)
 }
 
@@ -375,10 +335,8 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
     // -----------------------------------------------------------------------
     let mut reachable = [false; MAX_GRAPH_STATES];
     let mut worklist: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
-    let worklist_full = |full: crate::Full<usize>| GraphError::TooManyStates {
-        count: full.cap.saturating_add(1),
-        max: full.cap,
-    };
+    let worklist_full =
+        |full: crate::Full<usize>| GraphError::TooManyStates { count: full.cap.saturating_add(1), max: full.cap };
     let adjacent = |u: usize, v: usize| -> Result<bool, GraphError> {
         let row = successors.get(u).ok_or(overflow)?;
         Ok(*row.get(v / 64).ok_or(overflow)? & (1u64 << (v % 64)) != 0)
@@ -470,29 +428,19 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
                         }
                         Some(prev) => {
                             if prev != next_mask {
-                                return Err(GraphError::HandleMaskConflict {
-                                    state: to,
-                                    a: prev,
-                                    b: next_mask,
-                                });
+                                return Err(GraphError::HandleMaskConflict { state: to, a: prev, b: next_mask });
                             }
                         }
                     }
                 }
                 EdgeKind::Done => {
                     if !plant.has(GraphPlant::SkipLeakCheck) && next_mask != 0 {
-                        return Err(GraphError::HandleLeakedOnDone {
-                            from: u_id,
-                            live_mask: next_mask,
-                        });
+                        return Err(GraphError::HandleLeakedOnDone { from: u_id, live_mask: next_mask });
                     }
                 }
                 EdgeKind::Fail => {
                     if !plant.has(GraphPlant::SkipLeakCheck) && next_mask != 0 {
-                        return Err(GraphError::HandleLeakedOnFail {
-                            from: u_id,
-                            live_mask: next_mask,
-                        });
+                        return Err(GraphError::HandleLeakedOnFail { from: u_id, live_mask: next_mask });
                     }
                 }
                 EdgeKind::Abandon => {
@@ -539,11 +487,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
                 let cyclic = *remaining.get(v).ok_or(overflow)? != 0;
                 let steps = *depth.get(v).ok_or(overflow)?;
                 if cyclic || steps > max_steps {
-                    let steps = if cyclic {
-                        max_steps.saturating_add(1)
-                    } else {
-                        steps
-                    };
+                    let steps = if cyclic { max_steps.saturating_add(1) } else { steps };
                     return Err(GraphError::UnboundedCancelCleanup { start: edge.from, steps, max_steps });
                 }
             }

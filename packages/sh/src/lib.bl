@@ -17,8 +17,8 @@ extern crate alloc;
 use blaze_int::Int as _;
 use core::fmt;
 
-use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::{Box, String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 // Shared ceilings for shell-produced collections, buffers and nested expansions.
 pub(crate) const MAX_ITEMS: usize = 65_536;
@@ -169,7 +169,9 @@ struct Writer<'s, 'a>(&'s mut String, Alloc<'a>);
 
 impl fmt::Write for Writer<'_, '_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        with alloc = self.1 { self.0.push_str(text); }
+        with alloc = self.1 {
+            self.0.push_str(text);
+        }
         Ok(())
     }
 }
@@ -212,7 +214,6 @@ pub use protocol::{
 pub use span::{LineCol, Span, line_col};
 pub use state::{DefData, EngineState, RustCell, VarSlot};
 pub use value::{
-    Bytes, ClosureData, ColDisplay, CommandOutput, DateTime, Nanos, OutputChunk, OutputStream,
-    PathKind, PathMember, RangeVal, Record, Table, Value, format_date, format_exact_elapsed,
-    format_relative_time, format_u64_commas,
+    Bytes, ClosureData, ColDisplay, CommandOutput, DateTime, Nanos, OutputChunk, OutputStream, PathKind, PathMember,
+    RangeVal, Record, Table, Value, format_date, format_exact_elapsed, format_relative_time, format_u64_commas,
 };

@@ -16,7 +16,9 @@
 use blaze_core::{Done, Effect};
 use blaze_text::{Put, Show, Writes as _};
 
-use super::{Dir, Durable, FsError, FsOp, Look, ReadWrite, Rights, Unsynced, barrier_wait, call, flush_wait, started, unexpected};
+use super::{
+    Dir, Durable, FsError, FsOp, Look, ReadWrite, Rights, Unsynced, barrier_wait, call, flush_wait, started, unexpected,
+};
 use blaze_path::Path;
 use blaze_runtime::cx::Cx;
 

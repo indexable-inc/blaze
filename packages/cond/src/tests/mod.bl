@@ -20,10 +20,7 @@ use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Point, PointId, Tape, ch
 use crate::cfg::{self, Op};
 use crate::isop::Cover;
 use crate::portable::{export, import};
-use crate::{
-    Atom, Bdd, Cond, CondError, CondPlant, ImportError, Limits, PlantedBdd, Space, SpaceBuilder,
-    Var, VarKey,
-};
+use crate::{Atom, Bdd, Cond, CondError, CondPlant, ImportError, Limits, PlantedBdd, Space, SpaceBuilder, Var, VarKey};
 
 mod space;
 
@@ -202,7 +199,11 @@ fn table<P: Planted<CondPlant>>(bdd: &PlantedBdd<'_, P>, c: Cond, n: usize) -> T
 }
 
 /// The table's function built a second way: Shannon expansion over the rows, through `ite`.
-fn from_table<'a, P: Planted<CondPlant>>(arena: Arena<'a>, bdd: &mut PlantedBdd<'a, P>, t: Tt) -> Result<Cond, CondError> {
+fn from_table<'a, P: Planted<CondPlant>>(
+    arena: Arena<'a>,
+    bdd: &mut PlantedBdd<'a, P>,
+    t: Tt,
+) -> Result<Cond, CondError> {
     let mut level = [Cond::FALSE; 1 << MOST_VARS];
     for (j, slot) in level.iter_mut().take(Tt::rows(t.n)).enumerate() {
         if t.get(j) {
@@ -250,7 +251,11 @@ fn ops_match_tables<P: Planted<CondPlant>>(tape: &Tape, plant: P) -> Result<(), 
             5 => {
                 let i = tape.index(n, "restricted");
                 let v = tape.coin("value");
-                (bdd.restrict(arena, a.0, Var::new(i.narrow_or_stop::<u16>()), v).map_err(harness)?, a.1.restrict(i, v), "restrict")
+                (
+                    bdd.restrict(arena, a.0, Var::new(i.narrow_or_stop::<u16>()), v).map_err(harness)?,
+                    a.1.restrict(i, v),
+                    "restrict",
+                )
             }
             _ => {
                 let mut qs = FixedVec::<Var, MOST_VARS>::new();
@@ -329,13 +334,15 @@ fn ops_match_tables<P: Planted<CondPlant>>(tape: &Tape, plant: P) -> Result<(), 
         })?;
         // The cover: exactly the function, and no cube can go.
         let r = cover.compute(arena, &mut bdd, c, c, 1 << 20).map_err(harness)?;
-        let cubes = arena.try_put_iter((0..cover.len()).map(|at| {
-            let mut lits = FixedVec::<(Var, bool), MOST_VARS>::new();
-            for lit in cover.cube(at) {
-                lits.push(lit).unwrap();
-            }
-            Tt::from_fn(n, |j| lits.iter().all(|(v, pos)| (j >> v.index() & 1 == 1) == *pos))
-        })).map_err(harness)?;
+        let cubes = arena
+            .try_put_iter((0..cover.len()).map(|at| {
+                let mut lits = FixedVec::<(Var, bool), MOST_VARS>::new();
+                for lit in cover.cube(at) {
+                    lits.push(lit).unwrap();
+                }
+                Tt::from_fn(n, |j| lits.iter().all(|(v, pos)| (j >> v.index() & 1 == 1) == *pos))
+            }))
+            .map_err(harness)?;
         let union = cubes.iter().fold(Tt::from_fn(n, |_| false), |u, t| u.map2(*t, |x, y| x || y));
         holds(r == c && union == t, || CondBroken::CoverInexact { op })?;
         for skip in 0..cubes.len() {
@@ -366,11 +373,13 @@ impl Plant<CondBroken> for CondPlant {
     fn breaks(self) -> Expect<CondBroken> {
         match self {
             Self::None => Expect::new("no invariant", |_| false),
-            Self::UniqueSkipsComplement => Expect::new("different ids", |e| matches!(e, CondBroken::DifferentIds { .. })),
+            Self::UniqueSkipsComplement => {
+                Expect::new("different ids", |e| matches!(e, CondBroken::DifferentIds { .. }))
+            }
             Self::IteCacheSkipsElse => Expect::new("table differs", |e| matches!(e, CondBroken::TableDiffers { .. })),
-            Self::RestrictWrongBranch => Expect::new("restriction differs", |e| {
-                matches!(e, CondBroken::TableDiffers { op: "restrict" })
-            }),
+            Self::RestrictWrongBranch => {
+                Expect::new("restriction differs", |e| matches!(e, CondBroken::TableDiffers { op: "restrict" }))
+            }
         }
     }
 }
@@ -548,9 +557,7 @@ fn a_cfg_predicate_lowers_to_its_value_under_every_assignment() {
         let space = switches(arena, n);
         let mut bdd = Bdd::new_in(arena, n, Limits::SHIPPED).map_err(harness)?;
         draw_predicate(tape, n, &mut text, 4);
-        let expr = cfg::parse(arena, &text).map_err(|e| {
-            Broken::Oracle(CondBroken::CfgUnparsed { text, error: e })
-        })?;
+        let expr = cfg::parse(arena, &text).map_err(|e| Broken::Oracle(CondBroken::CfgUnparsed { text, error: e }))?;
         let alloc = arena.alloc();
         let mut absent = output::<VarKey>(alloc);
         let c = with alloc = alloc {

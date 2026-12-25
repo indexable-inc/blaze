@@ -86,9 +86,7 @@ impl MapRead {
     /// [`MapAdvice::WillNeed`], or [`MapAdvice::PageOut`]). On in-memory / simulated mappings,
     /// succeeds immediately.
     pub fn advise(&self, advice: MapAdvice) -> Result<(), FsError> {
-        self.mapping
-            .advise(advice)
-            .map_err(|err| driver_error(FsOp::Advise, &self.name, &err))
+        self.mapping.advise(advice).map_err(|err| driver_error(FsOp::Advise, &self.name, &err))
     }
 }
 
@@ -139,9 +137,9 @@ mod tests {
     use alloc::vec::Vec;
 
     use crate::{Content, Durable, MapAdvice};
+    use blaze_path::Path;
     use blaze_runtime::io::{Io, Limits, SimWorld};
     use blaze_runtime::mem::TASK_FRAME;
-    use blaze_path::Path;
     use blaze_runtime::rt::BUDGET;
 
     /// A file mapped is its bytes, and mapping it takes nothing of the task's frame (the bytes
@@ -175,7 +173,13 @@ mod tests {
         fs.root().publish(&cx, &path, Content::bytes(&data), Durable::No).expect("write");
         let mapped = fs.root().map_read_advised(&cx, &path, MapAdvice::Sequential).expect("mapped with advice");
         assert_eq!(mapped.bytes(), &data[..]);
-        for advice in [MapAdvice::Normal, MapAdvice::Sequential, MapAdvice::Random, MapAdvice::WillNeed, MapAdvice::PageOut] {
+        for advice in [
+            MapAdvice::Normal,
+            MapAdvice::Sequential,
+            MapAdvice::Random,
+            MapAdvice::WillNeed,
+            MapAdvice::PageOut,
+        ] {
             mapped.advise(advice).expect("advise succeeds");
         }
         let cloned = mapped.clone();

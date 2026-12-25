@@ -147,8 +147,7 @@ impl<'a> Session<'a> {
         tls.0.alpn.map_err(blaze_tls::TlsError::Handshake)?;
         let name = ServerName::try_from_str(host)?;
         let seed = crate::roots::os_random::<64>().map_err(TlsError::RandomFailed)?;
-        let now = crate::roots::wall_clock_unix_secs()
-            .map_err(|why| TlsError::ClockBeforeEpoch(why.duration()))?;
+        let now = crate::roots::wall_clock_unix_secs().map_err(|why| TlsError::ClockBeforeEpoch(why.duration()))?;
         let conn = TlsClientConnection::new(&tls.0.client, name, ClientEntropy::from_seed(seed), now)?;
         let session = TlsSession {
             grant: alloc,

@@ -526,6 +526,9 @@ mod tests {
         let mut path = [0u8; 4096];
         let len = super::exe_path(&mut path).expect("GetModuleFileNameW must return exe path");
         let path = core::str::from_utf8(&path[..len]).expect("UTF-8 Windows exe path");
-        assert!(path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".exe"), "expected .exe path, got: {path}");
+        assert!(
+            path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".exe"),
+            "expected .exe path, got: {path}"
+        );
     }
 }

@@ -19,8 +19,7 @@ use core::fmt;
 
 use crate::Checked;
 use crate::ast::{
-    self, CallArgs, CompareOp, Expr, ExprKind, JoinKind, Name, ResultColumn, Span, Statement,
-    TableRef, UnaryOp,
+    self, CallArgs, CompareOp, Expr, ExprKind, JoinKind, Name, ResultColumn, Span, Statement, TableRef, UnaryOp,
 };
 use crate::desc::{Backend, Rendered, Slot, Storage};
 use crate::funcs::{self, Postgres};
@@ -95,10 +94,7 @@ impl ParamName {
     /// first run of valid UTF-8 is all of them.
     #[blaze::limit(alloc, block, suspend, positions, state)]
     pub fn as_str(&self) -> &str {
-        self.bytes
-            .get(..self.len)
-            .and_then(|bytes| bytes.utf8_chunks().next())
-            .map_or("", |chunk| chunk.valid())
+        self.bytes.get(..self.len).and_then(|bytes| bytes.utf8_chunks().next()).map_or("", |chunk| chunk.valid())
     }
 }
 
@@ -171,11 +167,9 @@ impl fmt::Display for RenderError {
                 "the checked statement does not resolve against its own schema at bytes {}..{}; this is a bug in the checker",
                 span.start, span.end
             ),
-            RenderError::TooDeep { span } => write!(
-                f,
-                "the expression at bytes {}..{} nests deeper than {MAX_DEPTH} levels",
-                span.start, span.end
-            ),
+            RenderError::TooDeep { span } => {
+                write!(f, "the expression at bytes {}..{} nests deeper than {MAX_DEPTH} levels", span.start, span.end)
+            }
             RenderError::OffsetWithoutLimit { span } => write!(
                 f,
                 "`offset` at bytes {}..{} has no `limit` before it, which no parsed statement has; write `limit .. offset ..`",
@@ -321,13 +315,11 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
     /// A real's shortest digits that read back to it; Rust's `{:?}` always has a `.` or an
     /// exponent, so neither engine reads it as an integer.
     fn put_real(&mut self, value: f64) -> Result<(), RenderError> {
-        fmt::write(&mut Bytes(&mut self.text), format_args!("{value:?}"))
-            .map_err(RenderError::Format)
+        fmt::write(&mut Bytes(&mut self.text), format_args!("{value:?}")).map_err(RenderError::Format)
     }
 
     fn identifier(&mut self, name: &str) -> Result<(), RenderError> {
-        crate::ddl::quoted(name, self.backend, &mut Bytes(&mut self.text))
-            .map_err(RenderError::Format)
+        crate::ddl::quoted(name, self.backend, &mut Bytes(&mut self.text)).map_err(RenderError::Format)
     }
 
     /// What a qualified column names its table by: its alias, or the table's schema name.
@@ -374,9 +366,10 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
     }
 
     fn param_index(&self, name: &Name<'_>) -> Result<(u32, ParamAt), RenderError> {
-        let entry = self.by_name.get(name.text, false).ok_or_else(|| {
-            RenderError::NotInDescription { param: ParamName::new(name.text), span: name.span }
-        })?;
+        let entry = self
+            .by_name
+            .get(name.text, false)
+            .ok_or_else(|| RenderError::NotInDescription { param: ParamName::new(name.text), span: name.span })?;
         let Ok(slot) = u32::try_from(entry.index) else {
             return Err(RenderError::Inconsistent { span: name.span });
         };
@@ -384,8 +377,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
     }
 
     fn record_number(&mut self, name: &Name<'_>, number: u32) -> Result<(), RenderError> {
-        let entry = self.by_name.get_mut(name.text, false)
-            .ok_or(RenderError::Inconsistent { span: name.span })?;
+        let entry = self.by_name.get_mut(name.text, false).ok_or(RenderError::Inconsistent { span: name.span })?;
         entry.number = number;
         Ok(())
     }
@@ -414,10 +406,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
         match self.backend {
             Backend::Sqlite => {
                 if number != UNNUMBERED {
-                    return Err(RenderError::ListUsedTwice {
-                        param: ParamName::new(name.text),
-                        span: name.span,
-                    });
+                    return Err(RenderError::ListUsedTwice { param: ParamName::new(name.text), span: name.span });
                 }
                 self.require_slots(len, name)?;
                 self.record_number(name, LIST_WRITTEN)?;
@@ -498,8 +487,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
             self.spaced(keyword::HAVING);
             self.expr(having)?;
         }
-        let aliases = (!select.order_by.is_empty())
-            .then(|| infer::aliases(&select.columns, *self.text.allocator()));
+        let aliases = (!select.order_by.is_empty()).then(|| infer::aliases(&select.columns, *self.text.allocator()));
         for (index, term) in select.order_by.iter().enumerate() {
             self.put(if index == 0 { " order by " } else { ", " });
             match aliases.as_ref().and_then(|index| index.order_alias(&term.expr)) {
@@ -563,10 +551,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
     }
 
     /// Result columns, each `expr as "name"`; `*` and `t.*` as their columns.
-    fn results<X: Allocator>(
-        &mut self,
-        columns: &[ResultColumn<'s, X>],
-    ) -> Result<(), RenderError> {
+    fn results<X: Allocator>(&mut self, columns: &[ResultColumn<'s, X>]) -> Result<(), RenderError> {
         let mut first = true;
         for column in columns {
             match column {
@@ -642,10 +627,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
         Ok(())
     }
 
-    fn returning<X: Allocator>(
-        &mut self,
-        columns: &[ResultColumn<'s, X>],
-    ) -> Result<(), RenderError> {
+    fn returning<X: Allocator>(&mut self, columns: &[ResultColumn<'s, X>]) -> Result<(), RenderError> {
         if columns.is_empty() {
             return Ok(());
         }
@@ -844,11 +826,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
                 if matches!(operand.kind, ExprKind::Integer(n) if n == i64::MIN.unsigned_abs()) {
                     // The one integer whose magnitude is no `bigint`: Postgres negates it as a
                     // numeric, SQLite reads `-9223372036854775808` as an integer.
-                    self.put(if postgres {
-                        "(-9223372036854775808)::bigint"
-                    } else {
-                        "-9223372036854775808"
-                    });
+                    self.put(if postgres { "(-9223372036854775808)::bigint" } else { "-9223372036854775808" });
                 } else {
                     self.put("-");
                     self.operand(operand)?;
@@ -899,12 +877,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
                     (CompareOp::IsNot, true) => self.put(" is distinct from "),
                     (CompareOp::Is | CompareOp::IsNot, false)
                     | (
-                        CompareOp::Eq
-                        | CompareOp::Ne
-                        | CompareOp::Lt
-                        | CompareOp::Le
-                        | CompareOp::Gt
-                        | CompareOp::Ge,
+                        CompareOp::Eq | CompareOp::Ne | CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge,
                         true | false,
                     ) => self.spaced(infer::compare_text(*op)),
                 }
@@ -975,12 +948,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
             }
             ExprKind::Cast {
                 operand,
-                to:
-                    to @ (Storage::Boolean
-                    | Storage::Integer
-                    | Storage::Real
-                    | Storage::Text
-                    | Storage::Blob),
+                to: to @ (Storage::Boolean | Storage::Integer | Storage::Real | Storage::Text | Storage::Blob),
             } => {
                 let source = if postgres {
                     match self.cx.synth(operand)? {
@@ -1042,12 +1010,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
         Ok(())
     }
 
-    fn call<X: Allocator>(
-        &mut self,
-        name: &Name<'s>,
-        args: &CallArgs<'s, X>,
-        at: Span,
-    ) -> Result<(), RenderError> {
+    fn call<X: Allocator>(&mut self, name: &Name<'s>, args: &CallArgs<'s, X>, at: Span) -> Result<(), RenderError> {
         #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let Some(function) = funcs::lookup(name) else {
@@ -1056,10 +1019,7 @@ impl<'s, B: Allocator + Copy> Writer<'s, B> {
         let cast = match (self.backend, function.postgres) {
             (
                 Backend::Sqlite,
-                Postgres::AsIs
-                | Postgres::Bigint
-                | Postgres::DoublePrecision
-                | Postgres::BigintOfInteger,
+                Postgres::AsIs | Postgres::Bigint | Postgres::DoublePrecision | Postgres::BigintOfInteger,
             )
             | (Backend::Postgres, Postgres::AsIs) => None,
             (Backend::Postgres, Postgres::Bigint) => Some(" as bigint)"),
@@ -1111,17 +1071,10 @@ fn zero_divisors_are_guarded_without_folding_signed_overflow() {
     use blaze_own::testing::TestHeap;
 
     let schema = crate::schema::Schema { tables: &[] };
-    let checked = crate::check(
-        &schema,
-        "select 0 / 0 as d, 1 % 0 as m, -9223372036854775808 / -1 as q",
-        TestHeap,
-    )
-    .unwrap();
+    let checked =
+        crate::check(&schema, "select 0 / 0 as d, 1 % 0 as m, -9223372036854775808 / -1 as q", TestHeap).unwrap();
     let sqlite = render(&checked, Backend::Sqlite, &[], TestHeap).unwrap();
-    assert_eq!(
-        sqlite.text.as_slice(),
-        br#"select 0 / 0 as "d", 1 % 0 as "m", (-9223372036854775808) / (-1) as "q""#
-    );
+    assert_eq!(sqlite.text.as_slice(), br#"select 0 / 0 as "d", 1 % 0 as "m", (-9223372036854775808) / (-1) as "q""#);
     let pg = render(&checked, Backend::Postgres, &[], TestHeap).unwrap();
     assert_eq!(
         pg.text.as_slice(),
@@ -1136,12 +1089,9 @@ fn sqlite_signed_integer_terms_are_values() {
     use blaze_own::testing::TestHeap;
 
     let schema = crate::schema::Schema { tables: &[] };
-    let checked = crate::check(
-        &schema,
-        "select count(*) as n group by -1 order by -(-1), -9223372036854775808, -0.0",
-        TestHeap,
-    )
-    .unwrap();
+    let checked =
+        crate::check(&schema, "select count(*) as n group by -1 order by -(-1), -9223372036854775808, -0.0", TestHeap)
+            .unwrap();
     let out = render(&checked, Backend::Sqlite, &[], TestHeap).unwrap();
     assert_eq!(
         out.text.as_slice(),

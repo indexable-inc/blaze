@@ -27,7 +27,7 @@ use blaze_core::{DirName, Effect, FileName};
 use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::{control_case, path, root};
-use crate::{Plant, Content, Durable, FsKind};
+use crate::{Content, Durable, FsKind, Plant};
 
 /// The directory under test, beneath the driver's root.
 const DIR: &str = "data";
@@ -112,12 +112,21 @@ fn name(raw: &str) -> FileName {
 
 /// Whether `asked`, what one call told `durable` handed the driver, is its contract; the
 /// call changed `to`, and a synced rename moved `from` there.
-fn keeps_contract(step: usize, call: Call, durable: Durable, asked: &[Effect], from: Option<&FileName>, to: &FileName) -> Result<(), Broke> {
+fn keeps_contract(
+    step: usize,
+    call: Call,
+    durable: Durable,
+    asked: &[Effect],
+    from: Option<&FileName>,
+    to: &FileName,
+) -> Result<(), Broke> {
     let got: Vec<Syncs> = asked.iter().filter_map(syncs).collect();
     let renames_unsynced = asked.iter().any(|it| matches!(it, Effect::RenameUnsynced { to: onto, .. } if onto == to));
     let wrote_unsynced = asked.iter().any(|it| matches!(it, Effect::WriteUnsynced { file, .. } if file == to));
     let renames = matches!(call, Call::Publish { .. } | Call::Rename { .. });
-    let fail = |why: &str| Err(Broke::Oracle(format!("call {step}: {call:?}: {why}: it asked {got:?} of {} effects", asked.len())));
+    let fail = |why: &str| {
+        Err(Broke::Oracle(format!("call {step}: {call:?}: {why}: it asked {got:?} of {} effects", asked.len())))
+    };
     match durable {
         Durable::No => {
             if !got.is_empty() {
@@ -180,14 +189,12 @@ fn keeps_contract(step: usize, call: Call, durable: Durable, asked: &[Effect], f
             // clone: the oracle's names, refcounts.
             let wanted = match (call, from) {
                 // The synced rename syncs its directories: no `SyncDir` after it.
-                (Call::Publish { .. }, Some(temp)) => vec![
-                    Syncs::SyncExisting(temp.clone()),
-                    Syncs::Rename { from: temp.clone(), to: to.clone() },
-                ],
-                (Call::Rename { .. }, Some(from)) => vec![
-                    Syncs::Rename { from: from.clone(), to: to.clone() },
-                    Syncs::SyncExisting(to.clone()),
-                ],
+                (Call::Publish { .. }, Some(temp)) => {
+                    vec![Syncs::SyncExisting(temp.clone()), Syncs::Rename { from: temp.clone(), to: to.clone() }]
+                }
+                (Call::Rename { .. }, Some(from)) => {
+                    vec![Syncs::Rename { from: from.clone(), to: to.clone() }, Syncs::SyncExisting(to.clone())]
+                }
                 (Call::Remove { .. }, None) => vec![Syncs::SyncDir(dir_of(to))],
                 _ => return Err(Broke::Harness(format!("call {step}: no rename's source"))),
             };
@@ -215,35 +222,45 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     io.record();
     for (step, &call) in plan.calls.iter().enumerate() {
         let (at, durable) = match call {
-            Call::Publish { at, durable } | Call::Rename { at, durable } | Call::Remove { at, durable } => (at, durable),
+            Call::Publish { at, durable } | Call::Rename { at, durable } | Call::Remove { at, durable } => {
+                (at, durable)
+            }
         };
         let to = name(&format!("{DIR}/{}", PATHS[at]));
         let mut from = None;
         let source = format!("{}.new", PATHS[at]);
         if let Call::Rename { .. } = call {
             // The source, made unsynced and not under test: what it asked is dropped below.
-            dir.publish(&cx, &path(&source), Content::bytes(b"renamed"), Durable::No).context(format_args!("call {step} ({call:?})"))?;
+            dir.publish(&cx, &path(&source), Content::bytes(b"renamed"), Durable::No)
+                .context(format_args!("call {step} ({call:?})"))?;
             from = Some(name(&format!("{DIR}/{source}")));
         }
         io.asked();
         let waits = io.disk().ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?.device_waits;
         match call {
             Call::Publish { .. } => {
-                dir.publish(&cx, &path(PATHS[at]), Content::bytes(b"published"), durable).context(format_args!("call {step} ({call:?})"))?;
+                dir.publish(&cx, &path(PATHS[at]), Content::bytes(b"published"), durable)
+                    .context(format_args!("call {step} ({call:?})"))?;
             }
             Call::Rename { .. } => {
-                dir.rename_replacing(&cx, &path(&source), &path(PATHS[at]), durable).context(format_args!("call {step} ({call:?})"))?;
+                dir.rename_replacing(&cx, &path(&source), &path(PATHS[at]), durable)
+                    .context(format_args!("call {step} ({call:?})"))?;
             }
-            Call::Remove { .. } => dir.remove(&cx, &path(PATHS[at]), durable).context(format_args!("call {step} ({call:?})"))?,
+            Call::Remove { .. } => {
+                dir.remove(&cx, &path(PATHS[at]), durable).context(format_args!("call {step} ({call:?})"))?
+            }
         }
         let asked = io.asked();
         if matches!(call, Call::Publish { .. }) && matches!(durable, Durable::Yes | Durable::Barrier) {
             from = temp_of(&asked);
         }
         keeps_contract(step, call, durable, &asked, from.as_ref(), &to)?;
-        let waited = io.disk().ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?.device_waits - waits;
+        let waited =
+            io.disk().ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?.device_waits - waits;
         if durable != Durable::Yes && waited != 0 {
-            return Err(Broke::Oracle(format!("call {step} ({call:?}): told {durable:?}, it waited for the device {waited} times")));
+            return Err(Broke::Oracle(format!(
+                "call {step} ({call:?}): told {durable:?}, it waited for the device {waited} times"
+            )));
         }
     }
     Ok(())
@@ -316,7 +333,11 @@ fn the_root_lists_and_syncs_as_any_directory() {
             let mut files = Vec::new();
             let limits = crate::WalkLimits { folders: 64, entries: 1024, depth: 8 };
             top.walk(&cx, None, limits, frame, |entries, enter| {
-                files.extend((0..entries.len()).filter(|&i| entries.kind(i) == crate::EntryKind::File).map(|i| entries.path(i).expect("a path").as_str().to_owned()));
+                files.extend(
+                    (0..entries.len())
+                        .filter(|&i| entries.kind(i) == crate::EntryKind::File)
+                        .map(|i| entries.path(i).expect("a path").as_str().to_owned()),
+                );
                 enter.enter_all();
                 Ok::<(), core::convert::Infallible>(())
             })
@@ -338,7 +359,10 @@ fn the_root_lists_and_syncs_as_any_directory() {
         assert!(io.crash(), "the world is simulated");
         let names = files_of(&frame);
         assert!(names.iter().any(|it| it == "kept"), "seed {seed}: {names:?}");
-        assert!(names.iter().all(|it| ["a", "a.new", "kept"].contains(&it.as_str()) || it.starts_with("d/")), "seed {seed}: {names:?}");
+        assert!(
+            names.iter().all(|it| ["a", "a.new", "kept"].contains(&it.as_str()) || it.starts_with("d/")),
+            "seed {seed}: {names:?}"
+        );
     }
 }
 

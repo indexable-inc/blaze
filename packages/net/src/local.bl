@@ -25,10 +25,10 @@ pub use pipe::{End, LocalError, LocalKind, LocalOp, Pair, pair};
 
 use core::fmt;
 
-use blaze_path::Path;
-use blaze_runtime::{cx::Cx, narrow::Allowed};
 use crate::{Addr, Conn, Listener, Net, NetError, NetKind, NetOp};
 use blaze_file_system::{Dir, ReadOnly, Rights};
+use blaze_path::Path;
+use blaze_runtime::{cx::Cx, narrow::Allowed};
 
 /// The most bytes a local socket's absolute path may hold, its NUL counted: the size of
 /// `sockaddr_un.sun_path` (104 on macOS, 108 on Linux). A path longer cannot be bound or
@@ -61,13 +61,23 @@ impl Local {
     /// Requires a network from the same world and preserves all its restrictions.
     pub fn beneath<#[blaze::linear] P: Rights>(net: &Net, dir: &Dir<P>) -> Option<Local> {
         // clone: retain the network and its shared byte budget.
-        dir.belongs_to(&net.io).then(|| Local { net: net.clone(), dir: dir.read_only(), listens: P::WRITE, allowed: Allowed::Any })
+        dir.belongs_to(&net.io).then(|| Local {
+            net: net.clone(),
+            dir: dir.read_only(),
+            listens: P::WRITE,
+            allowed: Allowed::Any,
+        })
     }
 
     /// Only the socket at `path`, if this reaches it already.
     pub fn only(&self, path: &Path) -> Local {
         // clone: authority held, narrowed: refcounts.
-        Local { net: self.net.clone(), dir: self.dir.clone(), listens: self.listens, allowed: self.allowed.one(path, self.net.control()) }
+        Local {
+            net: self.net.clone(),
+            dir: self.dir.clone(),
+            listens: self.listens,
+            allowed: self.allowed.one(path, self.net.control()),
+        }
     }
 
     /// Connects only, to the sockets this reaches.

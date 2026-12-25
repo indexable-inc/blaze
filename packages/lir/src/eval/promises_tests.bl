@@ -109,8 +109,7 @@ fn allocation_cannot_exceed_target_signed_offset_limit() {
     let _p = b.dyn_alloca(size, align);
     b.ret(&[]);
     let f = must_ok_msg(b.finish_checked(), "32-bit dynamic allocation builds");
-    assert!(matches!(run_in(f.view(), &[], FUEL, TestHeap),
-        Err(EvalError::Unsupported { op: Op::DynAlloca, .. })));
+    assert!(matches!(run_in(f.view(), &[], FUEL, TestHeap), Err(EvalError::Unsupported { op: Op::DynAlloca, .. })));
 }
 
 /// `f(by: i64) -> i32`: an 8-byte slot holds `0x11` at byte 0 and `0x22` at byte 4;

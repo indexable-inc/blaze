@@ -16,13 +16,19 @@ fn pairs_and_headers() {
 
 #[test]
 fn blank_lines_and_the_comments_of_a_header() {
-    check("\n\n# top\n\n\na=1\n\n\n\nb=2\n# of c\n[c]\n\n# in c\nd=3\n\n\n# end\n\n", "# top\n\na = 1\n\nb = 2\n\n# of c\n[c]\n# in c\nd = 3\n\n# end\n");
+    check(
+        "\n\n# top\n\n\na=1\n\n\n\nb=2\n# of c\n[c]\n\n# in c\nd=3\n\n\n# end\n\n",
+        "# top\n\na = 1\n\nb = 2\n\n# of c\n[c]\n# in c\nd = 3\n\n# end\n",
+    );
     check("a=1\n# not of b\n\n# of b\n[b]\n[c]\n", "a = 1\n# not of b\n\n# of b\n[b]\n\n[c]\n");
 }
 
 #[test]
 fn arrays_and_inline_tables() {
-    check("a=[1,2 , 3,]\nb=[ ]\nc={ }\nd={x=1,y={z=2}}\n", "a = [1, 2, 3]\nb = []\nc = {}\nd = { x = 1, y = { z = 2 } }\n");
+    check(
+        "a=[1,2 , 3,]\nb=[ ]\nc={ }\nd={x=1,y={z=2}}\n",
+        "a = [1, 2, 3]\nb = []\nc = {}\nd = { x = 1, y = { z = 2 } }\n",
+    );
     check("a=[1,\n[2,3]]\n", "a = [\n  1,\n  [2, 3],\n]\n");
     check("a=[[1,\n2]]\n", "a = [\n  [\n    1,\n    2,\n  ],\n]\n");
     check("a=[\n\n]\n", "a = []\n");
@@ -31,8 +37,10 @@ fn arrays_and_inline_tables() {
 
 #[test]
 fn comments_around_a_comma() {
-    check("a=[ # open\n1 # one\n, # two\n2\n# below\n, # behind\n\n\n3 ]\n",
-        "a = [\n  # open\n  1, # one\n  # two\n  2, # behind\n  # below\n\n  3,\n]\n");
+    check(
+        "a=[ # open\n1 # one\n, # two\n2\n# below\n, # behind\n\n\n3 ]\n",
+        "a = [\n  # open\n  1, # one\n  # two\n  2, # behind\n  # below\n\n  3,\n]\n",
+    );
     check("a=[\n# only\n\n]\n", "a = [\n  # only\n]\n");
 }
 

@@ -21,8 +21,10 @@ use core::marker::PhantomData;
 
 use blaze_int::{Int, idx};
 use blaze_own::{
-    Alloc, Arena, DropWith, LinearGuard, cap::CompactVec, replace_linear,
+    Alloc, Arena, DropWith, LinearGuard,
+    cap::CompactVec,
     planted::{NoPlant, Planted},
+    replace_linear,
 };
 
 use crate::error::CondError;
@@ -329,12 +331,20 @@ impl<'a> PlantedBdd<'a, NoPlant> {
 impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
     /// An empty arena over `vars` variables, its columns in `arena`, with the plant `plant`
     /// ([`NoPlant`] where it ships: [`Bdd::new_in`]).
-    pub fn new_planted(arena: Arena<'a>, vars: usize, limits: Limits, plant: P) -> Result<PlantedBdd<'a, P>, CondError> {
+    pub fn new_planted(
+        arena: Arena<'a>,
+        vars: usize,
+        limits: Limits,
+        plant: P,
+    ) -> Result<PlantedBdd<'a, P>, CondError> {
         let Ok(vars) = u16::try_from(vars) else { return Err(CondError::TooManyVars { vars }) };
         if vars > MOST_VARS {
             return Err(CondError::TooManyVars { vars: vars.widen_to::<usize>() });
         }
-        if limits.nodes > MOST_NODES || limits.nodes < Limits::SMALLEST.nodes || limits.cache_bits > Limits::MOST_CACHE_BITS {
+        if limits.nodes > MOST_NODES
+            || limits.nodes < Limits::SMALLEST.nodes
+            || limits.cache_bits > Limits::MOST_CACHE_BITS
+        {
             return Err(CondError::BadLimits { nodes: limits.nodes, cache_bits: limits.cache_bits });
         }
         let entries = 1usize << limits.cache_bits;
@@ -806,7 +816,8 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
             let at = idx(n);
             if done {
                 spush(arena, &mut self.order, n)?;
-                *self.slot.get_mut(at).ok_or(CondError::MalformedExpr { at })? = self.order.len().narrow_or_stop::<u32>();
+                *self.slot.get_mut(at).ok_or(CondError::MalformedExpr { at })? =
+                    self.order.len().narrow_or_stop::<u32>();
                 continue;
             }
             let stamp = self.stamp.get_mut(at).ok_or(CondError::MalformedExpr { at })?;
@@ -850,15 +861,12 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
     /// The variables `f` depends on, in the space's order, into `out` (cleared first): a
     /// record's cfg read list.
     pub fn support(&mut self, arena: Arena<'a>, f: Cond, out: &mut CompactVec<Var>) -> Result<(), CondError>
-    using alloc: Alloc<'_>
-    {
+    using alloc: Alloc<'_> {
         out.clear();
         self.post_order(arena, f)?;
         let words = idx((u32::from(self.vars) + 63) / 64);
-        let mut seen = LinearGuard::new(
-            CompactVec::try_from_elem(0u64, words)?,
-            move |v: CompactVec<u64>| v.drop_with(alloc),
-        );
+        let mut seen =
+            LinearGuard::new(CompactVec::try_from_elem(0u64, words)?, move |v: CompactVec<u64>| v.drop_with(alloc));
         for &n in self.order.iter() {
             let v = self.read_node(n)?.var;
             let word = seen.get_mut(usize::from(v / 64)).ok_or(CondError::UnknownVar { var: v, vars: self.vars })?;
@@ -922,8 +930,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
     /// A configuration of `valid` that satisfies `f`, into `out` (cleared first): the
     /// variables on one path, the low edge taken where it can be. `false` if there is none.
     pub fn any_sat(&mut self, arena: Arena<'a>, f: Cond, valid: Cond, out: &mut Witness) -> Result<bool, CondError>
-    using alloc: Alloc<'_>
-    {
+    using alloc: Alloc<'_> {
         out.clear();
         let mut e = self.and(arena, f, valid)?;
         if e.is_false() {

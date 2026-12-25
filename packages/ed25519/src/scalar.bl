@@ -104,7 +104,12 @@ const fn mu() -> [u64; 5] {
     while bit > 0 {
         bit -= 1;
         let incoming = if bit == 512 { 1 } else { 0 };
-        rem = [rem[0] << 1 | incoming, rem[1] << 1 | rem[0] >> 63, rem[2] << 1 | rem[1] >> 63, rem[3] << 1 | rem[2] >> 63];
+        rem = [
+            rem[0] << 1 | incoming,
+            rem[1] << 1 | rem[0] >> 63,
+            rem[2] << 1 | rem[1] >> 63,
+            rem[3] << 1 | rem[2] >> 63,
+        ];
         let [q0, q1, q2, q3, q4] = quotient;
         quotient = [q0 << 1, q1 << 1 | q0 >> 63, q2 << 1 | q1 >> 63, q3 << 1 | q2 >> 63, q4 << 1 | q3 >> 63];
         if !less(&rem, &L) {

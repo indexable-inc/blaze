@@ -278,7 +278,11 @@ pub(crate) fn reduce(
                         let turn = Angle::<blaze_units::Plain>::PER_TURN;
                         let s = sweep.as_microarcsec();
                         if s == 0 || s <= -turn || s >= turn {
-                            return Err(bad("sweep", Value::Angle(sweep), "strictly between minus and plus a turn, not zero"));
+                            return Err(bad(
+                                "sweep",
+                                Value::Angle(sweep),
+                                "strictly between minus and plus a turn, not zero",
+                            ));
                         }
                         let to = to.map(Length::as_nm);
                         if to == at {
@@ -311,7 +315,11 @@ pub(crate) fn reduce(
         Profile::Naca4 { digits, chord, points_per_side } => {
             let c = positive(NodeKind::Profile, name, "chord", chord)?;
             if digits.iter().any(|d| *d > 9) {
-                return Err(bad("digits", Value::Count(u64::from(digits.iter().copied().max().unwrap_or(0))), "four decimal digits"));
+                return Err(bad(
+                    "digits",
+                    Value::Count(u64::from(digits.iter().copied().max().unwrap_or(0))),
+                    "four decimal digits",
+                ));
             }
             let [d0, d1, d2, d3] = digits;
             let t = f64::from(d2 * 10 + d3) / 100.0;
@@ -319,7 +327,11 @@ pub(crate) fn reduce(
                 return Err(bad("thickness digits", Value::Count(0), "a thickness of 1 to 99 percent"));
             }
             if points_per_side < 4 || 2 * u64::from(points_per_side) > u64::from(most_points) {
-                return Err(bad("points_per_side", Value::Count(u64::from(points_per_side)), "4 or more, twice it within Limits::most_profile_points"));
+                return Err(bad(
+                    "points_per_side",
+                    Value::Count(u64::from(points_per_side)),
+                    "4 or more, twice it within Limits::most_profile_points",
+                ));
             }
             let m = f64::from(d0) / 100.0;
             let pp = f64::from(d1) / 10.0;
@@ -359,7 +371,11 @@ pub(crate) fn reduce(
                 return Err(too_many(crate::wide(segments.len())));
             };
             if steps == 0 || count > most_points / steps {
-                return Err(bad("steps", Value::Count(u64::from(steps)), "1 or more, segments times steps within Limits::most_profile_points"));
+                return Err(bad(
+                    "steps",
+                    Value::Count(u64::from(steps)),
+                    "1 or more, segments times steps within Limits::most_profile_points",
+                ));
             }
             let mut at = start.map(Length::as_nm);
             let first = at;
@@ -393,7 +409,10 @@ pub(crate) fn reduce(
                 append(Seg::line(at, first))?;
             }
             let n = i64::from(count);
-            Ok((Reduced { tag: ProfileTag::Bezier, key: [n, i64::from(steps), 0, 0], level: Level::Exact, bounds }, None))
+            Ok((
+                Reduced { tag: ProfileTag::Bezier, key: [n, i64::from(steps), 0, 0], level: Level::Exact, bounds },
+                None,
+            ))
         }
         Profile::Rounded { corners } => {
             let count = crate::wide(corners.len());
@@ -415,7 +434,15 @@ pub(crate) fn reduce(
                 crate::corner::grow(&mut bounds, &seg);
                 append(seg)
             })?;
-            Ok((Reduced { tag: ProfileTag::Rounded, key: [i64::try_from(count).unwrap_or(i64::MAX), 0, 0, 0], level: Level::Exact, bounds }, None))
+            Ok((
+                Reduced {
+                    tag: ProfileTag::Rounded,
+                    key: [i64::try_from(count).unwrap_or(i64::MAX), 0, 0, 0],
+                    level: Level::Exact,
+                    bounds,
+                },
+                None,
+            ))
         }
     };
     let reduced = result?;
@@ -534,7 +561,8 @@ pub(crate) fn path_field(rows: &[f64], x: f64, y: f64) -> (f64, f64, f64) {
             consider(px - ex * t, py - ey * t);
         } else {
             let (qx, qy) = (x - cx, y - cy);
-            let (ax, ay, bx, by) = if b > 0.0 { (x0 - cx, y0 - cy, x1 - cx, y1 - cy) } else { (x1 - cx, y1 - cy, x0 - cx, y0 - cy) };
+            let (ax, ay, bx, by) =
+                if b > 0.0 { (x0 - cx, y0 - cy, x1 - cx, y1 - cy) } else { (x1 - cx, y1 - cy, x0 - cx, y0 - cy) };
             let cross = |ux: f64, uy: f64, vx: f64, vy: f64| ux * vy - uy * vx;
             let in_sector = if b.abs() <= 1.0 {
                 cross(ax, ay, qx, qy) >= 0.0 && cross(qx, qy, bx, by) >= 0.0

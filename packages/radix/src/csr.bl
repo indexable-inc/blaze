@@ -9,10 +9,7 @@
 //! Cost: two reads of each pair, one write of each item and two of each row's counter; it is
 //! the radix sort's single pass with the digit as wide as the rows.
 
-#![expect(
-    unsafe_code,
-    reason = "CSR publishes only fully initialized rows and drops only completed prefixes on error"
-)]
+#![expect(unsafe_code, reason = "CSR publishes only fully initialized rows and drops only completed prefixes on error")]
 
 use core::{alloc::Allocator, fmt};
 
@@ -51,8 +48,7 @@ impl<T, A: Allocator + Clone + Default> Default for Csr<T, A> {
 impl<T: PartialEq, A: Allocator, B: Allocator> PartialEq<Csr<T, B>> for Csr<T, A> {
     fn eq(&self, other: &Csr<T, B>) -> bool {
         // A fresh CSR has no boundaries, while building zero rows emits [0].
-        (self.rows() == 0 && other.rows() == 0)
-            || (self.starts == other.starts && self.items == other.items)
+        (self.rows() == 0 && other.rows() == 0) || (self.starts == other.starts && self.items == other.items)
     }
 }
 
@@ -267,9 +263,8 @@ impl<A: Allocator> Csr<u32, A> {
             cursors,
         )?;
         let by_target = &*by_target;
-        let sources = targets(nodes).flat_map(move |target| {
-            by_target.row(target.get()).iter().map(move |&source| (source, target))
-        });
+        let sources = targets(nodes)
+            .flat_map(move |target| by_target.row(target.get()).iter().map(move |&source| (source, target)));
         group_into(nodes, sources, &mut self.starts, &mut self.items, cursors)
     }
 }

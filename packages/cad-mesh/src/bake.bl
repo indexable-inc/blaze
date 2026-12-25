@@ -37,10 +37,8 @@ pub struct FieldTransform {
 }
 
 impl FieldTransform {
-    pub const IDENTITY: FieldTransform = FieldTransform {
-        linear: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        translation: [0.0, 0.0, 0.0],
-    };
+    pub const IDENTITY: FieldTransform =
+        FieldTransform { linear: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], translation: [0.0, 0.0, 0.0] };
 
     fn validate(&self) -> Result<(), BakeError> {
         let [a, b, c] = self.linear;
@@ -286,11 +284,7 @@ pub fn bake_sdf_normal_map_planted<'a>(
             let h = if nz.abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
             unit(crate::geom::cross(h, n_interp)).ok_or(BakeError::InvalidParameter { arg: "tangent basis" })?
         };
-        let handed = if f64::from(h0) * w0 + f64::from(h1) * w1 + f64::from(h2) * w2 < 0.0 {
-            -1.0
-        } else {
-            1.0
-        };
+        let handed = if f64::from(h0) * w0 + f64::from(h1) * w1 + f64::from(h2) * w2 < 0.0 { -1.0 } else { 1.0 };
         let b_vec = scale(crate::geom::cross(n_interp, t_vec), handed);
 
         // Snap onto the exact SDF zero-level-set and query its analytic gradient.
@@ -377,9 +371,15 @@ fn bake_mask<'a>(
     let mut field_sc = Scratch::new(surface.scratch);
     let span = vertical_span(view.positions());
     // Full AO, flat curvature, open cavity and mid height.
-    rasterize(view, uvs, target, [255, 128, 255, 128], &plant, |_| Ok(()), |p, n, _, _| {
-        sample_sdf_surface_rgba(tape, p, n, span, &surface, &mut field_sc, &plant)
-    })
+    rasterize(
+        view,
+        uvs,
+        target,
+        [255, 128, 255, 128],
+        &plant,
+        |_| Ok(()),
+        |p, n, _, _| sample_sdf_surface_rgba(tape, p, n, span, &surface, &mut field_sc, &plant),
+    )
 }
 
 struct MapTarget<'a, 's> {
@@ -475,11 +475,11 @@ fn rasterize<'a, T: Copy>(
                 if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                     continue;
                 }
-                let interpolate = |[a, b, c]: [D3; 3]| {
-                    crate::geom::add(crate::geom::add(scale(a, w0), scale(b, w1)), scale(c, w2))
-                };
+                let interpolate =
+                    |[a, b, c]: [D3; 3]| crate::geom::add(crate::geom::add(scale(a, w0), scale(b, w1)), scale(c, w2));
                 let p_local = interpolate(positions);
-                let n_local = unit(interpolate(normals)).ok_or(BakeError::InvalidParameter { arg: "interpolated normal" })?;
+                let n_local =
+                    unit(interpolate(normals)).ok_or(BakeError::InvalidParameter { arg: "interpolated normal" })?;
                 let rgba = sample(p_local, n_local, data, [w0, w1, w2])?;
                 let idx = at(py) * at(width) + at(px);
                 let state = mask.as_mut_slice().get_mut(idx).ok_or(PIXEL_ERROR)?;
@@ -680,11 +680,7 @@ fn vertical_span(positions: &[[f32; 3]]) -> (f64, f64) {
         lo = lo.min(z);
         hi = hi.max(z);
     }
-    if lo.is_finite() && hi.is_finite() {
-        (lo, (hi - lo).max(1e-6))
-    } else {
-        (0.0, 1.0)
-    }
+    if lo.is_finite() && hi.is_finite() { (lo, (hi - lo).max(1e-6)) } else { (0.0, 1.0) }
 }
 
 #[inline]
@@ -782,7 +778,6 @@ fn dilate_rgba8(
 /// MapTarget has positive dimensions with product <= 2^28.
 fn neighbours(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
     let (x, y) = (i % w, i / w);
-    (y.saturating_sub(1)..=(y + 1).min(h - 1)).flat_map(move |row| {
-        (x.saturating_sub(1)..=(x + 1).min(w - 1)).map(move |col| row * w + col)
-    })
+    (y.saturating_sub(1)..=(y + 1).min(h - 1))
+        .flat_map(move |row| (x.saturating_sub(1)..=(x + 1).min(w - 1)).map(move |col| row * w + col))
 }

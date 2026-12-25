@@ -8,8 +8,8 @@ use blaze_own::{ARc, Alloc, Rc, Share};
 
 use crate::Scoped;
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, Block, CallArg, CallExpr, Expr, ExprKind, InterpPart,
-    MatchArm, ParamDef, ParamKind, PathKey, PathStep, Pattern, Stmt, TypeAnn, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, Block, CallArg, CallExpr, Expr, ExprKind, InterpPart, MatchArm, ParamDef,
+    ParamKind, PathKey, PathStep, Pattern, Stmt, TypeAnn, UnaryOp,
 };
 use crate::error::{ErrorKind, ShellError};
 use crate::lex::{Keyword, LexInterpPart, TokKind, Token, tokenize};
@@ -73,14 +73,7 @@ struct Parser<'s, 't, 'a> {
 
 impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     fn new(src: &'s str, tokens: &'t [Token<'a>], depth: usize) -> Self {
-        Parser {
-            src,
-            tokens,
-            pos: 0,
-            depth,
-            folds: 0,
-            flags: ParseFlags::DEFAULT,
-        }
+        Parser { src, tokens, pos: 0, depth, folds: 0, flags: ParseFlags::DEFAULT }
     }
 
     #[inline]
@@ -90,12 +83,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         f: impl FnOnce(&mut Self) -> Result<T, ShellError<'a>>,
     ) -> Result<T, ShellError<'a>> using alloc: Alloc<'a> {
         if self.depth >= MAX_PARSE_DEPTH {
-            return Err(ShellError::new(
-                ErrorKind::Budget,
-                span,
-                "maximum parse nesting depth exceeded",
-                alloc,
-            ));
+            return Err(ShellError::new(ErrorKind::Budget, span, "maximum parse nesting depth exceeded", alloc));
         }
         self.depth += 1;
         let parent = self.folds;
@@ -162,9 +150,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     #[inline]
     fn prev_span(&self) -> Span {
-        self.pos.checked_sub(1)
-            .and_then(|idx| self.tokens.get(idx))
-            .map_or(Span::ZERO, |tok| tok.span)
+        self.pos.checked_sub(1).and_then(|idx| self.tokens.get(idx)).map_or(Span::ZERO, |tok| tok.span)
     }
 
     #[inline]
@@ -185,10 +171,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     #[inline]
     fn skip_stmt_seps(&mut self) {
-        while matches!(
-            self.peek(),
-            Some(Token { kind: TokKind::Newline | TokKind::Semi, .. })
-        ) {
+        while matches!(self.peek(), Some(Token { kind: TokKind::Newline | TokKind::Semi, .. })) {
             self.pos += 1;
         }
     }
@@ -260,17 +243,11 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     fn token_key(&self, tok: &Token<'a>) -> Option<ARc<'a, str>> using alloc: Alloc<'a> {
-        if let TokKind::Str(s) = &tok.kind {
-            Some(s.share())
-        } else {
-            self.token_word_arc(tok)
-        }
+        if let TokKind::Str(s) = &tok.kind { Some(s.share()) } else { self.token_word_arc(tok) }
     }
 
     /// Parse a sequence of statements until `}` (if `stop_at_rbrace`) or EOF.
-    fn parse_block(&mut self, stop_at_rbrace: bool) -> Result<Block<'a>, ShellError<'a>>
-    using alloc: Alloc<'a>
-    {
+    fn parse_block(&mut self, stop_at_rbrace: bool) -> Result<Block<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.cur_span();
         let mut stmts = Scoped::new(Vec::new(), alloc);
         let mut end = start;
@@ -298,10 +275,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 }
                 Some(Token { kind: TokKind::RBrace, .. }) if stop_at_rbrace => break,
                 Some(tok) => {
-                    return Err(self.err(
-                        tok.span,
-                        "unexpected token after statement (expected newline, `;`, or `}`)",
-                    ));
+                    return Err(self.err(tok.span, "unexpected token after statement (expected newline, `;`, or `}`)"));
                 }
             }
         }
@@ -350,29 +324,65 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     }
                 }
                 TokKind::Kw(
-                    Keyword::If | Keyword::Else | Keyword::Match | Keyword::In | Keyword::Try
-                    | Keyword::Catch | Keyword::True | Keyword::False
-                    | Keyword::Null | Keyword::And | Keyword::Or
-                    | Keyword::Xor | Keyword::Not | Keyword::NotIn
-                    | Keyword::StartsWith | Keyword::EndsWith | Keyword::Mod
+                    Keyword::If | Keyword::Else | Keyword::Match | Keyword::In | Keyword::Try | Keyword::Catch
+                    | Keyword::True | Keyword::False | Keyword::Null | Keyword::And | Keyword::Or | Keyword::Xor
+                    | Keyword::Not | Keyword::NotIn | Keyword::StartsWith | Keyword::EndsWith | Keyword::Mod
                     | Keyword::Rust,
-                ) | TokKind::Ident(_) | TokKind::Dollar | TokKind::Int(_)
-                | TokKind::Float(_) | TokKind::Size(_) | TokKind::Duration(_)
-                | TokKind::Str(_) | TokKind::Interp(_) | TokKind::RustCell(_)
-                | TokKind::DotDotDot | TokKind::DotDotLt | TokKind::DotDot
-                | TokKind::PlusPlusEq | TokKind::PlusPlus | TokKind::PlusEq
-                | TokKind::MinusEq | TokKind::StarEq | TokKind::SlashEq
-                | TokKind::StarStar | TokKind::SlashSlash | TokKind::EqEq
-                | TokKind::BangEq | TokKind::LtEq | TokKind::GtEq
-                | TokKind::EqTilde | TokKind::BangTilde | TokKind::FatArrow
-                | TokKind::QuestionDot | TokKind::Pipe | TokKind::Semi
-                | TokKind::Newline | TokKind::Comma | TokKind::Colon
-                | TokKind::Dot | TokKind::Question | TokKind::Eq | TokKind::Plus
-                | TokKind::Minus | TokKind::Star | TokKind::Slash | TokKind::Lt
-                | TokKind::Gt | TokKind::LParen | TokKind::RParen
-                | TokKind::LBracket | TokKind::RBracket | TokKind::LBrace
-                | TokKind::RBrace | TokKind::Caret | TokKind::Tilde
-                | TokKind::At | TokKind::Bang | TokKind::Other(_) | TokKind::Eof => {
+                )
+                | TokKind::Ident(_)
+                | TokKind::Dollar
+                | TokKind::Int(_)
+                | TokKind::Float(_)
+                | TokKind::Size(_)
+                | TokKind::Duration(_)
+                | TokKind::Str(_)
+                | TokKind::Interp(_)
+                | TokKind::RustCell(_)
+                | TokKind::DotDotDot
+                | TokKind::DotDotLt
+                | TokKind::DotDot
+                | TokKind::PlusPlusEq
+                | TokKind::PlusPlus
+                | TokKind::PlusEq
+                | TokKind::MinusEq
+                | TokKind::StarEq
+                | TokKind::SlashEq
+                | TokKind::StarStar
+                | TokKind::SlashSlash
+                | TokKind::EqEq
+                | TokKind::BangEq
+                | TokKind::LtEq
+                | TokKind::GtEq
+                | TokKind::EqTilde
+                | TokKind::BangTilde
+                | TokKind::FatArrow
+                | TokKind::QuestionDot
+                | TokKind::Pipe
+                | TokKind::Semi
+                | TokKind::Newline
+                | TokKind::Comma
+                | TokKind::Colon
+                | TokKind::Dot
+                | TokKind::Question
+                | TokKind::Eq
+                | TokKind::Plus
+                | TokKind::Minus
+                | TokKind::Star
+                | TokKind::Slash
+                | TokKind::Lt
+                | TokKind::Gt
+                | TokKind::LParen
+                | TokKind::RParen
+                | TokKind::LBracket
+                | TokKind::RBracket
+                | TokKind::LBrace
+                | TokKind::RBrace
+                | TokKind::Caret
+                | TokKind::Tilde
+                | TokKind::At
+                | TokKind::Bang
+                | TokKind::Other(_)
+                | TokKind::Eof => {
                     let expr = p.parse_pipeline()?;
                     Ok(Stmt::Expr(expr))
                 }
@@ -404,9 +414,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(Stmt::Let { name, mutable, ty, value, span })
     }
 
-    fn parse_binding_name(&mut self, msg: &str) -> Result<ARc<'a, str>, ShellError<'a>>
-    using alloc: Alloc<'a>
-    {
+    fn parse_binding_name(&mut self, msg: &str) -> Result<ARc<'a, str>, ShellError<'a>> using alloc: Alloc<'a> {
         let Some(tok) = self.peek() else {
             return Err(self.err(self.cur_span(), msg));
         };
@@ -423,10 +431,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             return Err(self.err(self.cur_span(), "expected type name after `:`"));
         };
         let span = tok.span;
-        let word = token_word(tok)
-            .ok_or_else(|| self.err(span, "expected type name after `:`"))?;
-        let ty = TypeAnn::from_name(word)
-            .ok_or_else(|| self.err(span, "unknown type annotation"))?;
+        let word = token_word(tok).ok_or_else(|| self.err(span, "expected type name after `:`"))?;
+        let ty = TypeAnn::from_name(word).ok_or_else(|| self.err(span, "unknown type annotation"))?;
         self.pos += 1;
         Ok(ty)
     }
@@ -479,12 +485,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         let value = self.with_flags(ParseFlags::DEFAULT, |p| p.parse_pipeline())?;
         let target_span = var_span.merge(target_end);
         let span = var_span.merge(value.span);
-        Ok(Some(Stmt::Assign {
-            target: AssignTarget { var, path, span: target_span },
-            op,
-            value,
-            span,
-        }))
+        Ok(Some(Stmt::Assign { target: AssignTarget { var, path, span: target_span }, op, value, span }))
     }
 
     fn parse_def(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
@@ -524,12 +525,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         self.skip_newlines();
         let body = self.parse_braced_block("expected `{` to start `def` body")?;
         let span = start.merge(body.span);
-        Ok(Stmt::Def {
-            name,
-            params,
-            body: Rc::new_in(body, alloc),
-            span,
-        })
+        Ok(Stmt::Def { name, params, body: Rc::new_in(body, alloc), span })
     }
 
     fn parse_param_def(&mut self) -> Result<ParamDef<'a>, ShellError<'a>> using alloc: Alloc<'a> {
@@ -546,14 +542,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 None
             };
             let span = start.merge(self.prev_span());
-            return Ok(ParamDef {
-                name,
-                short: None,
-                kind: ParamKind::Rest,
-                ty,
-                default: None,
-                span,
-            });
+            return Ok(ParamDef { name, short: None, kind: ParamKind::Rest, ty, default: None, span });
         }
 
         // Flag / named option parameter: `--flag(-f)` or `--opt(-o): int = 5`
@@ -570,9 +559,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             if name_tok.span.start != m2.end {
                 return Err(self.err(name_tok.span, "expected flag name immediately after `--`"));
             }
-            let name = self
-                .token_word_arc(name_tok)
-                .ok_or_else(|| self.err(name_tok.span, "expected flag name after `--`"))?;
+            let name =
+                self.token_word_arc(name_tok).ok_or_else(|| self.err(name_tok.span, "expected flag name after `--`"))?;
             self.pos += 1;
 
             // Optional short alias `(-f)`
@@ -587,12 +575,10 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     return Err(self.err(self.cur_span(), "expected single character short flag"));
                 };
                 let short_span = short_tok.span;
-                let word = token_word(short_tok)
-                    .ok_or_else(|| self.err(short_span, "expected single character short flag"))?;
+                let word =
+                    token_word(short_tok).ok_or_else(|| self.err(short_span, "expected single character short flag"))?;
                 let mut chars = word.chars();
-                let ch = chars
-                    .next()
-                    .ok_or_else(|| self.err(short_span, "expected single character short flag"))?;
+                let ch = chars.next().ok_or_else(|| self.err(short_span, "expected single character short flag"))?;
                 if chars.next().is_some() {
                     return Err(self.err(short_span, "short flag alias must be a single character"));
                 }
@@ -615,11 +601,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 None
             };
 
-            let kind = if ty.is_some() || default.is_some() {
-                ParamKind::Named
-            } else {
-                ParamKind::Flag
-            };
+            let kind = if ty.is_some() || default.is_some() { ParamKind::Named } else { ParamKind::Flag };
             let span = start.merge(self.prev_span());
             return Ok(ParamDef { name, short, kind, ty, default, span });
         }
@@ -653,9 +635,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         let Some(name_tok) = self.peek() else {
             return Err(self.err(self.cur_span(), "expected alias name after `alias`"));
         };
-        let name = self
-            .token_word_arc(name_tok)
-            .ok_or_else(|| self.err(name_tok.span, "expected alias name after `alias`"))?;
+        let name =
+            self.token_word_arc(name_tok).ok_or_else(|| self.err(name_tok.span, "expected alias name after `alias`"))?;
         self.pos += 1;
 
         if !matches!(self.peek(), Some(Token { kind: TokKind::Eq, .. })) {
@@ -691,10 +672,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         if self.eat_kw(Keyword::In).is_none() {
             return Err(self.err(self.cur_span(), "expected `in` after `for` loop variable"));
         }
-        let iter = self.with_flags(
-            ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT },
-            |p| p.parse_stage(),
-        )?;
+        let iter = self.with_flags(ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT }, |p| p.parse_stage())?;
         let body = self.parse_braced_block("expected `{` to start `for` loop body")?;
         let span = start.merge(body.span);
         Ok(Stmt::For { var, iter, body, span })
@@ -702,10 +680,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     fn parse_while(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump()?.span; // `while`
-        let cond = self.with_flags(
-            ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT },
-            |p| p.parse_stage(),
-        )?;
+        let cond = self.with_flags(ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT }, |p| p.parse_stage())?;
         let body = self.parse_braced_block("expected `{` to start `while` loop body")?;
         let span = start.merge(body.span);
         Ok(Stmt::While { cond, body, span })
@@ -722,15 +697,14 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         let start = self.bump()?.span; // `return`
         let has_val = !matches!(
             self.peek().map(|t| &t.kind),
-            None
-                | Some(
-                    TokKind::Newline
-                        | TokKind::Semi
-                        | TokKind::RBrace
-                        | TokKind::RParen
-                        | TokKind::RBracket
-                        | TokKind::Pipe
-                )
+            None | Some(
+                TokKind::Newline
+                    | TokKind::Semi
+                    | TokKind::RBrace
+                    | TokKind::RParen
+                    | TokKind::RBracket
+                    | TokKind::Pipe
+            )
         );
         if has_val {
             let val = self.parse_pipeline()?;
@@ -746,10 +720,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         // Leading `|` continues directly from the previous command's output (`$_` via `DotSubject`):
         // e.g. `| compact | uniq` or `| where size > 1kb | sort -size`.
         let first = if matches!(self.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
-            Expr {
-                kind: ExprKind::DotSubject,
-                span: self.cur_span(),
-            }
+            Expr { kind: ExprKind::DotSubject, span: self.cur_span() }
         } else {
             self.parse_stage()?
         };
@@ -773,10 +744,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             stages.inner_mut().push(stage);
         }
 
-        Ok(Expr {
-            kind: ExprKind::Pipeline(stages),
-            span: start.merge(end),
-        })
+        Ok(Expr { kind: ExprKind::Pipeline(stages), span: start.merge(end) })
     }
 
     /// Parse a single pipeline stage: either an expression (control flow, literal, var,
@@ -800,12 +768,12 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 TokKind::RustCell(_)
                 | TokKind::Kw(
                     Keyword::If
-                        | Keyword::Match
-                        | Keyword::Try
-                        | Keyword::True
-                        | Keyword::False
-                        | Keyword::Null
-                        | Keyword::Not,
+                    | Keyword::Match
+                    | Keyword::Try
+                    | Keyword::True
+                    | Keyword::False
+                    | Keyword::Null
+                    | Keyword::Not,
                 )
                 | TokKind::Int(_)
                 | TokKind::Float(_)
@@ -827,11 +795,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         p.peek_at(1),
                         Some(Token { kind: TokKind::Slash, span: s, .. }) if s.start == tok.span.end
                     );
-                    if touches_slash {
-                        p.parse_call(false)
-                    } else {
-                        p.parse_expr()
-                    }
+                    if touches_slash { p.parse_call(false) } else { p.parse_expr() }
                 }
 
                 // `./foo` is a command path (unless `./data.json` with a structured data extension);
@@ -842,11 +806,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         Some(Token { kind: TokKind::Slash, span: s, .. }) if s.start == tok.span.end
                     );
                     if touches_slash {
-                        if let Some(res) = p.try_parse_implicit_data_file() {
-                            res
-                        } else {
-                            p.parse_call(false)
-                        }
+                        if let Some(res) = p.try_parse_implicit_data_file() { res } else { p.parse_call(false) }
                     } else {
                         p.parse_expr()
                     }
@@ -855,11 +815,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
                 // `/bin/ls` or `~/bin/tool` (or implicit structured data file `/path/to/data.json`)
                 TokKind::Slash | TokKind::Tilde => {
-                    if let Some(res) = p.try_parse_implicit_data_file() {
-                        res
-                    } else {
-                        p.parse_call(false)
-                    }
+                    if let Some(res) = p.try_parse_implicit_data_file() { res } else { p.parse_call(false) }
                 }
 
                 // Bare word (`nothing` standalone, implicit structured file `Cargo.lock` / `Cargo.toml.package`,
@@ -875,24 +831,45 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 }
 
                 TokKind::Kw(
-                    Keyword::Let | Keyword::Mut | Keyword::Def | Keyword::Alias | Keyword::Else
-                    | Keyword::For | Keyword::In | Keyword::While
-                    | Keyword::Loop | Keyword::Break | Keyword::Continue
-                    | Keyword::Return | Keyword::Catch | Keyword::And
-                    | Keyword::Or | Keyword::Xor | Keyword::NotIn
-                    | Keyword::StartsWith | Keyword::EndsWith | Keyword::Mod
-                    | Keyword::Rust,
-                ) | TokKind::DotDotDot | TokKind::PlusPlusEq | TokKind::PlusPlus
-                | TokKind::PlusEq | TokKind::MinusEq | TokKind::StarEq
-                | TokKind::SlashEq | TokKind::StarStar | TokKind::SlashSlash
-                | TokKind::EqEq | TokKind::BangEq | TokKind::LtEq
-                | TokKind::GtEq | TokKind::EqTilde | TokKind::BangTilde
-                | TokKind::FatArrow | TokKind::Pipe | TokKind::Semi
-                | TokKind::Newline | TokKind::Comma | TokKind::Colon
-                | TokKind::Question | TokKind::Eq | TokKind::Plus
-                | TokKind::Star | TokKind::Lt | TokKind::Gt | TokKind::RParen
-                | TokKind::RBracket | TokKind::RBrace | TokKind::At
-                | TokKind::Bang | TokKind::Other(_) | TokKind::Eof => Err(p.err(tok.span, "unexpected token at start of expression")),
+                    Keyword::Let | Keyword::Mut | Keyword::Def | Keyword::Alias | Keyword::Else | Keyword::For
+                    | Keyword::In | Keyword::While | Keyword::Loop | Keyword::Break | Keyword::Continue
+                    | Keyword::Return | Keyword::Catch | Keyword::And | Keyword::Or | Keyword::Xor | Keyword::NotIn
+                    | Keyword::StartsWith | Keyword::EndsWith | Keyword::Mod | Keyword::Rust,
+                )
+                | TokKind::DotDotDot
+                | TokKind::PlusPlusEq
+                | TokKind::PlusPlus
+                | TokKind::PlusEq
+                | TokKind::MinusEq
+                | TokKind::StarEq
+                | TokKind::SlashEq
+                | TokKind::StarStar
+                | TokKind::SlashSlash
+                | TokKind::EqEq
+                | TokKind::BangEq
+                | TokKind::LtEq
+                | TokKind::GtEq
+                | TokKind::EqTilde
+                | TokKind::BangTilde
+                | TokKind::FatArrow
+                | TokKind::Pipe
+                | TokKind::Semi
+                | TokKind::Newline
+                | TokKind::Comma
+                | TokKind::Colon
+                | TokKind::Question
+                | TokKind::Eq
+                | TokKind::Plus
+                | TokKind::Star
+                | TokKind::Lt
+                | TokKind::Gt
+                | TokKind::RParen
+                | TokKind::RBracket
+                | TokKind::RBrace
+                | TokKind::At
+                | TokKind::Bang
+                | TokKind::Other(_)
+                | TokKind::Eof => Err(p.err(tok.span, "unexpected token at start of expression")),
             }
         })
     }
@@ -914,17 +891,13 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     | TokKind::LtEq
                     | TokKind::Gt
                     | TokKind::GtEq
-                    | TokKind::Kw(
-                        Keyword::And | Keyword::Or | Keyword::Xor | Keyword::In | Keyword::NotIn
-                    )
+                    | TokKind::Kw(Keyword::And | Keyword::Or | Keyword::Xor | Keyword::In | Keyword::NotIn)
             )
         )
     }
 
     /// Parse a command call (`cmd arg1 --flag=val ...`) with special Nushell ergonomics for `where`.
-    fn parse_call(&mut self, forced_external: bool) -> Result<Expr<'a>, ShellError<'a>>
-    using alloc: Alloc<'a>
-    {
+    fn parse_call(&mut self, forced_external: bool) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.cur_span();
         if forced_external {
             self.pos += 1; // consume `^`
@@ -936,11 +909,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         // If head == "where" (not forced_external) and the first arg is NOT a closure `{|...| ...}`,
         // parse the rest of the pipeline stage as a single predicate expression where bare
         // identifiers become `ExprKind::BarePath`.
-        if !forced_external
-            && head.as_ref() == "where"
-            && !self.is_stage_end()
-            && !self.is_closure_start()
-        {
+        if !forced_external && head.as_ref() == "where" && !self.is_stage_end() && !self.is_closure_start() {
             let mut args = Scoped::new(Vec::new(), alloc);
             let pred = self.with_flags(
                 ParseFlags {
@@ -954,20 +923,13 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             )?;
             let span = start.merge(pred.span);
             args.inner_mut().push(CallArg::Positional(pred));
-            return Ok(Expr {
-                kind: ExprKind::Call(CallExpr { head, head_span, forced_external, args }),
-                span,
-            });
+            return Ok(Expr { kind: ExprKind::Call(CallExpr { head, head_span, forced_external, args }), span });
         }
 
         // Special `map` ergonomics: `map $"(.name)@(.version)"` or `map . * 2` or `map { .name }`
         // wraps an inline expression (or 0-param `{ ... }` block) into a 0-param closure where
         // `.` and bare fields resolve to each row/item!
-        if !forced_external
-            && head.as_ref() == "map"
-            && !self.is_stage_end()
-            && !self.is_closure_start()
-        {
+        if !forced_external && head.as_ref() == "map" && !self.is_stage_end() && !self.is_closure_start() {
             let body_expr = if matches!(self.peek(), Some(Token { kind: TokKind::LBrace, .. })) {
                 let open = self.bump()?.span;
                 let mut body = self.with_flags(ParseFlags::DEFAULT, |p| p.parse_block(true))?;
@@ -975,10 +937,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 let cspan = open.merge(close);
                 body.span = cspan;
                 Expr {
-                    kind: ExprKind::Closure {
-                        params: Scoped::new(Vec::new(), alloc),
-                        body: Rc::new_in(body, alloc),
-                    },
+                    kind: ExprKind::Closure { params: Scoped::new(Vec::new(), alloc), body: Rc::new_in(body, alloc) },
                     span: cspan,
                 }
             } else {
@@ -1006,16 +965,13 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             let span = start.merge(body_expr.span);
             let mut args = Scoped::new(Vec::new(), alloc);
             args.inner_mut().push(CallArg::Positional(body_expr));
-            return Ok(Expr {
-                kind: ExprKind::Call(CallExpr { head, head_span, forced_external, args }),
-                span,
-            });
+            return Ok(Expr { kind: ExprKind::Call(CallExpr { head, head_span, forced_external, args }), span });
         }
 
         let mut args = Scoped::new(Vec::new(), alloc);
         let mut end = head_span;
-        let accepts_zero_param_block = !forced_external
-            && matches!(head.as_ref(), "each" | "filter" | "any" | "all" | "sort-by");
+        let accepts_zero_param_block =
+            !forced_external && matches!(head.as_ref(), "each" | "filter" | "any" | "all" | "sort-by");
 
         while !self.is_stage_end() {
             if args.as_slice().len() >= MAX_CALL_ARGS {
@@ -1026,10 +982,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             // consumed by one parse_call_arg. Never silently turn a touching
             // suffix such as the --flag in 'path'--flag into another argument.
             if arg_span.start == end.end {
-                return Err(self.err(
-                    arg_span,
-                    "separate arguments with whitespace or quote the whole argument",
-                ));
+                return Err(self.err(arg_span, "separate arguments with whitespace or quote the whole argument"));
             }
             let mut arg = self.nested(arg_span, |p| p.parse_call_arg())?;
             if accepts_zero_param_block {
@@ -1047,10 +1000,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             args.inner_mut().push(arg);
         }
 
-        Ok(Expr {
-            kind: ExprKind::Call(CallExpr { head, head_span, forced_external, args }),
-            span: start.merge(end),
-        })
+        Ok(Expr { kind: ExprKind::Call(CallExpr { head, head_span, forced_external, args }), span: start.merge(end) })
     }
 
     fn is_stage_end(&self) -> bool {
@@ -1064,10 +1014,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     | TokKind::RBracket
                     | TokKind::RBrace
             )
-        ) || (self.flags.stop_at_lbrace
-            && matches!(self.peek(), Some(Token { kind: TokKind::LBrace, .. })))
-            || (self.flags.stop_at_comma
-                && matches!(self.peek(), Some(Token { kind: TokKind::Comma, .. })))
+        ) || (self.flags.stop_at_lbrace && matches!(self.peek(), Some(Token { kind: TokKind::LBrace, .. })))
+            || (self.flags.stop_at_comma && matches!(self.peek(), Some(Token { kind: TokKind::Comma, .. })))
     }
 
     /// True if the upcoming tokens start a closure `{|...| ...}`.
@@ -1092,39 +1040,28 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             let m1 = tok.span;
 
             // `--...`
-            if let Some(m2) = self.peek_at(1).filter(|t| {
-                matches!(t.kind, TokKind::Minus) && t.span.start == m1.end
-            }) {
+            if let Some(m2) = self.peek_at(1).filter(|t| matches!(t.kind, TokKind::Minus) && t.span.start == m1.end) {
                 let m2_end = m2.span.end;
                 // `--flag` if touching an ident/keyword word
-                if let Some((name, name_span)) = self.peek_at(2)
+                if let Some((name, name_span)) = self
+                    .peek_at(2)
                     .filter(|t| t.span.start == m2_end)
                     .and_then(|t| self.token_word_arc(t).map(|name| (name, t.span)))
                 {
                     self.pos += 3; // `-`, `-`, name
                     let (value, end) = self.parse_optional_flag_eq_value(name_span)?;
-                    return Ok(CallArg::Flag {
-                        name,
-                        short: false,
-                        value,
-                        span: m1.merge(end),
-                    });
+                    return Ok(CallArg::Flag { name, short: false, value, span: m1.merge(end) });
                 }
                 // Standalone `--` separator
                 self.pos += 2;
                 let span = Span::new(m1.start, m2_end);
-                return Ok(CallArg::Positional(Expr {
-                    kind: ExprKind::String(Rc::from_str_in("--", alloc)),
-                    span,
-                }));
+                return Ok(CallArg::Positional(Expr { kind: ExprKind::String(Rc::from_str_in("--", alloc)), span }));
             }
 
             // `-5`, `-3.14`, `-10kb`, `-5sec`: negative numeric literal (not a flag!)
             if self.peek_at(1).is_some_and(|t| {
-                t.span.start == m1.end && matches!(
-                    t.kind,
-                    TokKind::Int(_) | TokKind::Float(_) | TokKind::Size(_) | TokKind::Duration(_)
-                )
+                t.span.start == m1.end
+                    && matches!(t.kind, TokKind::Int(_) | TokKind::Float(_) | TokKind::Size(_) | TokKind::Duration(_))
             }) {
                 self.pos += 1; // consume `-`
                 let neg_expr = self.parse_negated_literal(m1)?;
@@ -1132,44 +1069,32 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             }
 
             // `-r`, `-la`, `-f=val`: short flag
-            if let Some((name, name_span)) = self.peek_at(1)
+            if let Some((name, name_span)) = self
+                .peek_at(1)
                 .filter(|t| t.span.start == m1.end)
                 .and_then(|t| self.token_word_arc(t).map(|name| (name, t.span)))
             {
                 self.pos += 2; // `-`, name
                 let (value, end) = self.parse_optional_flag_eq_value(name_span)?;
-                return Ok(CallArg::Flag {
-                    name,
-                    short: true,
-                    value,
-                    span: m1.merge(end),
-                });
+                return Ok(CallArg::Flag { name, short: true, value, span: m1.merge(end) });
             }
 
             // Standalone `-` (e.g. `cd -`, `cat -`)
             self.pos += 1;
-            return Ok(CallArg::Positional(Expr {
-                kind: ExprKind::String(Rc::from_str_in("-", alloc)),
-                span: m1,
-            }));
+            return Ok(CallArg::Positional(Expr { kind: ExprKind::String(Rc::from_str_in("-", alloc)), span: m1 }));
         }
 
         let expr = self.parse_arg_expr()?;
         Ok(CallArg::Positional(expr))
     }
 
-    fn parse_optional_flag_eq_value(
-        &mut self,
-        name_span: Span,
-    ) -> Result<(Option<Expr<'a>>, Span), ShellError<'a>> using alloc: Alloc<'a> {
+    fn parse_optional_flag_eq_value(&mut self, name_span: Span) -> Result<(Option<Expr<'a>>, Span), ShellError<'a>>
+    using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::Eq, span: eq_span, .. }) if eq_span.start == name_span.end)
         {
             let eq_end = self.bump()?.span.end;
             if !matches!(self.peek(), Some(t) if t.span.start == eq_end) {
-                return Err(self.err(
-                    Span::new(name_span.start, eq_end),
-                    "expected value immediately after `=` in flag",
-                ));
+                return Err(self.err(Span::new(name_span.start, eq_end), "expected value immediately after `=` in flag"));
             }
             let val = self.parse_arg_expr()?;
             let end = val.span;
@@ -1179,9 +1104,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn parse_negated_literal(&mut self, minus_span: Span) -> Result<Expr<'a>, ShellError<'a>>
-    using alloc: Alloc<'a>
-    {
+    fn parse_negated_literal(&mut self, minus_span: Span) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let Some(tok) = self.peek() else {
             return Err(self.err(minus_span, "expected numeric literal after `-`"));
         };
@@ -1189,44 +1112,76 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         let span = minus_span.merge(tok.span);
         match tok.kind {
             TokKind::Int(n) => {
-                let neg = n.checked_neg().ok_or_else(|| {
-                    ShellError::new(ErrorKind::Overflow, span, "integer negation overflow", alloc)
-                })?;
+                let neg = n
+                    .checked_neg()
+                    .ok_or_else(|| ShellError::new(ErrorKind::Overflow, span, "integer negation overflow", alloc))?;
                 Ok(Expr { kind: ExprKind::Int(neg), span })
             }
             TokKind::Float(f) => Ok(Expr { kind: ExprKind::Float(-f), span }),
             TokKind::Size(n) => {
-                let neg = n.checked_neg().ok_or_else(|| {
-                    ShellError::new(ErrorKind::Overflow, span, "size negation overflow", alloc)
-                })?;
+                let neg = n
+                    .checked_neg()
+                    .ok_or_else(|| ShellError::new(ErrorKind::Overflow, span, "size negation overflow", alloc))?;
                 Ok(Expr { kind: ExprKind::Size(neg), span })
             }
             TokKind::Duration(n) => {
-                let neg = n.checked_neg().ok_or_else(|| {
-                    ShellError::new(
-                        ErrorKind::Overflow,
-                        span,
-                        "duration negation overflow",
-                        alloc,
-                    )
-                })?;
+                let neg = n
+                    .checked_neg()
+                    .ok_or_else(|| ShellError::new(ErrorKind::Overflow, span, "duration negation overflow", alloc))?;
                 Ok(Expr { kind: ExprKind::Duration(neg), span })
             }
-            TokKind::Kw(_) | TokKind::Ident(_) | TokKind::Var(_) | TokKind::Dollar
-            | TokKind::Str(_) | TokKind::Interp(_) | TokKind::RustCell(_)
-            | TokKind::DotDotDot | TokKind::DotDotLt | TokKind::DotDot
-            | TokKind::PlusPlusEq | TokKind::PlusPlus | TokKind::PlusEq
-            | TokKind::MinusEq | TokKind::StarEq | TokKind::SlashEq
-            | TokKind::StarStar | TokKind::SlashSlash | TokKind::EqEq
-            | TokKind::BangEq | TokKind::LtEq | TokKind::GtEq | TokKind::EqTilde
-            | TokKind::BangTilde | TokKind::FatArrow | TokKind::QuestionDot
-            | TokKind::Pipe | TokKind::Semi | TokKind::Newline | TokKind::Comma
-            | TokKind::Colon | TokKind::Dot | TokKind::Question | TokKind::Eq
-            | TokKind::Plus | TokKind::Minus | TokKind::Star | TokKind::Slash
-            | TokKind::Lt | TokKind::Gt | TokKind::LParen | TokKind::RParen
-            | TokKind::LBracket | TokKind::RBracket | TokKind::LBrace
-            | TokKind::RBrace | TokKind::Caret | TokKind::Tilde | TokKind::At
-            | TokKind::Bang | TokKind::Other(_) | TokKind::Eof => Err(self.err(span, "expected numeric literal after `-`")),
+            TokKind::Kw(_)
+            | TokKind::Ident(_)
+            | TokKind::Var(_)
+            | TokKind::Dollar
+            | TokKind::Str(_)
+            | TokKind::Interp(_)
+            | TokKind::RustCell(_)
+            | TokKind::DotDotDot
+            | TokKind::DotDotLt
+            | TokKind::DotDot
+            | TokKind::PlusPlusEq
+            | TokKind::PlusPlus
+            | TokKind::PlusEq
+            | TokKind::MinusEq
+            | TokKind::StarEq
+            | TokKind::SlashEq
+            | TokKind::StarStar
+            | TokKind::SlashSlash
+            | TokKind::EqEq
+            | TokKind::BangEq
+            | TokKind::LtEq
+            | TokKind::GtEq
+            | TokKind::EqTilde
+            | TokKind::BangTilde
+            | TokKind::FatArrow
+            | TokKind::QuestionDot
+            | TokKind::Pipe
+            | TokKind::Semi
+            | TokKind::Newline
+            | TokKind::Comma
+            | TokKind::Colon
+            | TokKind::Dot
+            | TokKind::Question
+            | TokKind::Eq
+            | TokKind::Plus
+            | TokKind::Minus
+            | TokKind::Star
+            | TokKind::Slash
+            | TokKind::Lt
+            | TokKind::Gt
+            | TokKind::LParen
+            | TokKind::RParen
+            | TokKind::LBracket
+            | TokKind::RBracket
+            | TokKind::LBrace
+            | TokKind::RBrace
+            | TokKind::Caret
+            | TokKind::Tilde
+            | TokKind::At
+            | TokKind::Bang
+            | TokKind::Other(_)
+            | TokKind::Eof => Err(self.err(span, "expected numeric literal after `-`")),
         }
     }
 
@@ -1315,10 +1270,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             // `true`, `false`, `null`, `nothing` ONLY when standalone (not glued like `true.txt`)
             TokKind::Kw(Keyword::True | Keyword::False | Keyword::Null) => {
                 let tok_end = tok.span.end;
-                if self
-                    .peek_at(1)
-                    .is_some_and(|n| n.span.start == tok_end && is_bare_word_glue_token(&n.kind))
-                {
+                if self.peek_at(1).is_some_and(|n| n.span.start == tok_end && is_bare_word_glue_token(&n.kind)) {
                     let (word, span) = self.parse_bare_word_token("expected argument")?;
                     Ok(Expr { kind: ExprKind::String(word), span })
                 } else {
@@ -1327,10 +1279,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             }
             TokKind::Ident(s) if s.as_ref() == "nothing" => {
                 let tok_end = tok.span.end;
-                if self
-                    .peek_at(1)
-                    .is_some_and(|n| n.span.start == tok_end && is_bare_word_glue_token(&n.kind))
-                {
+                if self.peek_at(1).is_some_and(|n| n.span.start == tok_end && is_bare_word_glue_token(&n.kind)) {
                     let (word, span) = self.parse_bare_word_token("expected argument")?;
                     Ok(Expr { kind: ExprKind::String(word), span })
                 } else {
@@ -1340,25 +1289,54 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             }
             // Bare words, paths, globs, URLs (`Cargo.toml`, `./src/main.rs`, `*.rs`, `/tmp/foo`)
             TokKind::Kw(
-                Keyword::Let | Keyword::Mut | Keyword::Def | Keyword::Alias | Keyword::If
-                | Keyword::Else | Keyword::Match | Keyword::For | Keyword::In
-                | Keyword::While | Keyword::Loop | Keyword::Break
-                | Keyword::Continue | Keyword::Return | Keyword::Try
-                | Keyword::Catch | Keyword::And | Keyword::Or | Keyword::Xor
-                | Keyword::Not | Keyword::NotIn | Keyword::StartsWith
-                | Keyword::EndsWith | Keyword::Mod | Keyword::Rust,
-            ) | TokKind::Ident(_) | TokKind::RustCell(_) | TokKind::DotDotDot
-            | TokKind::PlusPlusEq | TokKind::PlusPlus | TokKind::PlusEq
-            | TokKind::MinusEq | TokKind::StarEq | TokKind::SlashEq
-            | TokKind::StarStar | TokKind::SlashSlash | TokKind::EqEq
-            | TokKind::BangEq | TokKind::LtEq | TokKind::GtEq | TokKind::EqTilde
-            | TokKind::BangTilde | TokKind::FatArrow | TokKind::QuestionDot
-            | TokKind::Pipe | TokKind::Semi | TokKind::Newline | TokKind::Comma
-            | TokKind::Colon | TokKind::Dot | TokKind::Question | TokKind::Eq
-            | TokKind::Plus | TokKind::Minus | TokKind::Star | TokKind::Slash
-            | TokKind::Lt | TokKind::Gt | TokKind::RParen | TokKind::RBracket
-            | TokKind::RBrace | TokKind::Caret | TokKind::Tilde | TokKind::At
-            | TokKind::Bang | TokKind::Other(_) | TokKind::Eof => {
+                Keyword::Let | Keyword::Mut | Keyword::Def | Keyword::Alias | Keyword::If | Keyword::Else
+                | Keyword::Match | Keyword::For | Keyword::In | Keyword::While | Keyword::Loop | Keyword::Break
+                | Keyword::Continue | Keyword::Return | Keyword::Try | Keyword::Catch | Keyword::And | Keyword::Or
+                | Keyword::Xor | Keyword::Not | Keyword::NotIn | Keyword::StartsWith | Keyword::EndsWith | Keyword::Mod
+                | Keyword::Rust,
+            )
+            | TokKind::Ident(_)
+            | TokKind::RustCell(_)
+            | TokKind::DotDotDot
+            | TokKind::PlusPlusEq
+            | TokKind::PlusPlus
+            | TokKind::PlusEq
+            | TokKind::MinusEq
+            | TokKind::StarEq
+            | TokKind::SlashEq
+            | TokKind::StarStar
+            | TokKind::SlashSlash
+            | TokKind::EqEq
+            | TokKind::BangEq
+            | TokKind::LtEq
+            | TokKind::GtEq
+            | TokKind::EqTilde
+            | TokKind::BangTilde
+            | TokKind::FatArrow
+            | TokKind::QuestionDot
+            | TokKind::Pipe
+            | TokKind::Semi
+            | TokKind::Newline
+            | TokKind::Comma
+            | TokKind::Colon
+            | TokKind::Dot
+            | TokKind::Question
+            | TokKind::Eq
+            | TokKind::Plus
+            | TokKind::Minus
+            | TokKind::Star
+            | TokKind::Slash
+            | TokKind::Lt
+            | TokKind::Gt
+            | TokKind::RParen
+            | TokKind::RBracket
+            | TokKind::RBrace
+            | TokKind::Caret
+            | TokKind::Tilde
+            | TokKind::At
+            | TokKind::Bang
+            | TokKind::Other(_)
+            | TokKind::Eof => {
                 let (word, span) = self.parse_bare_word_token("expected argument")?;
                 Ok(Expr { kind: ExprKind::String(word), span })
             }
@@ -1368,8 +1346,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     /// Glue consecutive touching bare-word/path tokens (`Cargo.toml`, `./src/main.rs`, `*.rs`)
     /// into a single `ARc<str>` sliced directly from `self.src`.
     fn parse_bare_word_token(&mut self, msg: &str) -> Result<(ARc<'a, str>, Span), ShellError<'a>>
-    using alloc: Alloc<'a>
-    {
+    using alloc: Alloc<'a> {
         let Some(first) = self.peek() else {
             return Err(self.err(self.cur_span(), msg));
         };
@@ -1550,12 +1527,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 return Err(self.err(self.cur_span(), "expected end expression after `..<`"));
             }
             return Ok(Expr {
-                kind: ExprKind::Range {
-                    start: None,
-                    step: None,
-                    end: None,
-                    inclusive: true,
-                },
+                kind: ExprKind::Range { start: None, step: None, end: None, inclusive: true },
                 span: op_tok.span,
             });
         }
@@ -1688,10 +1660,11 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     if self.flags.in_list
                         && mspan.start > left.span.end
                         && self.peek_at(1).is_some_and(|next| {
-                            next.span.start == mspan.end && matches!(
-                                next.kind,
-                                TokKind::Int(_) | TokKind::Float(_) | TokKind::Size(_) | TokKind::Duration(_)
-                            )
+                            next.span.start == mspan.end
+                                && matches!(
+                                    next.kind,
+                                    TokKind::Int(_) | TokKind::Float(_) | TokKind::Size(_) | TokKind::Duration(_)
+                                )
                         })
                     {
                         break;
@@ -1767,10 +1740,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             let inner = self.nested(start, |p| p.parse_unary())?;
             let span = start.merge(inner.span);
             return Ok(Expr {
-                kind: ExprKind::Unary {
-                    op: UnaryOp::Neg,
-                    expr: Scoped::new(Box::new(inner), alloc),
-                },
+                kind: ExprKind::Unary { op: UnaryOp::Neg, expr: Scoped::new(Box::new(inner), alloc) },
                 span,
             });
         }
@@ -1778,10 +1748,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             let inner = self.nested(start, |p| p.parse_unary())?;
             let span = start.merge(inner.span);
             return Ok(Expr {
-                kind: ExprKind::Unary {
-                    op: UnaryOp::Not,
-                    expr: Scoped::new(Box::new(inner), alloc),
-                },
+                kind: ExprKind::Unary { op: UnaryOp::Not, expr: Scoped::new(Box::new(inner), alloc) },
                 span,
             });
         }
@@ -1795,9 +1762,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     /// - `[]` (flatten one level and skip nulls)
     /// - `[0]`, `[-1]`, `[0..10]`, `["key"]` (index / negative index / range slice)
     /// - `[source == null]` (inline row/item filter predicate)
-    fn parse_postfix(&mut self, mut base: Expr<'a>) -> Result<Expr<'a>, ShellError<'a>>
-    using alloc: Alloc<'a>
-    {
+    fn parse_postfix(&mut self, mut base: Expr<'a>) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let mut total_ops = 0usize;
 
         while let Some(tok) = self.peek() {
@@ -1824,13 +1789,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 let (fields, close_span) = fields_res?;
                 let span = base.span.merge(close_span);
                 self.charge_fold(span)?;
-                base = Expr {
-                    kind: ExprKind::Project {
-                        base: Scoped::new(Box::new(base), alloc),
-                        fields,
-                    },
-                    span,
-                };
+                base = Expr { kind: ExprKind::Project { base: Scoped::new(Box::new(base), alloc), fields }, span };
                 total_ops += 1;
                 continue;
             }
@@ -1841,10 +1800,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 let dot_span = tok.span;
                 self.pos += 1;
                 let Some(step) = self.try_parse_path_step(dot_span, optional) else {
-                    return Err(self.err(
-                        self.cur_span(),
-                        "expected field name or integer index in cell path",
-                    ));
+                    return Err(self.err(self.cur_span(), "expected field name or integer index in cell path"));
                 };
                 let span = base.span.merge(step.span);
                 match &mut base.kind {
@@ -1855,30 +1811,39 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         existing.inner_mut().push(step);
                         base.span = span;
                     }
-                    ExprKind::Nothing | ExprKind::Bool(_) | ExprKind::Int(_)
-                    | ExprKind::Float(_) | ExprKind::String(_)
-                    | ExprKind::Size(_) | ExprKind::Duration(_)
-                    | ExprKind::Interpolated(_) | ExprKind::List(_)
-                    | ExprKind::Record(_) | ExprKind::Table { .. }
-                    | ExprKind::Closure { .. } | ExprKind::Var(_)
-                    | ExprKind::DotSubject | ExprKind::Flatten { .. }
-                    | ExprKind::IndexSlice { .. } | ExprKind::Filter { .. }
-                    | ExprKind::Project { .. } | ExprKind::Unary { .. }
-                    | ExprKind::Binary { .. } | ExprKind::Range { .. }
-                    | ExprKind::Pipeline(_) | ExprKind::Call(_)
-                    | ExprKind::If { .. } | ExprKind::Match { .. }
-                    | ExprKind::Try { .. } | ExprKind::Block(_)
+                    ExprKind::Nothing
+                    | ExprKind::Bool(_)
+                    | ExprKind::Int(_)
+                    | ExprKind::Float(_)
+                    | ExprKind::String(_)
+                    | ExprKind::Size(_)
+                    | ExprKind::Duration(_)
+                    | ExprKind::Interpolated(_)
+                    | ExprKind::List(_)
+                    | ExprKind::Record(_)
+                    | ExprKind::Table { .. }
+                    | ExprKind::Closure { .. }
+                    | ExprKind::Var(_)
+                    | ExprKind::DotSubject
+                    | ExprKind::Flatten { .. }
+                    | ExprKind::IndexSlice { .. }
+                    | ExprKind::Filter { .. }
+                    | ExprKind::Project { .. }
+                    | ExprKind::Unary { .. }
+                    | ExprKind::Binary { .. }
+                    | ExprKind::Range { .. }
+                    | ExprKind::Pipeline(_)
+                    | ExprKind::Call(_)
+                    | ExprKind::If { .. }
+                    | ExprKind::Match { .. }
+                    | ExprKind::Try { .. }
+                    | ExprKind::Block(_)
                     | ExprKind::RustCell { .. } => {
                         let mut steps = Scoped::new(Vec::new(), alloc);
                         steps.inner_mut().push(step);
                         self.charge_fold(span)?;
-                        base = Expr {
-                            kind: ExprKind::CellPath {
-                                base: Scoped::new(Box::new(base), alloc),
-                                steps,
-                            },
-                            span,
-                        };
+                        base =
+                            Expr { kind: ExprKind::CellPath { base: Scoped::new(Box::new(base), alloc), steps }, span };
                     }
                 }
                 total_ops += 1;
@@ -1894,12 +1859,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     let close = self.bump()?.span;
                     let span = base.span.merge(close);
                     self.charge_fold(span)?;
-                    base = Expr {
-                        kind: ExprKind::Flatten {
-                            base: Scoped::new(Box::new(base), alloc),
-                        },
-                        span,
-                    };
+                    base = Expr { kind: ExprKind::Flatten { base: Scoped::new(Box::new(base), alloc) }, span };
                     total_ops += 1;
                     continue;
                 }
@@ -1916,7 +1876,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     )
                 })?;
                 self.skip_newlines();
-                let Some(close) = self.peek().and_then(|t| matches!(t.kind, TokKind::RBracket).then_some(t.span)) else {
+                let Some(close) = self.peek().and_then(|t| matches!(t.kind, TokKind::RBracket).then_some(t.span))
+                else {
                     return Err(self.err(self.cur_span(), "expected `]` to close postfix `[...]`"));
                 };
                 self.pos += 1;
@@ -1953,9 +1914,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     /// Parse `.{ name, ver: .version }` projection field list up to closing `}`.
     fn parse_project_fields(
         &mut self,
-    ) -> Result<(Scoped<'a, Vec<(ARc<'a, str>, Option<Expr<'a>>)>>, Span), ShellError<'a>>
-    using alloc: Alloc<'a>
-    {
+    ) -> Result<(Scoped<'a, Vec<(ARc<'a, str>, Option<Expr<'a>>)>>, Span), ShellError<'a>> using alloc: Alloc<'a> {
         let mut fields = Scoped::new(Vec::new(), alloc);
         loop {
             self.skip_newlines();
@@ -2004,9 +1963,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     /// Detect a bare structured data file at stage start (`Cargo.lock`, `Cargo.toml.package.version`,
     /// `data.json[n > 10]`, `./items.csv | schema`) and desugar it into an implicit `open "<path>"`
     /// expression with full postfix & binary-expression support!
-    fn try_parse_implicit_data_file(&mut self) -> Option<Result<Expr<'a>, ShellError<'a>>>
-    using alloc: Alloc<'a>
-    {
+    fn try_parse_implicit_data_file(&mut self) -> Option<Result<Expr<'a>, ShellError<'a>>> using alloc: Alloc<'a> {
         let start_pos = self.pos;
         let first_span = self.peek()?.span;
         let mut idx = start_pos;
@@ -2028,23 +1985,61 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         break;
                     }
                 }
-                TokKind::Kw(_) | TokKind::Int(_) | TokKind::Slash | TokKind::Dot
-                | TokKind::DotDot | TokKind::Tilde | TokKind::Minus => {}
-                TokKind::Var(_) | TokKind::Dollar | TokKind::Float(_) | TokKind::Size(_)
-                | TokKind::Duration(_) | TokKind::Str(_) | TokKind::Interp(_)
-                | TokKind::RustCell(_) | TokKind::DotDotDot | TokKind::DotDotLt
-                | TokKind::PlusPlusEq | TokKind::PlusPlus | TokKind::PlusEq
-                | TokKind::MinusEq | TokKind::StarEq | TokKind::SlashEq
-                | TokKind::StarStar | TokKind::SlashSlash | TokKind::EqEq
-                | TokKind::BangEq | TokKind::LtEq | TokKind::GtEq
-                | TokKind::EqTilde | TokKind::BangTilde | TokKind::FatArrow
-                | TokKind::QuestionDot | TokKind::Pipe | TokKind::Semi
-                | TokKind::Newline | TokKind::Comma | TokKind::Colon
-                | TokKind::Question | TokKind::Eq | TokKind::Plus
-                | TokKind::Star | TokKind::Lt | TokKind::Gt | TokKind::LParen
-                | TokKind::RParen | TokKind::LBracket | TokKind::RBracket
-                | TokKind::LBrace | TokKind::RBrace | TokKind::Caret
-                | TokKind::At | TokKind::Bang | TokKind::Other(_) | TokKind::Eof => break,
+                TokKind::Kw(_)
+                | TokKind::Int(_)
+                | TokKind::Slash
+                | TokKind::Dot
+                | TokKind::DotDot
+                | TokKind::Tilde
+                | TokKind::Minus => {}
+                TokKind::Var(_)
+                | TokKind::Dollar
+                | TokKind::Float(_)
+                | TokKind::Size(_)
+                | TokKind::Duration(_)
+                | TokKind::Str(_)
+                | TokKind::Interp(_)
+                | TokKind::RustCell(_)
+                | TokKind::DotDotDot
+                | TokKind::DotDotLt
+                | TokKind::PlusPlusEq
+                | TokKind::PlusPlus
+                | TokKind::PlusEq
+                | TokKind::MinusEq
+                | TokKind::StarEq
+                | TokKind::SlashEq
+                | TokKind::StarStar
+                | TokKind::SlashSlash
+                | TokKind::EqEq
+                | TokKind::BangEq
+                | TokKind::LtEq
+                | TokKind::GtEq
+                | TokKind::EqTilde
+                | TokKind::BangTilde
+                | TokKind::FatArrow
+                | TokKind::QuestionDot
+                | TokKind::Pipe
+                | TokKind::Semi
+                | TokKind::Newline
+                | TokKind::Comma
+                | TokKind::Colon
+                | TokKind::Question
+                | TokKind::Eq
+                | TokKind::Plus
+                | TokKind::Star
+                | TokKind::Lt
+                | TokKind::Gt
+                | TokKind::LParen
+                | TokKind::RParen
+                | TokKind::LBracket
+                | TokKind::RBracket
+                | TokKind::LBrace
+                | TokKind::RBrace
+                | TokKind::Caret
+                | TokKind::At
+                | TokKind::Bang
+                | TokKind::Other(_)
+                | TokKind::Eof => break,
             }
             after_dot = matches!(tok.kind, TokKind::Dot | TokKind::DotDot);
             last_end = piece_end;
@@ -2093,10 +2088,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         // Preserve the source spelling of numeric components, e.g. `./001/data.json`.
         let path_str = Rc::from_str_in(file_span.slice(self.src), alloc);
         let mut args = Scoped::new(Vec::new(), alloc);
-        args.inner_mut().push(CallArg::Positional(Expr {
-            kind: ExprKind::String(path_str),
-            span: file_span,
-        }));
+        args.inner_mut().push(CallArg::Positional(Expr { kind: ExprKind::String(path_str), span: file_span }));
         let open_call = Expr {
             kind: ExprKind::Call(CallExpr {
                 head: Rc::from_str_in("open", alloc),
@@ -2109,8 +2101,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Some(self.parse_postfix(open_call))
     }
 
-    fn try_parse_path_step(&mut self, dot_span: Span, mut optional: bool) -> Option<PathStep<'a>>
-    using alloc: Alloc<'a>
+    fn try_parse_path_step(&mut self, dot_span: Span, mut optional: bool) -> Option<PathStep<'a>> using alloc: Alloc<'a>
     {
         let tok = self.peek()?;
         if tok.span.start != dot_span.end {
@@ -2133,11 +2124,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             self.pos += 1;
         }
 
-        Some(PathStep {
-            key,
-            optional,
-            span: dot_span.merge(step_end),
-        })
+        Some(PathStep { key, optional, span: dot_span.merge(step_end) })
     }
 
     fn parse_primary(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
@@ -2200,34 +2187,23 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     self.pos += 1; // consume `{`
                     let (fields, close) = self.parse_project_fields()?;
                     return Ok(Expr {
-                        kind: ExprKind::Project {
-                            base: Scoped::new(Box::new(base), alloc),
-                            fields,
-                        },
+                        kind: ExprKind::Project { base: Scoped::new(Box::new(base), alloc), fields },
                         span: span.merge(close),
                     });
                 }
-                let touches_step = self
-                    .peek()
-                    .is_some_and(|next| next.span.start == span.end);
+                let touches_step = self.peek().is_some_and(|next| next.span.start == span.end);
                 if optional || touches_step {
                     if let Some(step) = self.try_parse_path_step(span, optional) {
                         let full_span = span.merge(step.span);
                         let mut steps = Scoped::new(Vec::new(), alloc);
                         steps.inner_mut().push(step);
                         return Ok(Expr {
-                            kind: ExprKind::CellPath {
-                                base: Scoped::new(Box::new(base), alloc),
-                                steps,
-                            },
+                            kind: ExprKind::CellPath { base: Scoped::new(Box::new(base), alloc), steps },
                             span: full_span,
                         });
                     }
                     if optional {
-                        return Err(self.err(
-                            self.cur_span(),
-                            "expected field name or integer index after `?.`",
-                        ));
+                        return Err(self.err(self.cur_span(), "expected field name or integer index after `?.`"));
                     }
                 }
                 Ok(base)
@@ -2248,10 +2224,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     let dspan = t.span;
                     self.pos += 1;
                     let Some(step) = self.try_parse_path_step(dspan, optional) else {
-                        return Err(self.err(
-                            self.cur_span(),
-                            "expected field name or integer index after `$.`",
-                        ));
+                        return Err(self.err(self.cur_span(), "expected field name or integer index after `$.`"));
                     };
                     end = step.span;
                     steps.inner_mut().push(step);
@@ -2259,10 +2232,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 if steps.as_slice().is_empty() {
                     return Err(self.err(span, "expected variable name or `.field` after `$`"));
                 }
-                Ok(Expr {
-                    kind: ExprKind::BarePath(steps),
-                    span: span.merge(end),
-                })
+                Ok(Expr { kind: ExprKind::BarePath(steps), span: span.merge(end) })
             }
             TokKind::RustCell(code) => {
                 let code = Scoped::new(String::from_str(code.as_str()), alloc);
@@ -2283,11 +2253,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     let name = name.share();
                     self.pos += 1;
                     let mut steps = Scoped::new(Vec::new(), alloc);
-                    steps.inner_mut().push(PathStep {
-                        key: PathKey::Field(name),
-                        optional: false,
-                        span,
-                    });
+                    steps.inner_mut().push(PathStep { key: PathKey::Field(name), optional: false, span });
                     Ok(Expr { kind: ExprKind::BarePath(steps), span })
                 } else if self.flags.list_bare_words {
                     let name = name.share();
@@ -2298,23 +2264,51 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 }
             }
             TokKind::Kw(
-                Keyword::Let | Keyword::Mut | Keyword::Def | Keyword::Alias | Keyword::Else
-                | Keyword::For | Keyword::In | Keyword::While | Keyword::Loop
-                | Keyword::Break | Keyword::Continue | Keyword::Return
-                | Keyword::Catch | Keyword::And | Keyword::Or | Keyword::Xor
-                | Keyword::Not | Keyword::NotIn | Keyword::StartsWith
-                | Keyword::EndsWith | Keyword::Mod | Keyword::Rust,
-            ) | TokKind::DotDotDot | TokKind::DotDotLt | TokKind::DotDot
-            | TokKind::PlusPlusEq | TokKind::PlusPlus | TokKind::PlusEq
-            | TokKind::MinusEq | TokKind::StarEq | TokKind::SlashEq
-            | TokKind::StarStar | TokKind::SlashSlash | TokKind::EqEq
-            | TokKind::BangEq | TokKind::LtEq | TokKind::GtEq | TokKind::EqTilde
-            | TokKind::BangTilde | TokKind::FatArrow | TokKind::Pipe | TokKind::Semi
-            | TokKind::Newline | TokKind::Comma | TokKind::Colon | TokKind::Question
-            | TokKind::Eq | TokKind::Plus | TokKind::Minus | TokKind::Star
-            | TokKind::Slash | TokKind::Lt | TokKind::Gt | TokKind::RParen
-            | TokKind::RBracket | TokKind::RBrace | TokKind::Caret | TokKind::Tilde
-            | TokKind::At | TokKind::Bang | TokKind::Other(_) | TokKind::Eof => Err(self.err(span, "expected expression")),
+                Keyword::Let | Keyword::Mut | Keyword::Def | Keyword::Alias | Keyword::Else | Keyword::For
+                | Keyword::In | Keyword::While | Keyword::Loop | Keyword::Break | Keyword::Continue | Keyword::Return
+                | Keyword::Catch | Keyword::And | Keyword::Or | Keyword::Xor | Keyword::Not | Keyword::NotIn
+                | Keyword::StartsWith | Keyword::EndsWith | Keyword::Mod | Keyword::Rust,
+            )
+            | TokKind::DotDotDot
+            | TokKind::DotDotLt
+            | TokKind::DotDot
+            | TokKind::PlusPlusEq
+            | TokKind::PlusPlus
+            | TokKind::PlusEq
+            | TokKind::MinusEq
+            | TokKind::StarEq
+            | TokKind::SlashEq
+            | TokKind::StarStar
+            | TokKind::SlashSlash
+            | TokKind::EqEq
+            | TokKind::BangEq
+            | TokKind::LtEq
+            | TokKind::GtEq
+            | TokKind::EqTilde
+            | TokKind::BangTilde
+            | TokKind::FatArrow
+            | TokKind::Pipe
+            | TokKind::Semi
+            | TokKind::Newline
+            | TokKind::Comma
+            | TokKind::Colon
+            | TokKind::Question
+            | TokKind::Eq
+            | TokKind::Plus
+            | TokKind::Minus
+            | TokKind::Star
+            | TokKind::Slash
+            | TokKind::Lt
+            | TokKind::Gt
+            | TokKind::RParen
+            | TokKind::RBracket
+            | TokKind::RBrace
+            | TokKind::Caret
+            | TokKind::Tilde
+            | TokKind::At
+            | TokKind::Bang
+            | TokKind::Other(_)
+            | TokKind::Eof => Err(self.err(span, "expected expression")),
         }
     }
 
@@ -2347,10 +2341,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                                 p.folds = sub.folds;
                                 sub.skip_newlines();
                                 if let Some(extra) = sub.peek() {
-                                    return Err(sub.err(
-                                        extra.span,
-                                        "unexpected token inside string interpolation",
-                                    ));
+                                    return Err(sub.err(extra.span, "unexpected token inside string interpolation"));
                                 }
                                 Ok(e)
                             })?;
@@ -2360,21 +2351,59 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 }
                 Ok(Expr { kind: ExprKind::Interpolated(parts), span })
             }
-            TokKind::Kw(_) | TokKind::Ident(_) | TokKind::Var(_) | TokKind::Dollar
-            | TokKind::Int(_) | TokKind::Float(_) | TokKind::Size(_)
-            | TokKind::Duration(_) | TokKind::RustCell(_) | TokKind::DotDotDot
-            | TokKind::DotDotLt | TokKind::DotDot | TokKind::PlusPlusEq
-            | TokKind::PlusPlus | TokKind::PlusEq | TokKind::MinusEq
-            | TokKind::StarEq | TokKind::SlashEq | TokKind::StarStar
-            | TokKind::SlashSlash | TokKind::EqEq | TokKind::BangEq | TokKind::LtEq
-            | TokKind::GtEq | TokKind::EqTilde | TokKind::BangTilde
-            | TokKind::FatArrow | TokKind::QuestionDot | TokKind::Pipe
-            | TokKind::Semi | TokKind::Newline | TokKind::Comma | TokKind::Colon
-            | TokKind::Dot | TokKind::Question | TokKind::Eq | TokKind::Plus
-            | TokKind::Minus | TokKind::Star | TokKind::Slash | TokKind::Lt
-            | TokKind::Gt | TokKind::LParen | TokKind::RParen | TokKind::LBracket
-            | TokKind::RBracket | TokKind::LBrace | TokKind::RBrace | TokKind::Caret
-            | TokKind::Tilde | TokKind::At | TokKind::Bang | TokKind::Other(_)
+            TokKind::Kw(_)
+            | TokKind::Ident(_)
+            | TokKind::Var(_)
+            | TokKind::Dollar
+            | TokKind::Int(_)
+            | TokKind::Float(_)
+            | TokKind::Size(_)
+            | TokKind::Duration(_)
+            | TokKind::RustCell(_)
+            | TokKind::DotDotDot
+            | TokKind::DotDotLt
+            | TokKind::DotDot
+            | TokKind::PlusPlusEq
+            | TokKind::PlusPlus
+            | TokKind::PlusEq
+            | TokKind::MinusEq
+            | TokKind::StarEq
+            | TokKind::SlashEq
+            | TokKind::StarStar
+            | TokKind::SlashSlash
+            | TokKind::EqEq
+            | TokKind::BangEq
+            | TokKind::LtEq
+            | TokKind::GtEq
+            | TokKind::EqTilde
+            | TokKind::BangTilde
+            | TokKind::FatArrow
+            | TokKind::QuestionDot
+            | TokKind::Pipe
+            | TokKind::Semi
+            | TokKind::Newline
+            | TokKind::Comma
+            | TokKind::Colon
+            | TokKind::Dot
+            | TokKind::Question
+            | TokKind::Eq
+            | TokKind::Plus
+            | TokKind::Minus
+            | TokKind::Star
+            | TokKind::Slash
+            | TokKind::Lt
+            | TokKind::Gt
+            | TokKind::LParen
+            | TokKind::RParen
+            | TokKind::LBracket
+            | TokKind::RBracket
+            | TokKind::LBrace
+            | TokKind::RBrace
+            | TokKind::Caret
+            | TokKind::Tilde
+            | TokKind::At
+            | TokKind::Bang
+            | TokKind::Other(_)
             | TokKind::Eof => Err(self.err(span, "expected string literal")),
         }
     }
@@ -2410,10 +2439,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         stages.inner_mut().push(st);
                         p.skip_newlines();
                     }
-                    first = Expr {
-                        kind: ExprKind::Pipeline(stages),
-                        span: pstart.merge(pend),
-                    };
+                    first = Expr { kind: ExprKind::Pipeline(stages), span: pstart.merge(pend) };
                 }
                 Ok(first)
             })
@@ -2431,10 +2457,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             p.skip_newlines();
             if matches!(p.peek(), Some(Token { kind: TokKind::RBracket, .. })) {
                 let close = p.bump()?.span;
-                return Ok(Expr {
-                    kind: ExprKind::List(Scoped::new(Vec::new(), alloc)),
-                    span: open.merge(close),
-                });
+                return Ok(Expr { kind: ExprKind::List(Scoped::new(Vec::new(), alloc)), span: open.merge(close) });
             }
 
             // Speculatively check for table literal: `[[col1 col2]; [v1 v2] ...]`
@@ -2475,16 +2498,12 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 Ok(())
             })?;
             let close = p.expect_rbracket()?;
-            Ok(Expr {
-                kind: ExprKind::List(items),
-                span: open.merge(close),
-            })
+            Ok(Expr { kind: ExprKind::List(items), span: open.merge(close) })
         })
     }
 
     fn try_parse_table_after_open(&mut self, open: Span) -> Result<Option<Expr<'a>>, ShellError<'a>>
-    using alloc: Alloc<'a>
-    {
+    using alloc: Alloc<'a> {
         let saved = self.pos;
         self.pos += 1; // inner `[`
         let mut headers = Scoped::new(Vec::new(), alloc);
@@ -2574,10 +2593,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         })?;
 
         let close = self.expect_rbracket()?;
-        Ok(Some(Expr {
-            kind: ExprKind::Table { headers, rows },
-            span: open.merge(close),
-        }))
+        Ok(Some(Expr { kind: ExprKind::Table { headers, rows }, span: open.merge(close) }))
     }
 
     /// Parse `{|x, y| ... }` closure, `{a: 1, b: 2}` record, or `{ ... }` block.
@@ -2589,10 +2605,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             // Empty `{}` -> empty Record
             if matches!(p.peek(), Some(Token { kind: TokKind::RBrace, .. })) {
                 let close = p.bump()?.span;
-                return Ok(Expr {
-                    kind: ExprKind::Record(Scoped::new(Vec::new(), alloc)),
-                    span: open.merge(close),
-                });
+                return Ok(Expr { kind: ExprKind::Record(Scoped::new(Vec::new(), alloc)), span: open.merge(close) });
             }
 
             // Closure: `{|x, y| body }` or `{|| body }`
@@ -2625,10 +2638,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 let close = p.expect_rbrace()?;
                 body.span = open.merge(close);
                 return Ok(Expr {
-                    kind: ExprKind::Closure {
-                        params,
-                        body: Rc::new_in(body, alloc),
-                    },
+                    kind: ExprKind::Closure { params, body: Rc::new_in(body, alloc) },
                     span: open.merge(close),
                 });
             }
@@ -2636,10 +2646,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             // Record: starts with `(ident | keyword | string) ':'`
             let is_record = matches!(
                 (p.peek().map(|t| &t.kind), p.peek_at(1).map(|t| &t.kind)),
-                (
-                    Some(TokKind::Ident(_) | TokKind::Kw(_) | TokKind::Str(_)),
-                    Some(TokKind::Colon),
-                )
+                (Some(TokKind::Ident(_) | TokKind::Kw(_) | TokKind::Str(_)), Some(TokKind::Colon),)
             );
 
             if is_record {
@@ -2654,9 +2661,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                             return Err(p.err(open, "unterminated `{...}` record literal"));
                         }
                         if entries.as_slice().len() >= MAX_CONTAINER_ITEMS {
-                            return Err(
-                                p.err_budget(p.cur_span(), "record literal field limit exceeded")
-                            );
+                            return Err(p.err_budget(p.cur_span(), "record literal field limit exceeded"));
                         }
                         let Some(key_tok) = p.peek() else {
                             return Err(p.err(p.cur_span(), "expected record key"));
@@ -2680,30 +2685,21 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     Ok(())
                 })?;
                 let close = p.expect_rbrace()?;
-                return Ok(Expr {
-                    kind: ExprKind::Record(entries),
-                    span: open.merge(close),
-                });
+                return Ok(Expr { kind: ExprKind::Record(entries), span: open.merge(close) });
             }
 
             // Otherwise: block expression `{ stmt1; stmt2 }`
             let mut block = p.with_flags(ParseFlags::DEFAULT, |p| p.parse_block(true))?;
             let close = p.expect_rbrace()?;
             block.span = open.merge(close);
-            Ok(Expr {
-                kind: ExprKind::Block(block),
-                span: open.merge(close),
-            })
+            Ok(Expr { kind: ExprKind::Block(block), span: open.merge(close) })
         })
     }
 
     fn parse_if(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump()?.span; // `if`
         self.nested(start, |p| {
-            let cond = p.with_flags(
-                ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT },
-                |p| p.parse_stage(),
-            )?;
+            let cond = p.with_flags(ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT }, |p| p.parse_stage())?;
             let then_block = p.parse_braced_block("expected `{` after `if` condition")?;
             let mut end = then_block.span;
 
@@ -2727,11 +2723,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             };
 
             Ok(Expr {
-                kind: ExprKind::If {
-                    cond: Scoped::new(Box::new(cond), alloc),
-                    then_block,
-                    else_branch,
-                },
+                kind: ExprKind::If { cond: Scoped::new(Box::new(cond), alloc), then_block, else_branch },
                 span: start.merge(end),
             })
         })
@@ -2740,10 +2732,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     fn parse_match(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump()?.span; // `match`
         self.nested(start, |p| {
-            let scrutinee = p.with_flags(
-                ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT },
-                |p| p.parse_stage(),
-            )?;
+            let scrutinee =
+                p.with_flags(ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT }, |p| p.parse_stage())?;
             let open = p.expect_lbrace("expected `{` to start `match` arms")?;
             let mut arms = Scoped::new(Vec::new(), alloc);
 
@@ -2771,10 +2761,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 p.pos += 1;
                 p.skip_newlines();
 
-                let body = p.with_flags(
-                    ParseFlags { stop_at_comma: true, ..ParseFlags::DEFAULT },
-                    |p| p.parse_pipeline(),
-                )?;
+                let body =
+                    p.with_flags(ParseFlags { stop_at_comma: true, ..ParseFlags::DEFAULT }, |p| p.parse_pipeline())?;
                 let arm_span = arm_start.merge(body.span);
                 arms.inner_mut().push(MatchArm { pattern, guard, body, span: arm_span });
 
@@ -2786,10 +2774,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
             let close = p.expect_rbrace()?;
             Ok(Expr {
-                kind: ExprKind::Match {
-                    scrutinee: Scoped::new(Box::new(scrutinee), alloc),
-                    arms,
-                },
+                kind: ExprKind::Match { scrutinee: Scoped::new(Box::new(scrutinee), alloc), arms },
                 span: start.merge(close),
             })
         })
@@ -2880,43 +2865,71 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 }
             }
             TokKind::Kw(
-                Keyword::Let | Keyword::Mut | Keyword::Def | Keyword::Alias | Keyword::If
-                | Keyword::Else | Keyword::Match | Keyword::For | Keyword::In
-                | Keyword::While | Keyword::Loop | Keyword::Break
-                | Keyword::Continue | Keyword::Return | Keyword::Try
-                | Keyword::Catch | Keyword::And | Keyword::Or | Keyword::Xor
-                | Keyword::Not | Keyword::NotIn | Keyword::StartsWith
-                | Keyword::EndsWith | Keyword::Mod | Keyword::Rust,
-            ) | TokKind::Dollar | TokKind::Interp(_) | TokKind::RustCell(_)
-            | TokKind::DotDotDot | TokKind::DotDotLt | TokKind::DotDot
-            | TokKind::PlusPlusEq | TokKind::PlusPlus | TokKind::PlusEq
-            | TokKind::MinusEq | TokKind::StarEq | TokKind::SlashEq
-            | TokKind::StarStar | TokKind::SlashSlash | TokKind::EqEq
-            | TokKind::BangEq | TokKind::LtEq | TokKind::GtEq | TokKind::EqTilde
-            | TokKind::BangTilde | TokKind::FatArrow | TokKind::QuestionDot
-            | TokKind::Pipe | TokKind::Semi | TokKind::Newline | TokKind::Comma
-            | TokKind::Colon | TokKind::Dot | TokKind::Question | TokKind::Eq
-            | TokKind::Plus | TokKind::Star | TokKind::Slash | TokKind::Lt
-            | TokKind::Gt | TokKind::LParen | TokKind::RParen | TokKind::LBracket
-            | TokKind::RBracket | TokKind::LBrace | TokKind::RBrace | TokKind::Caret
-            | TokKind::Tilde | TokKind::At | TokKind::Bang | TokKind::Other(_)
+                Keyword::Let | Keyword::Mut | Keyword::Def | Keyword::Alias | Keyword::If | Keyword::Else
+                | Keyword::Match | Keyword::For | Keyword::In | Keyword::While | Keyword::Loop | Keyword::Break
+                | Keyword::Continue | Keyword::Return | Keyword::Try | Keyword::Catch | Keyword::And | Keyword::Or
+                | Keyword::Xor | Keyword::Not | Keyword::NotIn | Keyword::StartsWith | Keyword::EndsWith | Keyword::Mod
+                | Keyword::Rust,
+            )
+            | TokKind::Dollar
+            | TokKind::Interp(_)
+            | TokKind::RustCell(_)
+            | TokKind::DotDotDot
+            | TokKind::DotDotLt
+            | TokKind::DotDot
+            | TokKind::PlusPlusEq
+            | TokKind::PlusPlus
+            | TokKind::PlusEq
+            | TokKind::MinusEq
+            | TokKind::StarEq
+            | TokKind::SlashEq
+            | TokKind::StarStar
+            | TokKind::SlashSlash
+            | TokKind::EqEq
+            | TokKind::BangEq
+            | TokKind::LtEq
+            | TokKind::GtEq
+            | TokKind::EqTilde
+            | TokKind::BangTilde
+            | TokKind::FatArrow
+            | TokKind::QuestionDot
+            | TokKind::Pipe
+            | TokKind::Semi
+            | TokKind::Newline
+            | TokKind::Comma
+            | TokKind::Colon
+            | TokKind::Dot
+            | TokKind::Question
+            | TokKind::Eq
+            | TokKind::Plus
+            | TokKind::Star
+            | TokKind::Slash
+            | TokKind::Lt
+            | TokKind::Gt
+            | TokKind::LParen
+            | TokKind::RParen
+            | TokKind::LBracket
+            | TokKind::RBracket
+            | TokKind::LBrace
+            | TokKind::RBrace
+            | TokKind::Caret
+            | TokKind::Tilde
+            | TokKind::At
+            | TokKind::Bang
+            | TokKind::Other(_)
             | TokKind::Eof => Err(self.err(span, "expected pattern in `match` arm")),
         }
     }
 
     fn finish_int_pattern(&mut self, start: i64, start_span: Span) -> Result<Pattern<'a>, ShellError<'a>>
-    using alloc: Alloc<'a>
-    {
+    using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::DotDot | TokKind::DotDotLt, .. })) {
             let op = self.bump()?;
             let inclusive = matches!(op.kind, TokKind::DotDot);
             let end = self.parse_signed_int_pattern()?;
             Ok(Pattern::Range { start, end, inclusive })
         } else {
-            Ok(Pattern::Literal(Expr {
-                kind: ExprKind::Int(start),
-                span: start_span,
-            }))
+            Ok(Pattern::Literal(Expr { kind: ExprKind::Int(start), span: start_span }))
         }
     }
 
@@ -2977,14 +2990,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 (None, None)
             };
 
-            Ok(Expr {
-                kind: ExprKind::Try {
-                    try_block,
-                    catch_var,
-                    catch_block,
-                },
-                span: start.merge(end),
-            })
+            Ok(Expr { kind: ExprKind::Try { try_block, catch_var, catch_block }, span: start.merge(end) })
         })
     }
 }
@@ -3080,9 +3086,7 @@ fn is_structured_data_ext(ext: &str) -> bool {
 
 /// Distinguish an inline row-filter predicate (`[source == null]`, `[size > 1mb]`, `[.active]`)
 /// from an index/slice expression (`[0]`, `[-1]`, `[0..10]`, `["key"]`, `[$i]`).
-fn is_filter_expr<'a>(expr: &Expr<'a>, remaining: usize) -> Result<bool, ShellError<'a>>
-using alloc: Alloc<'a>
-{
+fn is_filter_expr<'a>(expr: &Expr<'a>, remaining: usize) -> Result<bool, ShellError<'a>> using alloc: Alloc<'a> {
     let Some(next) = remaining.checked_sub(1) else {
         return Err(ShellError::new(ErrorKind::Budget, expr.span, "filter expression depth exceeded", alloc));
     };
@@ -3116,12 +3120,26 @@ using alloc: Alloc<'a>
         | ExprKind::IndexSlice { base, .. }
         | ExprKind::Filter { base, .. }
         | ExprKind::Project { base, .. } => is_filter_expr(base.inner(), next)?,
-        ExprKind::Nothing | ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Float(_)
-        | ExprKind::String(_) | ExprKind::Size(_) | ExprKind::Duration(_)
-        | ExprKind::Interpolated(_) | ExprKind::List(_) | ExprKind::Record(_)
-        | ExprKind::Table { .. } | ExprKind::Closure { .. } | ExprKind::Var(_)
-        | ExprKind::Range { .. } | ExprKind::Pipeline(_) | ExprKind::Call(_)
-        | ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Try { .. }
-        | ExprKind::Block(_) | ExprKind::RustCell { .. } => false,
+        ExprKind::Nothing
+        | ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::String(_)
+        | ExprKind::Size(_)
+        | ExprKind::Duration(_)
+        | ExprKind::Interpolated(_)
+        | ExprKind::List(_)
+        | ExprKind::Record(_)
+        | ExprKind::Table { .. }
+        | ExprKind::Closure { .. }
+        | ExprKind::Var(_)
+        | ExprKind::Range { .. }
+        | ExprKind::Pipeline(_)
+        | ExprKind::Call(_)
+        | ExprKind::If { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::Try { .. }
+        | ExprKind::Block(_)
+        | ExprKind::RustCell { .. } => false,
     })
 }

@@ -70,9 +70,7 @@ pub fn prctl_get_auxv(into: &mut [u8]) -> Result<usize, crate::Errno> {
     // supplied length and lives through this call. In either case the
     // kernel copies at most that many and keeps no pointer. The fourth and fifth arguments are
     // 0, as `PR_GET_AUXV` requires.
-    super::raw::check(unsafe {
-        super::raw::syscall5(super::nr::PRCTL, PR_GET_AUXV, dst, into.len(), 0, 0)
-    })
+    super::raw::check(unsafe { super::raw::syscall5(super::nr::PRCTL, PR_GET_AUXV, dst, into.len(), 0, 0) })
 }
 
 /// Why a vector could not be parsed.
@@ -191,11 +189,11 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_support::ok;
     use super::{
-        AT_CLKTCK, AT_HWCAP, AT_HWCAP2, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHNUM, AT_RANDOM,
-        AT_SYSINFO_EHDR, Auxv, AuxvError, CAP,
+        AT_CLKTCK, AT_HWCAP, AT_HWCAP2, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHNUM, AT_RANDOM, AT_SYSINFO_EHDR, Auxv,
+        AuxvError, CAP,
     };
+    use crate::test_support::ok;
 
     #[test]
     fn keys_match_linux_auxvec_and_asm_auxvec() {
@@ -235,9 +233,11 @@ mod tests {
         let mut torn = bytes_of(&[(AT_PAGESZ, 4096)]);
         torn.extend_from_slice(&[0; 8]);
         assert_eq!(Auxv::from_bytes(&torn), Err(AuxvError::Malformed));
-        let full: std::vec::Vec<(u64, u64)> = (0..super::super::raw::wide(CAP)).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
+        let full: std::vec::Vec<(u64, u64)> =
+            (0..super::super::raw::wide(CAP)).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
         assert_eq!(ok(Auxv::from_bytes(&bytes_of(&full))).pairs().len(), CAP);
-        let over: std::vec::Vec<(u64, u64)> = (0..=super::super::raw::wide(CAP)).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
+        let over: std::vec::Vec<(u64, u64)> =
+            (0..=super::super::raw::wide(CAP)).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
         assert_eq!(Auxv::from_bytes(&bytes_of(&over)), Err(AuxvError::TooLong));
         // Bytes past the end are not read.
         let mut tail = bytes_of(&[(AT_PAGESZ, 4096), (AT_NULL, 0)]);

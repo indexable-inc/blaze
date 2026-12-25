@@ -36,21 +36,15 @@
 #![forbid(unsafe_code)]
 
 use core::alloc::Allocator;
-use core::{
-    any::type_name,
-    fmt,
-    marker::PhantomData,
-    ops::Index,
-    slice,
-};
+use core::{any::type_name, fmt, marker::PhantomData, ops::Index, slice};
 
 use blaze_int::Int;
 use blaze_own::{AllocFailure, DropWith, Erased, Refused, Vec, cap, replace_linear};
 
-use blaze_own::error::{fail, overflow};
 use crate::id::Id;
 #[cfg(test)]
 use blaze_collection_check::plant::{self, Plant};
+use blaze_own::error::{fail, overflow};
 
 /// The most entries a table holds. Its exclusive end must fit below `u32::MAX`.
 /// Sets and maps accept externally supplied ids up to and including `MOST`.
@@ -313,11 +307,7 @@ impl<'b, 't, I: Id, T> Branded<'b, 't, I, T> {
     #[inline(always)]
     pub fn check(self, id: I) -> Option<Ix<'b, I>> {
         let at = id.index();
-        if at < self.values.len() {
-            Some(Ix { id, position: raw_of(at), _brand: PhantomData })
-        } else {
-            None
-        }
+        if at < self.values.len() { Some(Ix { id, position: raw_of(at), _brand: PhantomData }) } else { None }
     }
 
     /// The entry at the position captured by [`Self::check`] or [`Self::ids`].

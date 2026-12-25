@@ -12,7 +12,9 @@ use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::error::{ErrorMsg, FixedMsg};
-pub(crate) use blaze_objc::{Bool, Id, NO, YES, cls, msg0, msg1, msg2, msg3, msg4, msg7, ns_string_from_str, release, retain, sel};
+pub(crate) use blaze_objc::{
+    Bool, Id, NO, YES, cls, msg0, msg1, msg2, msg3, msg4, msg7, ns_string_from_str, release, retain, sel,
+};
 
 /// Opaque CoreFoundation `IOSurfaceRef`.
 pub(crate) type IOSurfaceRef = *mut c_void;
@@ -133,12 +135,7 @@ impl Framework {
         if loaded.is_null() {
             return loaded;
         }
-        match self.handle.compare_exchange(
-            core::ptr::null_mut(),
-            loaded,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match self.handle.compare_exchange(core::ptr::null_mut(), loaded, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => loaded,
             Err(winner) => {
                 // SAFETY: Only release our successful dlopen. The winner owns
@@ -441,10 +438,7 @@ fn copy_path_nul(path: &str, buf: &mut [u8; POSIX_PATH_CAP]) -> Result<*const c_
 
 #[cfg(all(test, target_arch = "aarch64"))]
 pub(crate) fn test_archive_dir() -> Result<ErrorMsg, ErrorMsg> {
-    let template = ErrorMsg::from_fmt(format_args!(
-        "/tmp/silicon-archive-{}-XXXXXX",
-        monotonic_ns()
-    ));
+    let template = ErrorMsg::from_fmt(format_args!("/tmp/silicon-archive-{}-XXXXXX", monotonic_ns()));
     let mut buf = [0u8; POSIX_PATH_CAP];
     copy_path_nul(template.as_str(), &mut buf)?;
     // SAFETY: The writable NUL-terminated template ends with six Xs for mkdtemp to replace.
@@ -452,8 +446,8 @@ pub(crate) fn test_archive_dir() -> Result<ErrorMsg, ErrorMsg> {
     if created.is_null() {
         return Err(ErrorMsg::from_fmt(format_args!("mkdtemp failed with errno={}", last_errno())));
     }
-    let end = buf.iter().position(|&byte| byte == 0)
-        .ok_or_else(|| ErrorMsg::from_str_trunc("unterminated mkdtemp result"))?;
+    let end =
+        buf.iter().position(|&byte| byte == 0).ok_or_else(|| ErrorMsg::from_str_trunc("unterminated mkdtemp result"))?;
     let path = core::str::from_utf8(&buf[..end])
         .map_err(|err| ErrorMsg::from_fmt(format_args!("invalid UTF-8 in mkdtemp result: {err}")))?;
     Ok(ErrorMsg::from_str_trunc(path))
@@ -506,10 +500,8 @@ pub(crate) fn posix_ensure_dir(path: &str) -> Result<(), ErrorMsg> {
     }
     let separators = path.match_indices('/').map(|(i, _)| i).filter(|&i| i != 0);
     for i in separators.chain(core::iter::once(path.len())) {
-        let part = buf.get_mut(..=i)
-            .ok_or_else(|| ErrorMsg::from_str_trunc("POSIX directory prefix too long"))?;
-        let end = part.last_mut()
-            .ok_or_else(|| ErrorMsg::from_str_trunc("empty POSIX directory prefix"))?;
+        let part = buf.get_mut(..=i).ok_or_else(|| ErrorMsg::from_str_trunc("POSIX directory prefix too long"))?;
+        let end = part.last_mut().ok_or_else(|| ErrorMsg::from_str_trunc("empty POSIX directory prefix"))?;
         *end = 0;
         let prefix = part.as_ptr().cast::<c_char>();
         // SAFETY: `prefix` points to a valid NUL-terminated prefix inside `buf` for `access(2)`.
@@ -520,15 +512,12 @@ pub(crate) fn posix_ensure_dir(path: &str) -> Result<(), ErrorMsg> {
             if rc != 0 {
                 let err = last_errno();
                 if err != EEXIST {
-                    return Err(ErrorMsg::from_fmt(format_args!(
-                        "mkdir('{path}', 0o755) failed with errno={err}"
-                    )));
+                    return Err(ErrorMsg::from_fmt(format_args!("mkdir('{path}', 0o755) failed with errno={err}")));
                 }
             }
         }
         if i != path.len() {
-            let end = part.last_mut()
-                .ok_or_else(|| ErrorMsg::from_str_trunc("empty POSIX directory prefix"))?;
+            let end = part.last_mut().ok_or_else(|| ErrorMsg::from_str_trunc("empty POSIX directory prefix"))?;
             *end = b'/';
         }
     }
@@ -543,9 +532,7 @@ pub(crate) fn posix_file_size(path: &str) -> Result<usize, ErrorMsg> {
     let fd = unsafe { open(c_path, O_RDONLY) };
     if fd < 0 {
         let err = last_errno();
-        return Err(ErrorMsg::from_fmt(format_args!(
-            "open('{path}', O_RDONLY) failed with errno={err}"
-        )));
+        return Err(ErrorMsg::from_fmt(format_args!("open('{path}', O_RDONLY) failed with errno={err}")));
     }
     // SAFETY: `fd` is a valid open file descriptor returned by `open(2)`.
     let end = unsafe { lseek(fd, 0, SEEK_END) };
@@ -559,16 +546,11 @@ pub(crate) fn posix_file_size(path: &str) -> Result<usize, ErrorMsg> {
                 last_errno()
             )));
         }
-        return Err(ErrorMsg::from_fmt(format_args!(
-            "lseek('{path}', 0, SEEK_END) failed with errno={seek_err}"
-        )));
+        return Err(ErrorMsg::from_fmt(format_args!("lseek('{path}', 0, SEEK_END) failed with errno={seek_err}")));
     }
     if close_rc != 0 {
-        return Err(ErrorMsg::from_fmt(format_args!(
-            "close('{path}') failed with errno={}", last_errno()
-        )));
+        return Err(ErrorMsg::from_fmt(format_args!("close('{path}') failed with errno={}", last_errno())));
     }
-    usize::try_from(end).map_err(|err| {
-        ErrorMsg::from_fmt(format_args!("file size {end} overflows usize: {err} for '{path}'"))
-    })
+    usize::try_from(end)
+        .map_err(|err| ErrorMsg::from_fmt(format_args!("file size {end} overflows usize: {err} for '{path}'")))
 }

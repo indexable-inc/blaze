@@ -17,9 +17,9 @@ use core::str::FromStr;
 use blaze_own::{AllocFailure, String, Vec};
 
 use super::{
-    CommandSpec, MAX_SUBCOMMAND_DEPTH, OptSpec, PositionalSpec, PossibleValue, SubcommandSpec,
-    TryStringWriter, ValueCompleter, ValueHint, find_long_opt, find_short_flag, find_short_opt,
-    find_subcommand, has_long, has_short, has_visible_possible_values,
+    CommandSpec, MAX_SUBCOMMAND_DEPTH, OptSpec, PositionalSpec, PossibleValue, SubcommandSpec, TryStringWriter,
+    ValueCompleter, ValueHint, find_long_opt, find_short_flag, find_short_opt, find_subcommand, has_long, has_short,
+    has_visible_possible_values,
 };
 
 /// Stack capacity for iterative command-tree traversals (`root` + `MAX_SUBCOMMAND_DEPTH` levels).
@@ -80,11 +80,7 @@ impl Shell {
 
     /// Write the conventional completion filename for `bin_name` into `out`
     /// (`<bin>.fish`, `<bin>.nu`, `<bin>.bash`, or `_<bin>` for Zsh).
-    pub fn write_default_filename<W: fmt::Write>(
-        self,
-        bin_name: &str,
-        out: &mut W,
-    ) -> fmt::Result {
+    pub fn write_default_filename<W: fmt::Write>(self, bin_name: &str, out: &mut W) -> fmt::Result {
         match self {
             Shell::Fish => write!(out, "{bin_name}.fish"),
             Shell::Nushell => write!(out, "{bin_name}.nu"),
@@ -94,11 +90,7 @@ impl Shell {
     }
 
     /// Allocate the conventional completion filename for `bin_name` in `alloc`.
-    pub fn default_filename_in<A: Allocator + Copy>(
-        self,
-        bin_name: &str,
-        alloc: A,
-    ) -> Result<String<A>, AllocFailure> {
+    pub fn default_filename_in<A: Allocator + Copy>(self, bin_name: &str, alloc: A) -> Result<String<A>, AllocFailure> {
         let mut buf = String::new_in(alloc);
         let mut writer = TryStringWriter { buf: &mut buf, err: None };
         if self.write_default_filename(bin_name, &mut writer).is_err() {
@@ -149,11 +141,7 @@ pub struct Candidate<A: Allocator> {
 
 impl<A: Allocator + Copy> Candidate<A> {
     /// Construct a [`Candidate`] with no group in `alloc`.
-    pub fn new_in(
-        value: &str,
-        description: &str,
-        alloc: A,
-    ) -> Result<Self, AllocFailure> {
+    pub fn new_in(value: &str, description: &str, alloc: A) -> Result<Self, AllocFailure> {
         Ok(Self {
             value: String::try_from_str_in(value, alloc)?,
             description: String::try_from_str_in(description, alloc)?,
@@ -162,12 +150,7 @@ impl<A: Allocator + Copy> Candidate<A> {
     }
 
     /// Construct a [`Candidate`] with an explicit group label in `alloc`.
-    pub fn with_group_in(
-        value: &str,
-        description: &str,
-        group: &str,
-        alloc: A,
-    ) -> Result<Self, AllocFailure> {
+    pub fn with_group_in(value: &str, description: &str, group: &str, alloc: A) -> Result<Self, AllocFailure> {
         Ok(Self {
             value: String::try_from_str_in(value, alloc)?,
             description: String::try_from_str_in(description, alloc)?,
@@ -204,12 +187,7 @@ pub enum CompleteTarget<'a> {
     /// Completing a `-short` or `--long` flag/option name.
     FlagName { command: &'a CommandSpec<'a>, prefix: &'a str },
     /// Completing the value of `opt` (with optional `inline_flag` such as `Some("--color=")`).
-    OptValue {
-        command: &'a CommandSpec<'a>,
-        opt: &'a OptSpec<'a>,
-        prefix: &'a str,
-        inline_flag: Option<&'a str>,
-    },
+    OptValue { command: &'a CommandSpec<'a>, opt: &'a OptSpec<'a>, prefix: &'a str, inline_flag: Option<&'a str> },
     /// Completing a positional argument at 0-based `positional_index`.
     Positional {
         command: &'a CommandSpec<'a>,
@@ -265,10 +243,7 @@ impl<A: Allocator> Eq for CompletePlan<'_, A> {}
 // Dynamic completion engine (sans-IO)
 // ---------------------------------------------------------------------------
 
-fn positional_spec_at<'a>(
-    spec: &'a CommandSpec<'a>,
-    idx: usize,
-) -> Option<&'a PositionalSpec<'a>> {
+fn positional_spec_at<'a>(spec: &'a CommandSpec<'a>, idx: usize) -> Option<&'a PositionalSpec<'a>> {
     if let Some(pos) = spec.positionals.get(idx) {
         return Some(pos);
     }
@@ -352,10 +327,7 @@ pub fn resolve_complete_target<'a>(
             continue;
         }
 
-        if !active.subcommands.is_empty()
-            && positional_index == 0
-            && depth < MAX_SUBCOMMAND_DEPTH
-        {
+        if !active.subcommands.is_empty() && positional_index == 0 && depth < MAX_SUBCOMMAND_DEPTH {
             if let Some(sub) = find_subcommand(active, tok) {
                 active = sub.spec;
                 depth += 1;
@@ -431,8 +403,7 @@ fn push_prefixed_candidate<A: Allocator + Copy>(
         Some(g) => Some(String::try_from_str_in(g, alloc)?),
         None => None,
     };
-    out.try_push(Candidate { value: full_val, description: desc, group: grp })
-        .map_err(|r| r.why)
+    out.try_push(Candidate { value: full_val, description: desc, group: grp }).map_err(|r| r.why)
 }
 
 fn fill_value_plan<'a, A: Allocator + Copy>(
@@ -449,25 +420,14 @@ fn fill_value_plan<'a, A: Allocator + Copy>(
     for &comp in completers {
         match comp {
             ValueCompleter::Dynamic { kind } => {
-                plan.dynamic
-                    .try_push(DynamicNeed { kind, query: prefix, trigger_prefix: None })
-                    .map_err(|r| r.why)?;
+                plan.dynamic.try_push(DynamicNeed { kind, query: prefix, trigger_prefix: None }).map_err(|r| r.why)?;
             }
             ValueCompleter::Prefixed { prefix: trig, kind } => {
                 if let Some(query) = prefix.strip_prefix(trig) {
                     matched_prefixed = true;
-                    plan.dynamic
-                        .try_push(DynamicNeed { kind, query, trigger_prefix: Some(trig) })
-                        .map_err(|r| r.why)?;
+                    plan.dynamic.try_push(DynamicNeed { kind, query, trigger_prefix: Some(trig) }).map_err(|r| r.why)?;
                 } else if !prefix.is_empty() && trig.starts_with(prefix) {
-                    push_prefixed_candidate(
-                        &mut plan.static_candidates,
-                        inline_flag,
-                        trig,
-                        kind,
-                        None,
-                        alloc,
-                    )?;
+                    push_prefixed_candidate(&mut plan.static_candidates, inline_flag, trig, kind, None, alloc)?;
                 }
             }
         }
@@ -476,14 +436,7 @@ fn fill_value_plan<'a, A: Allocator + Copy>(
     if !matched_prefixed {
         for pv in possible_values {
             if !pv.hidden && pv.name.starts_with(prefix) {
-                push_prefixed_candidate(
-                    &mut plan.static_candidates,
-                    inline_flag,
-                    pv.name,
-                    pv.help,
-                    None,
-                    alloc,
-                )?;
+                push_prefixed_candidate(&mut plan.static_candidates, inline_flag, pv.name, pv.help, None, alloc)?;
             }
         }
         plan.value_hint = value_hint;
@@ -512,8 +465,7 @@ fn push_flag_candidates<A: Allocator + Copy>(
             scratch.try_push_str("--")?;
             scratch.try_push_str(f.long)?;
             if scratch.as_str().starts_with(prefix) {
-                out.try_push(Candidate::with_group_in(scratch.as_str(), f.help, "flags", alloc)?)
-                    .map_err(|r| r.why)?;
+                out.try_push(Candidate::with_group_in(scratch.as_str(), f.help, "flags", alloc)?).map_err(|r| r.why)?;
             }
         }
         for o in cmd.opts {
@@ -524,20 +476,14 @@ fn push_flag_candidates<A: Allocator + Copy>(
             scratch.try_push_str("--")?;
             scratch.try_push_str(o.long)?;
             if scratch.as_str().starts_with(prefix) {
-                out.try_push(Candidate::with_group_in(scratch.as_str(), o.help, "options", alloc)?)
-                    .map_err(|r| r.why)?;
+                out.try_push(Candidate::with_group_in(scratch.as_str(), o.help, "options", alloc)?).map_err(|r| r.why)?;
             }
         }
         if !has_long(cmd, "help") && "--help".starts_with(prefix) {
-            out.try_push(Candidate::with_group_in("--help", "Print help", "flags", alloc)?)
-                .map_err(|r| r.why)?;
+            out.try_push(Candidate::with_group_in("--help", "Print help", "flags", alloc)?).map_err(|r| r.why)?;
         }
-        if cmd.version.is_some()
-            && !has_long(cmd, "version")
-            && "--version".starts_with(prefix)
-        {
-            out.try_push(Candidate::with_group_in("--version", "Print version", "flags", alloc)?)
-                .map_err(|r| r.why)?;
+        if cmd.version.is_some() && !has_long(cmd, "version") && "--version".starts_with(prefix) {
+            out.try_push(Candidate::with_group_in("--version", "Print version", "flags", alloc)?).map_err(|r| r.why)?;
         }
     }
 
@@ -551,13 +497,8 @@ fn push_flag_candidates<A: Allocator + Copy>(
                 scratch.try_push('-')?;
                 scratch.try_push(ch)?;
                 if scratch.as_str().starts_with(prefix) {
-                    out.try_push(Candidate::with_group_in(
-                        scratch.as_str(),
-                        f.help,
-                        "flags",
-                        alloc,
-                    )?)
-                    .map_err(|r| r.why)?;
+                    out.try_push(Candidate::with_group_in(scratch.as_str(), f.help, "flags", alloc)?)
+                        .map_err(|r| r.why)?;
                 }
             }
         }
@@ -570,27 +511,16 @@ fn push_flag_candidates<A: Allocator + Copy>(
                 scratch.try_push('-')?;
                 scratch.try_push(ch)?;
                 if scratch.as_str().starts_with(prefix) {
-                    out.try_push(Candidate::with_group_in(
-                        scratch.as_str(),
-                        o.help,
-                        "options",
-                        alloc,
-                    )?)
-                    .map_err(|r| r.why)?;
+                    out.try_push(Candidate::with_group_in(scratch.as_str(), o.help, "options", alloc)?)
+                        .map_err(|r| r.why)?;
                 }
             }
         }
         if !has_long(cmd, "help") && !has_short(cmd, 'h') && "-h".starts_with(prefix) {
-            out.try_push(Candidate::with_group_in("-h", "Print help", "flags", alloc)?)
-                .map_err(|r| r.why)?;
+            out.try_push(Candidate::with_group_in("-h", "Print help", "flags", alloc)?).map_err(|r| r.why)?;
         }
-        if cmd.version.is_some()
-            && !has_long(cmd, "version")
-            && !has_short(cmd, 'V')
-            && "-V".starts_with(prefix)
-        {
-            out.try_push(Candidate::with_group_in("-V", "Print version", "flags", alloc)?)
-                .map_err(|r| r.why)?;
+        if cmd.version.is_some() && !has_long(cmd, "version") && !has_short(cmd, 'V') && "-V".starts_with(prefix) {
+            out.try_push(Candidate::with_group_in("-V", "Print version", "flags", alloc)?).map_err(|r| r.why)?;
         }
     }
 
@@ -604,11 +534,8 @@ pub fn plan_completions_in<'a, A: Allocator + Copy>(
     cursor_index: usize,
     alloc: A,
 ) -> Result<CompletePlan<'a, A>, AllocFailure> {
-    let mut plan = CompletePlan {
-        static_candidates: Vec::new_in(alloc),
-        dynamic: Vec::new_in(alloc),
-        value_hint: ValueHint::Any,
-    };
+    let mut plan =
+        CompletePlan { static_candidates: Vec::new_in(alloc), dynamic: Vec::new_in(alloc), value_hint: ValueHint::Any };
 
     let target = resolve_complete_target(root, words, cursor_index);
     match target {
@@ -622,39 +549,21 @@ pub fn plan_completions_in<'a, A: Allocator + Copy>(
                 }
                 if sub.name.starts_with(prefix) {
                     plan.static_candidates
-                        .try_push(Candidate::with_group_in(
-                            sub.name,
-                            sub.about,
-                            "commands",
-                            alloc,
-                        )?)
+                        .try_push(Candidate::with_group_in(sub.name, sub.about, "commands", alloc)?)
                         .map_err(|r| r.why)?;
                 }
                 if !prefix.is_empty() {
                     for &alias in sub.aliases {
                         if alias.starts_with(prefix) {
                             plan.static_candidates
-                                .try_push(Candidate::with_group_in(
-                                    alias,
-                                    sub.about,
-                                    "commands",
-                                    alloc,
-                                )?)
+                                .try_push(Candidate::with_group_in(alias, sub.about, "commands", alloc)?)
                                 .map_err(|r| r.why)?;
                         }
                     }
                 }
             }
             if let Some(pos) = positional_spec_at(command, 0) {
-                fill_value_plan(
-                    pos.possible_values,
-                    pos.completers,
-                    pos.value_hint,
-                    prefix,
-                    None,
-                    &mut plan,
-                    alloc,
-                )?;
+                fill_value_plan(pos.possible_values, pos.completers, pos.value_hint, prefix, None, &mut plan, alloc)?;
             }
         }
         CompleteTarget::OptValue { opt, prefix, inline_flag, .. } => {
@@ -670,15 +579,7 @@ pub fn plan_completions_in<'a, A: Allocator + Copy>(
         }
         CompleteTarget::Positional { positional, prefix, .. } => {
             if let Some(pos) = positional {
-                fill_value_plan(
-                    pos.possible_values,
-                    pos.completers,
-                    pos.value_hint,
-                    prefix,
-                    None,
-                    &mut plan,
-                    alloc,
-                )?;
+                fill_value_plan(pos.possible_values, pos.completers, pos.value_hint, prefix, None, &mut plan, alloc)?;
             }
         }
     }
@@ -690,10 +591,7 @@ pub fn plan_completions_in<'a, A: Allocator + Copy>(
 ///
 /// Preserves an empty trailing token whenever `line` ends in unescaped whitespace so the final
 /// index points at the new word being completed (for example `"blaze run "` -> `["blaze", "run", ""]`).
-pub fn split_command_line_in<A: Allocator + Copy>(
-    line: &str,
-    alloc: A,
-) -> Result<Vec<String<A>, A>, AllocFailure> {
+pub fn split_command_line_in<A: Allocator + Copy>(line: &str, alloc: A) -> Result<Vec<String<A>, A>, AllocFailure> {
     let mut out = Vec::new_in(alloc);
     if line.is_empty() {
         return Ok(out);
@@ -835,11 +733,7 @@ pub fn format_candidates_in<A: Allocator + Copy>(
 // ---------------------------------------------------------------------------
 
 /// Render a full completion script for `root` targeting `shell` directly into `out`.
-pub fn render_completions_into<W: fmt::Write>(
-    root: &CommandSpec<'_>,
-    shell: Shell,
-    out: &mut W,
-) -> fmt::Result {
+pub fn render_completions_into<W: fmt::Write>(root: &CommandSpec<'_>, shell: Shell, out: &mut W) -> fmt::Result {
     match shell {
         Shell::Fish => render_fish(root, out),
         Shell::Nushell => render_nushell(root, out),
@@ -1003,10 +897,7 @@ fn write_fish_condition<W: fmt::Write>(
     out.write_char('\'')
 }
 
-fn write_fish_possible_values<W: fmt::Write>(
-    values: &[PossibleValue<'_>],
-    out: &mut W,
-) -> fmt::Result {
+fn write_fish_possible_values<W: fmt::Write>(values: &[PossibleValue<'_>], out: &mut W) -> fmt::Result {
     out.write_str(" -a '")?;
     let mut first = true;
     for pv in values {
@@ -1204,18 +1095,14 @@ fn render_fish<W: fmt::Write>(root: &CommandSpec<'_>, out: &mut W) -> fmt::Resul
     out.write_str("    set -l tokens (commandline -opc)\n")?;
     out.write_str("    set -l current (commandline -ct)\n")?;
     out.write_str("    set -l idx (count $tokens)\n")?;
-    writeln!(
-        out,
-        "    command {bin} __complete --shell fish --index $idx -- $tokens $current 2>/dev/null"
-    )?;
+    writeln!(out, "    command {bin} __complete --shell fish --index $idx -- $tokens $current 2>/dev/null")?;
     out.write_str("end\n\n")?;
 
     let mut stack: [Option<(&CommandSpec<'_>, usize)>; TREE_STACK_CAP] = [None; TREE_STACK_CAP];
     let mut path_buf: [&SubcommandSpec<'_>; TREE_STACK_CAP] = {
         // Placeholder array overwritten before slicing to `path_len`.
         const DUMMY_CMD: CommandSpec<'static> = CommandSpec { name: "", .. };
-        const DUMMY_SUB: SubcommandSpec<'static> =
-            SubcommandSpec { name: "", spec: &DUMMY_CMD, .. };
+        const DUMMY_SUB: SubcommandSpec<'static> = SubcommandSpec { name: "", spec: &DUMMY_CMD, .. };
         [&DUMMY_SUB; TREE_STACK_CAP]
     };
 
@@ -1285,9 +1172,7 @@ fn collect_dynamic_kinds<'r, 'a: 'r>(
     let mut stack: [Option<(&'r CommandSpec<'a>, usize)>; TREE_STACK_CAP] = [None; TREE_STACK_CAP];
     let mut sp = 0usize;
 
-    let collect_cmd = |cmd: &CommandSpec<'a>,
-                       ks: &mut [Option<&'a str>; MAX_DYNAMIC_KINDS],
-                       n: &mut usize| {
+    let collect_cmd = |cmd: &CommandSpec<'a>, ks: &mut [Option<&'a str>; MAX_DYNAMIC_KINDS], n: &mut usize| {
         for o in cmd.opts {
             if o.hidden {
                 continue;
@@ -1403,9 +1288,7 @@ fn write_nu_type<W: fmt::Write>(
     } else {
         match value_hint {
             ValueHint::DirPath => out.write_str("directory"),
-            ValueHint::FilePath | ValueHint::AnyPath | ValueHint::ExecutablePath => {
-                out.write_str("path")
-            }
+            ValueHint::FilePath | ValueHint::AnyPath | ValueHint::ExecutablePath => out.write_str("path"),
             ValueHint::Any
             | ValueHint::CommandName
             | ValueHint::Url
@@ -1458,15 +1341,7 @@ fn write_nu_extern<W: fmt::Write>(
             write!(out, "(-{ch})")?;
         }
         out.write_str(": ")?;
-        write_nu_type(
-            bin,
-            canonical_path,
-            o.long,
-            o.completers,
-            o.possible_values,
-            o.value_hint,
-            out,
-        )?;
+        write_nu_type(bin, canonical_path, o.long, o.completers, o.possible_values, o.value_hint, out)?;
         if !o.help.is_empty() {
             out.write_str(" # ")?;
             write_sanitized_field(o.help, out)?;
@@ -1499,15 +1374,7 @@ fn write_nu_extern<W: fmt::Write>(
             out.write_char('?')?;
         }
         out.write_str(": ")?;
-        write_nu_type(
-            bin,
-            canonical_path,
-            pos.name,
-            pos.completers,
-            pos.possible_values,
-            pos.value_hint,
-            out,
-        )?;
+        write_nu_type(bin, canonical_path, pos.name, pos.completers, pos.possible_values, pos.value_hint, out)?;
         if !pos.help.is_empty() {
             out.write_str(" # ")?;
             write_sanitized_field(pos.help, out)?;
@@ -1784,15 +1651,7 @@ fn render_bash_command_branch<W: fmt::Write>(
                 write!(out, "-{ch}|")?;
             }
             writeln!(out, "--{})", o.long)?;
-            write_bash_value_action(
-                bin,
-                o.possible_values,
-                o.completers,
-                o.value_hint,
-                "cur",
-                None,
-                out,
-            )?;
+            write_bash_value_action(bin, o.possible_values, o.completers, o.value_hint, "cur", None, out)?;
             out.write_str("                    _")?;
             write_ident(bin, out)?;
             out.write_str("_trim_colon_prefix\n")?;
@@ -2187,9 +2046,7 @@ fn write_zsh_action<W: fmt::Write>(
     } else {
         match value_hint {
             ValueHint::DirPath => out.write_str(":_path_files -/"),
-            ValueHint::FilePath | ValueHint::AnyPath | ValueHint::ExecutablePath => {
-                out.write_str(":_files")
-            }
+            ValueHint::FilePath | ValueHint::AnyPath | ValueHint::ExecutablePath => out.write_str(":_files"),
             ValueHint::CommandName => out.write_str(":_command_names"),
             ValueHint::Host => out.write_str(":_hosts"),
             ValueHint::Username => out.write_str(":_users"),
@@ -2199,12 +2056,7 @@ fn write_zsh_action<W: fmt::Write>(
     }
 }
 
-fn render_zsh_command_fn<W: fmt::Write>(
-    bin: &str,
-    path: &[&str],
-    cmd: &CommandSpec<'_>,
-    out: &mut W,
-) -> fmt::Result {
+fn render_zsh_command_fn<W: fmt::Write>(bin: &str, path: &[&str], cmd: &CommandSpec<'_>, out: &mut W) -> fmt::Result {
     write_zsh_fn_name(path, out)?;
     out.write_str("() {\n")?;
     let has_subs = has_visible_subcommands(cmd);
@@ -2318,14 +2170,7 @@ fn render_zsh_command_fn<W: fmt::Write>(
             }
             out.write_char(':')?;
             write_zsh_sq_desc(pos.name, out)?;
-            write_zsh_action(
-                bin,
-                pos.name,
-                pos.possible_values,
-                pos.completers,
-                pos.value_hint,
-                out,
-            )?;
+            write_zsh_action(bin, pos.name, pos.possible_values, pos.completers, pos.value_hint, out)?;
             out.write_str("' \\\n")?;
         }
         out.write_str("        && return 0\n")?;
@@ -2431,8 +2276,7 @@ mod tests {
         render_completions_in, resolve_complete_target, split_command_line_in,
     };
     use crate::{
-        CommandSpec, FlagSpec, OptSpec, PositionalSpec, PossibleValue, SubcommandSpec,
-        ValueCompleter, ValueHint,
+        CommandSpec, FlagSpec, OptSpec, PositionalSpec, PossibleValue, SubcommandSpec, ValueCompleter, ValueHint,
     };
 
     const RUN_SPEC: CommandSpec<'static> = CommandSpec {
@@ -2482,13 +2326,7 @@ mod tests {
         about: "Blaze Rust toolchain",
         version: Some("0.2.0"),
         flags: &[FlagSpec { long: "verbose", short: Some('v'), help: "Verbose logs", .. }],
-        subcommands: &[SubcommandSpec {
-            name: "run",
-            aliases: &["r"],
-            about: "Run a target",
-            spec: &RUN_SPEC,
-            ..
-        }],
+        subcommands: &[SubcommandSpec { name: "run", aliases: &["r"], about: "Run a target", spec: &RUN_SPEC, .. }],
         ..
     };
 
@@ -2562,45 +2400,36 @@ mod tests {
         assert!(sub_plan.static_candidates.iter().any(|c| c.value.as_str() == "run"));
 
         // Flag completion on subcommand via alias.
-        let flag_plan =
-            plan_completions_in(&APP_SPEC, &["blaze", "r", "--"], 2, h.alloc()).expect("flags");
+        let flag_plan = plan_completions_in(&APP_SPEC, &["blaze", "r", "--"], 2, h.alloc()).expect("flags");
         assert!(flag_plan.static_candidates.iter().any(|c| c.value.as_str() == "--release"));
         assert!(flag_plan.static_candidates.iter().any(|c| c.value.as_str() == "--package"));
         assert!(flag_plan.static_candidates.iter().any(|c| c.value.as_str() == "--help"));
 
         // Inline --color=a static possible values.
-        let pv_plan =
-            plan_completions_in(&APP_SPEC, &["blaze", "run", "--color=a"], 2, h.alloc()).expect("pv");
+        let pv_plan = plan_completions_in(&APP_SPEC, &["blaze", "run", "--color=a"], 2, h.alloc()).expect("pv");
         assert_eq!(pv_plan.static_candidates.len(), 2);
         assert_eq!(pv_plan.static_candidates[0].value.as_str(), "--color=auto");
         assert_eq!(pv_plan.static_candidates[1].value.as_str(), "--color=always");
 
         // Dynamic option completer (-p).
-        let dyn_plan =
-            plan_completions_in(&APP_SPEC, &["blaze", "run", "-p", "bl"], 3, h.alloc()).expect("dyn");
+        let dyn_plan = plan_completions_in(&APP_SPEC, &["blaze", "run", "-p", "bl"], 3, h.alloc()).expect("dyn");
         assert_eq!(
             dyn_plan.dynamic.as_slice(),
             &[DynamicNeed { kind: "workspace-package", query: "bl", trigger_prefix: None }]
         );
 
         // Prefixed completer: typing "git" suggests "github:" static candidate!
-        let hint_plan =
-            plan_completions_in(&APP_SPEC, &["blaze", "run", "git"], 2, h.alloc()).expect("hint");
+        let hint_plan = plan_completions_in(&APP_SPEC, &["blaze", "run", "git"], 2, h.alloc()).expect("hint");
         assert!(hint_plan.dynamic.is_empty());
         assert_eq!(hint_plan.static_candidates.len(), 1);
         assert_eq!(hint_plan.static_candidates[0].value.as_str(), "github:");
         assert_eq!(hint_plan.value_hint, ValueHint::FilePath);
 
         // Prefixed completer: typing "github:Burnt" emits DynamicNeed with stripped query!
-        let gh_plan = plan_completions_in(&APP_SPEC, &["blaze", "run", "github:Burnt"], 2, h.alloc())
-            .expect("gh");
+        let gh_plan = plan_completions_in(&APP_SPEC, &["blaze", "run", "github:Burnt"], 2, h.alloc()).expect("gh");
         assert_eq!(
             gh_plan.dynamic.as_slice(),
-            &[DynamicNeed {
-                kind: "github-repo",
-                query: "Burnt",
-                trigger_prefix: Some("github:"),
-            }]
+            &[DynamicNeed { kind: "github-repo", query: "Burnt", trigger_prefix: Some("github:") }]
         );
         assert_eq!(gh_plan.value_hint, ValueHint::Any);
 
@@ -2614,8 +2443,7 @@ mod tests {
     #[test]
     fn split_command_line_and_candidate_formatting() {
         let h = heap();
-        let toks =
-            split_command_line_in("blaze run 'my arg' \"two\\ words\" ", h.alloc()).expect("split");
+        let toks = split_command_line_in("blaze run 'my arg' \"two\\ words\" ", h.alloc()).expect("split");
         assert!(toks.iter().map(|s| s.as_str()).eq(["blaze", "run", "my arg", "two words", ""]));
 
         let cands = [
@@ -2634,8 +2462,8 @@ mod tests {
     fn property_split_and_plan_never_panic_on_arbitrary_command_lines() {
         let h = heap();
         const TOKENS: &[&str] = &[
-            "blaze", "run", "r", "-p", "--package", "--color=a", "--color", "-r", "--",
-            "git", "github:", "github:foo/bar", "'quoted arg'", "\"esc\\\"q\"", " ",
+            "blaze", "run", "r", "-p", "--package", "--color=a", "--color", "-r", "--", "git", "github:",
+            "github:foo/bar", "'quoted arg'", "\"esc\\\"q\"", " ",
         ];
         blaze_sim::check(blaze_sim::Config::cases(128), |tape| {
             const MAX_TOKENS: usize = 8;

@@ -27,13 +27,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![blaze::limit(io)]
-#![deny(
-    blaze::sans_io_core,
-    blaze::std_use,
-    blaze::implicit_allocator,
-    blaze::process_static,
-    blaze::as_cast
-)]
+#![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static, blaze::as_cast)]
 
 pub mod dealer;
 pub mod dkg;
@@ -50,18 +44,16 @@ use core::num::NonZeroU16;
 
 pub use dealer::{DealerKeygenOutput, trusted_dealer_keygen, trusted_dealer_split};
 pub use dkg::{
-    ProofOfKnowledge, Round1Package, Round1SecretPackage, Round2Package, Round2Packages,
-    Round2SecretPackage,
+    ProofOfKnowledge, Round1Package, Round1SecretPackage, Round2Package, Round2Packages, Round2SecretPackage,
 };
 pub use group::{GROUP_ORDER_L, GroupElement, Scalar, lagrange_coefficient};
 pub use hash::CONTEXT_STRING;
 pub use keys::{
-    KeyPackage, PublicKeyPackage, SigningShare, VerifiableSecretSharingCommitment, VerifyingShare,
-    VerifyingShareEntry,
+    KeyPackage, PublicKeyPackage, SigningShare, VerifiableSecretSharingCommitment, VerifyingShare, VerifyingShareEntry,
 };
 pub use signing::{
-    Signature, SignatureShare, SigningCommitments, SigningNonces, SigningPackage, aggregate,
-    commit, sign, verify_signature_share,
+    Signature, SignatureShare, SigningCommitments, SigningNonces, SigningPackage, aggregate, commit, sign,
+    verify_signature_share,
 };
 
 /// Maximum number of participants supported in a zero-allocation `#![no_std]` FROST group.
@@ -194,9 +186,7 @@ impl fmt::Display for FrostError {
                 f,
                 "FROST: invalid threshold parameters (min_signers={min_signers}, max_signers={max_signers}, max_supported={MAX_PARTICIPANTS})"
             ),
-            FrostError::ZeroParticipantId => {
-                f.write_str("FROST: participant identifier 0 is invalid")
-            }
+            FrostError::ZeroParticipantId => f.write_str("FROST: participant identifier 0 is invalid"),
             FrostError::DuplicateParticipant(id) => {
                 write!(f, "FROST: duplicate participant identifier {id}")
             }
@@ -218,9 +208,7 @@ impl fmt::Display for FrostError {
             FrostError::IdentityElement => {
                 f.write_str("FROST: identity element is forbidden in the FROST prime-order group")
             }
-            FrostError::SmallOrderElement => {
-                f.write_str("FROST: small-order Edwards25519 point is forbidden")
-            }
+            FrostError::SmallOrderElement => f.write_str("FROST: small-order Edwards25519 point is forbidden"),
             FrostError::NonPrimeOrderElement => {
                 f.write_str("FROST: mixed-order Edwards25519 point is not in the prime-order subgroup")
             }
@@ -229,38 +217,33 @@ impl fmt::Display for FrostError {
             }
             FrostError::ZeroSecret => f.write_str("FROST: secret scalar must be non-zero"),
             FrostError::ZeroNonce => f.write_str("FROST: signing nonce must be non-zero"),
-            FrostError::InvalidEntropy => f.write_str(
-                "FROST: signing entropy halves for hiding and binding nonces must be distinct",
-            ),
+            FrostError::InvalidEntropy => {
+                f.write_str("FROST: signing entropy halves for hiding and binding nonces must be distinct")
+            }
             FrostError::InvalidProofOfKnowledge { culprit } => {
                 write!(f, "FROST DKG: invalid Round 1 proof-of-knowledge from participant {culprit}")
             }
-            FrostError::InvalidVssCommitmentCount { sender, expected, actual } => write!(
-                f,
-                "FROST DKG: participant {sender} sent {actual} VSS commitments (expected {expected})"
-            ),
-            FrostError::InvalidVssShare { sender, recipient } => write!(
-                f,
-                "FROST DKG: Feldman VSS share from participant {sender} to {recipient} failed verification"
-            ),
-            FrostError::InvalidRound1PackageCount { expected, actual } => write!(
-                f,
-                "FROST DKG: expected {expected} Round 1 peer packages, got {actual}"
-            ),
-            FrostError::InvalidRound2PackageCount { expected, actual } => write!(
-                f,
-                "FROST DKG: expected {expected} Round 2 peer packages, got {actual}"
-            ),
-            FrostError::WrongRecipient { expected, actual } => write!(
-                f,
-                "FROST DKG: Round 2 package addressed to participant {actual}, expected {expected}"
-            ),
+            FrostError::InvalidVssCommitmentCount { sender, expected, actual } => {
+                write!(f, "FROST DKG: participant {sender} sent {actual} VSS commitments (expected {expected})")
+            }
+            FrostError::InvalidVssShare { sender, recipient } => {
+                write!(f, "FROST DKG: Feldman VSS share from participant {sender} to {recipient} failed verification")
+            }
+            FrostError::InvalidRound1PackageCount { expected, actual } => {
+                write!(f, "FROST DKG: expected {expected} Round 1 peer packages, got {actual}")
+            }
+            FrostError::InvalidRound2PackageCount { expected, actual } => {
+                write!(f, "FROST DKG: expected {expected} Round 2 peer packages, got {actual}")
+            }
+            FrostError::WrongRecipient { expected, actual } => {
+                write!(f, "FROST DKG: Round 2 package addressed to participant {actual}, expected {expected}")
+            }
             FrostError::MissingRound1Package(id) => {
                 write!(f, "FROST DKG: missing Round 1 package for participant {id}")
             }
-            FrostError::TranscriptMismatch => f.write_str(
-                "FROST DKG: Round 1 packages in part3 do not match the transcript verified in part2",
-            ),
+            FrostError::TranscriptMismatch => {
+                f.write_str("FROST DKG: Round 1 packages in part3 do not match the transcript verified in part2")
+            }
             FrostError::CommitmentMismatch(id) => {
                 write!(f, "FROST: signing commitment mismatch for participant {id}")
             }

@@ -58,13 +58,13 @@ mod written_tests;
 pub use document::{Document, Node};
 pub use plant::JsonPlant;
 pub use read::{Event, Item, Reader, Str, escape};
-pub use source::{Text, from_slice};
 pub use shape::{SampleError, ShapeBuilder, shape_in};
+pub use source::{Text, from_slice};
 pub use tree::read_in;
 pub use typed::{FromJsonError, from_slice_in};
 pub use write::{
-    Buffer, BytesAs, KeyOrder, StreamError, Style, Unwritable, WriteError, WriteOptions, Writer, to_string, to_string_in,
-    to_string_planted, to_string_pretty, write_into, write_string,
+    Buffer, BytesAs, KeyOrder, StreamError, Style, Unwritable, WriteError, WriteOptions, Writer, to_string,
+    to_string_in, to_string_planted, to_string_pretty, write_into, write_string,
 };
 
 /// What to do with a key an object already has.
@@ -104,12 +104,8 @@ impl Limits {
     /// What the crate ships with, for blaze's own inputs (agent requests, profiles,
     /// rustc-format diagnostics): 256 MiB, 128 deep, numbers of up to 100 bytes, duplicates
     /// refused.
-    pub const SHIPPED: Limits = Limits {
-        most_bytes: 256 << 20,
-        most_depth: 128,
-        most_number_len: 100,
-        duplicates: Duplicates::Refuse,
-    };
+    pub const SHIPPED: Limits =
+        Limits { most_bytes: 256 << 20, most_depth: 128, most_number_len: 100, duplicates: Duplicates::Refuse };
     /// The least legal value of each cap: what a simulation draws them down to.
     pub const SMALLEST: Limits =
         Limits { most_bytes: 1, most_depth: 1, most_number_len: 1, duplicates: Duplicates::Refuse };

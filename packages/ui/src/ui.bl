@@ -10,9 +10,8 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, BTreeSet, DropWith, Erased, String as OwnString};
 
 use crate::components::{
-    ActionTag, BadgeTone, CanvasBatch, ChildOrder, ComputedRect, Focusable, FrameStats,
-    Interactive, LabelText, ScrollOffset, SliderState, SubText, TextInputState, ToggleState,
-    TreeRowState, WidgetKind, register_ui_schema,
+    ActionTag, BadgeTone, CanvasBatch, ChildOrder, ComputedRect, Focusable, FrameStats, Interactive, LabelText,
+    ScrollOffset, SliderState, SubText, TextInputState, ToggleState, TreeRowState, WidgetKind, register_ui_schema,
 };
 use crate::dock::{DockTab, DockWorkspace};
 use crate::draw::DrawList;
@@ -23,8 +22,8 @@ use crate::layout::{LayoutEngine, is_layout_boundary};
 use crate::style::{Align, Direction, LayoutStyle, PaintStyle, Sizing, StylePrefabs};
 use crate::types::{Edges, Rect, Theme, ThemeKind};
 
-pub(crate) fn write_text(out: &mut String, args: core::fmt::Arguments<'_>) -> Result<(), UiError>
-using alloc: Alloc<'_> {
+pub(crate) fn write_text(out: &mut String, args: core::fmt::Arguments<'_>) -> Result<(), UiError> using alloc: Alloc<'_>
+{
     let mut writer = CapStringWriter::new(out, alloc);
     let result = core::fmt::write(&mut writer, args);
     writer.finish()?;
@@ -110,8 +109,7 @@ impl<'a, A: Allocator + Copy + 'static> DropWith<Alloc<'a>> for UiContext<'a, A>
 
 impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     /// Construct a fresh relational ECS UI context backed by explicit allocator `storage`.
-    pub fn new_in(storage: A) -> Result<Self, UiError>
-    using alloc: Alloc<'a> {
+    pub fn new_in(storage: A) -> Result<Self, UiError> using alloc: Alloc<'a> {
         let mut guarded = guard_in(World::new()?, alloc);
         let world = &mut guarded.0;
         register_ui_schema::<A>(world)?;
@@ -168,17 +166,12 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
 
     /// Mark `entity`'s layout dirty, bubbling up `ChildOf` ONLY to the nearest layout containment
     /// boundary (fixed dimensions or tree root).
-    pub fn mark_layout_dirty(&mut self, entity: Entity) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    pub fn mark_layout_dirty(&mut self, entity: Entity) -> Result<(), UiError> using alloc: Alloc<'a> {
         let mut cur = entity;
         let mut remaining = self.world.live_count();
         loop {
             remaining = remaining.checked_sub(1).ok_or(UiError::CapacityExceeded)?;
-            let style = self
-                .world
-                .get_inherited::<LayoutStyle>(cur)?
-                .copied()
-                .unwrap_or_default();
+            let style = self.world.get_inherited::<LayoutStyle>(cur)?.copied().unwrap_or_default();
             if cur == self.root || is_layout_boundary(style) {
                 break;
             }
@@ -197,14 +190,12 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Switch the active [`ThemeKind`] and cascade new [`PaintStyle`]s to every widget via `IsA`.
-    pub fn set_theme(&mut self, kind: ThemeKind) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    pub fn set_theme(&mut self, kind: ThemeKind) -> Result<(), UiError> using alloc: Alloc<'a> {
         self.apply_custom_theme(Theme::from_kind(kind))
     }
 
     /// Apply a custom modified [`Theme`] and cascade via `IsA`.
-    pub fn apply_custom_theme(&mut self, theme: Theme) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    pub fn apply_custom_theme(&mut self, theme: Theme) -> Result<(), UiError> using alloc: Alloc<'a> {
         if self.theme == theme {
             return Ok(());
         }
@@ -217,8 +208,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     /// Equality-guarded label update: returns `Ok(false)` in `< 1 µs` with **0 dirty work** if
     /// `text` matches the current `LabelText`; otherwise marks ONLY `entity` `DirtyPaint` when
     /// layout-contained (or nearest boundary `DirtyLayout` if `Auto`-sized).
-    pub fn set_label_text(&mut self, entity: Entity, text: &str) -> Result<bool, UiError>
-    using alloc: Alloc<'a> {
+    pub fn set_label_text(&mut self, entity: Entity, text: &str) -> Result<bool, UiError> using alloc: Alloc<'a> {
         if !self.world.is_alive(entity) {
             return Ok(false);
         }
@@ -240,8 +230,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         Ok(true)
     }
 
-    fn invalidate_text(&mut self, entity: Entity) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    fn invalidate_text(&mut self, entity: Entity) -> Result<(), UiError> using alloc: Alloc<'a> {
         if crate::layout::text_affects_layout(&self.world, entity)? {
             self.mark_layout_dirty(entity)
         } else {
@@ -250,8 +239,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Secondary text contributes to the intrinsic width of buttons and rows.
-    pub fn set_sub_text(&mut self, entity: Entity, text: &str) -> Result<bool, UiError>
-    using alloc: Alloc<'a> {
+    pub fn set_sub_text(&mut self, entity: Entity, text: &str) -> Result<bool, UiError> using alloc: Alloc<'a> {
         if !self.world.is_alive(entity) {
             return Ok(false);
         }
@@ -279,21 +267,16 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         entity: Entity,
         previous: Option<PaintStyle>,
         style: PaintStyle,
-    ) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<(), UiError> using alloc: Alloc<'a> {
         let resized = previous.map(|p| p.text_size) != Some(style.text_size);
         let clip_changed = previous.map_or(0.0, |p| p.radius) != style.radius
             && self.world.get_inherited::<LayoutStyle>(entity)?.map_or(false, |ls| ls.clip);
-        if resized || clip_changed {
-            self.mark_layout_dirty(entity)
-        } else {
-            self.mark_paint_dirty(entity)
-        }
+        if resized || clip_changed { self.mark_layout_dirty(entity) } else { self.mark_paint_dirty(entity) }
     }
 
     /// Apply a local override and invalidate only the affected layout or paint.
-    pub fn set_paint_style(&mut self, entity: Entity, style: PaintStyle) -> Result<bool, UiError>
-    using alloc: Alloc<'a> {
+    pub fn set_paint_style(&mut self, entity: Entity, style: PaintStyle) -> Result<bool, UiError> using alloc: Alloc<'a>
+    {
         if !style.is_finite() {
             return Err(UiError::InvalidEntity(entity));
         }
@@ -318,8 +301,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         let previous = self.world.get_inherited::<PaintStyle>(prefab)?.copied();
         // Dirty marking never changes IsA relations. Copy one handle at a time.
         for i in 0..self.world.isa_dependents_slice(prefab).len() {
-            let &dep = self.world.isa_dependents_slice(prefab).get(i)
-                .ok_or(UiError::InvalidEntity(prefab))?;
+            let &dep = self.world.isa_dependents_slice(prefab).get(i).ok_or(UiError::InvalidEntity(prefab))?;
             if self.world.get::<PaintStyle>(dep)?.is_none() {
                 self.invalidate_style(dep, previous, style)?;
             }
@@ -334,18 +316,13 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
 
     /// Create a fine-grained reactive [`Signal<T>`] owned by this UI context.
     #[inline]
-    pub fn signal<T: 'static>(&mut self, initial: T) -> Result<Signal<T>, UiError>
-    using alloc: Alloc<'a> {
+    pub fn signal<T: 'static>(&mut self, initial: T) -> Result<Signal<T>, UiError> using alloc: Alloc<'a> {
         Ok(self.reactive.signal(initial)?)
     }
 
     /// Equality-guarded write to a reactive [`Signal<T>`].
     #[inline]
-    pub fn set_signal<T: PartialEq + 'static>(
-        &mut self,
-        sig: Signal<T>,
-        value: T,
-    ) -> Result<bool, UiError>
+    pub fn set_signal<T: PartialEq + 'static>(&mut self, sig: Signal<T>, value: T) -> Result<bool, UiError>
     using alloc: Alloc<'a> {
         Ok(self.reactive.set(sig, value)?)
     }
@@ -401,13 +378,11 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         self.attach_binding(entity, BindingMemo::BadgeTone(memo))
     }
 
-    fn attach_binding(&mut self, entity: Entity, memo: BindingMemo<A>) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    fn attach_binding(&mut self, entity: Entity, memo: BindingMemo<A>) -> Result<(), UiError> using alloc: Alloc<'a> {
         let mut scratch = String::new();
         let storage = Erased::new(self.alloc);
         let reserved = with alloc = storage.handle() { self.bindings.try_reserve(1) };
-        let result = reserved.map_err(UiError::Alloc)
-            .and_then(|()| self.apply_binding(entity, memo, &mut scratch));
+        let result = reserved.map_err(UiError::Alloc).and_then(|()| self.apply_binding(entity, memo, &mut scratch));
         scratch.drop_with(alloc);
         if let Err(err) = result {
             self.reactive.dispose(memo.node_id());
@@ -424,12 +399,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         Ok(())
     }
 
-    fn apply_binding(
-        &mut self,
-        entity: Entity,
-        memo: BindingMemo<A>,
-        scratch: &mut String,
-    ) -> Result<(), UiError>
+    fn apply_binding(&mut self, entity: Entity, memo: BindingMemo<A>, scratch: &mut String) -> Result<(), UiError>
     using alloc: Alloc<'a> {
         if !self.world.is_alive(entity) {
             return Err(UiError::InvalidEntity(entity));
@@ -465,8 +435,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Flush all dirty reactive holes into ECS components, returning how many memo evaluations ran.
-    pub fn flush_reactive(&mut self) -> Result<u32, UiError>
-    using alloc: Alloc<'a> {
+    pub fn flush_reactive(&mut self) -> Result<u32, UiError> using alloc: Alloc<'a> {
         let before = self.reactive.memo_evals;
         let _ = self.reactive.flush()?;
         let cur_epoch = self.reactive.epoch();
@@ -500,8 +469,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     // =========================================================================
 
     /// Remove all `ChildOf` children of `parent` (cascading despawn cleanly).
-    pub fn clear_children(&mut self, parent: Entity) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    pub fn clear_children(&mut self, parent: Entity) -> Result<(), UiError> using alloc: Alloc<'a> {
         let children = blaze_ecs::guarded::guard(self.world.children_of(parent)?, alloc);
         let children = &children.0;
         if !children.is_empty() {
@@ -523,8 +491,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         kind: WidgetKind,
         layout: LayoutStyle,
         style_prefab: Option<Entity>,
-    ) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<Entity, UiError> using alloc: Alloc<'a> {
         let ord = ChildOrder(self.next_order);
         self.next_order = self.next_order.checked_add(1).ok_or(UiError::CapacityExceeded)?;
         let e = spawn_ordered(&mut self.world, name, ord.0)?;
@@ -543,15 +510,10 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Spawn a floating root-free pane container meant to live inside a [`DockWorkspace`] tab.
-    pub fn spawn_pane_root(&mut self, name: &str, scrollable: bool) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    pub fn spawn_pane_root(&mut self, name: &str, scrollable: bool) -> Result<Entity, UiError> using alloc: Alloc<'a> {
         let e = self.world.spawn_named(name)?;
         self.world.set_copy(e, WidgetKind::Panel)?;
-        let mut ls = LayoutStyle::column()
-            .fill()
-            .pad(Edges::all(8.0))
-            .gap(6.0)
-            .clip(true);
+        let mut ls = LayoutStyle::column().fill().pad(Edges::all(8.0)).gap(6.0).clip(true);
         if scrollable {
             ls = ls.scrollable(true);
             self.world.set_copy(e, ScrollOffset::default())?;
@@ -562,12 +524,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Spawn a styled card container inheriting `Style::Card` via `IsA`.
-    pub fn spawn_card(
-        &mut self,
-        parent: Entity,
-        name: &str,
-        layout: LayoutStyle,
-    ) -> Result<Entity, UiError>
+    pub fn spawn_card(&mut self, parent: Entity, name: &str, layout: LayoutStyle) -> Result<Entity, UiError>
     using alloc: Alloc<'a> {
         self.spawn_container(parent, name, WidgetKind::Card, layout, Some(self.prefabs.card))
     }
@@ -585,13 +542,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Spawn a text label widget.
-    pub fn spawn_label(
-        &mut self,
-        parent: Entity,
-        name: &str,
-        text: &str,
-        muted: bool,
-    ) -> Result<Entity, UiError>
+    pub fn spawn_label(&mut self, parent: Entity, name: &str, text: &str, muted: bool) -> Result<Entity, UiError>
     using alloc: Alloc<'a> {
         let e = self.spawn_container(parent, name, WidgetKind::Label, LayoutStyle::row(), None)?;
         let mut s = OwnString::new_in(self.alloc);
@@ -614,8 +565,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         text: &str,
         width: f32,
         height: f32,
-    ) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<Entity, UiError> using alloc: Alloc<'a> {
         let ls = LayoutStyle::row().width(Sizing::Fixed(width)).height(Sizing::Fixed(height));
         let e = self.spawn_container(parent, name, WidgetKind::Label, ls, None)?;
         let mut s = OwnString::new_in(self.alloc);
@@ -625,13 +575,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Spawn a semantic status badge pill.
-    pub fn spawn_badge(
-        &mut self,
-        parent: Entity,
-        name: &str,
-        text: &str,
-        tone: BadgeTone,
-    ) -> Result<Entity, UiError>
+    pub fn spawn_badge(&mut self, parent: Entity, name: &str, text: &str, tone: BadgeTone) -> Result<Entity, UiError>
     using alloc: Alloc<'a> {
         let ls = LayoutStyle::row().height(Sizing::Fixed(20.0));
         let e = self.spawn_container(parent, name, WidgetKind::Badge, ls, Some(self.prefabs.button))?;
@@ -650,8 +594,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         label: &str,
         action: u32,
         primary: bool,
-    ) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<Entity, UiError> using alloc: Alloc<'a> {
         let prefab = if primary { self.prefabs.button_primary } else { self.prefabs.button };
         let ls = LayoutStyle::row().height(Sizing::Fixed(24.0));
         let e = self.spawn_container(parent, name, WidgetKind::Button, ls, Some(prefab))?;
@@ -672,8 +615,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         label: &str,
         checked: bool,
         action: u32,
-    ) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<Entity, UiError> using alloc: Alloc<'a> {
         let ls = LayoutStyle::row().width(Sizing::FILL).height(Sizing::Fixed(26.0));
         let e = self.spawn_container(parent, name, WidgetKind::Toggle, ls, Some(self.prefabs.row))?;
         let mut s = OwnString::new_in(self.alloc);
@@ -694,8 +636,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         label: &str,
         state: SliderState,
         action: u32,
-    ) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<Entity, UiError> using alloc: Alloc<'a> {
         let ls = LayoutStyle::row().width(Sizing::FILL).height(Sizing::Fixed(26.0));
         let e = self.spawn_container(parent, name, WidgetKind::Slider, ls, Some(self.prefabs.row))?;
         let mut s = OwnString::new_in(self.alloc);
@@ -716,8 +657,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         initial: &str,
         placeholder: &str,
         action: u32,
-    ) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<Entity, UiError> using alloc: Alloc<'a> {
         let ls = LayoutStyle::row().width(Sizing::FILL).height(Sizing::Fixed(26.0));
         let e = self.spawn_container(parent, name, WidgetKind::TextInput, ls, Some(self.prefabs.input))?;
         let mut text = OwnString::new_in(self.alloc);
@@ -741,8 +681,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         sub: &str,
         row_state: TreeRowState,
         action: u32,
-    ) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<Entity, UiError> using alloc: Alloc<'a> {
         let ls = LayoutStyle::row().width(Sizing::FILL).height(Sizing::Fixed(22.0));
         let e = self.spawn_container(parent, name, WidgetKind::TreeRow, ls, Some(self.prefabs.row))?;
         let mut s = OwnString::new_in(self.alloc);
@@ -760,13 +699,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Spawn a key-value inspector property row.
-    pub fn spawn_property_row(
-        &mut self,
-        parent: Entity,
-        name: &str,
-        key: &str,
-        val: &str,
-    ) -> Result<Entity, UiError>
+    pub fn spawn_property_row(&mut self, parent: Entity, name: &str, key: &str, val: &str) -> Result<Entity, UiError>
     using alloc: Alloc<'a> {
         let ls = LayoutStyle::row().width(Sizing::FILL).height(Sizing::Fixed(22.0));
         let e = self.spawn_container(parent, name, WidgetKind::PropertyRow, ls, Some(self.prefabs.row))?;
@@ -791,8 +724,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Spawn a horizontal flex spacer (`dir = Row`, `width = Fill`) to push subsequent items right.
-    pub fn spawn_spacer(&mut self, parent: Entity) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    pub fn spawn_spacer(&mut self, parent: Entity) -> Result<Entity, UiError> using alloc: Alloc<'a> {
         let ls = LayoutStyle {
             dir: Direction::Row,
             width: Sizing::FILL,
@@ -803,15 +735,8 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Feed a sans-IO [`InputEvent`] into the UI state machine.
-    pub fn handle_input(&mut self, ev: InputEvent) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
-        self.input.handle_event(
-            &mut self.world,
-            self.layout.paint_order.as_slice(),
-            &self.draw,
-            &mut self.dock,
-            ev,
-        )?;
+    pub fn handle_input(&mut self, ev: InputEvent) -> Result<(), UiError> using alloc: Alloc<'a> {
+        self.input.handle_event(&mut self.world, self.layout.paint_order.as_slice(), &self.draw, &mut self.dock, ev)?;
         for &e in self.input.dirty_paint.as_slice() {
             self.dirty_paint.try_insert(e).map_err(|r| UiError::Alloc(r.why))?;
         }
@@ -824,8 +749,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Drain all semantic [`UiEvent`]s produced since the last call.
-    pub fn drain_events(&mut self, out: &mut Vec<UiEvent>) -> Result<(), UiError>
-    using alloc: Alloc<'_> {
+    pub fn drain_events(&mut self, out: &mut Vec<UiEvent>) -> Result<(), UiError> using alloc: Alloc<'_> {
         out.try_reserve(self.input.events.len().saturating_sub(out.len()))?;
         out.clear();
         out.try_extend_from_slice(self.input.events.as_slice())?;
@@ -849,8 +773,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         &mut self,
         input: crate::draw::ViewportInput,
         dock_bounds: Option<Rect>,
-    ) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<(), UiError> using alloc: Alloc<'a> {
         let time = input.time;
         let viewport = crate::draw::checked_viewport(input)?;
         if dock_bounds.map_or(false, |bounds| !bounds.is_valid()) {
@@ -860,9 +783,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
 
         // Check if a focused TextInput needs blinking caret paint update.
         if let Some(foc) = self.input.focused {
-            if self.world.is_alive(foc)
-                && self.world.get::<WidgetKind>(foc)? == Some(&WidgetKind::TextInput)
-            {
+            if self.world.is_alive(foc) && self.world.get::<WidgetKind>(foc)? == Some(&WidgetKind::TextInput) {
                 self.mark_paint_dirty(foc)?;
             }
         }
@@ -918,13 +839,8 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
                     // A failed pass may already have appended clips. Keep the rebuild
                     // pending until the localized pass is known to be patchable.
                     self.full_layout_dirty = true;
-                    let n = self.layout.compute_with_clip(
-                        &mut self.world,
-                        boundary,
-                        cr.rect,
-                        cr.clip_id,
-                        &mut self.draw,
-                    )?;
+                    let n =
+                        self.layout.compute_with_clip(&mut self.world, boundary, cr.rect, cr.clip_id, &mut self.draw)?;
                     // Incremental patches upload only instances. Rebuild before any instance
                     // can reference an appended clip, reclaiming obsolete clips as well.
                     if self.draw.clips.len() != uploaded_clips {
@@ -967,14 +883,12 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
                 if !overflowed {
                     self.full_extract_dirty = false;
                     self.dirty_paint.clear();
-                    let r_p = u32::try_from(
-                        self.draw.rect_patches.len().saturating_add(self.draw.ov_rect_patches.len()),
-                    )
-                    .unwrap_or(u32::MAX);
-                    let g_p = u32::try_from(
-                        self.draw.glyph_patches.len().saturating_add(self.draw.ov_glyph_patches.len()),
-                    )
-                    .unwrap_or(u32::MAX);
+                    let r_p =
+                        u32::try_from(self.draw.rect_patches.len().saturating_add(self.draw.ov_rect_patches.len()))
+                            .unwrap_or(u32::MAX);
+                    let g_p =
+                        u32::try_from(self.draw.glyph_patches.len().saturating_add(self.draw.ov_glyph_patches.len()))
+                            .unwrap_or(u32::MAX);
                     self.last_stats = FrameStats {
                         full_layout: false,
                         full_extract: false,
@@ -1001,12 +915,8 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         let mut total_layout: u32 = 0;
         let mut total_paint: u32 = 0;
 
-        total_layout = total_layout.saturating_add(self.layout.compute(
-            &mut self.world,
-            self.root,
-            vp,
-            &mut self.draw,
-        )?);
+        total_layout =
+            total_layout.saturating_add(self.layout.compute(&mut self.world, self.root, vp, &mut self.draw)?);
         total_paint = total_paint.saturating_add(extract_entities(
             &mut self.world,
             self.layout.paint_order.as_slice(),

@@ -6,9 +6,7 @@ use alloc::vec::Vec as StdVec;
 use crate::page::Wide;
 use crate::screen::ProtectedMode;
 use crate::terminal::{Effect, Mode, Which};
-use crate::test_support::{
-    Case, all_text, cell, cursor, fed, history_text, replies, run_cases, term, text, wide_at,
-};
+use crate::test_support::{Case, all_text, cell, cursor, fed, history_text, replies, run_cases, term, text, wide_at};
 
 #[test]
 fn independently_grown_alternate_bounds_damage_and_preserves_lost_pins_on_restore() {
@@ -47,8 +45,7 @@ fn invalid_cursor_refuses_feed_before_moving_or_printing() {
 fn pwd_rejects_oversized_and_nul_paths_without_replacing_directory() {
     let mut options = crate::test_support::opts(4, 2);
     options.caps.pwd = 24;
-    let mut t = crate::terminal::Terminal::new_in(options, crate::test_support::heap())
-        .expect("the test heap");
+    let mut t = crate::terminal::Terminal::new_in(options, crate::test_support::heap()).expect("the test heap");
     t.set_pwd(b"/keep");
     t.feed(b"\x1b]7;file://localhost/too-long\x07");
     t.feed(b"\x1b]7;file://localhost/a%00b\x07");
@@ -1327,10 +1324,7 @@ fn status_line_discards_prints() {
 fn effects() {
     let mut t = fed(10, 2, b"\x07\x1b[?2026h\x1b[?2026l");
     let e: StdVec<Effect> = t.take_effects().as_slice().to_vec();
-    assert_eq!(
-        e,
-        [Effect::Bell, Effect::SynchronizedOutput(true), Effect::SynchronizedOutput(false)]
-    );
+    assert_eq!(e, [Effect::Bell, Effect::SynchronizedOutput(true), Effect::SynchronizedOutput(false)]);
 }
 
 #[test]
@@ -1497,11 +1491,7 @@ fn narrowing_a_grapheme_uses_the_lead_to_locate_its_tail() {
 
     // The new right margin bisects a wide pair. With wrapping off, VS15
     // attaches to the lead under the cursor, zero columns to its left.
-    let t = fed(
-        4,
-        2,
-        "\x1b[?2027hA\u{2614}\x1b[?69h\x1b[1;2s\x1b[?7l\x1b[1;2H\u{FE0E}".as_bytes(),
-    );
+    let t = fed(4, 2, "\x1b[?2027hA\u{2614}\x1b[?69h\x1b[1;2s\x1b[?7l\x1b[1;2H\u{FE0E}".as_bytes());
     assert_eq!(wide_at(&t, 1, 0), Wide::Narrow);
     assert_eq!(wide_at(&t, 2, 0), Wide::Narrow);
     assert_eq!(cursor(&t), (1, 0));

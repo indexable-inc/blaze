@@ -13,8 +13,8 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::SiteGenError;
 use crate::schema::{
-    Block, Brand, Cites, Description, Icon, InGroup, NavGroup, NavItem, NavLink,
-    PageRoute, PageTag, RefEntry, RfcTag, Served, Status, StatusKind, TabTitle, Title,
+    Block, Brand, Cites, Description, Icon, InGroup, NavGroup, NavItem, NavLink, PageRoute, PageTag, RefEntry, RfcTag,
+    Served, Status, StatusKind, TabTitle, Title,
 };
 
 pub use refs_film::ALL_REFS;
@@ -69,11 +69,7 @@ impl<'a> SiteWorld<'a> {
 }
 
 /// Helper: spawn a block child attached via Flecs 4.2 `Parent` storage (`world.set_parent`).
-pub(crate) fn add_block<'a>(
-    w: &mut World<'a>,
-    parent: Entity,
-    block: Block,
-) -> Result<Entity, EcsError>
+pub(crate) fn add_block<'a>(w: &mut World<'a>, parent: Entity, block: Block) -> Result<Entity, EcsError>
 using alloc: Alloc<'a> {
     let e = w.spawn()?;
     w.set_parent(e, parent)?;
@@ -87,8 +83,7 @@ pub(crate) fn cite_keys<'a>(
     refs_root: Entity,
     block_entity: Entity,
     keys: &[&str],
-) -> Result<(), SiteGenError>
-using alloc: Alloc<'a> {
+) -> Result<(), SiteGenError> using alloc: Alloc<'a> {
     for &key in keys {
         let mut found = None;
         for &child in w.parent_children_slice(refs_root) {
@@ -107,8 +102,7 @@ using alloc: Alloc<'a> {
 
 /// Construct the complete Blaze site `World` using `blaze-ecs` `Parent` hierarchy, prefabs,
 /// and typed relations.
-pub fn build_site_world<'a>() -> Result<SiteWorld<'a>, SiteGenError>
-using alloc: Alloc<'a> {
+pub fn build_site_world<'a>() -> Result<SiteWorld<'a>, SiteGenError> using alloc: Alloc<'a> {
     fn release_world<'a>(#[blaze::consumes] (world, alloc): (World<'a>, Alloc<'a>)) {
         world.drop_with(alloc);
     }
@@ -156,12 +150,7 @@ using alloc: Alloc<'a> {
     w.set(site_root, Served { origin: "https://ix.dev", base: "/blaze" })?;
     w.set(
         site_root,
-        Brand {
-            dark: "/brand/lockup-dark.png",
-            light: "/brand/lockup-light.png",
-            width: 56,
-            height: 16,
-        },
+        Brand { dark: "/brand/lockup-dark.png", light: "/brand/lockup-light.png", width: 56, height: 16 },
     )?;
 
     let nav_root = w.spawn_named("nav")?;
@@ -171,14 +160,7 @@ using alloc: Alloc<'a> {
     w.set(nav_reference, Icon { name: "books" })?;
     let nav_github = w.spawn_named("nav.reference.github")?;
     w.set_parent(nav_github, nav_reference)?;
-    w.set(
-        nav_github,
-        NavLink {
-            label: "GitHub",
-            href: "https://github.com/indexable-inc/blaze",
-            order: 9,
-        },
-    )?;
+    w.set(nav_github, NavLink { label: "GitHub", href: "https://github.com/indexable-inc/blaze", order: 9 })?;
     w.set(nav_github, Icon { name: "github" })?;
 
     let refs_root = refs_film::populate_refs(w)?;
@@ -219,25 +201,22 @@ using alloc: Alloc<'a> {
     add_block(
         w,
         page_rfcs,
-        Block::Lede("Designs for what blaze adds to Rust. Read the [charter](/charter) first: it says what every RFC has to keep."),
+        Block::Lede(
+            "Designs for what blaze adds to Rust. Read the [charter](/charter) first: it says what every RFC has to keep.",
+        ),
     )?;
     add_block(w, page_rfcs, Block::RfcIndex)?;
     add_block(
         w,
         page_rfcs,
-        Block::Dim("Each RFC is defined declaratively in `blaze-ecs` inside [packages/site-gen](https://github.com/indexable-inc/blaze/tree/main/packages/site-gen). To propose one, open a pull request."),
+        Block::Dim(
+            "Each RFC is defined declaratively in `blaze-ecs` inside [packages/site-gen](https://github.com/indexable-inc/blaze/tree/main/packages/site-gen). To propose one, open a pull request.",
+        ),
     )?;
 
     // RFC pages (`site.rfcs.*`)
-    let (rfc_capabilities, rfc_linear_types, rfc_lean, rfc_specs) = rfcs::populate_rfcs(
-        w,
-        rfc_prefab,
-        page_rfcs,
-        page_charter,
-        refs_root,
-        status_draft,
-        status_open,
-    )?;
+    let (rfc_capabilities, rfc_linear_types, rfc_lean, rfc_specs) =
+        rfcs::populate_rfcs(w, rfc_prefab, page_rfcs, page_charter, refs_root, status_draft, status_open)?;
 
     // Page: `/404` (`site.404`)
     let page_404 = w.instantiate(page_prefab)?;
@@ -276,8 +255,7 @@ fn build_charter_page<'a>(
     page_prefab: Entity,
     site_root: Entity,
     nav_reference: Entity,
-) -> Result<Entity, SiteGenError>
-using alloc: Alloc<'a> {
+) -> Result<Entity, SiteGenError> using alloc: Alloc<'a> {
     let page = w.instantiate(page_prefab)?;
     w.set_name(page, "site.charter")?;
     w.set_parent(page, site_root)?;

@@ -1,10 +1,12 @@
 //! The browser page. Build and check the preview as described in packages/page-web/README.md.
 #![no_std]
 #![forbid(unsafe_code)]
+mod controls;
 mod document;
 mod play;
-mod controls;
-fn html() -> &'static str { document::HTML }
+fn html() -> &'static str {
+    document::HTML
+}
 
 /// The largest text or SVG frame that the browser can read in one call.
 const FRAME_BYTES: usize = 2097152;
@@ -17,8 +19,7 @@ mod next;
 
 #[cfg(test)]
 fn example(section: &str) -> std::string::String {
-    let example = html().split_once(section).unwrap().1
-        .split_once("<pre>").unwrap().1.split_once("</pre>").unwrap().0;
+    let example = html().split_once(section).unwrap().1.split_once("<pre>").unwrap().1.split_once("</pre>").unwrap().0;
     let mut code = std::string::String::new();
     for part in example.split('<') {
         code.push_str(part.split_once('>').map_or(part, |(_, text)| text));
@@ -91,8 +92,10 @@ fn the_page_examples_fit_the_browser_and_use_the_listed_packages() {
     let mut out = std::string::String::new();
     page_directory::draw(&mut out, "").unwrap();
     assert!(out.len() <= FRAME_BYTES);
-    for name in ["cloth", "xpbd", "math", "cad-impeller", "route", "ocean", "own", "rng",
-                 "ecs", "physics", "npc", "grain", "replay"] {
+    for name in [
+        "cloth", "xpbd", "math", "cad-impeller", "route", "ocean", "own", "rng", "ecs", "physics", "npc", "grain",
+        "replay",
+    ] {
         out.clear();
         page_directory::draw(&mut out, name).unwrap();
         assert!(out.split("/packages/").any(|link| link.split('"').next() == Some(name)));
@@ -128,9 +131,10 @@ fn every_game_preview_fits_the_browser() {
 
 #[test]
 fn the_query_counts_every_entry_in_the_directory() {
-    let mut names: std::vec::Vec<_> = page_directory::INDEX.lines().map(|row| {
-        row.split('\t').next().unwrap().strip_prefix("packages/").unwrap()
-    }).collect();
+    let mut names: std::vec::Vec<_> = page_directory::INDEX
+        .lines()
+        .map(|row| row.split('\t').next().unwrap().strip_prefix("packages/").unwrap())
+        .collect();
     names.sort_unstable();
     assert!(names.into_iter().eq(page_lessons::packages::DATA.lines().map(|row| row.split(',').next().unwrap())));
     let mut lessons = page_lessons::Lessons::default();
@@ -155,10 +159,13 @@ fn the_document_declares_graphics_input_and_idle_work() {
             _ => "",
         };
         if !renderer.is_empty() {
-            assert!(tag.contains(&std::format!("data-render=\"{}\"",renderer)));
+            assert!(tag.contains(&std::format!("data-render=\"{}\"", renderer)));
         }
-        assert_eq!(tag.contains("data-prepare"),matches!(id,"6" | "8" | "40" | "41" | "42" | "43" | "44" | "45" | "46"));
-        assert_eq!(tag.contains("data-leave"),matches!(id,"1" | "2" | "6" | "32"));
+        assert_eq!(
+            tag.contains("data-prepare"),
+            matches!(id, "6" | "8" | "40" | "41" | "42" | "43" | "44" | "45" | "46")
+        );
+        assert_eq!(tag.contains("data-leave"), matches!(id, "1" | "2" | "6" | "32"));
     }
 }
 
@@ -171,9 +178,11 @@ fn every_section_is_reachable_and_only_the_shim_runs() {
     assert_eq!(source.matches("class=\"card\"").count(), 7);
     assert_eq!(source.matches("data-ask=\"").count(), 4);
     assert!(source.contains("data-of=\"ocean.wind\""));
-    for id in ["ocean", "relations", "ask", "turns", "change", "promise", "finish", "signature",
-               "errors", "grants", "speed", "live", "replay", "units", "early", "proof", "columns",
-               "hill", "cloth", "cad", "audio", "route", "made", "rest", "play", "packages", "install"] {
+    for id in [
+        "ocean", "relations", "ask", "turns", "change", "promise", "finish", "signature", "errors", "grants", "speed",
+        "live", "replay", "units", "early", "proof", "columns", "hill", "cloth", "cad", "audio", "route", "made",
+        "rest", "play", "packages", "install",
+    ] {
         assert!(source.split("id=\"").any(|part| part.split('"').next() == Some(id)));
     }
     for link in source.split("href=\"#").skip(1) {

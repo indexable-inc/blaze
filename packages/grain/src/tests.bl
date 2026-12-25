@@ -2,9 +2,9 @@ use super::*;
 
 #[test]
 fn sand_falls_one_row_and_stops_on_stone() {
-    let mut world = Grid::<7,6>::default();
-    world.pour(3,1,0,.Sand,1.0,|| 0.0);
-    world.pour(3,4,1,.Stone,1.0,|| 0.0);
+    let mut world = Grid::<7, 6>::default();
+    world.pour(3, 1, 0, .Sand, 1.0, || 0.0);
+    world.pour(3, 4, 1, .Stone, 1.0, || 0.0);
     world.step(|| 0.5);
     assert_eq!(world.cells[2][3].material, Material::Sand);
     assert_eq!(world.cells[1][3].material, Material::Air);
@@ -15,10 +15,10 @@ fn sand_falls_one_row_and_stops_on_stone() {
 
 #[test]
 fn sand_sinks_through_oil_and_water_displaces_it() {
-    let mut world = Grid::<5,6>::default();
-    world.pour(2,2,0,.Sand,1.0,|| 0.3);
-    world.pour(2,3,0,.Water,1.0,|| 0.4);
-    world.pour(2,4,0,.Oil,1.0,|| 0.5);
+    let mut world = Grid::<5, 6>::default();
+    world.pour(2, 2, 0, .Sand, 1.0, || 0.3);
+    world.pour(2, 3, 0, .Water, 1.0, || 0.4);
+    world.pour(2, 4, 0, .Oil, 1.0, || 0.5);
     world.step(|| 0.3);
     assert_eq!(world.cells[4][2].material, Material::Water);
     assert_eq!(world.cells[3][2].material, Material::Sand);
@@ -28,10 +28,10 @@ fn sand_sinks_through_oil_and_water_displaces_it() {
 
 #[test]
 fn roots_drink_nearby_water_and_grow_towards_the_surface() {
-    let mut world = Grid::<6,6>::default();
-    world.pour(2,4,0,.Stone,1.0,|| 0.0);
-    world.pour(2,3,0,.Seed,1.0,|| 0.0);
-    world.pour(3,3,0,.Water,1.0,|| 0.0);
+    let mut world = Grid::<6, 6>::default();
+    world.pour(2, 4, 0, .Stone, 1.0, || 0.0);
+    world.pour(2, 3, 0, .Seed, 1.0, || 0.0);
+    world.pour(3, 3, 0, .Water, 1.0, || 0.0);
     world.step(|| 0.05);
     assert_eq!(world.cells[3][3].material, Material::Air);
     assert_eq!(world.cells[2][2].material, Material::Seed);
@@ -40,15 +40,15 @@ fn roots_drink_nearby_water_and_grow_towards_the_surface() {
 
 #[test]
 fn oil_burns_and_water_extinguishes_fire() {
-    let mut world = Grid::<6,6>::default();
-    world.pour(2,3,0,.Fire,1.0,|| 0.0);
-    world.pour(3,3,0,.Oil,1.0,|| 0.0);
+    let mut world = Grid::<6, 6>::default();
+    world.pour(2, 3, 0, .Fire, 1.0, || 0.0);
+    world.pour(3, 3, 0, .Oil, 1.0, || 0.0);
     world.step(|| 0.0);
     assert_eq!(world.cells[3][3].material, Material::Fire);
     assert_eq!(world.cells[3][3].life, 50);
     world.clear();
-    world.pour(2,3,0,.Fire,1.0,|| 0.0);
-    world.pour(3,3,0,.Water,1.0,|| 0.0);
+    world.pour(2, 3, 0, .Fire, 1.0, || 0.0);
+    world.pour(3, 3, 0, .Water, 1.0, || 0.0);
     world.step(|| 0.0);
     assert_eq!(world.cells[3][2].material, Material::Air);
     assert_eq!(world.cells[3][3].material, Material::Air);
@@ -56,15 +56,15 @@ fn oil_burns_and_water_extinguishes_fire() {
 
 #[test]
 fn brush_clips_at_all_walls_even_on_a_grid_without_an_interior() {
-    let mut narrow = Grid::<1,2>::default();
-    narrow.pour(0,0,1,.Stone,1.0,|| 0.0);
+    let mut narrow = Grid::<1, 2>::default();
+    narrow.pour(0, 0, 1, .Stone, 1.0, || 0.0);
     narrow.step(|| 0.0);
     assert_eq!(narrow.cells[0][0].material, Material::Air);
-    let mut tiny = Grid::<3,3>::default();
-    tiny.pour(i32::MIN,i32::MAX,4,.Stone,1.0,|| 0.0);
+    let mut tiny = Grid::<3, 3>::default();
+    tiny.pour(i32::MIN, i32::MAX, 4, .Stone, 1.0, || 0.0);
     assert_eq!(tiny.cells[1][1].material, Material::Air);
-    tiny.pour(1,1,5,.Stone,1.0,|| 0.0);
-    assert_eq!(tiny.cells.as_flattened().iter().filter(|p| p.material == .Stone).count(),1);
-    tiny.pour(1,1,0,.Air,1.0,|| 0.0);
+    tiny.pour(1, 1, 5, .Stone, 1.0, || 0.0);
+    assert_eq!(tiny.cells.as_flattened().iter().filter(|p| p.material == .Stone).count(), 1);
+    tiny.pour(1, 1, 0, .Air, 1.0, || 0.0);
     assert_eq!(tiny.cells[1][1].material, Material::Air);
 }

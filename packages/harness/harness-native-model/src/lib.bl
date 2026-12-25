@@ -470,12 +470,18 @@ impl blaze_text::DebugForm for Answer {
     fn debug_form(&self, out: &mut dyn blaze_text::Put) {
         use blaze_text::Writes as _;
         match self {
-            Answer::List => { out.str("Answer::List"); }
-            Answer::Runs => { out.str("Answer::Runs"); }
+            Answer::List => {
+                out.str("Answer::List");
+            }
+            Answer::Runs => {
+                out.str("Answer::Runs");
+            }
             Answer::RunsPage { full } => {
                 out.debug_struct("Answer::RunsPage", |s| s.field("full", full));
             }
-            Answer::RunsFound => { out.str("Answer::RunsFound"); }
+            Answer::RunsFound => {
+                out.str("Answer::RunsFound");
+            }
         }
     }
 }
@@ -522,8 +528,12 @@ impl blaze_text::Show for RowsError {
         };
         out.str("harness-native-model: the daemon's ").str(answer);
         match self {
-            Self::NotAList { .. } => { out.str(" answer's records are not a list"); }
-            Self::Storage { cause, .. } => { out.str(" answer could not be stored: ").put_display(cause); }
+            Self::NotAList { .. } => {
+                out.str(" answer's records are not a list");
+            }
+            Self::Storage { cause, .. } => {
+                out.str(" answer could not be stored: ").put_display(cause);
+            }
         }
     }
 }
@@ -557,8 +567,13 @@ impl Msg {
             Msg::Rows { answer: Answer::List, .. } => Slot::List,
             Msg::Rows { answer: Answer::Runs, .. } => Slot::Runs,
             Msg::Rows { answer: Answer::RunsPage { .. } | Answer::RunsFound, .. }
-            | Msg::Link(_) | Msg::Refused(_) | Msg::Data { .. } | Msg::Exit { .. }
-            | Msg::Detached { .. } | Msg::RunData { .. } | Msg::RunsPageFailed { .. } => Slot::None,
+            | Msg::Link(_)
+            | Msg::Refused(_)
+            | Msg::Data { .. }
+            | Msg::Exit { .. }
+            | Msg::Detached { .. }
+            | Msg::RunData { .. }
+            | Msg::RunsPageFailed { .. } => Slot::None,
         }
     }
 }
@@ -758,7 +773,14 @@ pub const LOCAL: &str = "devices::local";
 ///
 /// The archive rule reads the wall clock ambiently ([`now_ms`]): [`install_on`] is the form that takes `main`'s clock;
 /// this one goes when harness-native's `install` call passes it.
-pub fn install(world: WorldRef<'_>, host: &str, sock: &str, mail: Mailbox, heap: SharedAlloc<'static>, look: TermLook) -> (Terms, Terms, Chats) {
+pub fn install(
+    world: WorldRef<'_>,
+    host: &str,
+    sock: &str,
+    mail: Mailbox,
+    heap: SharedAlloc<'static>,
+    look: TermLook,
+) -> (Terms, Terms, Chats) {
     install_with(world, host, sock, mail, heap, look, now_ms)
 }
 
@@ -846,9 +868,17 @@ fn install_with(
                     last_runs = Some(f);
                 }
                 Mail::Plain(Msg::Link(_)) => (last_list, last_runs) = (None, None),
-                Mail::Plain(Msg::Refused(_) | Msg::Data { .. } | Msg::Exit { .. } | Msg::Detached { .. }
-                    | Msg::RunData { .. } | Msg::Rows { .. } | Msg::RunsPageFailed { .. })
-                | Mail::RunsPage { .. } | Mail::RunsFound(_) => {}
+                Mail::Plain(
+                    Msg::Refused(_)
+                    | Msg::Data { .. }
+                    | Msg::Exit { .. }
+                    | Msg::Detached { .. }
+                    | Msg::RunData { .. }
+                    | Msg::Rows { .. }
+                    | Msg::RunsPageFailed { .. },
+                )
+                | Mail::RunsPage { .. }
+                | Mail::RunsFound(_) => {}
             }
             flush(&mut data, &mut idx, inbox);
             if let Err(cause) = apply(w, dev, &mut idx, &parsers, mail) {
@@ -868,7 +898,10 @@ fn install_with(
 }
 
 /// The session fields [`reconcile`] reads.
-const LIST_KEYS: &[&str] = &["id", "kind", "status", "exit", "name", "label", "title", "cwd", "created_ms", "ended_ms", "parent", "busy", "mode", "model", "effort", "context", "past"];
+const LIST_KEYS: &[&str] = &[
+    "id", "kind", "status", "exit", "name", "label", "title", "cwd", "created_ms", "ended_ms", "parent", "busy",
+    "mode", "model", "effort", "context", "past",
+];
 /// The run fields [`reconcile_runs`] reads, and each stage's.
 const RUN_KEYS: &[&str] = &["id", "status", "exit_code", "cmd", "cwd", "start_ms", "end_ms", "session", "owner"];
 const STAGE_KEYS: &[&str] = &["status", "exit_code", "text", "start_ms", "end_ms"];
@@ -907,9 +940,9 @@ fn hash_value<A: core::alloc::Allocator>(h: Fnv1a64, v: Option<&Value<A>>) -> Fn
         Some(Value::Text(t)) => h.byte(4).u64_le(length(t.len())).str(t.as_str()),
         Some(Value::Bytes(b)) => h.byte(5).u64_le(length(b.len())).bytes(b),
         Some(Value::List(l)) => l.iter().fold(h.byte(6).u64_le(length(l.len())), |h, x| hash_value(h, Some(x))),
-        Some(Value::Map(m)) => {
-            m.sorted().fold(h.byte(7).u64_le(length(m.len())), |h, (k, x)| hash_value(h.u64_le(length(k.len())).str(k), Some(x)))
-        }
+        Some(Value::Map(m)) => m
+            .sorted()
+            .fold(h.byte(7).u64_le(length(m.len())), |h, (k, x)| hash_value(h.u64_le(length(k.len())).str(k), Some(x))),
     }
 }
 
@@ -917,7 +950,8 @@ fn hash_value<A: core::alloc::Allocator>(h: Fnv1a64, v: Option<&Value<A>>) -> Fn
 /// the report's gaps). The core functions take `now_ms` as a value; this is what their callers pass.
 #[must_use]
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
@@ -932,32 +966,41 @@ pub fn now_ms() -> u64 {
 /// One level a frame: a session archived this frame takes its runs with it the next.
 fn install_rule(world: WorldRef<'_>, now_ms: impl Fn() -> u64 + 'static) {
     let running = world.component_id::<Running>().0;
-    world.system_named::<&Created>("ArchiveRule").with((Status::id(), flecs::Wildcard::ID)).without(StageNo::id()).each_entity(move |e, _| {
-        if !e.has(Object::id()) && !e.has(Run::id()) {
-            return;
-        }
-        let is_running = |x: EntityView<'_>| x.target(Status::id(), 0).is_some_and(|t| t.id().0 == running);
-        let want = if e.has(Closed::id()) {
-            true
-        } else if e.has(Pinned::id()) || is_running(e) {
-            false
-        } else {
-            let after = e.world().try_get::<&ArchiveAfter>(|a| *a).unwrap_or(ArchiveAfter::DEFAULT);
-            let ended = || e.try_cloned::<&Ended>().map(|t| t.ms).or_else(|| e.try_cloned::<&Created>().map(|c| c.ms)).unwrap_or(0);
-            match e.parent().filter(|p| p.has(Object::id())) {
-                Some(p) => p.has(Archived::id()) || !is_running(p),
-                None if e.has(Run::id()) => e.has(Orphan::id()) || ended().saturating_add(after.ms) <= now_ms(),
-                None => ended().saturating_add(after.done_ms) <= now_ms(),
+    world
+        .system_named::<&Created>("ArchiveRule")
+        .with((Status::id(), flecs::Wildcard::ID))
+        .without(StageNo::id())
+        .each_entity(move |e, _| {
+            if !e.has(Object::id()) && !e.has(Run::id()) {
+                return;
             }
-        };
-        if e.has(Archived::id()) != want {
-            if want {
-                e.add(Archived::id());
+            let is_running = |x: EntityView<'_>| x.target(Status::id(), 0).is_some_and(|t| t.id().0 == running);
+            let want = if e.has(Closed::id()) {
+                true
+            } else if e.has(Pinned::id()) || is_running(e) {
+                false
             } else {
-                e.remove(Archived::id());
+                let after = e.world().try_get::<&ArchiveAfter>(|a| *a).unwrap_or(ArchiveAfter::DEFAULT);
+                let ended = || {
+                    e.try_cloned::<&Ended>()
+                        .map(|t| t.ms)
+                        .or_else(|| e.try_cloned::<&Created>().map(|c| c.ms))
+                        .unwrap_or(0)
+                };
+                match e.parent().filter(|p| p.has(Object::id())) {
+                    Some(p) => p.has(Archived::id()) || !is_running(p),
+                    None if e.has(Run::id()) => e.has(Orphan::id()) || ended().saturating_add(after.ms) <= now_ms(),
+                    None => ended().saturating_add(after.done_ms) <= now_ms(),
+                }
+            };
+            if e.has(Archived::id()) != want {
+                if want {
+                    e.add(Archived::id());
+                } else {
+                    e.remove(Archived::id());
+                }
             }
-        }
-    });
+        });
 }
 
 /// Daemon ids to entities: sessions by id, runs by number, stages by (run number, index).
@@ -981,7 +1024,13 @@ impl Index {
     /// A parser for an object of `t`'s size, in the look the app handed in.
     fn term(&self, t: &Term) -> Result<harness_vt::Term, harness_vt::TermError> {
         harness_vt::Term::new(
-            harness_vt::TermOpts { cols: t.cols, rows: t.rows, scrollback: SCROLLBACK, theme: &self.look.theme, dark: self.look.dark },
+            harness_vt::TermOpts {
+                cols: t.cols,
+                rows: t.rows,
+                scrollback: SCROLLBACK,
+                theme: &self.look.theme,
+                dark: self.look.dark,
+            },
             self.heap,
         )
     }
@@ -1001,7 +1050,13 @@ fn refuse_term(e: EntityView<'_>) {
     e.set(LinkError { text: "the heap refused this object's terminal parser; its output is not shown".into() });
 }
 
-fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, parsers: &(Terms, Terms, Chats), mail: Mail) -> Result<(), AllocFailure> {
+fn apply(
+    w: WorldRef<'_>,
+    dev: u64,
+    idx: &mut Index,
+    parsers: &(Terms, Terms, Chats),
+    mail: Mail,
+) -> Result<(), AllocFailure> {
     let alloc = idx.alloc;
     match mail {
         Mail::Plain(msg) => apply_plain(w, dev, idx, parsers, msg),
@@ -1029,7 +1084,13 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, parsers: &(Terms, Terms, Ch
     Ok(())
 }
 
-fn apply_plain(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): &(Terms, Terms, Chats), msg: Msg) {
+fn apply_plain(
+    w: WorldRef<'_>,
+    dev: u64,
+    idx: &mut Index,
+    (terms, run_terms, chats): &(Terms, Terms, Chats),
+    msg: Msg,
+) {
     let alloc = idx.alloc;
     let by_id = &mut idx.sessions;
     match msg {
@@ -1298,8 +1359,8 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
     }
     // Once paging starts, runs rolling off the poll window bridge the gap to the first older page.
     let paging = w.try_get::<&History>(|h| h.0).unwrap_or_default();
-    let floor = runs.last().and_then(run_number)
-        .filter(|_| !matches!(paging, Paging::AwaitingPoll | Paging::Recent(_)));
+    let floor =
+        runs.last().and_then(run_number).filter(|_| !matches!(paging, Paging::AwaitingPoll | Paging::Recent(_)));
     // Destruction feeds the world's reusable IDs. Keep hash bucket order out of that sequence.
     let mut gone = Scratch::new(0, idx.alloc);
     idx.runs.retain(|n, e| {
@@ -1326,7 +1387,13 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
 
 /// Bring the objects in line with the daemon's list: new sessions made, gone ones deleted, each one's components and
 /// relations written only where they changed.
-fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Record], alloc: Alloc<'static>) -> Result<(), AllocFailure> {
+fn reconcile(
+    w: WorldRef<'_>,
+    dev: u64,
+    by_id: &mut IdMap<u64>,
+    sessions: &[Record],
+    alloc: Alloc<'static>,
+) -> Result<(), AllocFailure> {
     // Stage fallible work before changing the world. Dropping the scratch also
     // drops every name guard if a later name or reservation is refused.
     let mut seen: IdSet<u64> = id_set(alloc);
@@ -1398,13 +1465,20 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
         if e.try_cloned::<&AgentModel>().map_or(true, |m| m.s.as_str() != model || m.effort.as_str() != effort) {
             e.set(AgentModel { s: model.into(), effort: effort.into() });
         }
-        let context = field(s, "context").and_then(|c| Some(AgentContext {
-            used: uint(c, "used")?, window: uint(c, "window")?,
-            updated_ms: uint(c, "updated_ms").unwrap_or(0),
-        }));
+        let context = field(s, "context").and_then(|c| {
+            Some(AgentContext {
+                used: uint(c, "used")?,
+                window: uint(c, "window")?,
+                updated_ms: uint(c, "updated_ms").unwrap_or(0),
+            })
+        });
         match context {
-            Some(context) if e.try_cloned::<&AgentContext>() != Some(context) => { e.set(context); }
-            None if e.has(AgentContext::id()) => { e.remove(AgentContext::id()); }
+            Some(context) if e.try_cloned::<&AgentContext>() != Some(context) => {
+                e.set(context);
+            }
+            None if e.has(AgentContext::id()) => {
+                e.remove(AgentContext::id());
+            }
             Some(_) | None => {}
         }
         let past = flag(s, "past").unwrap_or(false);
@@ -1439,7 +1513,9 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
             if e.is_alive() {
                 // Its children go back to the device rather than with it.
                 // each_child snapshots the IDs before invoking the callback.
-                e.each_child(|c| { c.child_of(dev); });
+                e.each_child(|c| {
+                    c.child_of(dev);
+                });
                 e.destruct();
             }
         }
@@ -1455,7 +1531,8 @@ pub const UNTITLED_CHAT: &str = "New chat";
 /// `title_of`); else its spawn name, else the title its program gave its terminal; else what it is ("New chat",
 /// "Shell"). Never its kind and number: the row's icon says the kind, and its tooltip the number.
 #[must_use]
-pub fn session_name<A: core::alloc::Allocator>(s: &Value<A>) -> Result<cap::String, AllocFailure> using alloc: Alloc<'_> {
+pub fn session_name<A: core::alloc::Allocator>(s: &Value<A>) -> Result<cap::String, AllocFailure> using alloc: Alloc<'_>
+{
     let named = |k: &str| text(s, k).map(str::trim).filter(|v| !v.is_empty());
     let chat = text(s, "mode") == Some("chat");
     let sub = uint(s, "parent").is_some();
@@ -1492,7 +1569,12 @@ pub fn session_name<A: core::alloc::Allocator>(s: &Value<A>) -> Result<cap::Stri
 /// `alloc` holds the answer and the walk's per-level scratch.
 #[must_use]
 pub fn tree_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> Result<Scratch<'b, (u64, usize)>, AllocFailure> {
-    fn walk(w: WorldRef<'_>, e: EntityView<'_>, depth: usize, out: &mut Scratch<'_, (u64, usize)>) -> Result<(), AllocFailure> {
+    fn walk(
+        w: WorldRef<'_>,
+        e: EntityView<'_>,
+        depth: usize,
+        out: &mut Scratch<'_, (u64, usize)>,
+    ) -> Result<(), AllocFailure> {
         let mut kids = Scratch::empty(out.grant);
         let mut status = Ok(());
         each_live_kid(e, &mut |c| {
@@ -1553,7 +1635,9 @@ impl<'a> Walk<'a> {
     fn walk(&self, e: EntityView<'_>, depth: usize, out: &mut Scratch<'_, Row>) -> Result<(), AllocFailure> {
         // A device's fold hides the whole group, including the selected session and its agents. Its own header is
         // outside this walk, and all objects keep their individual fold and runtime state.
-        if e.has(Device::id()) && folded(e) { return Ok(()); }
+        if e.has(Device::id()) && folded(e) {
+            return Ok(());
+        }
         let all = depth == 0;
         let folded = !all && !e.has(Unfolded::id());
         let mut kids = Scratch::empty(out.grant);
@@ -1608,7 +1692,10 @@ pub fn rows_in<'b>(world: WorldRef<'_>, now_ms: u64, alloc: Alloc<'b>) -> Result
 
 /// A session that is up (running) but not at work (no [`Busy`]): a sub-agent done with its turn, waiting.
 fn sleeping(c: EntityView<'_>, running: u64) -> bool {
-    c.has(Object::id()) && !c.has(Run::id()) && c.target(Status::id(), 0).is_some_and(|t| t.id().0 == running) && !c.has(Busy::id())
+    c.has(Object::id())
+        && !c.has(Run::id())
+        && c.target(Status::id(), 0).is_some_and(|t| t.id().0 == running)
+        && !c.has(Busy::id())
 }
 
 /// The [`Linger`] the scene set (ms).
@@ -1646,11 +1733,8 @@ fn each_live_kid(e: EntityView<'_>, visit: &mut dyn FnMut(EntityView<'_>) -> boo
         if !going || c.target(Kind::id(), 0).is_none() {
             return;
         }
-        going = if c.has(Archived::id()) {
-            each_live_kid(c, &mut |k| k.has(StageNo::id()) || visit(k))
-        } else {
-            visit(c)
-        };
+        going =
+            if c.has(Archived::id()) { each_live_kid(c, &mut |k| k.has(StageNo::id()) || visit(k)) } else { visit(c) };
     });
     going
 }
@@ -1693,8 +1777,11 @@ pub fn archive_view(world: WorldRef<'_>) -> u64 {
 pub fn set_folded(world: WorldRef<'_>, e: u64, folded: bool) {
     let e = world.entity_from_id(e);
     if e.has(Device::id()) {
-        if folded { e.add(DeviceCollapsed::id()); }
-        else if e.has(DeviceCollapsed::id()) { e.remove(DeviceCollapsed::id()); }
+        if folded {
+            e.add(DeviceCollapsed::id());
+        } else if e.has(DeviceCollapsed::id()) {
+            e.remove(DeviceCollapsed::id());
+        }
     } else if !folded {
         e.add(Unfolded::id());
     } else if e.has(Unfolded::id()) {
@@ -1794,6 +1881,14 @@ pub fn select(world: WorldRef<'_>, obj: Option<u64>) {
 pub fn kind_name(e: EntityView<'_>) -> &'static str {
     let w = e.world();
     let k = e.target(Kind::id(), 0).map_or(0, |t| t.id().0);
-    [(w.component_id::<Claude>().0, "claude"), (w.component_id::<Codex>().0, "codex"), (w.component_id::<CursorAgent>().0, "cursor"), (w.component_id::<Shell>().0, "shell"), (w.component_id::<Stage>().0, "stage")].into_iter().find(|(id, _)| *id == k).map_or("proc", |(_, n)| n)
+    [
+        (w.component_id::<Claude>().0, "claude"),
+        (w.component_id::<Codex>().0, "codex"),
+        (w.component_id::<CursorAgent>().0, "cursor"),
+        (w.component_id::<Shell>().0, "shell"),
+        (w.component_id::<Stage>().0, "stage"),
+    ]
+    .into_iter()
+    .find(|(id, _)| *id == k)
+    .map_or("proc", |(_, n)| n)
 }
-

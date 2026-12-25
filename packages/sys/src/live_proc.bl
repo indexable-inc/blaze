@@ -26,13 +26,8 @@ pub struct HostMemTelemetry {
 
 impl HostMemTelemetry {
     /// Zeroed memory sample.
-    pub const ZERO: Self = Self {
-        total_bytes: 0,
-        used_bytes: 0,
-        available_bytes: 0,
-        swap_used_bytes: 0,
-        swap_total_bytes: 0,
-    };
+    pub const ZERO: Self =
+        Self { total_bytes: 0, used_bytes: 0, available_bytes: 0, swap_used_bytes: 0, swap_total_bytes: 0 };
 
     /// Used memory percentage (`0..=100`, integer rounded).
     pub const fn used_pct(self) -> u8 {
@@ -42,10 +37,7 @@ impl HostMemTelemetry {
 
 /// Returns `(pid, ppid)` for the calling process (`(0, 0)` on unsupported targets).
 pub fn current_pid_ppid() -> (u32, u32) {
-    #[cfg(any(
-        target_os = "macos",
-        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-    ))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
     {
         let pid = u32::try_from(crate::posix::thread::getpid()).unwrap_or(0);
         #[cfg(target_os = "linux")]
@@ -150,11 +142,8 @@ pub fn sample_host_mem() -> Result<HostMemTelemetry, Errno> {
     #[cfg(target_os = "macos")]
     {
         let vm = crate::macos_proc::vm_mem_info()?;
-        let used_bytes = vm
-            .app_bytes
-            .saturating_add(vm.wired_bytes)
-            .saturating_add(vm.compressed_bytes)
-            .min(vm.total_bytes);
+        let used_bytes =
+            vm.app_bytes.saturating_add(vm.wired_bytes).saturating_add(vm.compressed_bytes).min(vm.total_bytes);
         let available_bytes = vm.total_bytes.saturating_sub(used_bytes);
         Ok(HostMemTelemetry {
             total_bytes: vm.total_bytes,
@@ -181,10 +170,7 @@ pub fn sample_host_mem() -> Result<HostMemTelemetry, Errno> {
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 fn load_x100(value: f64) -> u32 {
     if !value.is_finite() || value <= 0.0 {
         return 0;
@@ -211,10 +197,7 @@ fn load_x100(value: f64) -> u32 {
 
 /// Samples 1-, 5-, and 15-minute host load averages scaled by 100 (e.g. `142` = `1.42`).
 pub fn sample_load_avg_x100() -> Option<[u32; 3]> {
-    #[cfg(any(
-        target_os = "macos",
-        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-    ))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
     {
         let [a, b, c] = crate::posix::proc::load_average()?;
         Some([load_x100(a), load_x100(b), load_x100(c)])
@@ -230,10 +213,7 @@ pub fn sample_load_avg_x100() -> Option<[u32; 3]> {
 
 /// Returns current wall-clock Unix time in milliseconds (`0` if unavailable).
 pub fn wall_clock_ms() -> u64 {
-    #[cfg(any(
-        target_os = "macos",
-        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-    ))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
     {
         match crate::posix::io::clock_gettime(crate::posix::io::ClockId::Realtime) {
             Ok(ts) => {
@@ -345,10 +325,7 @@ mod tests {
         process_start_time_ns, sample_host_mem, sample_load_avg_x100, wall_clock_ms,
     };
 
-    #[cfg(any(
-        target_os = "macos",
-        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-    ))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
     #[test]
     #[blaze::may(panic, alloc)]
     fn load_rounds_and_saturates() {
@@ -405,10 +382,7 @@ mod tests {
         assert_eq!(empty.available_bytes, 0, "an empty value wins without reading the next line");
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-    ))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
     #[test]
     #[blaze::may(panic, alloc)]
     fn live_proc_helpers_verify_self_liveness_identity_mem_and_load() {

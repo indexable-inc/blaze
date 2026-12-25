@@ -2,8 +2,8 @@
 //! `blaze-shell` agent uploaded/bootstrapped over SSH so interactive typing stays local-speed
 //! while structured pipelines, completions, and git prompt snapshots stream back over SSH stdio.
 
-use blaze_own::{Alloc, AllocFailure};
 use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure};
 
 use crate::{List, Text};
 
@@ -122,9 +122,7 @@ impl<'a> FrameCodec<'a> {
         let wire_max = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
         let frame_max = isize::MAX.unsigned_abs() / 4;
         let max = self.limits.max_payload_bytes.min(wire_max).min(frame_max.saturating_sub(HEADER));
-        let backlog = HEADER.checked_add(max)
-            .and_then(|n| n.checked_mul(2))
-            .ok_or(FrameError::Truncated)?;
+        let backlog = HEADER.checked_add(max).and_then(|n| n.checked_mul(2)).ok_or(FrameError::Truncated)?;
         loop {
             let frame = self.rx.as_slice().get(self.ready..).ok_or(FrameError::Truncated)?;
             let have = frame.len();
@@ -159,10 +157,7 @@ impl<'a> FrameCodec<'a> {
             let queued = self.rx.len().checked_sub(self.head).ok_or(FrameError::Truncated)?;
             let room = backlog.saturating_sub(queued);
             if room == 0 {
-                return Err(FrameError::PayloadTooLarge {
-                    len: queued.saturating_add(input.data.len()),
-                    max: backlog,
-                });
+                return Err(FrameError::PayloadTooLarge { len: queued.saturating_add(input.data.len()), max: backlog });
             }
             let need = target.checked_sub(have).ok_or(FrameError::Truncated)?;
             let n = need.min(input.data.len()).min(room);
@@ -213,8 +208,7 @@ impl<'a> FrameCodec<'a> {
 
     /// Encode `msg` into `out` as a `BSH1` wire frame. Success always grows `out`.
     /// Validation and allocation failures leave the existing bytes unchanged.
-    pub fn encode(msg: &Message<'_>, out: &mut Vec<u8>) -> Result<(), FrameError>
-    using alloc: Alloc<'_> {
+    pub fn encode(msg: &Message<'_>, out: &mut Vec<u8>) -> Result<(), FrameError> using alloc: Alloc<'_> {
         let mut size = Payload { out: None, len: Some(0) };
         let tag = encode_payload(msg, &mut size)?;
         let measured = size.len.ok_or(FrameError::LengthOverflow)?;
@@ -253,8 +247,9 @@ impl Field {
     #[blaze::limit(block, io, suspend, positions, state)]
     fn validate(self, value: &str) -> Result<&str, FrameError> {
         let invalid = match self {
-            Self::Host => value.is_empty() || value.starts_with('-')
-                || value.chars().any(|c| c.is_control() || c.is_whitespace()),
+            Self::Host => {
+                value.is_empty() || value.starts_with('-') || value.chars().any(|c| c.is_control() || c.is_whitespace())
+            }
             // A horizontal tab is a shell word separator, including before the cursor.
             Self::ShellLine => value.chars().any(|c| c.is_control() && c != '\t'),
             Self::Line => value.chars().any(char::is_control),
@@ -419,18 +414,13 @@ impl<'b> Cursor<'b> {
     }
 }
 
-fn decode_payload<'a>(
-    tag: u8,
-    payload: &[u8],
-) -> Result<Message<'a>, FrameError> using alloc: Alloc<'a> {
+fn decode_payload<'a>(tag: u8, payload: &[u8]) -> Result<Message<'a>, FrameError> using alloc: Alloc<'a> {
     let mut c = Cursor { data: payload };
     let message = match tag {
         TAG_HELLO => Message::Hello { version: c.version()?, client_id: c.string(Field::Line)? },
-        TAG_WELCOME => Message::Welcome {
-            version: c.version()?,
-            remote_host: c.string(Field::Host)?,
-            cwd: c.string(Field::Path)?,
-        },
+        TAG_WELCOME => {
+            Message::Welcome { version: c.version()?, remote_host: c.string(Field::Host)?, cwd: c.string(Field::Path)? }
+        }
         TAG_EXEC => Message::Exec { job_id: u64::from_le_bytes(c.bytes()?), command: c.string(Field::ShellLine)? },
         TAG_EXEC_OUTPUT => {
             let job_id = u64::from_le_bytes(c.bytes()?);
@@ -467,15 +457,16 @@ fn decode_payload<'a>(
             if count.checked_mul(9).ok_or(FrameError::Truncated)? > c.data.len() {
                 return Err(FrameError::Truncated);
             }
-            let storage = Vec::<RemoteCompletion<'a>>::try_with_capacity(count)
-                .map_err(FrameError::Allocation)?;
+            let storage = Vec::<RemoteCompletion<'a>>::try_with_capacity(count).map_err(FrameError::Allocation)?;
             let mut items = List::guard(storage);
             for _ in 0..count {
-                items.try_push(RemoteCompletion {
-                    label: c.string(Field::Line)?,
-                    detail: c.string(Field::Line)?,
-                    is_dir: c.flag()?,
-                }).map_err(FrameError::Allocation)?;
+                items
+                    .try_push(RemoteCompletion {
+                        label: c.string(Field::Line)?,
+                        detail: c.string(Field::Line)?,
+                        is_dir: c.flag()?,
+                    })
+                    .map_err(FrameError::Allocation)?;
             }
             Message::CompleteResp { req_id, items }
         }

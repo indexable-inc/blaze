@@ -10,8 +10,8 @@
 #![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, HostPath};
-use blaze_text::{Put, Show, Writes};
 use blaze_safety::IntNarrowExt;
+use blaze_text::{Put, Show, Writes};
 
 use crate::OwnedVec;
 use crate::config::{Colors, Config, Layer, Name, PathBytes, Sources, expand, join_in};
@@ -54,7 +54,11 @@ impl Show for Warning<'_> {
         }
         match self {
             Warning::MissingInclude { from, path: p } => {
-                out.str("harness-ghostty-config: ").show(path(from)).str(": config-file ").show(path(p)).str(" not found");
+                out.str("harness-ghostty-config: ")
+                    .show(path(from))
+                    .str(": config-file ")
+                    .show(path(p))
+                    .str(" not found");
             }
             Warning::IncludeTooDeep { from, path: p } => {
                 out.str("harness-ghostty-config: ")
@@ -309,7 +313,11 @@ impl<'s, 'a> Load<'s, 'a> {
                     }
                     self.config.found |= self.layer_found;
                     self.layer_found = false;
-                    self.state = if layer == 0 { State::Layers { layer: 1, next: 0 } } else { State::Themes { layer: 0, half: 0, place: 0 } };
+                    self.state = if layer == 0 {
+                        State::Layers { layer: 1, next: 0 }
+                    } else {
+                        State::Themes { layer: 0, half: 0, place: 0 }
+                    };
                 }
                 State::Themes { layer, half, place } => {
                     if self.theme_found {
@@ -325,7 +333,8 @@ impl<'s, 'a> Load<'s, 'a> {
                         let colors = current.colors;
                         self.config.dark.overlay(&colors);
                         self.config.light.overlay(&colors);
-                        self.state = if layer == 0 { State::Themes { layer: 1, half: 0, place: 0 } } else { State::Done };
+                        self.state =
+                            if layer == 0 { State::Themes { layer: 1, half: 0, place: 0 } } else { State::Done };
                         continue;
                     }
                     let name = match &current.theme {
@@ -337,7 +346,11 @@ impl<'s, 'a> Load<'s, 'a> {
                         continue;
                     };
                     let path = if name.as_str().starts_with('/') || name.as_str().starts_with("~/") {
-                        if place == 0 { Some(expand(name.as_str(), None, self.src.home.as_slice(), alloc)?) } else { None }
+                        if place == 0 {
+                            Some(expand(name.as_str(), None, self.src.home.as_slice(), alloc)?)
+                        } else {
+                            None
+                        }
                     } else {
                         match self.src.theme_dirs.as_slice().get(place) {
                             Some(dir) => Some(join_in(dir.as_slice(), name.as_str().as_bytes(), alloc)?),
@@ -346,7 +359,8 @@ impl<'s, 'a> Load<'s, 'a> {
                     };
                     match path {
                         Some(path) => {
-                            self.asked = Some(Wanted { path, depth: 0, why: Why::ThemeCandidate, from: OwnedVec::new(alloc) });
+                            self.asked =
+                                Some(Wanted { path, depth: 0, why: Why::ThemeCandidate, from: OwnedVec::new(alloc) });
                             self.state = State::Themes { layer, half, place: place + 1 };
                             return Ok(());
                         }

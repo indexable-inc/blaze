@@ -45,10 +45,13 @@ fn server_at() -> SocketAddr {
 
 /// The body the server answers stream `i` with: `len` bytes drawn from both.
 fn body(len: usize, i: usize) -> Scratch<'static, u8> {
-    Scratch::from_iter_in((0..len).map(|at| {
-        let [byte, ..] = (at.wrapping_mul(31) ^ i ^ len).to_le_bytes();
-        byte
-    }), alloc())
+    Scratch::from_iter_in(
+        (0..len).map(|at| {
+            let [byte, ..] = (at.wrapping_mul(31) ^ i ^ len).to_le_bytes();
+            byte
+        }),
+        alloc(),
+    )
 }
 
 /// What one of the client's streams saw.
@@ -111,9 +114,10 @@ impl Served {
                     let Some((len, i)) = asked.split_once('/') else {
                         return Err(why(format_args!("the server was asked {asked:?}")));
                     };
-                    let parse = |part: &str| part.parse::<usize>().map_err(|error| {
-                        why(format_args!("invalid {part:?} in {asked:?}: {error}"))
-                    });
+                    let parse = |part: &str| {
+                        part.parse::<usize>()
+                            .map_err(|error| why(format_args!("invalid {part:?} in {asked:?}: {error}")))
+                    };
                     let (len, i) = (parse(len)?, parse(i)?);
                     let answer = body(len, i);
                     if !answer.is_empty() {
@@ -182,7 +186,9 @@ impl Asker {
     fn events(&mut self, endpoint: &mut Endpoint<'static>, now: Duration) -> Result<(), Why> {
         while let Some(event) = endpoint.next_event() {
             match event {
-                Event::SessionOpened { session } | Event::StreamsAvailable { session } if session == self.session => self.open(endpoint)?,
+                Event::SessionOpened { session } | Event::StreamsAvailable { session } if session == self.session => {
+                    self.open(endpoint)?
+                }
                 Event::StreamData { stream, bytes } => {
                     endpoint.consumed(stream, bytes.len());
                     if let Some(seen) = self.seen(stream) {
@@ -256,12 +262,8 @@ fn run(seed: u64, net: Datagrams, plant: Plant) -> Result<(), Why> {
     client.plant(plant);
     let session = client.endpoint().connect(server_at(), URL, &[]).map_err(shown)?;
     let mut served = Served::new();
-    let mut asker = Asker {
-        session,
-        to_open: 0..LENGTHS.len(),
-        streams: BTreeMap::new_in(alloc),
-        seen: BTreeMap::new_in(alloc),
-    };
+    let mut asker =
+        Asker { session, to_open: 0..LENGTHS.len(), streams: BTreeMap::new_in(alloc), seen: BTreeMap::new_in(alloc) };
     // Driver: blaze-core's effects and completions are in std vectors.
     let mut effects = std::vec::Vec::new();
     let mut done = std::vec::Vec::new();
@@ -313,9 +315,7 @@ fn run(seed: u64, net: Datagrams, plant: Plant) -> Result<(), Why> {
         }
         // QUIC recovers what the network loses: every stream finishes, lossy or not.
         if !seen.finished {
-            return Err(why(format_args!(
-                "seed {seed}: stream {i} ended without finishing, at {ended:?}"
-            )));
+            return Err(why(format_args!("seed {seed}: stream {i} ended without finishing, at {ended:?}")));
         }
         match served.sent.get(&i) {
             Some(sent) if *sent == seen.body => {}
@@ -373,10 +373,12 @@ fn every_stream_ends_once_by_its_bound_with_the_servers_bytes() {
 /// unfinished.
 #[test]
 fn the_oracle_catches_a_dropped_completion() {
-    let caught = (0..SEEDS).filter(|seed| {
-        let nth = 1 + crate::must_ok(u32::try_from(*seed % 3), "remainder fits u32");
-        run(*seed, net(0, 0), Plant::DropCompletion { nth }).is_err()
-    }).count();
+    let caught = (0..SEEDS)
+        .filter(|seed| {
+            let nth = 1 + crate::must_ok(u32::try_from(*seed % 3), "remainder fits u32");
+            run(*seed, net(0, 0), Plant::DropCompletion { nth }).is_err()
+        })
+        .count();
     assert_eq!(u64::try_from(caught), Ok(SEEDS), "a dropped receive completion went unseen");
 }
 

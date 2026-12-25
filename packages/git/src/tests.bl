@@ -18,8 +18,8 @@ fn test_alloc() -> Alloc<'static> {
 }
 
 use crate::{
-    Divergence, FileKind, FileStat, GitStatusPlant, Head, Limits, PromptStatus, PromptStyle,
-    RepoState, StatusCounts, StatusMachine, StatusOpts, Step, UntrackedMode, WorktreeKind,
+    Divergence, FileKind, FileStat, GitStatusPlant, Head, Limits, PromptStatus, PromptStyle, RepoState, StatusCounts,
+    StatusMachine, StatusOpts, Step, UntrackedMode, WorktreeKind,
     commit_graph::CommitGraphLayer,
     format::format_status,
     guarded::Scratch,
@@ -122,8 +122,7 @@ impl MemRepo {
                 return *st;
             }
             let prefix = format!("{path}/");
-            if self.worktree.keys().any(|k| k.starts_with(&prefix))
-                || self.links.keys().any(|k| k.starts_with(&prefix))
+            if self.worktree.keys().any(|k| k.starts_with(&prefix)) || self.links.keys().any(|k| k.starts_with(&prefix))
             {
                 return dir_stat();
             }
@@ -242,7 +241,8 @@ impl MemRepo {
                             for rr in reads.iter() {
                                 if let Some((_, data)) = self.lookup_file(rr.scope, rr.path.as_str()) {
                                     let s = usize::try_from(rr.offset).unwrap_or(usize::MAX);
-                                    let e = s.saturating_add(usize::try_from(rr.len).unwrap_or(usize::MAX)).min(data.len());
+                                    let e =
+                                        s.saturating_add(usize::try_from(rr.len).unwrap_or(usize::MAX)).min(data.len());
                                     if s <= e {
                                         out.push_in(RangeData {
                                             bytes: Some(Scratch::from_slice_in(&data[s..e], alloc)),
@@ -364,9 +364,10 @@ fn typed_object_hashes_cover_full_bodies_and_tree_components() {
     let truncated = &commit[..end];
     assert!(parse_commit(oid_of(ObjectKind::Commit, truncated), truncated).is_err());
     commit.push(b'x');
-    assert!(matches!(parse_commit(commit_oid, &commit), Err(crate::GitError {
-        kind: crate::ErrorKind::ChecksumMismatch, ..
-    })));
+    assert!(matches!(
+        parse_commit(commit_oid, &commit),
+        Err(crate::GitError { kind: crate::ErrorKind::ChecksumMismatch, .. })
+    ));
     assert!(TreeIter::new(tree_oid, &[]).next_entry().is_err());
     assert!(TreeIter::new(oid_of(ObjectKind::Blob, &tree), &tree).next_entry().is_err());
     for mode in [0o100644, 0o100755, 0o120000, 0o040000, 0o160000] {
@@ -387,9 +388,7 @@ fn typed_object_hashes_cover_full_bodies_and_tree_components() {
     let mut iter = TreeIter::new(oid_of(ObjectKind::Tree, &duplicates), &duplicates);
     assert!(iter.next_entry().unwrap().is_some());
     assert!(iter.next_entry().is_err());
-    let separated = make_tree_body(&[
-        (0o100644, "a", blob), (0o100644, "a.c", blob), (0o040000, "a", tree_oid),
-    ]);
+    let separated = make_tree_body(&[(0o100644, "a", blob), (0o100644, "a.c", blob), (0o040000, "a", tree_oid)]);
     let mut iter = TreeIter::new(oid_of(ObjectKind::Tree, &separated), &separated);
     assert!(iter.next_entry().unwrap().is_some());
     assert!(iter.next_entry().unwrap().is_some());
@@ -425,18 +424,23 @@ fn oversized_commit_frontier_cannot_report_an_exact_count() {
 fn staged_diff_batches_shared_trees_once_in_directory_order() {
     let alloc = test_alloc();
     let index = crate::index::IndexView {
-        raw: &[], v4_paths: &[], is_v4: false, entries: &[], conflicts: &[], cache_tree: None,
+        raw: &[],
+        v4_paths: &[],
+        is_v4: false,
+        entries: &[],
+        conflicts: &[],
+        cache_tree: None,
     };
     let first = Oid([2; 20]);
     let second = Oid([1; 20]);
-    let root = make_tree_body(&[
-        (0o040000, "a", first),
-        (0o040000, "b", second),
-        (0o040000, "c", first),
-    ]);
+    let root = make_tree_body(&[(0o040000, "a", first), (0o040000, "b", second), (0o040000, "c", first)]);
     let mut diff = crate::objects::StagedDiff::start(
-        Some(oid_of(ObjectKind::Tree, &root)), index, crate::Detail::Counts,
-        Limits { most_worktree_entries: 0, ..Limits::SHIPPED }, alloc, NoPlant,
+        Some(oid_of(ObjectKind::Tree, &root)),
+        index,
+        crate::Detail::Counts,
+        Limits { most_worktree_entries: 0, ..Limits::SHIPPED },
+        alloc,
+        NoPlant,
     );
     diff.step(index, |_| Some(root.as_slice())).expect("root diff");
     with alloc = alloc {
@@ -458,9 +462,10 @@ fn divergence_requests_only_unresolved_parents_after_partial_reply() {
     let mut walker = AheadBehindWalker::new(head, upstream, Limits::SHIPPED, test_alloc());
     let leaf = CommitInfo { generation: 1, commit_time: 1, parent_count: 0, parents: [a; 8] };
     walker.supply_commit(upstream, leaf);
-    walker.supply_commit(head, CommitInfo {
-        generation: 2, commit_time: 2, parent_count: 4, parents: [c, b, c, a, a, a, a, a],
-    });
+    walker.supply_commit(
+        head,
+        CommitInfo { generation: 2, commit_time: 2, parent_count: 4, parents: [c, b, c, a, a, a, a, a] },
+    );
     assert!(matches!(walker.advance(None, NoPlant), WalkStep::NeedCommits));
     assert_eq!(walker.missing_commits(), &[c, b, a]);
     walker.supply_commit(b, leaf);
@@ -555,9 +560,7 @@ fn build_index(version: u32, entries: &[RawIdxEntry<'_>], root_cache_tree: Optio
 
 #[test]
 fn index_verifies_checksum_and_reconstructed_paths() {
-    let entry = RawIdxEntry {
-        path: "a", oid: Oid([1; 20]), size: 1, mtime_sec: 1, ino: 1, mode: 0o100644, stage: 0,
-    };
+    let entry = RawIdxEntry { path: "a", oid: Oid([1; 20]), size: 1, mtime_sec: 1, ino: 1, mode: 0o100644, stage: 0 };
     for version in [2, 3, 4] {
         let mut raw = build_index(version, &[entry.clone()], None);
         assert!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_ok());
@@ -576,12 +579,14 @@ fn index_verifies_checksum_and_reconstructed_paths() {
         for mode in [0o100644, 0o100755, 0o120000, 0o160000] {
             let item = RawIdxEntry { path: "a/.GitModules", mode, ..entry.clone() };
             let raw = build_index(version, &[item], None);
-            assert_eq!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_ok(),
-                matches!(mode, 0o100644 | 0o100755));
+            assert_eq!(
+                parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_ok(),
+                matches!(mode, 0o100644 | 0o100755)
+            );
         }
         for path in [
-            ".git/config", "a/.BGit/db", "a/.GitModules/x", "a/../b", "a/", "a\0b", "a\\b", "C:/a",
-            "\\\\host\\share", "/a",
+            ".git/config", "a/.BGit/db", "a/.GitModules/x", "a/../b", "a/", "a\0b", "a\\b", "C:/a", "\\\\host\\share",
+            "/a",
         ] {
             let raw = build_index(version, &[RawIdxEntry { path, ..entry.clone() }], None);
             assert!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_err());
@@ -604,7 +609,8 @@ fn build_commit_graph(commits: &[(Oid, Oid, StdVec<Oid>, u32, u64)]) -> StdVec<u
     sorted.sort_by_key(|c| c.0);
 
     let find_pos = |target: Oid| -> u32 {
-        u32::try_from(sorted.binary_search_by_key(&target, |c| c.0).expect("parent in graph")).expect("small test graph")
+        u32::try_from(sorted.binary_search_by_key(&target, |c| c.0).expect("parent in graph"))
+            .expect("small test graph")
     };
 
     let n = sorted.len();
@@ -701,7 +707,8 @@ fn status_verifies_pack_ranges_before_using_a_commit() {
     let body = make_commit_body(tree, &[], 42);
     let head = store.write_object(ObjectKind::Commit, &body).unwrap();
     let mut pack = Scratch::new_in(alloc);
-    let rows = write_pack_from_store_planted(&store, &[head, tree], PackWriteOpts::FAST, alloc, &mut pack, NoPlant).unwrap();
+    let rows =
+        write_pack_from_store_planted(&store, &[head, tree], PackWriteOpts::FAST, alloc, &mut pack, NoPlant).unwrap();
     let mut index = Scratch::new_in(alloc);
     write_pack_index_v2(&pack, &rows, &mut index).unwrap();
     let id = Oid(pack[pack.len() - 20..].try_into().unwrap());
@@ -724,8 +731,13 @@ fn status_verifies_pack_ranges_before_using_a_commit() {
 fn depth_limit_reports_incomplete_scan_under_a_tracked_directory() {
     let mut repo = MemRepo::new();
     let tracked = RawIdxEntry {
-        path: "dir/file", oid: oid_of(ObjectKind::Blob, b"x"), size: 1,
-        mtime_sec: 50, ino: 10, mode: 0o100644, stage: 0,
+        path: "dir/file",
+        oid: oid_of(ObjectKind::Blob, b"x"),
+        size: 1,
+        mtime_sec: 50,
+        ino: 10,
+        mode: 0o100644,
+        stage: 0,
     };
     repo.put_git("HEAD", b"ref: refs/heads/main\n", 100);
     repo.put_git("index", &build_index(2, &[tracked], None), 100);
@@ -785,10 +797,7 @@ fn commit_graph_checks_digest_and_rehashed_structure() {
     let mut graph = build_commit_graph(&[(oid, tree, StdVec::new(), 1, 42)]);
     let end = graph.len() - 20;
     graph[end - 1] ^= 1;
-    assert_eq!(
-        CommitGraphLayer::parse(&graph, 0).err().map(|e| e.kind),
-        Some(crate::ErrorKind::ChecksumMismatch),
-    );
+    assert_eq!(CommitGraphLayer::parse(&graph, 0).err().map(|e| e.kind), Some(crate::ErrorKind::ChecksumMismatch),);
     graph[end - 1] ^= 1;
     // Sentinel, fanout bucket, and first parent of the sole commit.
     for at in [44usize, 59, end - 16] {
@@ -840,10 +849,7 @@ fn commit_graph_rejects_cycles_even_without_generations() {
     let a = Oid([1; 20]);
     let b = Oid([2; 20]);
     let tree = Oid([3; 20]);
-    let graph = build_commit_graph(&[
-        (a, tree, StdVec::from([b]), 0, 1),
-        (b, tree, StdVec::from([a]), 0, 2),
-    ]);
+    let graph = build_commit_graph(&[(a, tree, StdVec::from([b]), 0, 1), (b, tree, StdVec::from([a]), 0, 2)]);
     assert!(crate::commit_graph::CommitGraph::from_layers(&[&graph], test_alloc()).is_err());
 }
 
@@ -880,7 +886,8 @@ fn clean_repo_with_commit_graph_and_cache_tree_does_zero_lstats_and_zero_object_
     let mut repo = MemRepo::new();
     let blob_a = oid_of(ObjectKind::Blob, b"hello\n");
     let blob_b = oid_of(ObjectKind::Blob, b"world\n");
-    let tree_oid = oid_of(ObjectKind::Tree, &make_tree_body(&[(0o100644, "a.txt", blob_a), (0o100644, "b.txt", blob_b)]));
+    let tree_oid =
+        oid_of(ObjectKind::Tree, &make_tree_body(&[(0o100644, "a.txt", blob_a), (0o100644, "b.txt", blob_b)]));
     let commit_oid = oid_of(ObjectKind::Commit, &make_commit_body(tree_oid, &[], 1_700_000_000));
 
     repo.put_git("HEAD", b"ref: refs/heads/main\n", 100);
@@ -957,10 +964,7 @@ fn index_v4_conflicts_staged_modified_deleted_untracked_stashed_and_format() {
             (0o100644, "wt_mod.txt", blob_wt_mod),
         ]),
     );
-    let commit_oid = repo.put_loose_object(
-        ObjectKind::Commit,
-        &make_commit_body(root_tree_oid, &[], 1_700_000_000),
-    );
+    let commit_oid = repo.put_loose_object(ObjectKind::Commit, &make_commit_body(root_tree_oid, &[], 1_700_000_000));
 
     repo.put_git("HEAD", b"ref: refs/heads/feat/starship\n", 100);
     repo.put_common("refs/heads/feat/starship", format!("{commit_oid}\n").as_bytes());
@@ -971,14 +975,78 @@ fn index_v4_conflicts_staged_modified_deleted_untracked_stashed_and_format() {
     let idx = build_index(
         4,
         &[
-            RawIdxEntry { path: "conflict.rs", oid: blob_keep, size: 4, mtime_sec: 50, ino: 1, mode: 0o100644, stage: 1 },
-            RawIdxEntry { path: "conflict.rs", oid: blob_mod_old, size: 3, mtime_sec: 50, ino: 1, mode: 0o100644, stage: 2 },
-            RawIdxEntry { path: "conflict.rs", oid: blob_mod_new, size: 10, mtime_sec: 50, ino: 1, mode: 0o100644, stage: 3 },
-            RawIdxEntry { path: "dir/keep.txt", oid: blob_keep, size: 4, mtime_sec: 50, ino: 2, mode: 0o100644, stage: 0 },
-            RawIdxEntry { path: "dir/staged_add.txt", oid: blob_add_idx, size: 14, mtime_sec: 50, ino: 3, mode: 0o100644, stage: 0 },
-            RawIdxEntry { path: "dir/staged_mod.txt", oid: blob_mod_new, size: 10, mtime_sec: 50, ino: 4, mode: 0o100644, stage: 0 },
-            RawIdxEntry { path: "wt_del.txt", oid: blob_wt_del, size: 15, mtime_sec: 50, ino: 5, mode: 0o100644, stage: 0 },
-            RawIdxEntry { path: "wt_mod.txt", oid: blob_wt_mod, size: 14, mtime_sec: 50, ino: 6, mode: 0o100644, stage: 0 },
+            RawIdxEntry {
+                path: "conflict.rs",
+                oid: blob_keep,
+                size: 4,
+                mtime_sec: 50,
+                ino: 1,
+                mode: 0o100644,
+                stage: 1,
+            },
+            RawIdxEntry {
+                path: "conflict.rs",
+                oid: blob_mod_old,
+                size: 3,
+                mtime_sec: 50,
+                ino: 1,
+                mode: 0o100644,
+                stage: 2,
+            },
+            RawIdxEntry {
+                path: "conflict.rs",
+                oid: blob_mod_new,
+                size: 10,
+                mtime_sec: 50,
+                ino: 1,
+                mode: 0o100644,
+                stage: 3,
+            },
+            RawIdxEntry {
+                path: "dir/keep.txt",
+                oid: blob_keep,
+                size: 4,
+                mtime_sec: 50,
+                ino: 2,
+                mode: 0o100644,
+                stage: 0,
+            },
+            RawIdxEntry {
+                path: "dir/staged_add.txt",
+                oid: blob_add_idx,
+                size: 14,
+                mtime_sec: 50,
+                ino: 3,
+                mode: 0o100644,
+                stage: 0,
+            },
+            RawIdxEntry {
+                path: "dir/staged_mod.txt",
+                oid: blob_mod_new,
+                size: 10,
+                mtime_sec: 50,
+                ino: 4,
+                mode: 0o100644,
+                stage: 0,
+            },
+            RawIdxEntry {
+                path: "wt_del.txt",
+                oid: blob_wt_del,
+                size: 15,
+                mtime_sec: 50,
+                ino: 5,
+                mode: 0o100644,
+                stage: 0,
+            },
+            RawIdxEntry {
+                path: "wt_mod.txt",
+                oid: blob_wt_mod,
+                size: 14,
+                mtime_sec: 50,
+                ino: 6,
+                mode: 0o100644,
+                stage: 0,
+            },
         ],
         None,
     );
@@ -1072,17 +1140,11 @@ fn ahead_behind_via_commit_graph_and_detached_peeled_tag() {
     repo.put_git("HEAD", b"ref: refs/heads/dev\n", 100);
     repo.put_common("refs/heads/dev", format!("{c5}\n").as_bytes());
     repo.put_common("refs/remotes/origin/dev", format!("{c2}\n").as_bytes());
-    repo.put_common(
-        "config",
-        b"[branch \"dev\"]\n\tremote = origin\n\tmerge = refs/heads/dev\n",
-    );
+    repo.put_common("config", b"[branch \"dev\"]\n\tremote = origin\n\tmerge = refs/heads/dev\n");
     repo.put_git("index", &build_index(2, &[], Some(t)), 100);
 
     let status = repo.drive(StatusOpts::STARSHIP, alloc, NoPlant).expect("status ok");
-    assert_eq!(
-        status.upstream.as_ref().unwrap().divergence,
-        Divergence::Counted { ahead: 3, behind: 1 }
-    );
+    assert_eq!(status.upstream.as_ref().unwrap().divergence, Divergence::Counted { ahead: 3, behind: 1 });
     let mut prompt = StdString::new();
     format_status(&status, &PromptStyle::STARSHIP, &mut prompt).unwrap();
     assert_eq!(prompt, "dev [⇕⇡3⇣]");
@@ -1091,7 +1153,8 @@ fn ahead_behind_via_commit_graph_and_detached_peeled_tag() {
     let mut repo2 = MemRepo::new();
     let tag_obj = oid_of(ObjectKind::Tag, b"tag body");
     repo2.put_git("HEAD", format!("{c5}\n").as_bytes(), 100);
-    repo2.put_common("packed-refs", format!("# pack-refs with: peeled\n{tag_obj} refs/tags/v2.0.0\n^{c5}\n").as_bytes());
+    repo2
+        .put_common("packed-refs", format!("# pack-refs with: peeled\n{tag_obj} refs/tags/v2.0.0\n^{c5}\n").as_bytes());
     repo2.put_common("objects/info/commit-graph", &cg);
     repo2.put_git("index", &build_index(2, &[], Some(t)), 100);
 
@@ -1153,11 +1216,7 @@ fn rebase_progress_and_symlinks_and_bare_repo() {
 // ---------------------------------------------------------------------------
 
 /// The reference model: pure sequential symmetric difference on an in-memory DAG.
-fn ref_ahead_behind(
-    parents_map: &BTreeMap<Oid, StdVec<Oid>>,
-    head: Oid,
-    upstream: Oid,
-) -> (u32, u32) {
+fn ref_ahead_behind(parents_map: &BTreeMap<Oid, StdVec<Oid>>, head: Oid, upstream: Oid) -> (u32, u32) {
     if head == upstream {
         return (0, 0);
     }
@@ -1209,10 +1268,15 @@ fn check_dag_refinement(tape: &Tape, plant: impl Planted<GitStatusPlant>) {
                 }
             }
         }
-        let generation = ps.iter().map(|p| {
-            let idx = oids.iter().position(|x| x == p).unwrap();
-            gens[idx]
-        }).max().unwrap_or(0) + 1;
+        let generation = ps
+            .iter()
+            .map(|p| {
+                let idx = oids.iter().position(|x| x == p).unwrap();
+                gens[idx]
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
         let ts = 1_700_000_000 + i64::try_from(i).expect("at most 24 commits") * 10;
         let body = make_commit_body(t, &ps, ts);
         let oid = if use_graph {
@@ -1402,10 +1466,9 @@ fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>
 /// the reference construction across random working-tree states.
 #[test]
 fn worktree_and_index_counts_match_oracle() {
-    blaze_sim::check(
-        Config::cases(100).must_reach(&["racy edit", "staged edit", "conflict"]),
-        |tape| check_racy_and_status_oracle(tape, NoPlant),
-    );
+    blaze_sim::check(Config::cases(100).must_reach(&["racy edit", "staged edit", "conflict"]), |tape| {
+        check_racy_and_status_oracle(tape, NoPlant)
+    });
 }
 
 #[test]

@@ -60,10 +60,7 @@ pub fn rfind_byte3(bytes: &[u8], b0: u8, b1: u8, b2: u8) -> Option<usize> {
 
 /// Length of the prefix containing only ASCII Rust pattern whitespace.
 pub fn skip_ascii_whitespace(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .take_while(|&&byte| matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
-        .count()
+    bytes.iter().take_while(|&&byte| matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')).count()
 }
 
 /// Length of the prefix containing only RFC 8259 whitespace.
@@ -130,10 +127,7 @@ pub fn for_each_newline(bytes: &[u8], mut f: impl FnMut(usize)) {
 }
 
 /// Visit each line feed in byte order, stopping at the first error.
-pub fn try_for_each_newline<E>(
-    bytes: &[u8],
-    mut f: impl FnMut(usize) -> Result<(), E>,
-) -> Result<(), E> {
+pub fn try_for_each_newline<E>(bytes: &[u8], mut f: impl FnMut(usize) -> Result<(), E>) -> Result<(), E> {
     for (index, &byte) in bytes.iter().enumerate() {
         if byte == b'\n' {
             f(index)?;
@@ -160,8 +154,7 @@ pub fn find_json_string_special(bytes: &[u8]) -> usize {
 
 /// Classify structural bytes among the first 64 input bytes.
 pub fn scan_structural_mask(bytes: &[u8]) -> StructuralMask {
-    let mut mask =
-        StructuralMask { braces: 0, quotes: 0, slashes: 0, backslashes: 0, newlines: 0, any: 0 };
+    let mut mask = StructuralMask { braces: 0, quotes: 0, slashes: 0, backslashes: 0, newlines: 0, any: 0 };
     for (index, &byte) in bytes.iter().take(64).enumerate() {
         let bit = 1u64 << index;
         match byte {

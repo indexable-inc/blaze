@@ -257,11 +257,7 @@ fn property_matches_the_recursive_reference() {
         };
         let pattern = draw("pattern", true);
         let path = draw("path", false);
-        assert_eq!(
-            pat(&pattern).matches(&path),
-            reference::matches(&pattern, &path),
-            "{pattern} on {path}"
-        );
+        assert_eq!(pat(&pattern).matches(&path), reference::matches(&pattern, &path), "{pattern} on {path}");
     });
 }
 

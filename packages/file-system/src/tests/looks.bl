@@ -10,9 +10,11 @@ use blaze_core::{Effect, FileName};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{CONTROL_SEEDS, path, root, world, write_synced};
+use crate::{
+    ByCount, Dir, EachPath, EntryKind, FactsError, Look, Meta, ReadWrite, SkipsLast as PlantedMerge, Strategy, Whole,
+};
 use blaze_path::Path;
 use blaze_runtime::{Plant, io::Io};
-use crate::{ByCount, Dir, EachPath, EntryKind, FactsError, Look, Meta, ReadWrite, SkipsLast as PlantedMerge, Strategy, Whole};
 
 /// Prints `looks: 5 paths in 1 effect, each the same as its stat`.
 #[test]
@@ -39,14 +41,17 @@ fn looks_are_one_effect_and_each_the_same_as_its_stat() {
     assert_eq!(looks.len(), asked.len());
     for (at, (look, stat)) in looks.iter().zip(stats.iter()).enumerate() {
         match stat {
-            Some(meta) => assert!(look.same_as(meta), "path {at} ({}): look {look:?}, stat {meta:?}", asked[at].as_str()),
+            Some(meta) => {
+                assert!(look.same_as(meta), "path {at} ({}): look {look:?}, stat {meta:?}", asked[at].as_str())
+            }
             None => assert_eq!(look.kind, EntryKind::Gone, "path {at} ({}) has nothing there", asked[at].as_str()),
         }
     }
     assert_eq!(looks.get(2).map(|look| look.kind), Some(EntryKind::Dir), "src/m is a directory");
 
     // The same paths named from the root: the same looks, so the names were joined beneath src.
-    let from_root: [Path; 5] = [path("src/a.rs"), path("src/gone.rs"), path("src/m"), path("src/m/b.rs"), path("src/m/c.rs")];
+    let from_root: [Path; 5] =
+        [path("src/a.rs"), path("src/gone.rs"), path("src/m"), path("src/m/b.rs"), path("src/m/c.rs")];
     let again = fs.root().looks(&cx, from_root.iter()).expect("the looks from the root");
     assert!(looks.iter().eq(again.iter()), "looks beneath src equal looks of src/.. from the root");
 
@@ -105,9 +110,11 @@ fn plan(tape: &Tape) -> Plan {
     };
     let files = (0..tape.int_in(0..=20u64, "files")).map(|_| pick("a file's folder")).collect();
     let asked = (0..tape.int_in(1..=24u64, "asked")).map(|_| pick("an asked path's folder")).collect();
-    let folders_asked =
-        (0..tape.int_in(0..=3u64, "folders asked")).map(|_| tape.int_in(1..=FOLDERS.len() - 1, "a folder asked")).collect();
-    let vanish = tape.one_in(3, "a folder vanishes").then(|| tape.int_in(1..=FOLDERS.len() - 1, "the vanishing folder"));
+    let folders_asked = (0..tape.int_in(0..=3u64, "folders asked"))
+        .map(|_| tape.int_in(1..=FOLDERS.len() - 1, "a folder asked"))
+        .collect();
+    let vanish =
+        tape.one_in(3, "a folder vanishes").then(|| tape.int_in(1..=FOLDERS.len() - 1, "the vanishing folder"));
     Plan { seed, beneath, files, asked, folders_asked, vanish }
 }
 
@@ -135,9 +142,9 @@ fn build(plan: &Plan) -> Result<(Io, blaze_runtime::cx::Cx, Dir<ReadWrite>, std:
         // suite, `a_folder_outlives_its_last_file`): removed too, so the vanished folder is not
         // there, where its files made it and no folder under it holds one.
         let made = files.iter().any(|(folder, _)| *folder == gone);
-        let holds_more = files.iter().any(|(folder, _)| {
-            FOLDERS[*folder].strip_prefix(FOLDERS[gone]).is_some_and(|rest| rest.starts_with('/'))
-        });
+        let holds_more = files
+            .iter()
+            .any(|(folder, _)| FOLDERS[*folder].strip_prefix(FOLDERS[gone]).is_some_and(|rest| rest.starts_with('/')));
         if made && !holds_more {
             dir.remove_dir_synced(&cx, &path(FOLDERS[gone]))?;
         }
@@ -152,7 +159,11 @@ fn build(plan: &Plan) -> Result<(Io, blaze_runtime::cx::Cx, Dir<ReadWrite>, std:
 }
 
 /// The rows strategy `S` gives, none of them failed.
-fn rows<S: Strategy>(cx: &blaze_runtime::cx::Cx, dir: &Dir<ReadWrite>, asked: &[Path]) -> Result<std::vec::Vec<Look>, Broke> {
+fn rows<S: Strategy>(
+    cx: &blaze_runtime::cx::Cx,
+    dir: &Dir<ReadWrite>,
+    asked: &[Path],
+) -> Result<std::vec::Vec<Look>, Broke> {
     let facts = dir.facts_of_by::<S>(cx, asked, cx.frame()).map_err(|e| Broke::Oracle(format!("facts_of: {e}")))?;
     if facts.len() != asked.len() {
         return Err(Broke::Oracle(format!("{} rows for {} paths", facts.len(), asked.len())));
@@ -164,7 +175,13 @@ fn rows<S: Strategy>(cx: &blaze_runtime::cx::Cx, dir: &Dir<ReadWrite>, asked: &[
 }
 
 /// Each row the same as a stat of its path.
-fn against_stat(cx: &blaze_runtime::cx::Cx, dir: &Dir<ReadWrite>, asked: &[Path], got: &[Look], strategy: &str) -> Result<(), Broke> {
+fn against_stat(
+    cx: &blaze_runtime::cx::Cx,
+    dir: &Dir<ReadWrite>,
+    asked: &[Path],
+    got: &[Look],
+    strategy: &str,
+) -> Result<(), Broke> {
     for (at, (asked, look)) in asked.iter().zip(got).enumerate() {
         let stat: Option<Meta> = dir.stat(cx, asked)?;
         let same = match &stat {
@@ -172,7 +189,10 @@ fn against_stat(cx: &blaze_runtime::cx::Cx, dir: &Dir<ReadWrite>, asked: &[Path]
             None => look.kind == EntryKind::Gone,
         };
         if !same {
-            return Err(Broke::Oracle(format!("{strategy}: path {at} `{}`: row {look:?}, stat {stat:?}", asked.as_str())));
+            return Err(Broke::Oracle(format!(
+                "{strategy}: path {at} `{}`: row {look:?}, stat {stat:?}",
+                asked.as_str()
+            )));
         }
     }
     Ok(())
@@ -188,7 +208,9 @@ fn run(plan: &Plan, _: Plant) -> Result<(), Broke> {
     against_stat(&cx, &dir, &asked, &each, "EachPath")?;
     match whole == each && by_count == each {
         true => Ok(()),
-        false => Err(Broke::Oracle(format!("the strategies' rows differ: whole {whole:?}, each path {each:?}, by count {by_count:?}"))),
+        false => Err(Broke::Oracle(format!(
+            "the strategies' rows differ: whole {whole:?}, each path {each:?}, by count {by_count:?}"
+        ))),
     }
 }
 
@@ -313,7 +335,9 @@ fn paths_out_of_order_are_refused_naming_the_pair() {
     let cx = root(&io);
     let top = crate::Fs::need(&io).expect("a file tree").root();
     let refused = |asked: &[Path]| match top.facts_of(&cx, asked, cx.frame()) {
-        Err(FactsError::Unsorted { at, before, after }) => (at, before.as_str().to_string(), after.as_str().to_string()),
+        Err(FactsError::Unsorted { at, before, after }) => {
+            (at, before.as_str().to_string(), after.as_str().to_string())
+        }
         other => panic!("not refused as unsorted: {other:?}"),
     };
     assert_eq!(refused(&[path("b.rs"), path("a.rs")]), (1, "b.rs".to_string(), "a.rs".to_string()));

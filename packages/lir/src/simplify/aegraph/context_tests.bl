@@ -194,11 +194,8 @@ fn non_null_edge_removes_only_the_guarded_pointer_check() {
     let non_null = b.icmp(IntCond::Ne, ptr, null);
     b.br(Flags::NONE, non_null, (guarded, &[]), (merge, &[]));
 
-    for (check, trap, safe) in [
-        (guarded, guarded_trap, merge),
-        (sibling, sibling_trap, merge),
-        (merge, merge_trap, ok),
-    ] {
+    for (check, trap, safe) in [(guarded, guarded_trap, merge), (sibling, sibling_trap, merge), (merge, merge_trap, ok)]
+    {
         b.begin(check);
         let is_null = b.icmp(IntCond::Eq, null, ptr);
         b.br(Flags::NONE, is_null, (trap, &[]), (safe, &[]));

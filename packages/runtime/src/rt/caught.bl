@@ -173,7 +173,12 @@ impl Caught {
     /// payload came by `resume_unwind` (which runs no hook) with no panic before it inside
     /// this `catch`.
     pub fn at(&self) -> Option<At<'_>> {
-        self.at.as_ref().map(|spot| At { file: spot.file.as_str(), line: spot.line, column: spot.column, cut: spot.file.is_cut() })
+        self.at.as_ref().map(|spot| At {
+            file: spot.file.as_str(),
+            line: spot.line,
+            column: spot.column,
+            cut: spot.file.is_cut(),
+        })
     }
 
     /// The payload, for a test that asserts on a payload that is not text.
@@ -230,7 +235,9 @@ pub fn expect_panic<R>(body: impl FnOnce() -> R, containing: &str) -> Caught {
             "crate::test::expect_panic: the body {}, whose message does not contain {containing:?}",
             blaze_text::Shown(&caught)
         ),
-        Ok(_) => panic!("crate::test::expect_panic: the body returned with no panic; a panic containing {containing:?} was expected"),
+        Ok(_) => panic!(
+            "crate::test::expect_panic: the body returned with no panic; a panic containing {containing:?} was expected"
+        ),
     }
 }
 

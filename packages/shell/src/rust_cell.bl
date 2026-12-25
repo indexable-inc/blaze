@@ -83,9 +83,9 @@ pub fn looks_like_top_level_item(code: &str) -> bool {
     let trimmed = code.trim_start();
     let without_attrs = strip_leading_attributes(trimmed);
     const PREFIXES: &[&str] = &[
-        "fn ", "pub fn ", "struct ", "pub struct ", "enum ", "pub enum ", "const ", "pub const ",
-        "static ", "pub static ", "type ", "pub type ", "use ", "pub use ", "mod ", "pub mod ",
-        "trait ", "pub trait ", "impl ", "impl<", "unsafe impl",
+        "fn ", "pub fn ", "struct ", "pub struct ", "enum ", "pub enum ", "const ", "pub const ", "static ",
+        "pub static ", "type ", "pub type ", "use ", "pub use ", "mod ", "pub mod ", "trait ", "pub trait ", "impl ",
+        "impl<", "unsafe impl",
     ];
     PREFIXES.iter().any(|p| without_attrs.starts_with(p))
 }
@@ -198,8 +198,7 @@ fn cell_search_uses_relative_and_empty_path_entries_from_its_own_directory() {
     };
     let stamp = elapsed.as_nanos();
     let Ok(cwd) = std::env::current_dir() else { panic!("missing working directory") };
-    let root = cwd.join(std::env::temp_dir())
-        .join(format!("blaze-cell-path-{}-{stamp}", std::process::id()));
+    let root = cwd.join(std::env::temp_dir()).join(format!("blaze-cell-path-{}-{stamp}", std::process::id()));
     if let Err(error) = fs::create_dir(&root) {
         panic!("create test directory: {error}");
     }
@@ -253,9 +252,7 @@ pub fn eval_rust_cell<'a>(
         compile_ms: 0,
         run_ms: 0,
     };
-    let Some(blaze_bin) = find_blaze_binary_at(
-        Some(Path::new(cwd)), path_env, std::env::var_os("BLAZE_BIN"),
-    ) else {
+    let Some(blaze_bin) = find_blaze_binary_at(Some(Path::new(cwd)), path_env, std::env::var_os("BLAZE_BIN")) else {
         return failure(
             "blaze binary not found on PATH (set BLAZE_BIN or install `blaze`); blaze-shell never falls back to rustc or cargo",
         );

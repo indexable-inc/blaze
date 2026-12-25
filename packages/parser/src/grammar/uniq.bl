@@ -36,7 +36,7 @@
 //! starts with one of the tokens left out is written in parentheses: `&uniq (<T>::new())`.
 
 use super::{Parser, Sink, TokenSet, expressions, patterns, types};
-use crate::SyntaxKind::{BANG, COLON, DOT, IDENT, LIFETIME_IDENT, L_ANGLE, L_CURLY, POUND, UNIQ_KW};
+use crate::SyntaxKind::{BANG, COLON, DOT, IDENT, L_ANGLE, L_CURLY, LIFETIME_IDENT, POUND, UNIQ_KW};
 
 /// The tokens after `uniq` that keep it the name of a type: a path's `<` or `::`, a type macro's
 /// `!`, and a lifetime (no type starts with one).
@@ -45,8 +45,7 @@ const TYPE_GOES_ON: TokenSet = TokenSet::new(&[L_ANGLE, COLON, BANG, LIFETIME_ID
 /// The tokens after `uniq` that keep it an expression of its own: a path's `<` or `::`, a macro
 /// call's `!`, a field's, method's or range's `.`, a struct literal's `{`, and an attribute's
 /// `#`.
-const EXPR_GOES_ON: TokenSet =
-    TokenSet::new(&[L_ANGLE, COLON, BANG, DOT, L_CURLY, POUND]);
+const EXPR_GOES_ON: TokenSet = TokenSet::new(&[L_ANGLE, COLON, BANG, DOT, L_CURLY, POUND]);
 
 /// The tokens after `uniq` that keep it a pattern of its own: a path's `<` or `::`, a macro
 /// call's `!`, and the `.` of a range from a constant `uniq`.

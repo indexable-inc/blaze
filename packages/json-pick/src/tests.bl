@@ -1,6 +1,6 @@
 use blaze_own::{Alloc, Erased};
 
-use crate::{Picked, Picker, Paths};
+use crate::{Paths, Picked, Picker};
 
 #[test]
 fn the_first_special_byte_in_a_string_is_exact() {
@@ -56,7 +56,11 @@ fn picks(paths: [&str], text: &str, want: [&str]) {
 
 #[test]
 fn values_come_out_as_they_are_spelled() {
-    picks(&["a", "b.c"], r#" { "x" : [1,{"a":2}] , "a" : 1.50e+3, "b":{"c":"q\n","d":null}} "#, &["1.50e+3", r#""q\n"*"#]);
+    picks(
+        &["a", "b.c"],
+        r#" { "x" : [1,{"a":2}] , "a" : 1.50e+3, "b":{"c":"q\n","d":null}} "#,
+        &["1.50e+3", r#""q\n"*"#],
+    );
     picks(&["a"], "{\"a\":[1, {\"b\":[]}]}", &["[1, {\"b\":[]}]"]);
     picks(&[""], " [true,false,null]", &["[true,false,null]"]);
 }
@@ -96,7 +100,10 @@ fn a_value_that_has_no_keys_blocks_the_path() {
 #[test]
 fn what_is_no_json_is_refused() {
     let heap = Erased::new(std::alloc::Global);
-    for text in ["", "{", "[1,]", "{\"a\"}", "{\"a\":1,}", "01", "1.", "-", "+1", "tru", "\"a", "\"\n\"", "\"\\q\"", "[1}", "{\"a\":[}", "[[[[[1]]]]]", "\"\\ud800\""] {
+    for text in [
+        "", "{", "[1,]", "{\"a\"}", "{\"a\":1,}", "01", "1.", "-", "+1", "tru", "\"a", "\"\n\"", "\"\\q\"", "[1}",
+        "{\"a\":[}", "[[[[[1]]]]]", "\"\\ud800\"",
+    ] {
         let (end, _) = pick(&["a"], text, heap.handle());
         assert_eq!(end, None, "{text}");
     }

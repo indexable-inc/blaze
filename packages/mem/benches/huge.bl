@@ -41,9 +41,7 @@ fn cycle() -> Vec<u32> {
 mod walks {
     use std::io;
 
-    use blaze_sys::linux::{
-        OwnedFd, PerfAttrFlags, PerfEventAttr, PerfOpenFlags, perf_event_open,
-    };
+    use blaze_sys::linux::{OwnedFd, PerfAttrFlags, PerfEventAttr, PerfOpenFlags, perf_event_open};
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     const PERF_TYPE_RAW: u32 = 4;
@@ -88,14 +86,8 @@ mod walks {
                     "no page walk event known for this architecture",
                 ));
             };
-            let flags =
-                PerfAttrFlags::DISABLED | PerfAttrFlags::EXCLUDE_KERNEL | PerfAttrFlags::EXCLUDE_HV;
-            let attr = PerfEventAttr {
-                kind,
-                config,
-                flags: flags.bits(),
-                ..PerfEventAttr::ZERO
-            };
+            let flags = PerfAttrFlags::DISABLED | PerfAttrFlags::EXCLUDE_KERNEL | PerfAttrFlags::EXCLUDE_HV;
+            let attr = PerfEventAttr { kind, config, flags: flags.bits(), ..PerfEventAttr::ZERO };
             let fd = perf_event_open(&attr, 0, -1, None, PerfOpenFlags::NONE)
                 .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
             Ok(Walks { fd, event })
@@ -107,33 +99,21 @@ mod walks {
             // SAFETY: self owns this live perf descriptor throughout both calls. RESET and
             // ENABLE take a scalar zero (this event only), never a user memory address.
             unsafe {
-                blaze_sys::posix::io::ioctl(
-                    fd,
-                    core::ffi::c_ulong::from(IOC_RESET),
-                    core::ptr::null_mut(),
-                )
-                .map_err(|error| format!("reset page walk counter: {error}"))?;
-                blaze_sys::posix::io::ioctl(
-                    fd,
-                    core::ffi::c_ulong::from(IOC_ENABLE),
-                    core::ptr::null_mut(),
-                )
-                .map_err(|error| format!("enable page walk counter: {error}"))?;
+                blaze_sys::posix::io::ioctl(fd, core::ffi::c_ulong::from(IOC_RESET), core::ptr::null_mut())
+                    .map_err(|error| format!("reset page walk counter: {error}"))?;
+                blaze_sys::posix::io::ioctl(fd, core::ffi::c_ulong::from(IOC_ENABLE), core::ptr::null_mut())
+                    .map_err(|error| format!("enable page walk counter: {error}"))?;
             }
             f();
             // SAFETY: self still owns the live perf descriptor. DISABLE takes the same
             // scalar zero as ENABLE and accesses no user memory.
             unsafe {
-                blaze_sys::posix::io::ioctl(
-                    fd,
-                    core::ffi::c_ulong::from(IOC_DISABLE),
-                    core::ptr::null_mut(),
-                )
-                .map_err(|error| format!("disable page walk counter: {error}"))?;
+                blaze_sys::posix::io::ioctl(fd, core::ffi::c_ulong::from(IOC_DISABLE), core::ptr::null_mut())
+                    .map_err(|error| format!("disable page walk counter: {error}"))?;
             }
             let mut buf = [0u8; 8];
-            let bytes = blaze_sys::posix::io::read(fd, &mut buf)
-                .map_err(|error| format!("read page walk counter: {error}"))?;
+            let bytes =
+                blaze_sys::posix::io::read(fd, &mut buf).map_err(|error| format!("read page walk counter: {error}"))?;
             if bytes != buf.len() {
                 return Err(format!("page walk counter returned {bytes} bytes, expected 8"));
             }
@@ -147,19 +127,14 @@ fn made(pages: Pages, next: &[u32]) -> Result<impl Fn(u32), String> {
     if next.len() != LINES {
         return Err(format!("cycle has {} lines, expected {LINES}", next.len()));
     }
-    let region =
-        Region::reserve_pages(BYTES, pages, Tag::Other).map_err(|error| error.to_string())?;
+    let region = Region::reserve_pages(BYTES, pages, Tag::Other).map_err(|error| error.to_string())?;
     #[cfg(target_os = "linux")]
     if pages == Pages::Base {
         // So a machine with transparent huge pages `always` still measures base pages.
         // SAFETY: this fresh, page-aligned reservation is live and exclusively owned.
         // NoHugePage changes only the page policy and discards no data.
         unsafe {
-            blaze_sys::posix::io::madvise(
-                region.base(),
-                region.reserved(),
-                blaze_sys::posix::io::Advice::NoHugePage,
-            )
+            blaze_sys::posix::io::madvise(region.base(), region.reserved(), blaze_sys::posix::io::Advice::NoHugePage)
         }
         .map_err(|error| format!("disable transparent huge pages: {error}"))?;
     }
@@ -268,9 +243,6 @@ fn main() {
     chase(HOPS);
     let ns = start.elapsed().as_secs_f64() * 1e9 / f64::from(HOPS);
     println!("Base: {ns:.1} ns per read");
-    println!(
-        "verdict: unmeasured: {} has no huge pages for anonymous memory",
-        std::env::consts::OS
-    );
+    println!("verdict: unmeasured: {} has no huge pages for anonymous memory", std::env::consts::OS);
     std::process::exit(2);
 }

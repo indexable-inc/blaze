@@ -1,9 +1,8 @@
 use super::{Marker, Parser, Sink, TokenSet, expressions, items, paths};
 use crate::SyntaxKind::{
-    ATTR, BANG, CFG_ATOM, CFG_ATTR_KW, CFG_ATTR_META, CFG_COMPOSITE, CFG_KW, CFG_META, COMMA,
-    DOC_COMMENT, EOF, EQ, EQ2, ERROR, FALSE_KW, FAT_ARROW, IDENT, INNER_DOC_COMMENT, KEY_VALUE_META,
-    L_BRACK, L_CURLY, L_PAREN, OUTER_DOC_COMMENT, PATH_META, POUND, R_BRACK, R_PAREN, STRING,
-    TOKEN_TREE_META, TRUE_KW, UNSAFE_KW, UNSAFE_META,
+    ATTR, BANG, CFG_ATOM, CFG_ATTR_KW, CFG_ATTR_META, CFG_COMPOSITE, CFG_KW, CFG_META, COMMA, DOC_COMMENT, EOF, EQ,
+    EQ2, ERROR, FALSE_KW, FAT_ARROW, IDENT, INNER_DOC_COMMENT, KEY_VALUE_META, L_BRACK, L_CURLY, L_PAREN,
+    OUTER_DOC_COMMENT, PATH_META, POUND, R_BRACK, R_PAREN, STRING, TOKEN_TREE_META, TRUE_KW, UNSAFE_KW, UNSAFE_META,
 };
 
 pub(super) const OUTER_ATTR_FIRST: TokenSet = TokenSet::new(&[POUND, OUTER_DOC_COMMENT]);
@@ -52,8 +51,7 @@ fn attr<S: Sink>(p: &mut Parser<'_, S>, inner: bool) {
 // #![unsafe]
 // #![unsafe =]
 
-const CFG_PREDICATE_FIRST_SET: TokenSet =
-    expressions::LITERAL_FIRST.union(TokenSet::new(&[IDENT]));
+const CFG_PREDICATE_FIRST_SET: TokenSet = expressions::LITERAL_FIRST.union(TokenSet::new(&[IDENT]));
 
 fn next_cfg_predicate_arg<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     while !p.at(R_PAREN) && !p.at(EOF) {
@@ -246,11 +244,7 @@ pub(super) fn meta<S: Sink>(p: &mut Parser<'_, S>) {
             while let (Some(tag), Some(raw)) = (stack.pop(), stack.pop()) {
                 if close_first {
                     close_first = false;
-                } else if tag == META_CFG_ATTR
-                    && p.eat(COMMA)
-                    && !p.at(R_PAREN)
-                    && !p.at(EOF)
-                {
+                } else if tag == META_CFG_ATTR && p.eat(COMMA) && !p.at(R_PAREN) && !p.at(EOF) {
                     stack.push(raw);
                     stack.push(META_CFG_ATTR);
                     continue 'parse;

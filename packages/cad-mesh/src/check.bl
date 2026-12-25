@@ -22,13 +22,13 @@
 
 use blaze_own::{Alloc, AllocFailure};
 
-use crate::{MeshLimits, item, slot};
 use crate::digest::MeshDigest;
 use crate::geom::{P3, cross, dot, sub, tri_normal, wide};
 use crate::ids::{TriId, VertexId};
 use crate::measure::{components_from, signed_volume, surface_bounds};
 use crate::mesh::{Mesh, MeshView};
 use crate::vecs::{Dsu, V, at, edge_runs, filled, halves, len32, push, rows3, spots};
+use crate::{MeshLimits, item, slot};
 
 /// The verifier's options.
 #[blaze::args]
@@ -186,17 +186,10 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
         }
         let other = item(halves.as_slice(), start + 1)?;
         if count > 2 {
-            return Err(Defect::NonManifoldEdge {
-                tris: [TriId(h.tri), TriId(other.tri)],
-                count,
-                at: segment()?,
-            });
+            return Err(Defect::NonManifoldEdge { tris: [TriId(h.tri), TriId(other.tri)], count, at: segment()? });
         }
         if h.forward == other.forward {
-            return Err(Defect::Inconsistent {
-                tris: [TriId(h.tri), TriId(other.tri)],
-                at: segment()?,
-            });
+            return Err(Defect::Inconsistent { tris: [TriId(h.tri), TriId(other.tri)], at: segment()? });
         }
     }
     fans(&view, spot, &spots.first, halves.as_slice(), scratch)?;
@@ -257,7 +250,13 @@ pub(crate) fn corner_pair(h: crate::vecs::Half) -> (u32, u32) {
 
 /// Each position's corners are one fan: corners of two triangles sharing an edge are joined at
 /// both ends of the edge, and a position whose corners fall into more than one class is two fans.
-fn fans(view: &MeshView<'_>, spot: &[u32], first: &[u32], halves: &[crate::vecs::Half], scratch: Alloc<'_>) -> Result<(), Defect> {
+fn fans(
+    view: &MeshView<'_>,
+    spot: &[u32],
+    first: &[u32],
+    halves: &[crate::vecs::Half],
+    scratch: Alloc<'_>,
+) -> Result<(), Defect> {
     let corners = view.triangle_count() * 3;
     let mut dsu = Dsu::new(corners, scratch)?;
     for (start, end) in edge_runs(halves) {

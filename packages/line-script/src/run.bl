@@ -17,14 +17,14 @@ use std::rc::Rc;
 /// Why the statements end before the last.
 #[derive(Debug)]
 pub type Stop {
-    Break
-    | Continue
-    | Next
-    | NextFile
-    | Exit
-    | Return(Box<Value>)
-    | /// Boxed, so that what can fail gives a small value.
-      Fault(Box<String>)
+    Break |
+    Continue |
+    Next |
+    NextFile |
+    Exit |
+    Return(Box<Value>) |
+    /// Boxed, so that what can fail gives a small value.
+    Fault(Box<String>)
 }
 
 pub type Options(
@@ -44,7 +44,9 @@ pub fn run(program: &Program, options: &Options, move out: Box<dyn io::Write>) -
     match move ran {
         Ok(()) | Err(Stop::Exit) => closed.map(|()| machine.status),
         Err(Stop::Fault(error)) => Err(*error),
-        Err(Stop::Break | Stop::Continue | Stop::Next | Stop::NextFile | Stop::Return(_)) => Err("a statement stands where it cannot be".to_owned()),
+        Err(Stop::Break | Stop::Continue | Stop::Next | Stop::NextFile | Stop::Return(_)) => {
+            Err("a statement stands where it cannot be".to_owned())
+        }
     }
 }
 
@@ -168,7 +170,7 @@ impl<'p> Machine<'p> {
         let ran = self.main(program);
         // `exit` still runs what stands behind END, unless it is there.
         match move ran {
-            Ok(()) | Err(Stop::Exit) => {},
+            Ok(()) | Err(Stop::Exit) => {}
             Err(stop) => return Err(stop),
         }
         for body in &program.finish {
@@ -186,7 +188,7 @@ impl<'p> Machine<'p> {
         }
         while self.read()? {
             match self.rules(program) {
-                Ok(()) | Err(Stop::Next) => {},
+                Ok(()) | Err(Stop::Next) => {}
                 Err(Stop::NextFile) => self.record.leave(),
                 Err(stop) => return Err(stop),
             }
@@ -205,7 +207,7 @@ impl<'p> Machine<'p> {
                         self.within[at] = !self.truth(last)?;
                     }
                     run
-                },
+                }
             };
             if !run {
                 continue;
@@ -218,7 +220,7 @@ impl<'p> Machine<'p> {
                     out.extend_from_slice(line);
                     out.extend_from_slice(&self.out_end);
                     self.out.filled().map_err(fault)?;
-                },
+                }
             }
         }
         Ok(())
@@ -262,7 +264,9 @@ impl<'p> Machine<'p> {
                 continue;
             }
             let word = String::from_utf8_lossy(&word).into_owned();
-            if let Some((name, text)) = word.split_once('=') && is_name(name) {
+            if let Some((name, text)) = word.split_once('=')
+                && is_name(name)
+            {
                 self.assign(name, text).map_err(refused)?;
                 continue;
             }
@@ -274,13 +278,13 @@ impl<'p> Machine<'p> {
                     self.file_records = 0.0;
                     self.specials[Special::Name as usize] = Value::text(word.as_bytes());
                     return Ok(true);
-                },
+                }
                 Err(error) => {
                     self.missing = true;
                     self.status = 2;
                     self.out.flush().map_err(fault)?;
                     eprintln!("awk: {word}: {}", tool::why(&error));
-                },
+                }
             }
         }
     }
@@ -321,13 +325,13 @@ impl<'p> Machine<'p> {
                 self.write(&line, to.as_ref())?;
                 self.spare.push(move line);
                 Ok(())
-            },
+            }
             Stmt::Printf(parts, to) => {
                 let line = self.formatted(parts)?;
                 self.write(&line, to.as_ref())?;
                 self.spare.push(move line);
                 Ok(())
-            },
+            }
             Stmt::If(when, yes, no) => if self.truth(when)? { self.statements(yes) } else { self.statements(no) },
             Stmt::While(when, body) => {
                 while self.truth(when)? {
@@ -336,15 +340,17 @@ impl<'p> Machine<'p> {
                     }
                 }
                 Ok(())
-            },
+            }
             Stmt::Until(body, when) => {
                 while self.turn(body)? && self.truth(when)? {}
                 Ok(())
-            },
+            }
             Stmt::For(first, when, then, body) => {
                 self.statements(first)?;
                 loop {
-                    if let Some(when) = when && !self.truth(when)? {
+                    if let Some(when) = when
+                        && !self.truth(when)?
+                    {
                         break;
                     }
                     if !self.turn(body)? {
@@ -353,7 +359,7 @@ impl<'p> Machine<'p> {
                     self.statements(then)?;
                 }
                 Ok(())
-            },
+            }
             Stmt::ForIn(place, array, body) => {
                 let number = self.table(array);
                 for key in self.tables[number].keys() {
@@ -369,7 +375,7 @@ impl<'p> Machine<'p> {
                     }
                 }
                 Ok(())
-            },
+            }
             Stmt::Break => Err(Stop::Break),
             Stmt::Continue => Err(Stop::Continue),
             Stmt::Next => Err(Stop::Next),
@@ -380,14 +386,14 @@ impl<'p> Machine<'p> {
                     self.status = (status as i64 & 0xFF) as u8;
                 }
                 Err(Stop::Exit)
-            },
+            }
             Stmt::Return(value) => {
                 let value = match value {
                     Some(value) => self.value(value)?,
                     None => Value::Unset,
                 };
                 Err(Stop::Return(Box::new(move value)))
-            },
+            }
             Stmt::Delete(array, subscripts) => {
                 let number = self.table(array);
                 if subscripts.is_empty() {
@@ -395,7 +401,7 @@ impl<'p> Machine<'p> {
                     return Ok(());
                 }
                 self.with_key(subscripts, |machine, key| machine.tables[number].remove(key))
-            },
+            }
         }
     }
 
@@ -442,9 +448,16 @@ impl<'p> Machine<'p> {
     }
 
     /// Calls `then` with the key that the subscripts make.
-    fn with_key<T>(mut self, subscripts: &'p [Expr], move then: impl FnOnce(&mut Self, Look<'_>) -> T) -> Result<T, Stop> {
+    fn with_key<T>(
+        mut self,
+        subscripts: &'p [Expr],
+        move then: impl FnOnce(&mut Self, Look<'_>) -> T,
+    ) -> Result<T, Stop> {
         if let [only] = subscripts {
-            if let Expr::Get(Place::Field(at)) = only && at > 0 && self.record.changed().is_none() {
+            if let Expr::Get(Place::Field(at)) = only
+                && at > 0
+                && self.record.changed().is_none()
+            {
                 let mut key = self.room();
                 key.extend_from_slice(self.record.field(at).unwrap_or(b""));
                 let done = then(mut self, Look::of(&key));
@@ -452,7 +465,9 @@ impl<'p> Machine<'p> {
                 return Ok(done);
             }
             let value = self.value(only)?;
-            if let Value::Number(number) = &value && let Some(key) = Look::whole(*number) {
+            if let Value::Number(number) = &value
+                && let Some(key) = Look::whole(*number)
+            {
                 return Ok(then(mut self, key));
             }
             if let Value::Text(text) | Value::Input(text) = &value {
@@ -488,11 +503,11 @@ impl<'p> Machine<'p> {
             Place::FieldAt(at) => {
                 let at = self.field_number(at)?;
                 self.field(at)
-            },
+            }
             Place::Item(array, subscripts) => {
                 let number = self.table(array);
                 self.with_key(subscripts, |machine, key| machine.tables[number].at(key).clone())?
-            },
+            }
         })
     }
 
@@ -524,7 +539,9 @@ impl<'p> Machine<'p> {
             Special::Subscript => Value::text(&self.subscript),
             Special::Convert => Value::text(&self.convert),
             Special::OutNumber => Value::text(&self.out_number),
-            Special::Separator | Special::End | Special::Start | Special::Length | Special::Name => self.specials[special as usize].clone(),
+            Special::Separator | Special::End | Special::Start | Special::Length | Special::Name => {
+                self.specials[special as usize].clone()
+            }
         }
     }
 
@@ -536,17 +553,17 @@ impl<'p> Machine<'p> {
                 if let Some(owned) = self.owned.get_mut(at) {
                     *owned = Owned::Value(value);
                 }
-            },
+            }
             Place::Special(special) => self.set_special(special, move value)?,
             Place::Field(at) => self.set_field(at, move value),
             Place::FieldAt(at) => {
                 let at = self.field_number(at)?;
                 self.set_field(at, move value);
-            },
+            }
             Place::Item(array, subscripts) => {
                 let number = self.table(array);
                 self.with_key(subscripts, |machine, key| *machine.tables[number].at(key) = value)?;
-            },
+            }
         }
         Ok(())
     }
@@ -571,14 +588,14 @@ impl<'p> Machine<'p> {
                     return Err(refused(format!("NF cannot be {count}")));
                 }
                 self.record.set_count(count as usize);
-            },
+            }
             Special::Records => self.records = value.number(),
             Special::FileRecords => self.file_records = value.number(),
             Special::OutSeparator => {
                 // A line that waits to be put together has the old one.
                 self.record.whole(&self.out_separator, &self.convert);
                 self.out_separator = text;
-            },
+            }
             Special::OutEnd => self.out_end = text,
             Special::Subscript => self.subscript = text,
             Special::Convert => self.convert = text,
@@ -586,7 +603,7 @@ impl<'p> Machine<'p> {
             Special::Separator => {
                 self.specials[special as usize] = value;
                 self.set_split(&text)?;
-            },
+            }
             Special::End => {
                 self.end = match text.as_slice() {
                     [] => End::Paragraph,
@@ -597,7 +614,7 @@ impl<'p> Machine<'p> {
                 let mut by = Vec::new();
                 self.specials[Special::Separator as usize].push(&self.convert, mut by);
                 self.set_split(&by)?;
-            },
+            }
             Special::Start | Special::Length | Special::Name => self.specials[special as usize] = value,
         }
         Ok(())
@@ -623,7 +640,7 @@ impl<'p> Machine<'p> {
                 let at = self.base + at;
                 let Some(Owned::Value(value)) = self.owned.get_mut(at) else { return Ok(0.0) };
                 value
-            },
+            }
             Place::Item(array, subscripts) => {
                 let number = self.table(array);
                 return self.with_key(subscripts, |machine, key| {
@@ -632,7 +649,7 @@ impl<'p> Machine<'p> {
                     *slot = Value::Number(new(old));
                     old
                 });
-            },
+            }
             Place::Special(_) | Place::Field(_) | Place::FieldAt(_) => {
                 // The place is only looked for once.
                 let at = match place {
@@ -650,7 +667,7 @@ impl<'p> Machine<'p> {
                     None => self.set(place, move value)?,
                 }
                 return Ok(old);
-            },
+            }
         };
         let old = slot.number();
         *slot = Value::Number(new(old));
@@ -675,7 +692,9 @@ impl<'p> Machine<'p> {
         Ok(match expr {
             Expr::Number(number) => number,
             Expr::Get(Place::Global(at)) => self.globals[at].number(),
-            Expr::Get(Place::Field(at)) if at > 0 && self.record.changed().is_none() => self.record.field(at).map_or(0.0, number::leading),
+            Expr::Get(Place::Field(at)) if at > 0 && self.record.changed().is_none() => {
+                self.record.field(at).map_or(0.0, number::leading)
+            }
             Expr::Get(Place::Special(Special::Records)) => self.records,
             Expr::Get(Place::Special(Special::Fields)) => self.record.count() as f64,
             Expr::Get(place) => self.get(place)?.number(),
@@ -683,7 +702,7 @@ impl<'p> Machine<'p> {
             Expr::Step(place, by, old) => {
                 let before = self.step(place, by)?;
                 if old { before } else { before + by }
-            },
+            }
             Expr::Binary(op, left, right) => {
                 let left = self.number(left)?;
                 let right = self.number(right)?;
@@ -691,12 +710,23 @@ impl<'p> Machine<'p> {
                     return Err(refused("division by zero".to_owned()));
                 }
                 apply(op, left, right)
-            },
+            }
             Expr::Minus(value) => -self.number(value)?,
             Expr::Plus(value) => self.number(value)?,
-            Expr::Not(_) | Expr::And(..) | Expr::Or(..) | Expr::Compare(..) | Expr::Match(..) | Expr::In(..) => f64::from(u8::from(self.truth(expr)?)),
-            Expr::Text(_) | Expr::Set(..) | Expr::Join(_) | Expr::If(..) | Expr::Call(..) | Expr::Builtin(..) | Expr::Split(..) | Expr::Replace(..)
-            | Expr::Find(..) | Expr::GetLine(..) | Expr::List(_) => self.value(expr)?.number(),
+            Expr::Not(_) | Expr::And(..) | Expr::Or(..) | Expr::Compare(..) | Expr::Match(..) | Expr::In(..) => {
+                f64::from(u8::from(self.truth(expr)?))
+            }
+            Expr::Text(_)
+            | Expr::Set(..)
+            | Expr::Join(_)
+            | Expr::If(..)
+            | Expr::Call(..)
+            | Expr::Builtin(..)
+            | Expr::Split(..)
+            | Expr::Replace(..)
+            | Expr::Find(..)
+            | Expr::GetLine(..)
+            | Expr::List(_) => self.value(expr)?.number(),
         })
     }
 
@@ -710,11 +740,25 @@ impl<'p> Machine<'p> {
             Expr::In(subscripts, array) => {
                 let number = self.table(array);
                 self.with_key(subscripts, |machine, key| machine.tables[number].has(key))?
-            },
-            Expr::Get(Place::Field(at)) if at > 0 && self.record.changed().is_none() => self.record.field(at).is_some_and(true_input),
-            Expr::Number(_) | Expr::Binary(..) | Expr::Change(..) | Expr::Step(..) | Expr::Minus(_) | Expr::Plus(_) => self.number(expr)? != 0.0,
-            Expr::Get(_) | Expr::Text(_) | Expr::Set(..) | Expr::Join(_) | Expr::If(..) | Expr::Call(..) | Expr::Builtin(..) | Expr::Split(..)
-            | Expr::Replace(..) | Expr::Find(..) | Expr::GetLine(..) | Expr::List(_) => self.value(expr)?.truth(),
+            }
+            Expr::Get(Place::Field(at)) if at > 0 && self.record.changed().is_none() => {
+                self.record.field(at).is_some_and(true_input)
+            }
+            Expr::Number(_) | Expr::Binary(..) | Expr::Change(..) | Expr::Step(..) | Expr::Minus(_) | Expr::Plus(_) => {
+                self.number(expr)? != 0.0
+            }
+            Expr::Get(_)
+            | Expr::Text(_)
+            | Expr::Set(..)
+            | Expr::Join(_)
+            | Expr::If(..)
+            | Expr::Call(..)
+            | Expr::Builtin(..)
+            | Expr::Split(..)
+            | Expr::Replace(..)
+            | Expr::Find(..)
+            | Expr::GetLine(..)
+            | Expr::List(_) => self.value(expr)?.truth(),
         })
     }
 
@@ -729,23 +773,23 @@ impl<'p> Machine<'p> {
                             let mut other = Vec::new();
                             push_number(*number, &self.convert, mut other);
                             Some(text.cmp(other.as_slice()))
-                        },
+                        }
                         None => 0.0.partial_cmp(number),
                     },
                 }
-            },
+            }
             (Expr::Get(Place::Field(at)), Expr::Text(text)) if *at > 0 && self.record.changed().is_none() => {
                 Some(self.record.field(*at).unwrap_or(b"").cmp(text.as_slice()))
-            },
+            }
             _ if is_number(left) && is_number(right) => {
                 let left = self.number(left)?;
                 left.partial_cmp(&self.number(right)?)
-            },
+            }
             _ => {
                 let left = self.value(left)?;
                 let right = self.value(right)?;
                 left.compare(&right, &self.convert)
-            },
+            }
         };
         Ok(match order {
             Order::Less => found == Some(Ordering::Less),
@@ -783,8 +827,14 @@ impl<'p> Machine<'p> {
 
     fn matches(mut self, on: &'p Expr, pattern: &'p Pattern) -> Result<bool, Stop> {
         let number = self.pattern(pattern)?;
-        if let Expr::Get(Place::Field(at)) = on && (at == 0 || self.record.changed().is_none()) {
-            let text = if at == 0 { self.record.whole(&self.out_separator, &self.convert) } else { self.record.field(at).unwrap_or(b"") };
+        if let Expr::Get(Place::Field(at)) = on
+            && (at == 0 || self.record.changed().is_none())
+        {
+            let text = if at == 0 {
+                self.record.whole(&self.out_separator, &self.convert)
+            } else {
+                self.record.field(at).unwrap_or(b"")
+            };
             return Ok(self.patterns[number].on(text).find(0).is_some());
         }
         let mut text = self.room();
@@ -802,8 +852,14 @@ impl<'p> Machine<'p> {
             for part in parts {
                 self.text(part, mut out)?;
             }
-        } else if let Expr::Get(Place::Field(at)) = expr && (at == 0 || self.record.changed().is_none()) {
-            let text = if at == 0 { self.record.whole(&self.out_separator, &self.convert) } else { self.record.field(at).unwrap_or(b"") };
+        } else if let Expr::Get(Place::Field(at)) = expr
+            && (at == 0 || self.record.changed().is_none())
+        {
+            let text = if at == 0 {
+                self.record.whole(&self.out_separator, &self.convert)
+            } else {
+                self.record.field(at).unwrap_or(b"")
+            };
             out.extend_from_slice(text);
         } else if let Expr::Get(Place::Global(at)) = expr {
             self.globals[at].push(&self.convert, mut out);
@@ -816,7 +872,15 @@ impl<'p> Machine<'p> {
 
     /// Appends what `print` writes for an expression.
     fn printed(mut self, expr: &'p Expr, mut out: Vec<u8>) -> Result<(), Stop> {
-        if is_number(expr) || matches!(expr, Expr::Get(Place::Global(_) | Place::Own(_) | Place::Item(..)) | Expr::Call(..) | Expr::If(..) | Expr::Set(..)) {
+        if is_number(expr)
+            || matches!(
+                expr,
+                Expr::Get(Place::Global(_) | Place::Own(_) | Place::Item(..))
+                    | Expr::Call(..)
+                    | Expr::If(..)
+                    | Expr::Set(..)
+            )
+        {
             let value = self.value(expr)?;
             value.push(&self.out_number, mut out);
             return Ok(());
@@ -864,7 +928,7 @@ impl<'p> Machine<'p> {
                 let writer = writer.map_err(|error| refused(format!("{text}: {}", tool::why(&error))))?;
                 self.writers.push((name.clone(), to.how, writer));
                 self.writers.len() - 1
-            },
+            }
         };
         self.spare.push(move name);
         let (_, _, writer) = &mut self.writers[at];
@@ -893,14 +957,14 @@ impl<'p> Machine<'p> {
                 let value = self.value(value)?;
                 self.set(place, value.clone())?;
                 value
-            },
+            }
             Expr::Join(parts) => {
                 let mut out = Vec::new();
                 for part in parts {
                     self.text(part, mut out)?;
                 }
                 Value::Text(Rc::new(move out))
-            },
+            }
             Expr::If(when, yes, no) => if self.truth(when)? { self.value(yes)? } else { self.value(no)? },
             Expr::Call(function, values) => self.call(function, values)?,
             Expr::Builtin(builtin, values) => self.builtin(builtin, values)?,
@@ -909,8 +973,18 @@ impl<'p> Machine<'p> {
             Expr::Find(text, pattern) => self.find(text, pattern)?,
             Expr::GetLine(from, to) => self.get_line(from, to.as_ref())?,
             Expr::List(_) => return Err(refused("a list is no value".to_owned())),
-            Expr::Number(_) | Expr::Change(..) | Expr::Step(..) | Expr::Binary(..) | Expr::Compare(..) | Expr::Match(..) | Expr::And(..) | Expr::Or(..)
-            | Expr::Not(_) | Expr::Minus(_) | Expr::Plus(_) | Expr::In(..) => Value::Number(self.number(expr)?),
+            Expr::Number(_)
+            | Expr::Change(..)
+            | Expr::Step(..)
+            | Expr::Binary(..)
+            | Expr::Compare(..)
+            | Expr::Match(..)
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Not(_)
+            | Expr::Minus(_)
+            | Expr::Plus(_)
+            | Expr::In(..) => Value::Number(self.number(expr)?),
         })
     }
 
@@ -935,7 +1009,7 @@ impl<'p> Machine<'p> {
                 None if named.array => {
                     self.tables.push(Table { .. });
                     Owned::Table(self.tables.len() - 1)
-                },
+                }
                 None => Owned::Value(Value::Unset),
             });
         }
@@ -956,10 +1030,14 @@ impl<'p> Machine<'p> {
 
     /// The array that a name without a subscript is, if it is one.
     fn as_array(self, place: &Place) -> Option<Array> {
-        if let Place::Global(at) = place && self.program.names[at].array {
+        if let Place::Global(at) = place
+            && self.program.names[at].array
+        {
             return Some(Array::Global(at));
         }
-        if let Place::Own(at) = place && let Some(Owned::Table(_)) = self.owned.get(self.base + at) {
+        if let Place::Own(at) = place
+            && let Some(Owned::Table(_)) = self.owned.get(self.base + at)
+        {
             return Some(Array::Own(at));
         }
         None
@@ -975,7 +1053,10 @@ impl<'p> Machine<'p> {
         let one = values.first();
         // The number of the first value, for the functions that take one.
         let mut number = 0.0;
-        if let Builtin::Sin | Builtin::Cos | Builtin::Atan2 | Builtin::Exp | Builtin::Log | Builtin::Sqrt | Builtin::Int = builtin && let Some(one) = one {
+        if let Builtin::Sin | Builtin::Cos | Builtin::Atan2 | Builtin::Exp | Builtin::Log | Builtin::Sqrt | Builtin::Int =
+            builtin
+            && let Some(one) = one
+        {
             number = self.number(one)?;
         }
         Ok(match builtin {
@@ -984,13 +1065,15 @@ impl<'p> Machine<'p> {
             Builtin::Atan2 => {
                 let [_, by] = values else { return Ok(Value::Unset) };
                 Value::Number(number.atan2(self.number(by)?))
-            },
+            }
             Builtin::Exp => Value::Number(number.exp()),
             Builtin::Log => Value::Number(number.ln()),
             Builtin::Sqrt => Value::Number(number.sqrt()),
             Builtin::Int => Value::Number(number.trunc()),
             Builtin::Length => {
-                if let Some(Expr::Get(place)) = one && let Some(array) = self.as_array(place) {
+                if let Some(Expr::Get(place)) = one
+                    && let Some(array) = self.as_array(place)
+                {
                     return Ok(Value::Number(self.tables[self.table(&array)].len() as f64));
                 }
                 let mut text = self.room();
@@ -1001,7 +1084,7 @@ impl<'p> Machine<'p> {
                 let long = length(&text);
                 self.spare.push(move text);
                 Value::Number(long as f64)
-            },
+            }
             Builtin::Substr => {
                 let [text, from, rest @ ..] = values else { return Ok(Value::Unset) };
                 let text = self.owned_text(text)?;
@@ -1019,20 +1102,24 @@ impl<'p> Machine<'p> {
                 let count = (end - first).min(text.len() as f64) as usize;
                 let rest = &text[start..];
                 Value::text(&rest[..offset(rest, count)])
-            },
+            }
             Builtin::Index => {
                 let [text, part] = values else { return Ok(Value::Unset) };
                 let text = self.owned_text(text)?;
                 let part = self.owned_text(part)?;
                 Value::Number(memchr::memmem::find(&text, &part).map_or(0.0, |at| (length(&text[..at]) + 1) as f64))
-            },
+            }
             Builtin::Sprintf => Value::Text(Rc::new(self.formatted(values)?)),
             Builtin::Lower | Builtin::Upper => {
                 let Some(one) = one else { return Ok(Value::Unset) };
                 let mut text = self.owned_text(one)?;
-                if builtin == .Lower { text.make_ascii_lowercase() } else { text.make_ascii_uppercase() }
+                if builtin == .Lower {
+                    text.make_ascii_lowercase()
+                } else {
+                    text.make_ascii_uppercase()
+                }
                 Value::Text(Rc::new(move text))
-            },
+            }
             Builtin::Rand => {
                 // SplitMix64.
                 self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1041,15 +1128,17 @@ impl<'p> Machine<'p> {
                 mixed = (mixed ^ mixed >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
                 mixed ^= mixed >> 31;
                 Value::Number((mixed >> 11) as f64 / (1u64 << 53) as f64)
-            },
+            }
             Builtin::Srand => {
                 let new = match one {
                     Some(one) => self.number(one)?,
-                    None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |time| time.as_secs() as f64),
+                    None => std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0.0, |time| time.as_secs() as f64),
                 };
                 self.random = new.to_bits();
                 Value::Number(std::mem::replace(&mut self.seed, new))
-            },
+            }
             Builtin::System => {
                 let Some(one) = one else { return Ok(Value::Unset) };
                 let line = self.owned_text(one)?;
@@ -1057,7 +1146,7 @@ impl<'p> Machine<'p> {
                 self.flush()?;
                 let child = shell(&String::from_utf8_lossy(&line)).spawn().map_err(fault)?;
                 Value::Number(f64::from(answer(move child)))
-            },
+            }
             Builtin::Close => {
                 let Some(one) = one else { return Ok(Value::Unset) };
                 let name = self.owned_text(one)?;
@@ -1072,11 +1161,11 @@ impl<'p> Machine<'p> {
                     answered = reader.close();
                 }
                 Value::Number(f64::from(answered))
-            },
+            }
             Builtin::Flush => {
                 self.flush()?;
                 Value::Number(0.0)
-            },
+            }
             Builtin::Split | Builtin::Sub | Builtin::Gsub | Builtin::Match => Value::Unset,
         })
     }
@@ -1091,7 +1180,7 @@ impl<'p> Machine<'p> {
         match by {
             None => {
                 self.record.split_as(&text, move each);
-            },
+            }
             Some(Pattern::Known(number)) => apart(&mut self.patterns[number], &text, |start, end| {
                 each(start, end);
             }),
@@ -1107,7 +1196,7 @@ impl<'p> Machine<'p> {
                     let mut split = Split::new(&by, false).map_err(refused)?;
                     split.each(&text, 0, move each);
                 }
-            },
+            }
         }
         let number = self.table(array);
         let table = &mut self.tables[number];
@@ -1174,7 +1263,11 @@ impl<'p> Machine<'p> {
     fn get_line(mut self, from: &'p From, to: Option<&'p Place>) -> Result<Value, Stop> {
         let (command, name) = match from {
             From::Main => {
-                let old = if to.is_some() { Some(self.record.whole(&self.out_separator, &self.convert).to_vec()) } else { None };
+                let old = if to.is_some() {
+                    Some(self.record.whole(&self.out_separator, &self.convert).to_vec())
+                } else {
+                    None
+                };
                 if !self.read()? {
                     return Ok(Value::Number(0.0));
                 }
@@ -1184,7 +1277,7 @@ impl<'p> Machine<'p> {
                     self.set(to, move value)?;
                 }
                 return Ok(Value::Number(1.0));
-            },
+            }
             From::File(name) => (false, &*name),
             From::Command(name) => (true, &*name),
         };
@@ -1202,7 +1295,7 @@ impl<'p> Machine<'p> {
                     Err(_) => return Ok(Value::Number(-1.0)),
                 }
                 self.readers.len() - 1
-            },
+            }
         };
         let (_, _, reader) = &mut self.readers[at];
         let read = reader.next(&mut self.end);
@@ -1219,7 +1312,7 @@ impl<'p> Machine<'p> {
             Some(to) => {
                 let value = Value::input(text);
                 self.set(to, move value)?;
-            },
+            }
         }
         Ok(Value::Number(1.0))
     }
@@ -1230,8 +1323,17 @@ type Target<'p> { Field(usize) | Place(&'p Place) }
 
 /// The value of such an expression is a number whatever it works on.
 fn is_number(expr: &Expr) -> bool {
-    matches!(expr, Expr::Number(_) | Expr::Binary(..) | Expr::Change(..) | Expr::Step(..) | Expr::Minus(_) | Expr::Plus(_)
-        | Expr::Get(Place::Special(Special::Records | Special::FileRecords | Special::Fields)) | Expr::Builtin(Builtin::Length | Builtin::Index | Builtin::Int, _))
+    matches!(
+        expr,
+        Expr::Number(_)
+            | Expr::Binary(..)
+            | Expr::Change(..)
+            | Expr::Step(..)
+            | Expr::Minus(_)
+            | Expr::Plus(_)
+            | Expr::Get(Place::Special(Special::Records | Special::FileRecords | Special::Fields))
+            | Expr::Builtin(Builtin::Length | Builtin::Index | Builtin::Int, _)
+    )
 }
 
 fn apply(op: Op, left: f64, right: f64) -> f64 {
@@ -1257,7 +1359,9 @@ fn substituted(new: &[u8], found: &[u8], mut out: Vec<u8>) {
         at += 1;
         if byte == b'&' {
             out.extend_from_slice(found);
-        } else if byte == b'\\' && let Some(&(next @ (b'&' | b'\\'))) = new.get(at) {
+        } else if byte == b'\\'
+            && let Some(&(next @ (b'&' | b'\\'))) = new.get(at)
+        {
             out.push(next);
             at += 1;
         } else {
@@ -1279,7 +1383,8 @@ fn fault(move error: io::Error) -> Stop {
 /// Whether a text is the name of a variable.
 fn is_name(text: &str) -> bool {
     let mut chars = text.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn refused(move why: String) -> Stop {

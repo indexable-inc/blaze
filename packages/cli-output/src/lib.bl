@@ -12,8 +12,8 @@ pub use error::{ErrorRenderOpts, format_error_in, format_error_into, suggest_com
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::testing::heap;
     use super::{CliError, CommandSpec, FlagSpec, OptSpec, ParseOutcome, PositionalSpec, SubcommandSpec, parse_in};
+    use blaze_own::testing::heap;
 
     const UX_CHECK_SPEC: CommandSpec<'static> = CommandSpec {
         name: "check",
@@ -41,17 +41,10 @@ mod tests {
         ..
     };
 
-    const UX_CLEAN_SPEC: CommandSpec<'static> = CommandSpec {
-        name: "clean",
-        about: "Clean build state",
-        ..
-    };
+    const UX_CLEAN_SPEC: CommandSpec<'static> = CommandSpec { name: "clean", about: "Clean build state", .. };
 
-    const UX_COMPLETIONS_SPEC: CommandSpec<'static> = CommandSpec {
-        name: "completions",
-        about: "Generate shell completions",
-        ..
-    };
+    const UX_COMPLETIONS_SPEC: CommandSpec<'static> =
+        CommandSpec { name: "completions", about: "Generate shell completions", .. };
 
     const UX_APP: CommandSpec<'static> = CommandSpec {
         name: "blaze",
@@ -61,12 +54,7 @@ mod tests {
             SubcommandSpec { name: "check", about: "Check workspace", spec: &UX_CHECK_SPEC, .. },
             SubcommandSpec { name: "run", about: "Run a binary", spec: &UX_RUN_SPEC, .. },
             SubcommandSpec { name: "clean", about: "Clean build state", spec: &UX_CLEAN_SPEC, .. },
-            SubcommandSpec {
-                name: "completions",
-                about: "Generate shell completions",
-                spec: &UX_COMPLETIONS_SPEC,
-                ..
-            },
+            SubcommandSpec { name: "completions", about: "Generate shell completions", spec: &UX_COMPLETIONS_SPEC, .. },
         ],
         ..
     };
@@ -109,10 +97,7 @@ mod tests {
         );
         assert_eq!(
             parse_in(&UX_APP, &["check", "--alow-extra-path=cc"], h.alloc()),
-            Err(CliError::UnknownFlag {
-                flag: "alow-extra-path",
-                suggestion: Some("allow-extra-path"),
-            })
+            Err(CliError::UnknownFlag { flag: "alow-extra-path", suggestion: Some("allow-extra-path") })
         );
         assert_eq!(
             parse_in(&UX_APP, &["check", "--verbos"], h.alloc()),
@@ -185,8 +170,7 @@ mod tests {
         }
 
         // Plain non-TTY / NO_COLOR mode: zero ANSI escapes, zero box-drawing chars.
-        let plain =
-            format_error_in(&UX_APP, args, &err, ErrorRenderOpts::PLAIN, h.alloc()).expect("plain");
+        let plain = format_error_in(&UX_APP, args, &err, ErrorRenderOpts::PLAIN, h.alloc()).expect("plain");
         let p = plain.as_str();
         assert!(!blaze_terminal::ansi::has_ansi(p), "plain mode must emit zero ANSI:\n{p}");
         assert!(
@@ -203,14 +187,9 @@ mod tests {
         let flag_args = &["check", "--alow-extra-path=cc", "src"];
         let flag_err = parse_in(&UX_APP, flag_args, h.alloc()).expect_err("unknown flag");
         let flag_rich =
-            format_error_in(&UX_APP, flag_args, &flag_err, ErrorRenderOpts::RICH, h.alloc())
-                .expect("flag rich");
+            format_error_in(&UX_APP, flag_args, &flag_err, ErrorRenderOpts::RICH, h.alloc()).expect("flag rich");
         let frp = blaze_terminal::ansi::strip_in(flag_rich.as_str(), h.alloc()).expect("strip");
-        assert!(
-            frp.as_str().contains("Did you mean   blaze check --allow-extra-path=cc src"),
-            "\n{}",
-            frp.as_str()
-        );
+        assert!(frp.as_str().contains("Did you mean   blaze check --allow-extra-path=cc src"), "\n{}", frp.as_str());
         assert!(frp.as_str().contains("run blaze check --help for full usage"), "\n{}", frp.as_str());
         assert!(!frp.as_str().contains('`'), "\n{}", frp.as_str());
 
@@ -218,16 +197,14 @@ mod tests {
         let gib_args = &["zzzzzz"];
         let gib_err = parse_in(&UX_APP, gib_args, h.alloc()).expect_err("gibberish");
         let gib_rich =
-            format_error_in(&UX_APP, gib_args, &gib_err, ErrorRenderOpts::RICH, h.alloc())
-                .expect("gib rich");
+            format_error_in(&UX_APP, gib_args, &gib_err, ErrorRenderOpts::RICH, h.alloc()).expect("gib rich");
         let grp = blaze_terminal::ansi::strip_in(gib_rich.as_str(), h.alloc()).expect("strip");
         assert!(!grp.as_str().contains("Did you mean"), "\n{}", grp.as_str());
         assert!(!grp.as_str().contains("╭─ fix"), "\n{}", grp.as_str());
         assert!(grp.as_str().contains("commands: check, run, clean, completions"), "\n{}", grp.as_str());
 
         let gib_plain =
-            format_error_in(&UX_APP, gib_args, &gib_err, ErrorRenderOpts::PLAIN, h.alloc())
-                .expect("gib plain");
+            format_error_in(&UX_APP, gib_args, &gib_err, ErrorRenderOpts::PLAIN, h.alloc()).expect("gib plain");
         assert!(!gib_plain.as_str().contains("Did you mean"), "\n{}", gib_plain.as_str());
         assert!(!gib_plain.as_str().contains("fix:"), "\n{}", gib_plain.as_str());
 

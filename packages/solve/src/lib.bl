@@ -36,9 +36,9 @@ pub mod share;
 pub mod term;
 pub mod trait_goals;
 pub mod tys;
-pub mod witness;
-pub mod why_no;
 pub mod why_maybe;
+pub mod why_no;
+pub mod witness;
 
 // The helpers' modules.
 pub mod alias;
@@ -63,8 +63,8 @@ pub(crate) const fn len64(len: usize) -> u64 {
 pub use assembly::{Clause, EnvId, Goal};
 pub use dbsp_impls::{DbspImplIndex, DbspSolverState};
 pub use dbsp_traits::{
-    CoherenceConflict, DeltaReport, DirtyAnswer, ImplDelta, ImplEntry, IncrementalTraitSolver,
-    SolveOutcome, SuperTraitDelta, SuperTraitEdge, TraitDbspError, TraitDbspPlant, TraitMeta,
+    CoherenceConflict, DeltaReport, DirtyAnswer, ImplDelta, ImplEntry, IncrementalTraitSolver, SolveOutcome,
+    SuperTraitDelta, SuperTraitEdge, TraitDbspError, TraitDbspPlant, TraitMeta,
 };
 pub use error::{SolveError, Stop};
 pub use eval::{Answer, Solver};

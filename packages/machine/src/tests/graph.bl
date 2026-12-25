@@ -3,8 +3,8 @@
 use blaze_own::FixedString;
 
 use crate::{
-    EdgeKind, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MachineGraph, StateId,
-    StateNode, emit_lean, must_ok, verify_graph, verify_graph_with,
+    EdgeKind, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MachineGraph, StateId, StateNode, emit_lean,
+    must_ok, verify_graph, verify_graph_with,
 };
 
 #[test]
@@ -28,12 +28,7 @@ fn verify_graph_valid_open_write_flush_close_and_emit_lean() {
             handle_op: HandleOp::Open(FILE),
             label: "open_ok",
         },
-        GraphEdge {
-            from: INIT,
-            kind: EdgeKind::Fail,
-            handle_op: HandleOp::None,
-            label: "open_err",
-        },
+        GraphEdge { from: INIT, kind: EdgeKind::Fail, handle_op: HandleOp::None, label: "open_err" },
         GraphEdge {
             from: WRITING,
             kind: EdgeKind::Ask { to: WRITING },
@@ -64,33 +59,12 @@ fn verify_graph_valid_open_write_flush_close_and_emit_lean() {
             handle_op: HandleOp::Close(FILE),
             label: "flush_cancel_close",
         },
-        GraphEdge {
-            from: CLOSING,
-            kind: EdgeKind::Done,
-            handle_op: HandleOp::None,
-            label: "close_ok",
-        },
-        GraphEdge {
-            from: CLOSING,
-            kind: EdgeKind::Fail,
-            handle_op: HandleOp::None,
-            label: "close_err",
-        },
-        GraphEdge {
-            from: CLOSING,
-            kind: EdgeKind::Abandon,
-            handle_op: HandleOp::None,
-            label: "close_abandon",
-        },
+        GraphEdge { from: CLOSING, kind: EdgeKind::Done, handle_op: HandleOp::None, label: "close_ok" },
+        GraphEdge { from: CLOSING, kind: EdgeKind::Fail, handle_op: HandleOp::None, label: "close_err" },
+        GraphEdge { from: CLOSING, kind: EdgeKind::Abandon, handle_op: HandleOp::None, label: "close_abandon" },
     ];
 
-    let graph = MachineGraph {
-        name: "DurableWrite",
-        entry: INIT,
-        grace_max_steps: 2,
-        states: &STATES,
-        edges: &EDGES,
-    };
+    let graph = MachineGraph { name: "DurableWrite", entry: INIT, grace_max_steps: 2, states: &STATES, edges: &EDGES };
     assert_eq!(verify_graph(&graph), Ok(()));
 
     let mut lean = FixedString::<4096>::new();
@@ -103,10 +77,7 @@ fn verify_graph_valid_open_write_flush_close_and_emit_lean() {
         "missing inductive Step:\n{text}"
     );
     assert!(text.contains("def legalTerminal"), "missing legalTerminal:\n{text}");
-    assert!(
-        text.contains("theorem verified_machine_no_leak"),
-        "missing verified_machine_no_leak:\n{text}"
-    );
+    assert!(text.contains("theorem verified_machine_no_leak"), "missing verified_machine_no_leak:\n{text}");
     assert!(text.contains("| Writing"), "missing Writing constructor:\n{text}");
     assert!(text.contains("end DurableWrite"), "missing end namespace:\n{text}");
 
@@ -130,35 +101,14 @@ fn verify_graph_accepts_abandon_with_live_handle_and_transfer_out() {
         StateNode { id: OPENED, name: "Opened", loop_state: false, initial_handles: 0 },
     ];
     const EDGES: [GraphEdge; 3] = [
-        GraphEdge {
-            from: INIT,
-            kind: EdgeKind::Ask { to: OPENED },
-            handle_op: HandleOp::Open(FILE),
-            label: "open",
-        },
+        GraphEdge { from: INIT, kind: EdgeKind::Ask { to: OPENED }, handle_op: HandleOp::Open(FILE), label: "open" },
         // External `Stopped` abandons the live handle to the driver's HandleTable.
-        GraphEdge {
-            from: OPENED,
-            kind: EdgeKind::Abandon,
-            handle_op: HandleOp::None,
-            label: "abandon_live",
-        },
+        GraphEdge { from: OPENED, kind: EdgeKind::Abandon, handle_op: HandleOp::None, label: "abandon_live" },
         // Normal `Done` transfers ownership of the handle out to the caller.
-        GraphEdge {
-            from: OPENED,
-            kind: EdgeKind::Done,
-            handle_op: HandleOp::TransferOut(FILE),
-            label: "return_file",
-        },
+        GraphEdge { from: OPENED, kind: EdgeKind::Done, handle_op: HandleOp::TransferOut(FILE), label: "return_file" },
     ];
 
-    let graph = MachineGraph {
-        name: "OpenAndReturn",
-        entry: INIT,
-        grace_max_steps: 1,
-        states: &STATES,
-        edges: &EDGES,
-    };
+    let graph = MachineGraph { name: "OpenAndReturn", entry: INIT, grace_max_steps: 1, states: &STATES, edges: &EDGES };
     assert_eq!(verify_graph(&graph), Ok(()));
 }
 
@@ -174,33 +124,13 @@ fn verify_graph_catches_unmarked_cycle_and_plant_control_misses_it() {
         StateNode { id: PONG, name: "Pong", loop_state: false, initial_handles: 0 },
     ];
     const EDGES: [GraphEdge; 3] = [
-        GraphEdge {
-            from: INIT,
-            kind: EdgeKind::Ask { to: PING },
-            handle_op: HandleOp::None,
-            label: "start",
-        },
-        GraphEdge {
-            from: PING,
-            kind: EdgeKind::Ask { to: PONG },
-            handle_op: HandleOp::None,
-            label: "ping",
-        },
-        GraphEdge {
-            from: PONG,
-            kind: EdgeKind::Ask { to: PING },
-            handle_op: HandleOp::None,
-            label: "pong",
-        },
+        GraphEdge { from: INIT, kind: EdgeKind::Ask { to: PING }, handle_op: HandleOp::None, label: "start" },
+        GraphEdge { from: PING, kind: EdgeKind::Ask { to: PONG }, handle_op: HandleOp::None, label: "ping" },
+        GraphEdge { from: PONG, kind: EdgeKind::Ask { to: PING }, handle_op: HandleOp::None, label: "pong" },
     ];
 
-    let cyclic = MachineGraph {
-        name: "UnmarkedSpin",
-        entry: INIT,
-        grace_max_steps: 4,
-        states: &CYCLIC_STATES,
-        edges: &EDGES,
-    };
+    let cyclic =
+        MachineGraph { name: "UnmarkedSpin", entry: INIT, grace_max_steps: 4, states: &CYCLIC_STATES, edges: &EDGES };
     assert_eq!(verify_graph(&cyclic), Err(GraphError::UnmarkedCycle(PING)));
     // Planted-bug control: SkipCycleCheck misses the unmarked cycle.
     assert_eq!(verify_graph_with(&cyclic, GraphPlant::SkipCycleCheck), Ok(()));
@@ -211,13 +141,8 @@ fn verify_graph_catches_unmarked_cycle_and_plant_control_misses_it() {
         StateNode { id: PING, name: "Ping", loop_state: true, initial_handles: 0 },
         StateNode { id: PONG, name: "Pong", loop_state: false, initial_handles: 0 },
     ];
-    let intentional_loop = MachineGraph {
-        name: "ServerLoop",
-        entry: INIT,
-        grace_max_steps: 4,
-        states: &LOOP_STATES,
-        edges: &EDGES,
-    };
+    let intentional_loop =
+        MachineGraph { name: "ServerLoop", entry: INIT, grace_max_steps: 4, states: &LOOP_STATES, edges: &EDGES };
     assert_eq!(verify_graph(&intentional_loop), Ok(()));
 }
 
@@ -234,24 +159,9 @@ fn verify_graph_catches_handle_leak_on_fail_and_done_with_plant_control() {
 
     // Leak on Fail.
     const LEAK_ON_FAIL_EDGES: [GraphEdge; 3] = [
-        GraphEdge {
-            from: INIT,
-            kind: EdgeKind::Ask { to: WORKING },
-            handle_op: HandleOp::Open(FILE),
-            label: "open",
-        },
-        GraphEdge {
-            from: WORKING,
-            kind: EdgeKind::Done,
-            handle_op: HandleOp::Close(FILE),
-            label: "ok_close",
-        },
-        GraphEdge {
-            from: WORKING,
-            kind: EdgeKind::Fail,
-            handle_op: HandleOp::None,
-            label: "fail_leak",
-        },
+        GraphEdge { from: INIT, kind: EdgeKind::Ask { to: WORKING }, handle_op: HandleOp::Open(FILE), label: "open" },
+        GraphEdge { from: WORKING, kind: EdgeKind::Done, handle_op: HandleOp::Close(FILE), label: "ok_close" },
+        GraphEdge { from: WORKING, kind: EdgeKind::Fail, handle_op: HandleOp::None, label: "fail_leak" },
     ];
     let leak_fail = MachineGraph {
         name: "LeakOnFail",
@@ -260,10 +170,7 @@ fn verify_graph_catches_handle_leak_on_fail_and_done_with_plant_control() {
         states: &STATES,
         edges: &LEAK_ON_FAIL_EDGES,
     };
-    assert_eq!(
-        verify_graph(&leak_fail),
-        Err(GraphError::HandleLeakedOnFail { from: WORKING, live_mask: 1 << 2 })
-    );
+    assert_eq!(verify_graph(&leak_fail), Err(GraphError::HandleLeakedOnFail { from: WORKING, live_mask: 1 << 2 }));
     // Planted-bug control: SkipLeakCheck misses the leaked handle on Fail.
     assert_eq!(verify_graph_with(&leak_fail, GraphPlant::SkipLeakCheck), Ok(()));
     let mut lean = FixedString::<4096>::new();
@@ -272,18 +179,8 @@ fn verify_graph_catches_handle_leak_on_fail_and_done_with_plant_control() {
 
     // Leak on Done.
     const LEAK_ON_DONE_EDGES: [GraphEdge; 2] = [
-        GraphEdge {
-            from: INIT,
-            kind: EdgeKind::Ask { to: WORKING },
-            handle_op: HandleOp::Open(FILE),
-            label: "open",
-        },
-        GraphEdge {
-            from: WORKING,
-            kind: EdgeKind::Done,
-            handle_op: HandleOp::None,
-            label: "done_leak",
-        },
+        GraphEdge { from: INIT, kind: EdgeKind::Ask { to: WORKING }, handle_op: HandleOp::Open(FILE), label: "open" },
+        GraphEdge { from: WORKING, kind: EdgeKind::Done, handle_op: HandleOp::None, label: "done_leak" },
     ];
     let leak_done = MachineGraph {
         name: "LeakOnDone",
@@ -292,10 +189,7 @@ fn verify_graph_catches_handle_leak_on_fail_and_done_with_plant_control() {
         states: &STATES,
         edges: &LEAK_ON_DONE_EDGES,
     };
-    assert_eq!(
-        verify_graph(&leak_done),
-        Err(GraphError::HandleLeakedOnDone { from: WORKING, live_mask: 1 << 2 })
-    );
+    assert_eq!(verify_graph(&leak_done), Err(GraphError::HandleLeakedOnDone { from: WORKING, live_mask: 1 << 2 }));
     assert_eq!(verify_graph_with(&leak_done, GraphPlant::SkipLeakCheck), Ok(()));
 }
 
@@ -315,44 +209,14 @@ fn verify_graph_catches_unbounded_cancel_cleanup_with_plant_control() {
 
     // 3-step cleanup chain exceeds `grace_max_steps: 2`.
     const LONG_CLEANUP: [GraphEdge; 5] = [
-        GraphEdge {
-            from: INIT,
-            kind: EdgeKind::Done,
-            handle_op: HandleOp::None,
-            label: "done",
-        },
-        GraphEdge {
-            from: INIT,
-            kind: EdgeKind::CancelCleanup { to: C1 },
-            handle_op: HandleOp::None,
-            label: "c1",
-        },
-        GraphEdge {
-            from: C1,
-            kind: EdgeKind::CancelCleanup { to: C2 },
-            handle_op: HandleOp::None,
-            label: "c2",
-        },
-        GraphEdge {
-            from: C2,
-            kind: EdgeKind::CancelCleanup { to: C3 },
-            handle_op: HandleOp::None,
-            label: "c3",
-        },
-        GraphEdge {
-            from: C3,
-            kind: EdgeKind::Fail,
-            handle_op: HandleOp::None,
-            label: "c_end",
-        },
+        GraphEdge { from: INIT, kind: EdgeKind::Done, handle_op: HandleOp::None, label: "done" },
+        GraphEdge { from: INIT, kind: EdgeKind::CancelCleanup { to: C1 }, handle_op: HandleOp::None, label: "c1" },
+        GraphEdge { from: C1, kind: EdgeKind::CancelCleanup { to: C2 }, handle_op: HandleOp::None, label: "c2" },
+        GraphEdge { from: C2, kind: EdgeKind::CancelCleanup { to: C3 }, handle_op: HandleOp::None, label: "c3" },
+        GraphEdge { from: C3, kind: EdgeKind::Fail, handle_op: HandleOp::None, label: "c_end" },
     ];
-    let long_graph = MachineGraph {
-        name: "TooLongCleanup",
-        entry: INIT,
-        grace_max_steps: 2,
-        states: &STATES,
-        edges: &LONG_CLEANUP,
-    };
+    let long_graph =
+        MachineGraph { name: "TooLongCleanup", entry: INIT, grace_max_steps: 2, states: &STATES, edges: &LONG_CLEANUP };
     assert_eq!(
         verify_graph(&long_graph),
         Err(GraphError::UnboundedCancelCleanup { start: INIT, steps: 3, max_steps: 2 })
@@ -362,42 +226,12 @@ fn verify_graph_catches_unbounded_cancel_cleanup_with_plant_control() {
 
     // Cyclic cleanup loop caught even with a generous `grace_max_steps`.
     const CYCLIC_CLEANUP: [GraphEdge; 6] = [
-        GraphEdge {
-            from: INIT,
-            kind: EdgeKind::Done,
-            handle_op: HandleOp::None,
-            label: "done",
-        },
-        GraphEdge {
-            from: INIT,
-            kind: EdgeKind::CancelCleanup { to: C1 },
-            handle_op: HandleOp::None,
-            label: "c1",
-        },
-        GraphEdge {
-            from: C1,
-            kind: EdgeKind::CancelCleanup { to: C2 },
-            handle_op: HandleOp::None,
-            label: "c2",
-        },
-        GraphEdge {
-            from: C2,
-            kind: EdgeKind::CancelCleanup { to: C1 },
-            handle_op: HandleOp::None,
-            label: "c_loop",
-        },
-        GraphEdge {
-            from: C2,
-            kind: EdgeKind::CancelCleanup { to: C3 },
-            handle_op: HandleOp::None,
-            label: "c3",
-        },
-        GraphEdge {
-            from: C3,
-            kind: EdgeKind::Fail,
-            handle_op: HandleOp::None,
-            label: "c_end",
-        },
+        GraphEdge { from: INIT, kind: EdgeKind::Done, handle_op: HandleOp::None, label: "done" },
+        GraphEdge { from: INIT, kind: EdgeKind::CancelCleanup { to: C1 }, handle_op: HandleOp::None, label: "c1" },
+        GraphEdge { from: C1, kind: EdgeKind::CancelCleanup { to: C2 }, handle_op: HandleOp::None, label: "c2" },
+        GraphEdge { from: C2, kind: EdgeKind::CancelCleanup { to: C1 }, handle_op: HandleOp::None, label: "c_loop" },
+        GraphEdge { from: C2, kind: EdgeKind::CancelCleanup { to: C3 }, handle_op: HandleOp::None, label: "c3" },
+        GraphEdge { from: C3, kind: EdgeKind::Fail, handle_op: HandleOp::None, label: "c_end" },
     ];
     let cyclic_cleanup = MachineGraph {
         name: "CyclicCleanup",
@@ -429,22 +263,13 @@ fn verify_graph_catches_structural_and_handle_errors() {
     ];
 
     // 1. InvalidEntry.
-    let bad_entry = MachineGraph {
-        name: "BadEntry",
-        entry: MISSING,
-        grace_max_steps: 1,
-        states: &TWO_STATES,
-        edges: &[],
-    };
+    let bad_entry =
+        MachineGraph { name: "BadEntry", entry: MISSING, grace_max_steps: 1, states: &TWO_STATES, edges: &[] };
     assert_eq!(verify_graph(&bad_entry), Err(GraphError::InvalidEntry(MISSING)));
 
     // 2. InvalidEdgeTarget.
-    const BAD_TARGET_EDGES: [GraphEdge; 1] = [GraphEdge {
-        from: S0,
-        kind: EdgeKind::Ask { to: MISSING },
-        handle_op: HandleOp::None,
-        label: "dangling",
-    }];
+    const BAD_TARGET_EDGES: [GraphEdge; 1] =
+        [GraphEdge { from: S0, kind: EdgeKind::Ask { to: MISSING }, handle_op: HandleOp::None, label: "dangling" }];
     let bad_target = MachineGraph {
         name: "BadTarget",
         entry: S0,
@@ -452,18 +277,11 @@ fn verify_graph_catches_structural_and_handle_errors() {
         states: &TWO_STATES,
         edges: &BAD_TARGET_EDGES,
     };
-    assert_eq!(
-        verify_graph(&bad_target),
-        Err(GraphError::InvalidEdgeTarget { from: S0, to: MISSING })
-    );
+    assert_eq!(verify_graph(&bad_target), Err(GraphError::InvalidEdgeTarget { from: S0, to: MISSING }));
 
     // 3. UnreachableState.
-    const UNREACHABLE_EDGES: [GraphEdge; 1] = [GraphEdge {
-        from: S0,
-        kind: EdgeKind::Done,
-        handle_op: HandleOp::None,
-        label: "done",
-    }];
+    const UNREACHABLE_EDGES: [GraphEdge; 1] =
+        [GraphEdge { from: S0, kind: EdgeKind::Done, handle_op: HandleOp::None, label: "done" }];
     let unreachable_graph = MachineGraph {
         name: "Unreachable",
         entry: S0,
@@ -474,35 +292,16 @@ fn verify_graph_catches_structural_and_handle_errors() {
     assert_eq!(verify_graph(&unreachable_graph), Err(GraphError::UnreachableState(S1)));
 
     // 4. DeadEnd.
-    const DEAD_END_EDGES: [GraphEdge; 1] = [GraphEdge {
-        from: S0,
-        kind: EdgeKind::Ask { to: S1 },
-        handle_op: HandleOp::None,
-        label: "go",
-    }];
-    let dead_end = MachineGraph {
-        name: "DeadEnd",
-        entry: S0,
-        grace_max_steps: 1,
-        states: &TWO_STATES,
-        edges: &DEAD_END_EDGES,
-    };
+    const DEAD_END_EDGES: [GraphEdge; 1] =
+        [GraphEdge { from: S0, kind: EdgeKind::Ask { to: S1 }, handle_op: HandleOp::None, label: "go" }];
+    let dead_end =
+        MachineGraph { name: "DeadEnd", entry: S0, grace_max_steps: 1, states: &TWO_STATES, edges: &DEAD_END_EDGES };
     assert_eq!(verify_graph(&dead_end), Err(GraphError::DeadEnd(S1)));
 
     // 5. DoubleOpen.
     const DOUBLE_OPEN_EDGES: [GraphEdge; 2] = [
-        GraphEdge {
-            from: S0,
-            kind: EdgeKind::Ask { to: S1 },
-            handle_op: HandleOp::Open(H0),
-            label: "open1",
-        },
-        GraphEdge {
-            from: S1,
-            kind: EdgeKind::Done,
-            handle_op: HandleOp::Open(H0),
-            label: "open2",
-        },
+        GraphEdge { from: S0, kind: EdgeKind::Ask { to: S1 }, handle_op: HandleOp::Open(H0), label: "open1" },
+        GraphEdge { from: S1, kind: EdgeKind::Done, handle_op: HandleOp::Open(H0), label: "open2" },
     ];
     let double_open = MachineGraph {
         name: "DoubleOpen",
@@ -511,25 +310,12 @@ fn verify_graph_catches_structural_and_handle_errors() {
         states: &TWO_STATES,
         edges: &DOUBLE_OPEN_EDGES,
     };
-    assert_eq!(
-        verify_graph(&double_open),
-        Err(GraphError::DoubleOpen { from: S1, slot: H0 })
-    );
+    assert_eq!(verify_graph(&double_open), Err(GraphError::DoubleOpen { from: S1, slot: H0 }));
 
     // 6. DoubleClose.
     const DOUBLE_CLOSE_EDGES: [GraphEdge; 2] = [
-        GraphEdge {
-            from: S0,
-            kind: EdgeKind::Ask { to: S1 },
-            handle_op: HandleOp::None,
-            label: "go",
-        },
-        GraphEdge {
-            from: S1,
-            kind: EdgeKind::Done,
-            handle_op: HandleOp::Close(H0),
-            label: "close_unopened",
-        },
+        GraphEdge { from: S0, kind: EdgeKind::Ask { to: S1 }, handle_op: HandleOp::None, label: "go" },
+        GraphEdge { from: S1, kind: EdgeKind::Done, handle_op: HandleOp::Close(H0), label: "close_unopened" },
     ];
     let double_close = MachineGraph {
         name: "DoubleClose",
@@ -538,10 +324,7 @@ fn verify_graph_catches_structural_and_handle_errors() {
         states: &TWO_STATES,
         edges: &DOUBLE_CLOSE_EDGES,
     };
-    assert_eq!(
-        verify_graph(&double_close),
-        Err(GraphError::DoubleClose { from: S1, slot: H0 })
-    );
+    assert_eq!(verify_graph(&double_close), Err(GraphError::DoubleClose { from: S1, slot: H0 }));
 
     // 7. HandleMaskConflict on state merge.
     const THREE_STATES: [StateNode; 3] = [
@@ -550,30 +333,10 @@ fn verify_graph_catches_structural_and_handle_errors() {
         StateNode { id: S2, name: "S2", loop_state: false, initial_handles: 0 },
     ];
     const CONFLICT_EDGES: [GraphEdge; 4] = [
-        GraphEdge {
-            from: S0,
-            kind: EdgeKind::Ask { to: S1 },
-            handle_op: HandleOp::Open(H0),
-            label: "branch_open",
-        },
-        GraphEdge {
-            from: S0,
-            kind: EdgeKind::Ask { to: S2 },
-            handle_op: HandleOp::None,
-            label: "branch_none",
-        },
-        GraphEdge {
-            from: S1,
-            kind: EdgeKind::Ask { to: S2 },
-            handle_op: HandleOp::None,
-            label: "merge_open",
-        },
-        GraphEdge {
-            from: S2,
-            kind: EdgeKind::Done,
-            handle_op: HandleOp::None,
-            label: "done",
-        },
+        GraphEdge { from: S0, kind: EdgeKind::Ask { to: S1 }, handle_op: HandleOp::Open(H0), label: "branch_open" },
+        GraphEdge { from: S0, kind: EdgeKind::Ask { to: S2 }, handle_op: HandleOp::None, label: "branch_none" },
+        GraphEdge { from: S1, kind: EdgeKind::Ask { to: S2 }, handle_op: HandleOp::None, label: "merge_open" },
+        GraphEdge { from: S2, kind: EdgeKind::Done, handle_op: HandleOp::None, label: "done" },
     ];
     let conflict = MachineGraph {
         name: "MaskConflict",

@@ -6,8 +6,8 @@ use core::fmt;
 use std::panic::{AssertUnwindSafe, Location, catch_unwind};
 
 use super::{
-    Broke, Broken, ControlsFailed, Expect, NoPlant, Plant, Planted, Plants, Refusal, control,
-    control_judged, controls, controls_judged,
+    Broke, Broken, ControlsFailed, Expect, NoPlant, Plant, Planted, Plants, Refusal, control, control_judged, controls,
+    controls_judged,
 };
 use crate::check::observed_lines;
 use crate::search::Config;
@@ -137,9 +137,8 @@ fn a_blocked_control_unwinds_with_a_payload_that_says_blocked() {
     })) else {
         panic!("a blocked control fails its test");
     };
-    let failed = payload
-        .downcast_ref::<ControlsFailed>()
-        .unwrap_or_else(|| panic!("a control's payload is a `ControlsFailed`"));
+    let failed =
+        payload.downcast_ref::<ControlsFailed>().unwrap_or_else(|| panic!("a control's payload is a `ControlsFailed`"));
     assert!(failed.blocked());
 }
 
@@ -176,9 +175,7 @@ fn a_plant_caught_by_another_invariant_and_one_missed_are_each_refused_by_name()
     let mut lines = failed.message.lines();
     let other = lines.next().unwrap_or("");
     assert!(
-        other.starts_with(
-            "blaze-sim control other-invariant: control Unbounded: caught, but by `the count "
-        ),
+        other.starts_with("blaze-sim control other-invariant: control Unbounded: caught, but by `the count "),
         "{other}"
     );
     assert!(other.contains(" is past its bound of 4`, not `"), "{other}");
@@ -213,9 +210,7 @@ impl Plant<CounterBroken> for HandPlant {
     }
 
     fn breaks(self) -> Expect<CounterBroken> {
-        Expect::new("CounterBroken::PastBound { .. }", |broken| {
-            matches!(broken, CounterBroken::PastBound { .. })
-        })
+        Expect::new("CounterBroken::PastBound { .. }", |broken| matches!(broken, CounterBroken::PastBound { .. }))
     }
 }
 
@@ -318,10 +313,7 @@ fn an_oracle_that_misses_the_plant_is_refused_as_missed() {
         panic!("a control whose plant is the clean code is refused");
     };
     assert_eq!(failed.refusal(0), Some(Refusal::Missed));
-    assert_eq!(
-        failed.message,
-        "blaze-sim control missed: control None: the planted bug was not caught in 64 cases\n"
-    );
+    assert_eq!(failed.message, "blaze-sim control missed: control None: the planted bug was not caught in 64 cases\n");
 }
 
 #[test]
@@ -332,9 +324,7 @@ fn a_plant_caught_with_other_words_is_refused_quoting_them() {
     assert_eq!(failed.refusal(0), Some(Refusal::OtherInvariant));
     let said = failed.message.as_str();
     assert!(
-        said.starts_with(
-            "blaze-sim control other-invariant: control Unbounded: caught, but by `the count "
-        ),
+        said.starts_with("blaze-sim control other-invariant: control Unbounded: caught, but by `the count "),
         "{said}"
     );
     assert!(said.contains(" is past its bound of 4`, not `lost a message` ("), "{said}");
@@ -419,10 +409,7 @@ fn a_text_control_whose_clean_run_fails_is_blocked_naming_the_plant() {
         ),
         "{said}"
     );
-    assert!(
-        said.contains("failed at seed 0 (case 1 of 64): the count 0 is past its bound of 4"),
-        "{said}"
-    );
+    assert!(said.contains("failed at seed 0 (case 1 of 64): the count 0 is past its bound of 4"), "{said}");
     assert!(said.contains("replay: BLAZE_SIM_TAPE="), "{said}");
 }
 
@@ -433,9 +420,8 @@ fn a_text_control_unwinds_with_the_typed_payload() {
     })) else {
         panic!("a missed plant fails its test");
     };
-    let failed = payload
-        .downcast_ref::<ControlsFailed>()
-        .unwrap_or_else(|| panic!("a control's payload is a `ControlsFailed`"));
+    let failed =
+        payload.downcast_ref::<ControlsFailed>().unwrap_or_else(|| panic!("a control's payload is a `ControlsFailed`"));
     assert_eq!(failed.refusal(0), Some(Refusal::Missed));
     assert!(!failed.blocked());
 }

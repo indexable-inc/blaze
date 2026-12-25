@@ -79,13 +79,9 @@ const _: () = assert!(core::mem::align_of::<Counter>() == 128);
 
 impl Kind {
     fn counter(self) -> &'static Counter {
-        static COUNTERS: [Counter; KINDS.len()] = [const {
-            Counter {
-                calls: AtomicU64::new(0),
-                ns: AtomicU64::new(0),
-                max_ns: AtomicU64::new(0),
-            }
-        }; KINDS.len()];
+        static COUNTERS: [Counter; KINDS.len()] =
+            [const { Counter { calls: AtomicU64::new(0), ns: AtomicU64::new(0), max_ns: AtomicU64::new(0) } };
+                KINDS.len()];
         let [reserve, fixed, unmap, protect, purge, reuse, populate, advise] = &COUNTERS;
         match self {
             Kind::Reserve => reserve,
@@ -131,7 +127,9 @@ pub fn monotonic_ns() -> u64 {
             let nsec = u64::from_ne_bytes(now.nsec.to_ne_bytes());
             sec.saturating_mul(1_000_000_000).saturating_add(nsec)
         }
-        Err(errno) => panic!("blaze-mem's syscall meter (syscalls.rs): clock_gettime(CLOCK_MONOTONIC) refused: {errno:?}"),
+        Err(errno) => {
+            panic!("blaze-mem's syscall meter (syscalls.rs): clock_gettime(CLOCK_MONOTONIC) refused: {errno:?}")
+        }
     }
 }
 

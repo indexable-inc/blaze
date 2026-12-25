@@ -10,21 +10,17 @@ use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::CompactVec};
 
 use crate::formal::ThreadId;
 use crate::formal::buchi::{
-    BuchiAutomaton, BuchiConfig, BuchiError, LivenessOutcome, PropMask, TransitionSystem,
-    check_liveness, check_trace_lasso,
+    BuchiAutomaton, BuchiConfig, BuchiError, LivenessOutcome, PropMask, TransitionSystem, check_liveness,
+    check_trace_lasso,
 };
-use crate::formal::dpor::{
-    Access, ConcurrentModel, DporConfig, DporOutcome, ObjId, explore,
-};
+use crate::formal::dpor::{Access, ConcurrentModel, DporConfig, DporOutcome, ObjId, explore};
 use crate::formal::linearizability::{
-    HistoryEvent, LinearizabilityConfig, LinearizabilityOutcome, LinearizableProof,
-    NonLinearizableWitness, OpId, SequentialSpec, check_linearizability,
-    verify_linearization_proof,
+    HistoryEvent, LinearizabilityConfig, LinearizabilityOutcome, LinearizableProof, NonLinearizableWitness, OpId,
+    SequentialSpec, check_linearizability, verify_linearization_proof,
 };
 use crate::formal::quorum::{
-    AssumptionMask, AsyncSafetyWitness, ByzantineQuorumViolation, FlpViolation, GstBound,
-    LivenessClaim, NodeId, NodeSet, PartialSyncLivenessWitness, QuorumSystem, QuorumViolation,
-    SafetyClaim, verify_flp_partition,
+    AssumptionMask, AsyncSafetyWitness, ByzantineQuorumViolation, FlpViolation, GstBound, LivenessClaim, NodeId,
+    NodeSet, PartialSyncLivenessWitness, QuorumSystem, QuorumViolation, SafetyClaim, verify_flp_partition,
 };
 use crate::{Broke, Config, check};
 
@@ -217,7 +213,6 @@ fn the_oracle_catches_dpor_planted_lost_update_in_minimal_traces() {
     let erased = Erased::new(&counting);
     let alloc = erased.handle();
     with alloc = alloc {
-
         // Clean atomic RMW counter: safe across both Mazurkiewicz orders (T0->T1 and T1->T0).
         let clean = CounterModel { planted_lost_update: false };
         let Ok(clean_out) = explore(&clean, DporConfig::new()) else {
@@ -290,11 +285,7 @@ impl ConcurrentModel for ReadersWriterModel {
         if (state.done & bit) != 0 {
             return None;
         }
-        if thread.0 == self.readers {
-            Some(Access::Write(ObjId(0)))
-        } else {
-            Some(Access::Read(ObjId(0)))
-        }
+        if thread.0 == self.readers { Some(Access::Write(ObjId(0))) } else { Some(Access::Read(ObjId(0))) }
     }
 
     fn step(&self, state: &mut RwState, thread: ThreadId) {
@@ -364,11 +355,7 @@ impl ConcurrentModel for RandomMiniProgram {
             return None;
         }
         let (obj, is_write, _) = self.ops[t][pc];
-        if is_write {
-            Some(Access::Write(ObjId(obj)))
-        } else {
-            Some(Access::Read(ObjId(obj)))
-        }
+        if is_write { Some(Access::Write(ObjId(obj))) } else { Some(Access::Read(ObjId(obj))) }
     }
 
     fn step(&self, state: &mut MiniState, thread: ThreadId) {
@@ -525,11 +512,7 @@ fn linearizability_concurrent_register_passes_and_proof_audits() {
             HistoryEvent::Invoke { op_id: OpId(4), thread: ThreadId(1), arg: RegArg::Read },
             HistoryEvent::Return { op_id: OpId(4), result: RegRet::Value(20) },
         ];
-        let Ok(out) = check_linearizability(
-            &RegisterSpec,
-            &history,
-            LinearizabilityConfig::new(),
-        ) else {
+        let Ok(out) = check_linearizability(&RegisterSpec, &history, LinearizabilityConfig::new()) else {
             panic!("history must be well-formed");
         };
 
@@ -537,11 +520,9 @@ fn linearizability_concurrent_register_passes_and_proof_audits() {
             LinearizabilityOutcome::Linearizable(proof) => {
                 // Pending OpId(3) MUST have been linearized before OpId(4).
                 proof.order.as_slice() == [OpId(1), OpId(2), OpId(3), OpId(4)]
-                    && verify_linearization_proof(&RegisterSpec, &history, proof.order.as_slice())
-                        .is_ok()
+                    && verify_linearization_proof(&RegisterSpec, &history, proof.order.as_slice()).is_ok()
             }
-            LinearizabilityOutcome::NonLinearizable(_)
-            | LinearizabilityOutcome::BoundExceeded { .. } => false,
+            LinearizabilityOutcome::NonLinearizable(_) | LinearizabilityOutcome::BoundExceeded { .. } => false,
         };
         out.drop_with(alloc);
         assert!(verified, "valid concurrent register history must linearize in order");
@@ -569,11 +550,7 @@ fn the_oracle_catches_linearizability_planted_stale_read() {
             HistoryEvent::Invoke { op_id: OpId(4), thread: ThreadId(2), arg: RegArg::Read },
             HistoryEvent::Return { op_id: OpId(4), result: RegRet::Value(1) },
         ];
-        let Ok(out) = check_linearizability(
-            &RegisterSpec,
-            &history,
-            LinearizabilityConfig::new(),
-        ) else {
+        let Ok(out) = check_linearizability(&RegisterSpec, &history, LinearizabilityConfig::new()) else {
             panic!("history must be well-formed");
         };
 
@@ -583,8 +560,7 @@ fn the_oracle_catches_linearizability_planted_stale_read() {
                 // Write(2) followed by Read()->1 already violates initial-state=0!).
                 witness.minimal_ops.len() <= 2 && witness.minimal_ops.as_slice().contains(&OpId(4))
             }
-            LinearizabilityOutcome::Linearizable(_)
-            | LinearizabilityOutcome::BoundExceeded { .. } => false,
+            LinearizabilityOutcome::Linearizable(_) | LinearizabilityOutcome::BoundExceeded { .. } => false,
         };
         out.drop_with(alloc);
         assert!(minimal, "stale read must have a minimal witness containing OpId(4)");
@@ -659,7 +635,6 @@ fn linearizability_fifo_queue_passes_and_catches_planted_fifo_inversion() {
     let erased = Erased::new(&counting);
     let alloc = erased.handle();
     with alloc = alloc {
-
         // Concurrent Enq(1) and Enq(2) overlap -> Deq() returning 2 then 1 IS linearizable
         // (linearization order: Enq(2), Enq(1), Deq(2), Deq(1)).
         let valid = [
@@ -672,19 +647,14 @@ fn linearizability_fifo_queue_passes_and_catches_planted_fifo_inversion() {
             HistoryEvent::Invoke { op_id: OpId(4), thread: ThreadId(1), arg: QueueArg::Deq },
             HistoryEvent::Return { op_id: OpId(4), result: QueueRet::Item(Some(1)) },
         ];
-        let Ok(out_valid) = check_linearizability(
-            &FifoQueueSpec,
-            &valid,
-            LinearizabilityConfig::new(),
-        ) else {
+        let Ok(out_valid) = check_linearizability(&FifoQueueSpec, &valid, LinearizabilityConfig::new()) else {
             panic!("valid FIFO history must parse");
         };
         let verified = match &out_valid {
             LinearizabilityOutcome::Linearizable(proof) => {
                 verify_linearization_proof(&FifoQueueSpec, &valid, proof.order.as_slice()).is_ok()
             }
-            LinearizabilityOutcome::NonLinearizable(_)
-            | LinearizabilityOutcome::BoundExceeded { .. } => false,
+            LinearizabilityOutcome::NonLinearizable(_) | LinearizabilityOutcome::BoundExceeded { .. } => false,
         };
         out_valid.drop_with(alloc);
         assert!(verified, "overlapping Enq(1)/Enq(2) followed by Deq(2), Deq(1) must be linearizable");
@@ -698,19 +668,14 @@ fn linearizability_fifo_queue_passes_and_catches_planted_fifo_inversion() {
             HistoryEvent::Invoke { op_id: OpId(3), thread: ThreadId(2), arg: QueueArg::Deq },
             HistoryEvent::Return { op_id: OpId(3), result: QueueRet::Item(Some(2)) },
         ];
-        let Ok(out_inv) = check_linearizability(
-            &FifoQueueSpec,
-            &inverted,
-            LinearizabilityConfig::new(),
-        ) else {
+        let Ok(out_inv) = check_linearizability(&FifoQueueSpec, &inverted, LinearizabilityConfig::new()) else {
             panic!("inverted FIFO history must parse");
         };
         let minimal = match &out_inv {
             LinearizabilityOutcome::NonLinearizable(witness) => {
                 witness.minimal_ops.len() <= 3 && witness.minimal_ops.as_slice().contains(&OpId(3))
             }
-            LinearizabilityOutcome::Linearizable(_)
-            | LinearizabilityOutcome::BoundExceeded { .. } => false,
+            LinearizabilityOutcome::Linearizable(_) | LinearizabilityOutcome::BoundExceeded { .. } => false,
         };
         out_inv.drop_with(alloc);
         assert!(minimal, "FIFO inversion must have a minimal witness containing OpId(3)");
@@ -725,8 +690,7 @@ fn linearizability_fifo_queue_passes_and_catches_planted_fifo_inversion() {
             LinearizabilityOutcome::NonLinearizable(witness) => {
                 witness.minimal_ops.as_slice() == [OpId(1), OpId(2), OpId(3)]
             }
-            LinearizabilityOutcome::Linearizable(_)
-            | LinearizabilityOutcome::BoundExceeded { .. } => false,
+            LinearizabilityOutcome::Linearizable(_) | LinearizabilityOutcome::BoundExceeded { .. } => false,
         };
         out_full.drop_with(alloc);
         assert!(full, "FIFO inversion without minimization must report all 3 ops");
@@ -765,10 +729,10 @@ fn linearizability_dst_concurrent_fifo_and_planted_lifo_bug() {
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
         let outcome_ok = with alloc = alloc {
-            let mut history = LinearGuard::new(
-                CompactVec::new(),
-                move |v: CompactVec<HistoryEvent<QueueArg, QueueRet>>| v.drop_with(alloc),
-            );
+            let mut history =
+                LinearGuard::new(CompactVec::new(), move |v: CompactVec<HistoryEvent<QueueArg, QueueRet>>| {
+                    v.drop_with(alloc)
+                });
 
             // Step through Invoke -> AtomicEffect -> Return in random concurrent interleavings.
             let mut completed = 0usize;
@@ -796,13 +760,11 @@ fn linearizability_dst_concurrent_fifo_and_planted_lifo_bug() {
                     0 => {
                         thread_busy[th] = true;
                         phase[chosen] = 1;
-                        history.push(
-                            HistoryEvent::Invoke {
-                                op_id,
-                                thread: ThreadId(op_threads[chosen]),
-                                arg: op_args[chosen],
-                            },
-                        );
+                        history.push(HistoryEvent::Invoke {
+                            op_id,
+                            thread: ThreadId(op_threads[chosen]),
+                            arg: op_args[chosen],
+                        });
                     }
                     1 => {
                         let ret = match op_args[chosen] {
@@ -840,34 +802,21 @@ fn linearizability_dst_concurrent_fifo_and_planted_lifo_bug() {
                         thread_busy[th] = false;
                         phase[chosen] = 3;
                         completed += 1;
-                        history.push(
-                            HistoryEvent::Return { op_id, result: results[chosen] },
-                        );
+                        history.push(HistoryEvent::Return { op_id, result: results[chosen] });
                     }
                     3..=u8::MAX => {}
                 }
             }
 
-            let Ok(out) = check_linearizability(
-                &FifoQueueSpec,
-                history.as_slice(),
-                LinearizabilityConfig::new(),
-            ) else {
+            let Ok(out) = check_linearizability(&FifoQueueSpec, history.as_slice(), LinearizabilityConfig::new())
+            else {
                 panic!("simulated history must be well-formed");
             };
             let valid = match &out {
                 LinearizabilityOutcome::Linearizable(proof) => {
-                    verify_linearization_proof(
-                        &FifoQueueSpec,
-                        history.as_slice(),
-                        proof.order.as_slice(),
-                    )
-                    .is_ok()
+                    verify_linearization_proof(&FifoQueueSpec, history.as_slice(), proof.order.as_slice()).is_ok()
                 }
-                LinearizabilityOutcome::NonLinearizable(_)
-                | LinearizabilityOutcome::BoundExceeded { .. } => {
-                    false
-                }
+                LinearizabilityOutcome::NonLinearizable(_) | LinearizabilityOutcome::BoundExceeded { .. } => false,
             };
             out.drop_with(alloc);
             valid
@@ -884,13 +833,9 @@ fn linearizability_dst_concurrent_fifo_and_planted_lifo_bug() {
     check(Config::cases(64), |tape| run_case(tape, false));
 
     // Planted-bug control: Wing-Gong must catch the planted pop-from-back bug!
-    crate::control(
-        Config::cases(128),
-        false,
-        true,
-        "non-linearizable FIFO history",
-        |tape, planted| run_case(tape, planted),
-    );
+    crate::control(Config::cases(128), false, true, "non-linearizable FIFO history", |tape, planted| {
+        run_case(tape, planted)
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -932,17 +877,12 @@ impl TransitionSystem for RoundRobinScheduler {
         PropMask::from_bits(bits)
     }
 
-    fn successors(
-        &self,
-        state: &SchedState,
-        out: &mut CompactVec<SchedState>,
-    ) -> Result<(), BuchiError> using alloc: Alloc<'_> {
+    fn successors(&self, state: &SchedState, out: &mut CompactVec<SchedState>) -> Result<(), BuchiError>
+    using alloc: Alloc<'_> {
         if self.planted_starve_actor0 {
             // Planted starvation/livelock: scheduler spins on actor 1 forever, never acking actor 0!
-            out.try_push(
-                SchedState { turn: 1, req_pending: true, acked: false },
-            )
-            .map_err(|_| BuchiError::AllocFailure)?;
+            out.try_push(SchedState { turn: 1, req_pending: true, acked: false })
+                .map_err(|_| BuchiError::AllocFailure)?;
             return Ok(());
         }
 
@@ -1059,16 +999,11 @@ impl TransitionSystem for NondetFairScheduler {
         PropMask::from_bits(bits)
     }
 
-    fn successors(
-        &self,
-        state: &FairSchedState,
-        out: &mut CompactVec<FairSchedState>,
-    ) -> Result<(), BuchiError> using alloc: Alloc<'_> {
+    fn successors(&self, state: &FairSchedState, out: &mut CompactVec<FairSchedState>) -> Result<(), BuchiError>
+    using alloc: Alloc<'_> {
         // Branch 1: schedule actor 1 (never services actor 0's request).
-        out.try_push(
-            FairSchedState { ran: 1, pending: state.pending, acked: false },
-        )
-        .map_err(|_| BuchiError::AllocFailure)?;
+        out.try_push(FairSchedState { ran: 1, pending: state.pending, acked: false })
+            .map_err(|_| BuchiError::AllocFailure)?;
 
         // Branch 2: schedule actor 0 (services request unless `planted_lost_wakeup` drops the ack).
         let s0 = if self.planted_lost_wakeup {
@@ -1078,8 +1013,7 @@ impl TransitionSystem for NondetFairScheduler {
         } else {
             FairSchedState { ran: 0, pending: true, acked: false }
         };
-        out.try_push(s0)
-            .map_err(|_| BuchiError::AllocFailure)?;
+        out.try_push(s0).map_err(|_| BuchiError::AllocFailure)?;
         Ok(())
     }
 }
@@ -1106,11 +1040,8 @@ fn buchi_generalized_weak_fairness_distinguishes_unfair_vs_real_livelock() {
         assert!(unfair_violated, "without fairness, spinning on actor 1 violates G(req -> F ack)");
 
         // Under Generalized Büchi weak fairness (GF fair_0 ∧ GF fair_1), clean system HOLDS!
-        let Ok(neg_fair) = BuchiAutomaton::negate_weakly_fair_response(
-            PROP_REQ,
-            PROP_ACK,
-            &[PROP_FAIR_0, PROP_FAIR_1],
-        ) else {
+        let Ok(neg_fair) = BuchiAutomaton::negate_weakly_fair_response(PROP_REQ, PROP_ACK, &[PROP_FAIR_0, PROP_FAIR_1])
+        else {
             panic!("generalized fair negation automaton must build");
         };
         let Ok(out_fair_clean) = check_liveness(&clean, &neg_fair, BuchiConfig::new()) else {
@@ -1131,17 +1062,12 @@ fn buchi_generalized_weak_fairness_distinguishes_unfair_vs_real_livelock() {
             LivenessOutcome::Violated(lasso) => {
                 // Fair counterexample lasso must visit BOTH actor 0 and actor 1 in its cycle!
                 let cycle = lasso.cycle.as_slice();
-                cycle.iter().all(|s| !s.acked)
-                    && cycle.iter().any(|s| s.ran == 0)
-                    && cycle.iter().any(|s| s.ran == 1)
+                cycle.iter().all(|s| !s.acked) && cycle.iter().any(|s| s.ran == 0) && cycle.iter().any(|s| s.ran == 1)
             }
             LivenessOutcome::Holds { .. } | LivenessOutcome::BoundExceeded { .. } => false,
         };
         out_fair_bug.drop_with(alloc);
-        assert!(
-            fair_clean_holds,
-            "under weak fairness, clean scheduler must satisfy G(req -> F ack)"
-        );
+        assert!(fair_clean_holds, "under weak fairness, clean scheduler must satisfy G(req -> F ack)");
         assert!(fair_livelock, "fair livelock cycle must schedule both actors without an ack");
     }
     counting.assert_empty();
@@ -1237,7 +1163,6 @@ fn quorum_majority_grid_and_byzantine_verify() {
     let erased = Erased::new(&counting);
     let alloc = erased.handle();
     with alloc = alloc {
-
         // Majority n = 5 (r = w = 3): min overlap = 1.
         let Ok(maj5) = QuorumSystem::majority(5, 64) else {
             panic!("majority(5) must construct");
@@ -1304,7 +1229,6 @@ fn the_oracle_catches_quorum_planted_split_brain_and_byzantine_violations() {
     let erased = Erased::new(&counting);
     let alloc = erased.handle();
     with alloc = alloc {
-
         // Planted split-brain bug: n = 4, r = 2, w = 2 -> disjoint write quorums!
         let Ok(split) = QuorumSystem::read_write_threshold(4, 2, 2, 64) else {
             panic!("n=4,r=2,w=2 must build");
@@ -1337,11 +1261,7 @@ fn the_oracle_catches_quorum_planted_split_brain_and_byzantine_violations() {
         let result = weak_byz.verify_byzantine(1);
         weak_byz.drop_with(alloc);
         assert!(intersects);
-        let Err(ByzantineQuorumViolation::InsufficientWriteWriteOverlap {
-            overlap,
-            required,
-            ..
-        }) = result else {
+        let Err(ByzantineQuorumViolation::InsufficientWriteWriteOverlap { overlap, required, .. }) = result else {
             panic!("n=3, f=1 must fail Byzantine intersection with overlap=1 < required=2");
         };
         assert_eq!(overlap, 1);
@@ -1427,11 +1347,8 @@ fn flp_partition_enforces_async_safety_and_explicit_liveness_escape() {
         ));
 
         // Planted violation 3: GST partial synchrony declared with missing or zero-delta bound.
-        let bad_liveness_missing_gst = [LivenessClaim {
-            id: 21,
-            assumptions: AssumptionMask::GST_PARTIAL_SYNCHRONY,
-            gst: None,
-        }];
+        let bad_liveness_missing_gst =
+            [LivenessClaim { id: 21, assumptions: AssumptionMask::GST_PARTIAL_SYNCHRONY, gst: None }];
         assert!(matches!(
             verify_flp_partition(&safety, &bad_liveness_missing_gst),
             Err(FlpViolation::MissingGstBound { claim_id: 21 })

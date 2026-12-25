@@ -4,10 +4,9 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use crate::gpu::{
-    AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, ComputeGraph, ComputeGraphError, ComputeNodeId,
-    ComputeOp, EffectMask, ElemOp, EventArray, EventOp, FusedSink, FusedStage, IndexSpace,
-    MonoidOp, NodeId, NodeKind, NumericPolicy, ProcKind, RegionId, RegionKind, ScalarTy, UnaryOp,
-    Uniformity, ValDef, ValId,
+    AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, ComputeGraph, ComputeGraphError, ComputeNodeId, ComputeOp, EffectMask,
+    ElemOp, EventArray, EventOp, FusedSink, FusedStage, IndexSpace, MonoidOp, NodeId, NodeKind, NumericPolicy,
+    ProcKind, RegionId, RegionKind, ScalarTy, UnaryOp, Uniformity, ValDef, ValId,
 };
 use blaze_lir::func::Func;
 use blaze_own::cap::{BitCol, CompactVec, String};
@@ -18,9 +17,7 @@ use crate::fuse::{FuseError, FusionStats, TargetMemHierarchy, fuse_module_for_ta
 use crate::lower_gpu::{GpuEmitOpts, LowerGpuError, MslTargetVersion, emit_msl, emit_wgsl};
 use crate::lower_lir::{LowerLirError, lower_func_to_lir};
 use crate::lower_ptx::{PtxEmitOpts, PtxTarget, emit_ptx};
-use crate::lower_spirv::{
-    SpirvModule, SpirvStats, SpirvValidationError, emit_spirv, validate_spirv,
-};
+use crate::lower_spirv::{SpirvModule, SpirvStats, SpirvValidationError, emit_spirv, validate_spirv};
 use crate::numeric::usize_to_u32_sat;
 use crate::placement::Placement;
 use crate::verify::{GpuAirVerifyError, VerifiedGpuAir, verify_module};
@@ -54,9 +51,7 @@ impl ComputeAirLowerError {
             Self::UnsupportedMap { .. } => "elementwise operation has no GPU AIR combinator",
             Self::UnsupportedScalar { .. } => "scalar type has no GPU AIR monoid identity",
             Self::TooManyInputs { .. } => "compute graph exceeds GPU AIR input slots",
-            Self::InvalidProducer { .. } => {
-                "compute AIR operation requires a different producer representation"
-            }
+            Self::InvalidProducer { .. } => "compute AIR operation requires a different producer representation",
             Self::Verify(e) => e.describe(),
             Self::Fuse(e) => e.describe(),
             Self::Lir(e) => e.describe(),
@@ -113,15 +108,12 @@ pub fn count_event_ops(events: &EventArray) -> (usize, usize) {
     (signals, waits)
 }
 
-const AIR_PORT: ComputeAirLowerError =
-    ComputeAirLowerError::Verify(GpuAirVerifyError::InvalidTypeOrTable {
-        what: "missing compute AIR value or incorrect port count",
-    });
+const AIR_PORT: ComputeAirLowerError = ComputeAirLowerError::Verify(GpuAirVerifyError::InvalidTypeOrTable {
+    what: "missing compute AIR value or incorrect port count",
+});
 
 const AIR_CAPACITY: ComputeAirLowerError =
-    ComputeAirLowerError::Verify(GpuAirVerifyError::InvalidTypeOrTable {
-        what: "cannot reserve compute AIR tables",
-    });
+    ComputeAirLowerError::Verify(GpuAirVerifyError::InvalidTypeOrTable { what: "cannot reserve compute AIR tables" });
 
 fn air_allocation(error: blaze_own::AllocFailure) -> ComputeAirLowerError {
     ComputeAirLowerError::Verify(GpuAirVerifyError::ScratchAllocation(error))
@@ -151,14 +143,12 @@ fn lower_compute_body(
 
     // Collect live input slots and their scalar types.
     let mut input_slot_tys = [None; MAX_INPUTS];
-    let lookup = |node: ComputeNodeId| {
-        graph.nodes().get(node.index()).ok_or(ComputeAirLowerError::UnsupportedNode { node })
-    };
+    let lookup =
+        |node: ComputeNodeId| graph.nodes().get(node.index()).ok_or(ComputeAirLowerError::UnsupportedNode { node });
     let out_node = lookup(output_id)?;
     let pointwise = matches!(out_node.op, ComputeOp::Input { .. } | ComputeOp::Map { .. });
     let mut stream_inputs = LinearGuard::new(
-        BitCol::try_from_elem(false, if pointwise { 0 } else { n_count })
-            .map_err(air_allocation)?,
+        BitCol::try_from_elem(false, if pointwise { 0 } else { n_count }).map_err(air_allocation)?,
         |bits: BitCol| bits.drop_with(alloc),
     );
     // The fixed root, optional tile, output and pointwise loop need at most
@@ -231,8 +221,7 @@ fn lower_compute_body(
 
     // Function params: (in0, ..., in_{K-1}, out_buf, state0)
     // Function returns: (result_scalar_or_u32, final_state)
-    let mut param_specs =
-        [(AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE); MAX_INPUTS + 2];
+    let mut param_specs = [(AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE); MAX_INPUTS + 2];
     // Sparse input numbering retains an unused f32 pointer for each gap in the ABI.
     for (dst, slot_ty) in param_specs.iter_mut().zip(input_slot_tys).take(max_slot) {
         *dst = (
@@ -242,16 +231,13 @@ fn lower_compute_body(
         );
     }
     let out_buf_param_idx = max_slot;
-    *param_specs.get_mut(out_buf_param_idx).ok_or(AIR_PORT)? = (
-        AirGpuTy::Ptr { elem: out_elem_ty, space: ptr_space },
-        Uniformity::Uniform,
-        EffectMask::PURE,
-    );
+    *param_specs.get_mut(out_buf_param_idx).ok_or(AIR_PORT)? =
+        (AirGpuTy::Ptr { elem: out_elem_ty, space: ptr_space }, Uniformity::Uniform, EffectMask::PURE);
     let state_param_idx = max_slot + 1;
 
     let mut module = LinearGuard::new(AirGpuModule::new(), |m: AirGpuModule| m.drop_with(alloc));
-    let param_slice = param_specs.get(..=state_param_idx)
-        .ok_or(ComputeAirLowerError::TooManyInputs { max: MAX_INPUTS })?;
+    let param_slice =
+        param_specs.get(..=state_param_idx).ok_or(ComputeAirLowerError::TooManyInputs { max: MAX_INPUTS })?;
     // Reserve before reading any generated ports. All create_region and
     // push_node calls below (including append_for and append_node) have at
     // most four ports or a bounded root parameter list. Their reservations
@@ -275,26 +261,16 @@ fn lower_compute_body(
     };
     let mut cur_state = init_cur_state;
 
-    let mut root_nodes =
-        LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
+    let mut root_nodes = LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
     root_nodes.try_reserve_exact(node_bound).map_err(air_allocation)?;
-    let mut node_vals =
-        LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
+    let mut node_vals = LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
     node_vals.try_resize(n_count, ValId(u32::MAX)).map_err(air_allocation)?;
-    let mut node_buf_vals =
-        LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
+    let mut node_buf_vals = LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
     node_buf_vals.try_resize(n_count, ValId(u32::MAX)).map_err(air_allocation)?;
 
     if pointwise {
-        cur_state = build_pointwise_output(
-            graph,
-            primary_out,
-            &mut module,
-            &mut root_nodes,
-            root,
-            out_buf_val,
-            cur_state,
-        )?;
+        cur_state =
+            build_pointwise_output(graph, primary_out, &mut module, &mut root_nodes, root, out_buf_val, cur_state)?;
     }
 
     for (idx, node) in graph.nodes().iter().enumerate().take(if pointwise { 0 } else { n_count }) {
@@ -309,7 +285,9 @@ fn lower_compute_body(
         };
 
         let read = |values: &[ValId], producer: ComputeNodeId| {
-            values.get(producer.index()).copied()
+            values
+                .get(producer.index())
+                .copied()
                 .filter(|value| value.0 != u32::MAX)
                 .ok_or(ComputeAirLowerError::InvalidProducer { consumer: idx, producer })
         };
@@ -365,13 +343,7 @@ fn lower_compute_body(
                     let r = build_binary_elem_region(&mut module, kind, elem, policy)?;
                     (*module.node_outputs(zip_n).first().ok_or(AIR_PORT)?, r)
                 } else {
-                    let r = build_unary_elem_region(
-                        &mut module,
-                        kind,
-                        lookup(first)?.ty,
-                        elem,
-                        policy,
-                    )?;
+                    let r = build_unary_elem_region(&mut module, kind, lookup(first)?.ty, elem, policy)?;
                     (a_val, r)
                 };
 
@@ -417,13 +389,7 @@ fn lower_compute_body(
                 root_nodes.push(init_n);
                 let init_v = *module.node_outputs(init_n).first().ok_or(AIR_PORT)?;
 
-                let map_r = build_unary_elem_region(
-                    &mut module,
-                    map_op,
-                    source.ty,
-                    elem,
-                    policy,
-                )?;
+                let map_r = build_unary_elem_region(&mut module, map_op, source.ty, elem, policy)?;
                 let stages = module.push_fused_stages(&[FusedStage::Map { region: map_r }]);
                 let fused_n = module.push_node(
                     NodeKind::FusedPipeline {
@@ -465,32 +431,13 @@ fn lower_compute_body(
                 let lhs_buf = read(node_buf_vals.as_slice(), lhs)?;
                 let rhs_buf = read(node_buf_vals.as_slice(), rhs)?;
                 let (mm_state, zero_val) = build_structured_matmul(
-                    &mut module,
-                    &mut root_nodes,
-                    lhs_buf,
-                    rhs_buf,
-                    out_buf_val,
-                    cur_state,
-                    m,
-                    n,
-                    k,
-                    transpose_rhs,
-                    elem,
-                    policy,
+                    &mut module, &mut root_nodes, lhs_buf, rhs_buf, out_buf_val, cur_state, m, n, k, transpose_rhs,
+                    elem, policy,
                 )?;
                 cur_state = mm_state;
                 *node_vals.as_mut_slice().get_mut(idx).ok_or(AIR_PORT)? = zero_val;
             }
-            ComputeOp::FusedFlashAttention {
-                q,
-                k,
-                v,
-                seq_len,
-                head_dim,
-                tile_k,
-                causal,
-                scale_bits,
-            } => {
+            ComputeOp::FusedFlashAttention { q, k, v, seq_len, head_dim, tile_k, causal, scale_bits } => {
                 if idx != primary_out
                     || elem != ScalarTy::F32
                     || policy.accum != ScalarTy::F32
@@ -530,46 +477,40 @@ fn lower_compute_body(
     }
 
     // Also write scalar reductions to the first output element.
-    let final_res =
-        if matches!(out_node.op, ComputeOp::Reduce { .. } | ComputeOp::FusedMapReduce { .. }) {
-            let primary_val = *node_vals.as_slice().get(primary_out).ok_or(AIR_PORT)?;
-            let zero_idx = module.push_node(
-                NodeKind::ConstU32(0),
-                EffectMask::PURE,
-                Uniformity::Uniform,
-                NumericPolicy::STRICT,
-                &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
-            );
-            root_nodes.push(zero_idx);
-            let idx0 = *module.node_outputs(zero_idx).first().ok_or(AIR_PORT)?;
-            let store_n = module.push_node(
-                NodeKind::Store { buf: out_buf_val, idx: idx0, val: primary_val, state: cur_state },
-                EffectMask::WRITE_MEM,
-                Uniformity::Uniform,
-                NumericPolicy::STRICT,
-                &[(AirGpuTy::State, Uniformity::Uniform, EffectMask::WRITE_MEM)],
-            );
-            root_nodes.push(store_n);
-            cur_state = *module.node_outputs(store_n).first().ok_or(AIR_PORT)?;
-            primary_val
-        } else if pointwise
-            || matches!(
-                out_node.op,
-                ComputeOp::MatMul { .. } | ComputeOp::FusedFlashAttention { .. }
-            )
-        {
-            let zero_u = module.push_node(
-                NodeKind::ConstU32(0),
-                EffectMask::PURE,
-                Uniformity::Uniform,
-                NumericPolicy::STRICT,
-                &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
-            );
-            root_nodes.push(zero_u);
-            *module.node_outputs(zero_u).first().ok_or(AIR_PORT)?
-        } else {
-            return Err(ComputeAirLowerError::UnsupportedNode { node: output_id });
-        };
+    let final_res = if matches!(out_node.op, ComputeOp::Reduce { .. } | ComputeOp::FusedMapReduce { .. }) {
+        let primary_val = *node_vals.as_slice().get(primary_out).ok_or(AIR_PORT)?;
+        let zero_idx = module.push_node(
+            NodeKind::ConstU32(0),
+            EffectMask::PURE,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        root_nodes.push(zero_idx);
+        let idx0 = *module.node_outputs(zero_idx).first().ok_or(AIR_PORT)?;
+        let store_n = module.push_node(
+            NodeKind::Store { buf: out_buf_val, idx: idx0, val: primary_val, state: cur_state },
+            EffectMask::WRITE_MEM,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[(AirGpuTy::State, Uniformity::Uniform, EffectMask::WRITE_MEM)],
+        );
+        root_nodes.push(store_n);
+        cur_state = *module.node_outputs(store_n).first().ok_or(AIR_PORT)?;
+        primary_val
+    } else if pointwise || matches!(out_node.op, ComputeOp::MatMul { .. } | ComputeOp::FusedFlashAttention { .. }) {
+        let zero_u = module.push_node(
+            NodeKind::ConstU32(0),
+            EffectMask::PURE,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        root_nodes.push(zero_u);
+        *module.node_outputs(zero_u).first().ok_or(AIR_PORT)?
+    } else {
+        return Err(ComputeAirLowerError::UnsupportedNode { node: output_id });
+    };
 
     if let Some([m, n, k]) = tile {
         let tile_body = module.create_region(RegionKind::TileBody, &[]);
@@ -603,8 +544,7 @@ fn check_scalar_reduction(
     input: ComputeNodeId,
 ) -> Result<(), ComputeAirLowerError> {
     let output = graph.nodes().get(node.index()).ok_or(ComputeAirLowerError::UnsupportedNode { node })?;
-    let source = graph.nodes().get(input.index())
-        .ok_or(ComputeAirLowerError::UnsupportedNode { node: input })?;
+    let source = graph.nodes().get(input.index()).ok_or(ComputeAirLowerError::UnsupportedNode { node: input })?;
     if output.shape.elem_count() != 1 || source.ty != output.ty {
         return Err(ComputeAirLowerError::UnsupportedNode { node });
     }
@@ -645,8 +585,7 @@ fn append_for<const N: usize>(
     ) -> Result<[ValId; N], ComputeAirLowerError>,
 ) -> Result<[ValId; N], ComputeAirLowerError> using alloc: Alloc<'_> {
     let mut params = LinearGuard::new(CompactVec::new(), |v: CompactVec<_>| v.drop_with(alloc));
-    params.try_reserve_exact(N.checked_add(1).ok_or(AIR_CAPACITY)?)
-        .map_err(air_allocation)?;
+    params.try_reserve_exact(N.checked_add(1).ok_or(AIR_CAPACITY)?).map_err(air_allocation)?;
     params.push((AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE));
     for ty in types {
         params.push((ty, Uniformity::Uniform, EffectMask::PURE));
@@ -654,8 +593,7 @@ fn append_for<const N: usize>(
     let body_region = module.create_region(RegionKind::ForBody, params.as_slice());
     let (&iv, tail) = module.region_params(body_region).split_first().ok_or(AIR_PORT)?;
     let Ok(args) = tail.try_into() else { return Err(AIR_PORT) };
-    let mut body_nodes =
-        LinearGuard::new(CompactVec::new(), |v: CompactVec<_>| v.drop_with(alloc));
+    let mut body_nodes = LinearGuard::new(CompactVec::new(), |v: CompactVec<_>| v.drop_with(alloc));
     let results = build_body(module, &mut body_nodes, iv, args)?;
     module.seal_region(body_region, body_nodes.as_slice(), &results);
 
@@ -681,13 +619,11 @@ fn build_pointwise_output(
     state: ValId,
 ) -> Result<ValId, ComputeAirLowerError> using alloc: Alloc<'_> {
     let nodes = graph.nodes();
-    let unsupported =
-        |idx| ComputeAirLowerError::UnsupportedNode { node: ComputeNodeId(usize_to_u32_sat(idx)) };
+    let unsupported = |idx| ComputeAirLowerError::UnsupportedNode { node: ComputeNodeId(usize_to_u32_sat(idx)) };
     let target = nodes.get(output).ok_or(unsupported(output))?;
     let policy = target.policy;
     let Ok(len) = u32::try_from(target.shape.elem_count()) else { return Err(unsupported(output)) };
-    let mut reachable =
-        LinearGuard::new(CompactVec::new(), |v: CompactVec<bool>| v.drop_with(alloc));
+    let mut reachable = LinearGuard::new(CompactVec::new(), |v: CompactVec<bool>| v.drop_with(alloc));
     reachable.try_resize(nodes.len(), false).map_err(air_allocation)?;
     *reachable.as_mut_slice().get_mut(output).ok_or(unsupported(output))? = true;
     for (idx, node) in nodes.iter().enumerate().rev() {
@@ -696,8 +632,7 @@ fn build_pointwise_output(
         }
         match node.op {
             ComputeOp::Input { .. } => {}
-            ComputeOp::Map { inputs: [first, second], kind, space, arity }
-                if space == (IndexSpace::Dense { len }) => {
+            ComputeOp::Map { inputs: [first, second], kind, space, arity } if space == (IndexSpace::Dense { len }) => {
                 let input_elem = nodes.get(first.index()).ok_or(unsupported(idx))?.ty;
                 *reachable.as_mut_slice().get_mut(first.index()).ok_or(unsupported(idx))? = true;
                 if arity == 2 {
@@ -705,9 +640,7 @@ fn build_pointwise_output(
                 }
                 let valid = match kind {
                     ElemOp::Cast => true,
-                    ElemOp::Scale(_) | ElemOp::NegInfMask => {
-                        input_elem == ScalarTy::F32 && node.ty == ScalarTy::F32
-                    }
+                    ElemOp::Scale(_) | ElemOp::NegInfMask => input_elem == ScalarTy::F32 && node.ty == ScalarTy::F32,
                     ElemOp::Exp => input_elem.is_float() && node.ty == input_elem,
                     ElemOp::Add | ElemOp::Sub | ElemOp::Mul => {
                         node.ty == input_elem && node.ty == nodes.get(second.index()).ok_or(unsupported(idx))?.ty
@@ -734,14 +667,8 @@ fn build_pointwise_output(
     }
 
     let mut constant = |n| {
-        let [value] = append_node(
-            module,
-            root_nodes,
-            NodeKind::ConstU32(n),
-            policy,
-            EffectMask::PURE,
-            [AirGpuTy::U32],
-        )?;
+        let [value] =
+            append_node(module, root_nodes, NodeKind::ConstU32(n), policy, EffectMask::PURE, [AirGpuTy::U32])?;
         Ok::<_, ComputeAirLowerError>(value)
     };
     let range = [constant(0)?, constant(len)?, constant(1)?];
@@ -788,14 +715,7 @@ fn build_pointwise_output(
                     ComputeOp::Map { inputs: [first, second], kind, .. } => {
                         let lhs = *values.as_slice().get(first.index()).ok_or(unsupported(idx))?;
                         let mut push = |kind, ty| {
-                            let [value] = append_node(
-                                module,
-                                body,
-                                kind,
-                                node.policy,
-                                EffectMask::PURE,
-                                [ty],
-                            )?;
+                            let [value] = append_node(module, body, kind, node.policy, EffectMask::PURE, [ty])?;
                             Ok::<_, ComputeAirLowerError>(value)
                         };
                         // Verification guarantees the second operand only for binary maps.
@@ -812,9 +732,7 @@ fn build_pointwise_output(
                                 NodeKind::Binary { op: BinaryOp::Mul, lhs, rhs }
                             }
                             ElemOp::Exp => NodeKind::Unary { op: UnaryOp::Exp, arg: lhs },
-                            ElemOp::Cast => {
-                                NodeKind::Unary { op: UnaryOp::Cast(node.ty), arg: lhs }
-                            }
+                            ElemOp::Cast => NodeKind::Unary { op: UnaryOp::Cast(node.ty), arg: lhs },
                             ElemOp::NegInfMask => {
                                 let [_, width, ..] = node.shape.dims;
                                 let width = push(NodeKind::ConstU32(width), AirGpuTy::U32)?;
@@ -826,14 +744,9 @@ fn build_pointwise_output(
                                     NodeKind::Binary { op: BinaryOp::Rem, lhs: index, rhs: width },
                                     AirGpuTy::U32,
                                 )?;
-                                let cond = push(
-                                    NodeKind::Binary { op: BinaryOp::Gt, lhs: col, rhs: row },
-                                    AirGpuTy::BOOL,
-                                )?;
-                                let masked = push(
-                                    NodeKind::ConstF32(f32::NEG_INFINITY.to_bits()),
-                                    AirGpuTy::F32,
-                                )?;
+                                let cond =
+                                    push(NodeKind::Binary { op: BinaryOp::Gt, lhs: col, rhs: row }, AirGpuTy::BOOL)?;
+                                let masked = push(NodeKind::ConstF32(f32::NEG_INFINITY.to_bits()), AirGpuTy::F32)?;
                                 NodeKind::Select { cond, if_true: masked, if_false: lhs }
                             }
                         };
@@ -909,14 +822,7 @@ fn build_online_attention(
                 idx: ValId,
                 state: ValId|
      -> Result<[ValId; 2], ComputeAirLowerError> {
-        append_node(
-            module,
-            nodes,
-            NodeKind::Load { buf, idx, state },
-            policy,
-            READ,
-            [AirGpuTy::F32, AirGpuTy::State],
-        )
+        append_node(module, nodes, NodeKind::Load { buf, idx, state }, policy, READ, [AirGpuTy::F32, AirGpuTy::State])
     };
     let store = |module: &mut AirGpuModule,
                  nodes: &mut CompactVec<NodeId>,
@@ -924,14 +830,7 @@ fn build_online_attention(
                  val: ValId,
                  state: ValId|
      -> Result<[ValId; 1], ComputeAirLowerError> {
-        append_node(
-            module,
-            nodes,
-            NodeKind::Store { buf: out_buf, idx, val, state },
-            policy,
-            WRITE,
-            [AirGpuTy::State],
-        )
+        append_node(module, nodes, NodeKind::Store { buf: out_buf, idx, val, state }, policy, WRITE, [AirGpuTy::State])
     };
 
     let zero = scalar(module, root_nodes, NodeKind::ConstU32(0), AirGpuTy::U32)?;
@@ -939,8 +838,7 @@ fn build_online_attention(
     let rows = scalar(module, root_nodes, NodeKind::ConstU32(seq_len), AirGpuTy::U32)?;
     let width = scalar(module, root_nodes, NodeKind::ConstU32(head_dim), AirGpuTy::U32)?;
     let zero_f = scalar(module, root_nodes, NodeKind::ConstF32(0.0_f32.to_bits()), AirGpuTy::F32)?;
-    let neg_inf =
-        scalar(module, root_nodes, NodeKind::ConstF32(f32::NEG_INFINITY.to_bits()), AirGpuTy::F32)?;
+    let neg_inf = scalar(module, root_nodes, NodeKind::ConstF32(f32::NEG_INFINITY.to_bits()), AirGpuTy::F32)?;
     let scale = scalar(module, root_nodes, NodeKind::ConstF32(scale_bits), AirGpuTy::F32)?;
     let cols = [zero, width, one];
 
@@ -967,11 +865,8 @@ fn build_online_attention(
                     store(module, nodes, idx, zero_f, state)
                 },
             )?;
-            let key_end = if causal {
-                binary(module, row_nodes, BinaryOp::Add, row, one, AirGpuTy::U32)?
-            } else {
-                rows
-            };
+            let key_end =
+                if causal { binary(module, row_nodes, BinaryOp::Add, row, one, AirGpuTy::U32)? } else { rows };
             let [_, sum, state] = append_for(
                 module,
                 row_nodes,
@@ -981,8 +876,7 @@ fn build_online_attention(
                 [AirGpuTy::F32, AirGpuTy::F32, AirGpuTy::State],
                 READ_WRITE,
                 |module, key_nodes, key, [max, sum, state]| {
-                    let key_row =
-                        binary(module, key_nodes, BinaryOp::Mul, key, width, AirGpuTy::U32)?;
+                    let key_row = binary(module, key_nodes, BinaryOp::Mul, key, width, AirGpuTy::U32)?;
                     let [dot, state] = append_for(
                         module,
                         key_nodes,
@@ -992,10 +886,8 @@ fn build_online_attention(
                         [AirGpuTy::F32, AirGpuTy::State],
                         READ,
                         |module, nodes, col, [dot, state]| {
-                            let qi =
-                                binary(module, nodes, BinaryOp::Add, query, col, AirGpuTy::U32)?;
-                            let ki =
-                                binary(module, nodes, BinaryOp::Add, key_row, col, AirGpuTy::U32)?;
+                            let qi = binary(module, nodes, BinaryOp::Add, query, col, AirGpuTy::U32)?;
+                            let ki = binary(module, nodes, BinaryOp::Add, key_row, col, AirGpuTy::U32)?;
                             let [q, state] = load(module, nodes, q_buf, qi, state)?;
                             let [k, state] = load(module, nodes, k_buf, ki, state)?;
                             let prod = binary(module, nodes, BinaryOp::Mul, q, k, AirGpuTy::F32)?;
@@ -1003,36 +895,16 @@ fn build_online_attention(
                             Ok([dot, state])
                         },
                     )?;
-                    let logit =
-                        binary(module, key_nodes, BinaryOp::Mul, dot, scale, AirGpuTy::F32)?;
-                    let next_max =
-                        binary(module, key_nodes, BinaryOp::Max, max, logit, AirGpuTy::F32)?;
-                    let delta =
-                        binary(module, key_nodes, BinaryOp::Sub, max, next_max, AirGpuTy::F32)?;
-                    let alpha = scalar(
-                        module,
-                        key_nodes,
-                        NodeKind::Unary { op: UnaryOp::Exp, arg: delta },
-                        AirGpuTy::F32,
-                    )?;
-                    let delta =
-                        binary(module, key_nodes, BinaryOp::Sub, logit, next_max, AirGpuTy::F32)?;
-                    let beta = scalar(
-                        module,
-                        key_nodes,
-                        NodeKind::Unary { op: UnaryOp::Exp, arg: delta },
-                        AirGpuTy::F32,
-                    )?;
-                    let rescaled_sum =
-                        binary(module, key_nodes, BinaryOp::Mul, sum, alpha, AirGpuTy::F32)?;
-                    let next_sum = binary(
-                        module,
-                        key_nodes,
-                        BinaryOp::Add,
-                        rescaled_sum,
-                        beta,
-                        AirGpuTy::F32,
-                    )?;
+                    let logit = binary(module, key_nodes, BinaryOp::Mul, dot, scale, AirGpuTy::F32)?;
+                    let next_max = binary(module, key_nodes, BinaryOp::Max, max, logit, AirGpuTy::F32)?;
+                    let delta = binary(module, key_nodes, BinaryOp::Sub, max, next_max, AirGpuTy::F32)?;
+                    let alpha =
+                        scalar(module, key_nodes, NodeKind::Unary { op: UnaryOp::Exp, arg: delta }, AirGpuTy::F32)?;
+                    let delta = binary(module, key_nodes, BinaryOp::Sub, logit, next_max, AirGpuTy::F32)?;
+                    let beta =
+                        scalar(module, key_nodes, NodeKind::Unary { op: UnaryOp::Exp, arg: delta }, AirGpuTy::F32)?;
+                    let rescaled_sum = binary(module, key_nodes, BinaryOp::Mul, sum, alpha, AirGpuTy::F32)?;
+                    let next_sum = binary(module, key_nodes, BinaryOp::Add, rescaled_sum, beta, AirGpuTy::F32)?;
                     let [state] = append_for(
                         module,
                         key_nodes,
@@ -1042,17 +914,13 @@ fn build_online_attention(
                         [AirGpuTy::State],
                         READ_WRITE,
                         |module, nodes, col, [state]| {
-                            let oi =
-                                binary(module, nodes, BinaryOp::Add, query, col, AirGpuTy::U32)?;
-                            let vi =
-                                binary(module, nodes, BinaryOp::Add, key_row, col, AirGpuTy::U32)?;
+                            let oi = binary(module, nodes, BinaryOp::Add, query, col, AirGpuTy::U32)?;
+                            let vi = binary(module, nodes, BinaryOp::Add, key_row, col, AirGpuTy::U32)?;
                             let [prev, state] = load(module, nodes, out_buf, oi, state)?;
                             let [v, state] = load(module, nodes, v_buf, vi, state)?;
-                            let old =
-                                binary(module, nodes, BinaryOp::Mul, prev, alpha, AirGpuTy::F32)?;
+                            let old = binary(module, nodes, BinaryOp::Mul, prev, alpha, AirGpuTy::F32)?;
                             let new = binary(module, nodes, BinaryOp::Mul, v, beta, AirGpuTy::F32)?;
-                            let next =
-                                binary(module, nodes, BinaryOp::Add, old, new, AirGpuTy::F32)?;
+                            let next = binary(module, nodes, BinaryOp::Add, old, new, AirGpuTy::F32)?;
                             store(module, nodes, oi, next, state)
                         },
                     )?;
@@ -1070,8 +938,7 @@ fn build_online_attention(
                 |module, nodes, col, [state]| {
                     let idx = binary(module, nodes, BinaryOp::Add, query, col, AirGpuTy::U32)?;
                     let [numerator, state] = load(module, nodes, out_buf, idx, state)?;
-                    let result =
-                        binary(module, nodes, BinaryOp::Div, numerator, sum, AirGpuTy::F32)?;
+                    let result = binary(module, nodes, BinaryOp::Div, numerator, sum, AirGpuTy::F32)?;
                     store(module, nodes, idx, result, state)
                 },
             )
@@ -1113,8 +980,8 @@ fn push_monoid_identity(
             MonoidOp::Max => i64::MIN,
         }),
         ScalarTy::Bool => NodeKind::ConstBool(matches!(op, MonoidOp::Mul | MonoidOp::Min)),
-        ScalarTy::I8 | ScalarTy::I16 | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U64
-        | ScalarTy::Fp8 | ScalarTy::F16 | ScalarTy::Bf16 | ScalarTy::F64 => {
+        ScalarTy::I8 | ScalarTy::I16 | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U64 | ScalarTy::Fp8 | ScalarTy::F16
+        | ScalarTy::Bf16 | ScalarTy::F64 => {
             return Err(ComputeAirLowerError::UnsupportedScalar { ty: elem });
         }
     };
@@ -1454,14 +1321,7 @@ fn build_structured_matmul(
 
     let k_inits = module.push_val_list(&[vfz, j_state]);
     let k_for = module.push_node(
-        NodeKind::For {
-            start: v0,
-            end: vk,
-            step: v1,
-            init_vals: k_inits,
-            body_region: k_region,
-            unroll_hint: 0,
-        },
+        NodeKind::For { start: v0, end: vk, step: v1, init_vals: k_inits, body_region: k_region, unroll_hint: 0 },
         EffectMask::READ_MEM,
         Uniformity::Uniform,
         policy,
@@ -1504,14 +1364,7 @@ fn build_structured_matmul(
 
     let j_inits = module.push_val_list(&[i_state]);
     let j_for = module.push_node(
-        NodeKind::For {
-            start: v0,
-            end: vn,
-            step: v1,
-            init_vals: j_inits,
-            body_region: j_region,
-            unroll_hint: 0,
-        },
+        NodeKind::For { start: v0, end: vn, step: v1, init_vals: j_inits, body_region: j_region, unroll_hint: 0 },
         EffectMask::READ_MEM | EffectMask::WRITE_MEM,
         Uniformity::Uniform,
         policy,
@@ -1521,14 +1374,7 @@ fn build_structured_matmul(
 
     let i_inits = module.push_val_list(&[init_state]);
     let i_for = module.push_node(
-        NodeKind::For {
-            start: v0,
-            end: vm,
-            step: v1,
-            init_vals: i_inits,
-            body_region: i_region,
-            unroll_hint: 0,
-        },
+        NodeKind::For { start: v0, end: vm, step: v1, init_vals: i_inits, body_region: i_region, unroll_hint: 0 },
         EffectMask::READ_MEM | EffectMask::WRITE_MEM,
         Uniformity::Uniform,
         policy,
@@ -1541,11 +1387,7 @@ fn build_structured_matmul(
 /// Returns the producer node in `nodes_before` defining `val`, guaranteeing same-region scope and
 /// strict topological order (acyclic by construction for Cypress [`EventArray`] verification).
 #[inline]
-fn same_region_producer(
-    module: &AirGpuModule,
-    nodes_before: &BitCol,
-    val: ValId,
-) -> Option<NodeId> {
+fn same_region_producer(module: &AirGpuModule, nodes_before: &BitCol, val: ValId) -> Option<NodeId> {
     let ValDef::NodeOutput { node: prod_nid, .. } = *module.val_defs().get(val.index())? else {
         return None;
     };
@@ -1560,28 +1402,19 @@ fn same_region_producer(
 /// - `Reduce` / `FusedPipeline` / `Scan` (`Compute`) → `Store` (`CommPut`) writeback (strictly
 ///   outside fusible stream chains so Welder's [`fuse_module_for_target`] still fuses
 ///   `Source -> Map -> Reduce` and automatically remaps `Signal.producer_node` to `FusedPipeline`).
-fn annotate_cypress_events(
-    module: &mut AirGpuModule,
-) -> Result<(), blaze_own::AllocFailure> using alloc: Alloc<'_> {
-    let mut worklist =
-        LinearGuard::new(CompactVec::new(), |v: CompactVec<RegionId>| v.drop_with(alloc));
+fn annotate_cypress_events(module: &mut AirGpuModule) -> Result<(), blaze_own::AllocFailure> using alloc: Alloc<'_> {
+    let mut worklist = LinearGuard::new(CompactVec::new(), |v: CompactVec<RegionId>| v.drop_with(alloc));
     for &func in module.funcs.as_slice() {
         worklist.try_push(func.root_region).map_err(|r| r.why)?;
     }
 
-    let mut edges = LinearGuard::new(
-        CompactVec::new(),
-        |v: CompactVec<(NodeId, NodeId, ProcKind, ProcKind)>| v.drop_with(alloc),
-    );
+    let mut edges =
+        LinearGuard::new(CompactVec::new(), |v: CompactVec<(NodeId, NodeId, ProcKind, ProcKind)>| v.drop_with(alloc));
 
-    let mut visited = LinearGuard::new(
-        BitCol::try_from_elem(false, module.region_count())?,
-        |v: BitCol| v.drop_with(alloc),
-    );
-    let mut before = LinearGuard::new(
-        BitCol::try_from_elem(false, module.node_count())?,
-        |v: BitCol| v.drop_with(alloc),
-    );
+    let mut visited =
+        LinearGuard::new(BitCol::try_from_elem(false, module.region_count())?, |v: BitCol| v.drop_with(alloc));
+    let mut before =
+        LinearGuard::new(BitCol::try_from_elem(false, module.node_count())?, |v: BitCol| v.drop_with(alloc));
     while let Some(rid) = worklist.pop() {
         if visited.get(rid.index()) != Some(false) {
             continue;
@@ -1628,25 +1461,17 @@ fn annotate_cypress_events(
                 }
                 NodeKind::Binary { op: BinaryOp::Add, lhs, rhs } => {
                     let is_mma_mul = |p: NodeId| -> bool {
-                        let Some(NodeKind::Binary { op: BinaryOp::Mul, lhs: ml, rhs: mr }) =
-                            module.node_kind(p)
-                        else {
+                        let Some(NodeKind::Binary { op: BinaryOp::Mul, lhs: ml, rhs: mr }) = module.node_kind(p) else {
                             return false;
                         };
-                        let lhs_from_load =
-                            same_region_producer(module, &before, ml).is_some_and(|lp| {
-                                matches!(module.node_kind(lp), Some(NodeKind::Load { .. }))
-                            });
-                        let rhs_from_load =
-                            same_region_producer(module, &before, mr).is_some_and(|rp| {
-                                matches!(module.node_kind(rp), Some(NodeKind::Load { .. }))
-                            });
+                        let lhs_from_load = same_region_producer(module, &before, ml)
+                            .is_some_and(|lp| matches!(module.node_kind(lp), Some(NodeKind::Load { .. })));
+                        let rhs_from_load = same_region_producer(module, &before, mr)
+                            .is_some_and(|rp| matches!(module.node_kind(rp), Some(NodeKind::Load { .. })));
                         lhs_from_load || rhs_from_load
                     };
-                    let lhs_mma =
-                        same_region_producer(module, &before, lhs).filter(|&p| is_mma_mul(p));
-                    let rhs_mma =
-                        same_region_producer(module, &before, rhs).filter(|&p| is_mma_mul(p));
+                    let lhs_mma = same_region_producer(module, &before, lhs).filter(|&p| is_mma_mul(p));
+                    let rhs_mma = same_region_producer(module, &before, rhs).filter(|&p| is_mma_mul(p));
                     if let Some(lp) = lhs_mma {
                         edges.try_push((lp, cons_nid, ProcKind::Mma, ProcKind::Compute)).map_err(|r| r.why)?;
                     }
@@ -1659,8 +1484,10 @@ fn annotate_cypress_events(
                         .and_then(|p| module.node_kind(p).map(|kind| (p, kind)));
                     if let Some((p, NodeKind::For { .. })) = producer {
                         edges.try_push((p, cons_nid, ProcKind::Mma, ProcKind::CommPut)).map_err(|r| r.why)?;
-                    } else if let Some((p, NodeKind::Reduce { .. }
-                        | NodeKind::FusedPipeline { .. } | NodeKind::Scan { .. })) = producer
+                    } else if let Some((
+                        p,
+                        NodeKind::Reduce { .. } | NodeKind::FusedPipeline { .. } | NodeKind::Scan { .. },
+                    )) = producer
                     {
                         edges.try_push((p, cons_nid, ProcKind::Compute, ProcKind::CommPut)).map_err(|r| r.why)?;
                     } else if let (
@@ -1675,17 +1502,33 @@ fn annotate_cypress_events(
                         }
                     }
                 }
-                NodeKind::ConstI32(_) | NodeKind::ConstU32(_) | NodeKind::ConstI64(_)
-                | NodeKind::ConstF32(_) | NodeKind::ConstBool(_) | NodeKind::Unary { .. }
-                | NodeKind::Binary { .. } | NodeKind::Select { .. } | NodeKind::Load { .. }
-                | NodeKind::AtomicAddU32 { .. } | NodeKind::AtomicMinU32 { .. }
-                | NodeKind::AtomicAddU64 { .. } | NodeKind::AtomicMinU64 { .. }
-                | NodeKind::AtomicCasU32 { .. } | NodeKind::SoaField { .. }
-                | NodeKind::GpuThreadId { .. } | NodeKind::GpuBuiltin { .. }
-                | NodeKind::Barrier { .. } | NodeKind::Source { .. } | NodeKind::Map { .. }
-                | NodeKind::Filter { .. } | NodeKind::Zip { .. } | NodeKind::Reduce { .. }
-                | NodeKind::Scan { .. } | NodeKind::MatMulTile { .. }
-                | NodeKind::AttentionTile { .. } | NodeKind::FusedPipeline { .. } => {}
+                NodeKind::ConstI32(_)
+                | NodeKind::ConstU32(_)
+                | NodeKind::ConstI64(_)
+                | NodeKind::ConstF32(_)
+                | NodeKind::ConstBool(_)
+                | NodeKind::Unary { .. }
+                | NodeKind::Binary { .. }
+                | NodeKind::Select { .. }
+                | NodeKind::Load { .. }
+                | NodeKind::AtomicAddU32 { .. }
+                | NodeKind::AtomicMinU32 { .. }
+                | NodeKind::AtomicAddU64 { .. }
+                | NodeKind::AtomicMinU64 { .. }
+                | NodeKind::AtomicCasU32 { .. }
+                | NodeKind::SoaField { .. }
+                | NodeKind::GpuThreadId { .. }
+                | NodeKind::GpuBuiltin { .. }
+                | NodeKind::Barrier { .. }
+                | NodeKind::Source { .. }
+                | NodeKind::Map { .. }
+                | NodeKind::Filter { .. }
+                | NodeKind::Zip { .. }
+                | NodeKind::Reduce { .. }
+                | NodeKind::Scan { .. }
+                | NodeKind::MatMulTile { .. }
+                | NodeKind::AttentionTile { .. }
+                | NodeKind::FusedPipeline { .. } => {}
             }
             before.set(cons_nid.index(), true);
         }
@@ -1708,10 +1551,8 @@ fn lower_verified(
     tile: Option<[u16; 3]>,
     is_gpu_kernel: bool,
 ) -> Result<(AirGpuModule, VerifiedGpuAir), ComputeAirLowerError> using alloc: Alloc<'_> {
-    let mut module = LinearGuard::new(
-        lower_compute_body(graph, name, is_gpu_kernel, tile)?,
-        |m: AirGpuModule| m.drop_with(alloc),
-    );
+    let mut module =
+        LinearGuard::new(lower_compute_body(graph, name, is_gpu_kernel, tile)?, |m: AirGpuModule| m.drop_with(alloc));
     annotate_cypress_events(&mut module).map_err(air_allocation)?;
     let verified = verify_module(&module).map_err(ComputeAirLowerError::Verify)?;
     Ok((LinearGuard::dismiss(module), verified))
@@ -1749,8 +1590,7 @@ pub fn fuse_graph_for_target(
     target: &TargetMemHierarchy,
 ) -> Result<(AirGpuModule, VerifiedGpuAir, FusionStats), ComputeAirLowerError> using alloc: Alloc<'_> {
     let (module, ver) = lower_graph_to_gpu_air(graph, name, is_gpu_kernel)?;
-    let fused_res =
-        fuse_module_for_target(&module, &ver, target).map_err(ComputeAirLowerError::Fuse);
+    let fused_res = fuse_module_for_target(&module, &ver, target).map_err(ComputeAirLowerError::Fuse);
     module.drop_with(alloc);
     fused_res
 }
@@ -1776,8 +1616,7 @@ pub fn lower_graph_via_air_to_lir<B: Allocator + Copy>(
 ) -> Result<(Func<B>, FusionStats), ComputeAirLowerError> using alloc: Alloc<'_> {
     let target = target_hierarchy_for_placement(Placement::Cpu);
     let (fused, fused_ver, stats) = fuse_graph_for_target(graph, name, false, &target)?;
-    let func_res = lower_func_to_lir(&fused, &fused_ver, 0, lir_alloc)
-        .map_err(ComputeAirLowerError::Lir);
+    let func_res = lower_func_to_lir(&fused, &fused_ver, 0, lir_alloc).map_err(ComputeAirLowerError::Lir);
     fused.drop_with(alloc);
     let func = func_res?;
     Ok((func, stats))
@@ -1797,13 +1636,8 @@ pub fn emit_compute_msl_via_air_for_target(
         MslTarget::Msl41NeuralAccelerator => MslTargetVersion::V4_1,
     };
     let (fused, fused_ver, stats) = fuse_graph_for_target(graph, name, true, &target)?;
-    let msl_res = emit_msl(
-        &fused,
-        &fused_ver,
-        0,
-        GpuEmitOpts::new().with_entry_name(name).with_msl_version(version),
-    )
-    .map_err(ComputeAirLowerError::Gpu);
+    let msl_res = emit_msl(&fused, &fused_ver, 0, GpuEmitOpts::new().with_entry_name(name).with_msl_version(version))
+        .map_err(ComputeAirLowerError::Gpu);
     fused.drop_with(alloc);
     let msl = msl_res?;
     Ok((msl, stats))
@@ -1827,8 +1661,7 @@ pub fn emit_compute_wgsl_via_air(
     let target = target_hierarchy_for_placement(Placement::Gpu);
     let (fused, fused_ver, stats) = fuse_graph_for_target(graph, name, true, &target)?;
     let wgsl_res =
-        emit_wgsl(&fused, &fused_ver, 0, GpuEmitOpts::new().with_entry_name(name))
-            .map_err(ComputeAirLowerError::Gpu);
+        emit_wgsl(&fused, &fused_ver, 0, GpuEmitOpts::new().with_entry_name(name)).map_err(ComputeAirLowerError::Gpu);
     fused.drop_with(alloc);
     let wgsl = wgsl_res?;
     Ok((wgsl, stats))
@@ -1843,8 +1676,7 @@ pub fn emit_compute_spirv_via_air_for_target(
 ) -> Result<(SpirvModule, SpirvStats, FusionStats), ComputeAirLowerError> using alloc: Alloc<'_> {
     let (fused, fused_ver, stats) = fuse_graph_for_target(graph, name, true, target)?;
     let spv_res =
-        emit_spirv(&fused, &fused_ver, 0, GpuEmitOpts::new().with_entry_name(name))
-            .map_err(ComputeAirLowerError::Gpu);
+        emit_spirv(&fused, &fused_ver, 0, GpuEmitOpts::new().with_entry_name(name)).map_err(ComputeAirLowerError::Gpu);
     fused.drop_with(alloc);
     let spv = spv_res?;
     match validate_spirv(spv.as_words()) {
@@ -1876,8 +1708,7 @@ pub fn emit_compute_ptx_via_air(
     let target = target_hierarchy_for_ptx(opts.target);
     let (fused, fused_ver, stats) = fuse_graph_for_target(graph, name, true, &target)?;
     let effective_opts = if opts.entry_name.is_some() { opts } else { opts.with_entry_name(name) };
-    let ptx_res =
-        emit_ptx(&fused, &fused_ver, 0, effective_opts).map_err(ComputeAirLowerError::Gpu);
+    let ptx_res = emit_ptx(&fused, &fused_ver, 0, effective_opts).map_err(ComputeAirLowerError::Gpu);
     fused.drop_with(alloc);
     let ptx = ptx_res?;
     Ok((ptx, stats))

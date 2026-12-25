@@ -7,8 +7,8 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::limit(io)]`, zero `unsafe`, explicit allocators.
 
-use blaze_glob::PathPattern;
 use bfind_expr::GuardedVec;
+use blaze_glob::PathPattern;
 use blaze_own::{AllocFailure, SharedAlloc, ThinStr};
 
 use crate::tokenize::{eq_ignore_ascii_case, file_extension};
@@ -192,8 +192,7 @@ pub fn classify_file(basename: &str) -> FileClass {
         if matches!(basename, "Makefile" | "Justfile" | "justfile" | "Dockerfile" | "Rakefile") {
             return FileClass::Code;
         }
-        if eq_ignore_ascii_case(basename.as_bytes(), b"readme")
-            || eq_ignore_ascii_case(basename.as_bytes(), b"license")
+        if eq_ignore_ascii_case(basename.as_bytes(), b"readme") || eq_ignore_ascii_case(basename.as_bytes(), b"license")
         {
             return FileClass::Doc;
         }
@@ -212,31 +211,28 @@ pub fn classify_file(basename: &str) -> FileClass {
     };
 
     match ext_l {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "icns" | "tiff" | "tif"
-        | "heic" | "avif" | "psd" | "ai" | "eps" | "pdf" | "mp4" | "mov" | "mkv" | "avi"
-        | "webm" | "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "zip" | "tar" | "gz"
-        | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "dmg" | "pkg" | "iso" | "img"
-        | "wasm" | "o" | "obj" | "a" | "lib" | "so" | "dylib" | "dll" | "exe" | "bin"
-        | "rlib" | "rmeta" | "d" | "pyc" | "pyo" | "class" | "jar" | "war" | "ear"
-        | "ttf" | "otf" | "woff" | "woff2" | "eot" | "sqlite" | "sqlite3" | "db" | "mdb"
-        | "pack" | "idx" | "rev" | "cbor" | "parquet" | "arrow" | "pb" | "onnx" | "pt"
-        | "pth" | "safetensors" | "gguf" | "lockb" | "dsym" | "nib" | "car" | "xcassets"
-        | "stl" | "glb" | "gltf" | "fbx" | "blend" | "profraw" | "profdata" => FileClass::Binary,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "icns" | "tiff" | "tif" | "heic" | "avif" | "psd"
+        | "ai" | "eps" | "pdf" | "mp4" | "mov" | "mkv" | "avi" | "webm" | "mp3" | "wav" | "flac" | "ogg" | "m4a"
+        | "aac" | "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "dmg" | "pkg" | "iso"
+        | "img" | "wasm" | "o" | "obj" | "a" | "lib" | "so" | "dylib" | "dll" | "exe" | "bin" | "rlib" | "rmeta"
+        | "d" | "pyc" | "pyo" | "class" | "jar" | "war" | "ear" | "ttf" | "otf" | "woff" | "woff2" | "eot"
+        | "sqlite" | "sqlite3" | "db" | "mdb" | "pack" | "idx" | "rev" | "cbor" | "parquet" | "arrow" | "pb"
+        | "onnx" | "pt" | "pth" | "safetensors" | "gguf" | "lockb" | "dsym" | "nib" | "car" | "xcassets" | "stl"
+        | "glb" | "gltf" | "fbx" | "blend" | "profraw" | "profdata" => FileClass::Binary,
 
         "lock" | "map" | "snap" | "svg" => FileClass::LockOrGenerated,
 
-        "rs" | "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "tsx" | "jsx" | "py" | "pyi"
-        | "go" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "swift"
-        | "zig" | "sh" | "bash" | "zsh" | "fish" | "nu" | "rb" | "java" | "kt" | "kts"
-        | "scala" | "cs" | "fs" | "php" | "lua" | "pl" | "r" | "jl" | "ex" | "exs" | "erl"
-        | "hs" | "ml" | "mli" | "clj" | "cljs" | "el" | "vim" | "sql" | "graphql" | "gql"
-        | "proto" | "wgsl" | "msl" | "glsl" | "hlsl" | "flecs" | "nix" | "lean" | "svelte"
-        | "vue" | "astro" | "html" | "htm" | "css" | "scss" | "sass" | "less" => FileClass::Code,
+        "rs" | "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "tsx" | "jsx" | "py" | "pyi" | "go" | "c" | "h" | "cc"
+        | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "swift" | "zig" | "sh" | "bash" | "zsh" | "fish" | "nu"
+        | "rb" | "java" | "kt" | "kts" | "scala" | "cs" | "fs" | "php" | "lua" | "pl" | "r" | "jl" | "ex" | "exs"
+        | "erl" | "hs" | "ml" | "mli" | "clj" | "cljs" | "el" | "vim" | "sql" | "graphql" | "gql" | "proto"
+        | "wgsl" | "msl" | "glsl" | "hlsl" | "flecs" | "nix" | "lean" | "svelte" | "vue" | "astro" | "html" | "htm"
+        | "css" | "scss" | "sass" | "less" => FileClass::Code,
 
         "md" | "mdx" | "rst" | "txt" | "org" | "adoc" | "tex" | "rtf" => FileClass::Doc,
 
-        "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf"
-        | "env" | "xml" | "plist" | "csv" | "tsv" | "tab" => FileClass::Config,
+        "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "env" | "xml" | "plist"
+        | "csv" | "tsv" | "tab" => FileClass::Config,
 
         _ => FileClass::OtherText,
     }
@@ -306,8 +302,10 @@ impl<'a> IgnoreStack<'a> {
 
     /// Reject an invalid or over-budget file atomically, preserving inherited rules.
     pub fn push_gitignore_bytes(&mut self, base_dir: &str, bytes: &[u8], alloc: SharedAlloc<'a>) -> bool {
-        if bytes.len() > MAX_GITIGNORE_BYTES || bytes.contains(&0)
-            || base_dir.len() > MAX_IGNORE_LINE || base_dir.contains('\0')
+        if bytes.len() > MAX_GITIGNORE_BYTES
+            || bytes.contains(&0)
+            || base_dir.len() > MAX_IGNORE_LINE
+            || base_dir.contains('\0')
         {
             return false;
         }
@@ -381,14 +379,7 @@ impl<'a> IgnoreStack<'a> {
             let Ok(literal) = ThinStr::try_from_str_in(lit_slice, alloc) else {
                 return false;
             };
-            let rule = IgnoreRule {
-                base_dir: base_dir.clone(),
-                mode,
-                literal,
-                negated,
-                dir_only,
-                anchored,
-            };
+            let rule = IgnoreRule { base_dir: base_dir.clone(), mode, literal, negated, dir_only, anchored };
             if self.rules.try_push(rule).is_err() {
                 return false;
             }

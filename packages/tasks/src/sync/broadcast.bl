@@ -101,9 +101,7 @@ impl<T: Clone> Receiver<T> {
     pub fn recv(&mut self) -> impl Future<Output = Result<T, RecvError>> {
         let next = &mut self.next;
         let mut receive = self.shared.waiter(move |history, closed| history.read(next, closed));
-        core::future::poll_fn(move |cx| {
-            receive(cx).map(|result| result.map(|value| (*value).clone()))
-        })
+        core::future::poll_fn(move |cx| receive(cx).map(|result| result.map(|value| (*value).clone())))
     }
 
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {

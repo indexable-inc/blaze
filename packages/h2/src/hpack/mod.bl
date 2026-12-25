@@ -78,7 +78,9 @@ impl fmt::Display for HpackFault {
             HpackFault::Conversion(error) => write!(f, "HPACK integer conversion: {error}"),
             HpackFault::Truncated => f.write_str("the block ends inside a representation (RFC 7541 section 6)"),
             HpackFault::HuffmanEos => f.write_str("a Huffman string holds EOS (RFC 7541 section 5.2)"),
-            HpackFault::HuffmanPadding => f.write_str("a Huffman string's padding is not 0 to 7 one bits (RFC 7541 section 5.2)"),
+            HpackFault::HuffmanPadding => {
+                f.write_str("a Huffman string's padding is not 0 to 7 one bits (RFC 7541 section 5.2)")
+            }
             HpackFault::SizeOverMax { size, most } => {
                 write!(f, "a table size update to {size}, above the {most} allowed (RFC 7541 section 6.3)")
             }

@@ -1,7 +1,10 @@
-use blaze_runtime::{Plant, test::{root, world}};
-use std::collections::VecDeque;
 use crate::{SimWindow, Surface, WindowEvent, WindowId};
 use blaze_runtime::hosted::Refused;
+use blaze_runtime::{
+    Plant,
+    test::{root, world},
+};
+use std::collections::VecDeque;
 
 #[test]
 fn a_window_has_a_surface_and_its_events_in_order() {
@@ -9,7 +12,14 @@ fn a_window_has_a_surface_and_its_events_in_order() {
     let cx = root(&io);
     let surface = Surface { width: 800, height: 600 };
     let events = VecDeque::from([WindowEvent::Resized(surface), WindowEvent::Closed]);
-    io.script(|host| host.script::<crate::SimWindows>().windows.push(SimWindow { id: WindowId(3), surface, events, pixels: Vec::new() }));
+    io.script(|host| {
+        host.script::<crate::SimWindows>().windows.push(SimWindow {
+            id: WindowId(3),
+            surface,
+            events,
+            pixels: Vec::new(),
+        })
+    });
     let window = crate::Window::need(&io).expect("the simulation has windows").only(WindowId(3));
     assert_eq!(window.surface(&cx, WindowId(3)).expect("its surface"), surface);
     assert_eq!(window.event(&cx, WindowId(3)).expect("an event"), WindowEvent::Resized(surface));

@@ -28,8 +28,8 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::mem::{MaybeUninit, align_of, size_of};
 use core::num::{
-    NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8, NonZeroU16,
-    NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize, Wrapping,
+    NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8, NonZeroU16, NonZeroU32,
+    NonZeroU64, NonZeroU128, NonZeroUsize, Wrapping,
 };
 use core::ptr;
 use core::slice;
@@ -1029,7 +1029,10 @@ mod tests {
         let mut buf = [0u32; 2];
         let bytes = cast_slice_mut::<u32, u8>(&mut buf).expect("u32 -> u8 mut");
         bytes[0] = 0xAA;
-        assert_eq!(from_bytes_mut::<u32>(&mut bytes[1..5]), Err(PodCastError::TargetAlignmentGreaterAndInputNotAligned));
+        assert_eq!(
+            from_bytes_mut::<u32>(&mut bytes[1..5]),
+            Err(PodCastError::TargetAlignmentGreaterAndInputNotAligned)
+        );
         assert_eq!(from_bytes_mut::<u32>(&mut bytes[0..3]), Err(PodCastError::SizeMismatch));
         assert_eq!(bytes_of_slice(&buf)[0], 0xAA);
     }

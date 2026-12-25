@@ -49,13 +49,9 @@ impl FuseError {
     pub const fn what(self) -> &'static str {
         match self {
             FuseError::ShortHeader => "is shorter than its header",
-            FuseError::SegmentLength => {
-                "has a segment length that is not a power of two up to 2^18"
-            }
+            FuseError::SegmentLength => "has a segment length that is not a power of two up to 2^18",
             FuseError::SegmentCount => "has no segments or at least 2^32 slots",
-            FuseError::FingerprintLength => {
-                "has fingerprints of another length than its segments take"
-            }
+            FuseError::FingerprintLength => "has fingerprints of another length than its segments take",
         }
     }
 }
@@ -154,8 +150,7 @@ impl<A: Allocator + Clone> Fuse8<A> {
         if !segment_length.is_power_of_two() || segment_length > SEGMENT_MOST {
             return Err(FuseError::SegmentLength);
         }
-        let (first_slots, total_slots) =
-            checked_slot_counts(segments, segment_length).ok_or(FuseError::SegmentCount)?;
+        let (first_slots, total_slots) = checked_slot_counts(segments, segment_length).ok_or(FuseError::SegmentCount)?;
         if fingerprints.len() != idx(total_slots) {
             return Err(FuseError::FingerprintLength);
         }

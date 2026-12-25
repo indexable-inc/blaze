@@ -26,19 +26,45 @@ type Told(pieces: Vec<Piece>)
 impl Sink for Told {
     type Error = String;
 
-    fn null(mut self) -> Result<(), String> { self.add(Piece::Null) }
-    fn bool(mut self, value: bool) -> Result<(), String> { self.add(Piece::Bool(value)) }
-    fn int(mut self, value: i64) -> Result<(), String> { self.add(Piece::Int(value)) }
-    fn uint(mut self, value: u64) -> Result<(), String> { self.add(Piece::Int(value as i64)) }
-    fn shown<T: Show + ?Sized>(mut self, value: &T) -> Result<(), String> { self.add(Piece::Text(to_string(value))) }
-    fn key_shown<T: Show + ?Sized>(mut self, key: &T) -> Result<(), String> { self.add(Piece::Key(to_string(key))) }
-    fn float(mut self, value: f64) -> Result<(), String> { self.add(Piece::Float(value)) }
-    fn text(mut self, value: &str) -> Result<(), String> { self.add(Piece::Text(value.to_string())) }
-    fn bytes(mut self, value: &[u8]) -> Result<(), String> { self.add(Piece::Bytes(value.to_vec())) }
-    fn start_list(mut self, _len: usize) -> Result<(), String> { self.add(Piece::List) }
-    fn start_map(mut self, _len: usize) -> Result<(), String> { self.add(Piece::Map) }
-    fn key(mut self, key: &str) -> Result<(), String> { self.add(Piece::Key(key.to_string())) }
-    fn end(mut self) -> Result<(), String> { self.add(Piece::End) }
+    fn null(mut self) -> Result<(), String> {
+        self.add(Piece::Null)
+    }
+    fn bool(mut self, value: bool) -> Result<(), String> {
+        self.add(Piece::Bool(value))
+    }
+    fn int(mut self, value: i64) -> Result<(), String> {
+        self.add(Piece::Int(value))
+    }
+    fn uint(mut self, value: u64) -> Result<(), String> {
+        self.add(Piece::Int(value as i64))
+    }
+    fn shown<T: Show + ?Sized>(mut self, value: &T) -> Result<(), String> {
+        self.add(Piece::Text(to_string(value)))
+    }
+    fn key_shown<T: Show + ?Sized>(mut self, key: &T) -> Result<(), String> {
+        self.add(Piece::Key(to_string(key)))
+    }
+    fn float(mut self, value: f64) -> Result<(), String> {
+        self.add(Piece::Float(value))
+    }
+    fn text(mut self, value: &str) -> Result<(), String> {
+        self.add(Piece::Text(value.to_string()))
+    }
+    fn bytes(mut self, value: &[u8]) -> Result<(), String> {
+        self.add(Piece::Bytes(value.to_vec()))
+    }
+    fn start_list(mut self, _len: usize) -> Result<(), String> {
+        self.add(Piece::List)
+    }
+    fn start_map(mut self, _len: usize) -> Result<(), String> {
+        self.add(Piece::Map)
+    }
+    fn key(mut self, key: &str) -> Result<(), String> {
+        self.add(Piece::Key(key.to_string()))
+    }
+    fn end(mut self) -> Result<(), String> {
+        self.add(Piece::End)
+    }
 }
 
 impl Told {
@@ -112,13 +138,17 @@ impl Source for Pieces {
         if self.next() == Piece::List { Ok(self.goes_on()) } else { Err(self.refused("a list")) }
     }
 
-    fn more_in_list(mut self) -> Result<bool, String> { Ok(self.goes_on()) }
+    fn more_in_list(mut self) -> Result<bool, String> {
+        Ok(self.goes_on())
+    }
 
     fn start_map(mut self) -> Result<bool, String> {
         if self.next() == Piece::Map { Ok(self.goes_on()) } else { Err(self.refused("a map")) }
     }
 
-    fn more_in_map(mut self) -> Result<bool, String> { Ok(self.goes_on()) }
+    fn more_in_map(mut self) -> Result<bool, String> {
+        Ok(self.goes_on())
+    }
 
     fn is_key(mut self, name: &'static str) -> Result<bool, String> {
         let same = if let Some(Piece::Key(key)) = self.pieces.get(self.at) { key == name } else { false };
@@ -127,12 +157,22 @@ impl Source for Pieces {
     }
 
     fn key(mut self) -> Result<&str, String> {
-        if let Piece::Key(_) | Piece::OddKey(_) = self.next() { Ok(self.text_here()) } else { Err(self.refused("a key")) }
+        if let Piece::Key(_) | Piece::OddKey(_) = self.next() {
+            Ok(self.text_here())
+        } else {
+            Err(self.refused("a key"))
+        }
     }
 
-    fn unknown(mut self) -> Result<(), String> { Err(self.refused("a key of the type")) }
-    fn refused(self, what: &'static str) -> String { format!("not {what}: {}", self.at - 1) }
-    fn missing(self, key: &'static str) -> String { format!("no {key}") }
+    fn unknown(mut self) -> Result<(), String> {
+        Err(self.refused("a key of the type"))
+    }
+    fn refused(self, what: &'static str) -> String {
+        format!("not {what}: {}", self.at - 1)
+    }
+    fn missing(self, key: &'static str) -> String {
+        format!("no {key}")
+    }
 }
 
 #[derive(Default, PartialEq, Debug)]
@@ -196,19 +236,16 @@ fn order() -> Order {
     let mut by = BTreeMap::new();
     by.insert(3, true);
     by.insert(12, false);
-    Order {
-        id: 7,
-        name: "tea".to_string(),
-        note: None,
-        r#type: Kind::Second,
-        prices: vec![(1, 2.5), (2, 0.25)],
-        by,
-    }
+    Order { id: 7, name: "tea".to_string(), note: None, r#type: Kind::Second, prices: vec![(1, 2.5), (2, 0.25)], by }
 }
 
-fn key(name: &str) -> Piece { Piece::Key(name.to_string()) }
+fn key(name: &str) -> Piece {
+    Piece::Key(name.to_string())
+}
 
-fn text(text: &str) -> Piece { Piece::Text(text.to_string()) }
+fn text(text: &str) -> Piece {
+    Piece::Text(text.to_string())
+}
 
 /// `id` 7 and a `name`, without the end of the map.
 fn start() -> Vec<Piece> {
@@ -217,7 +254,17 @@ fn start() -> Vec<Piece> {
 
 /// The other fields that have to be there.
 fn rest() -> Vec<Piece> {
-    vec![key("type"), text("second"), key("prices"), Piece::List, Piece::End, key("by"), Piece::Map, Piece::End, Piece::End]
+    vec![
+        key("type"),
+        text("second"),
+        key("prices"),
+        Piece::List,
+        Piece::End,
+        key("by"),
+        Piece::Map,
+        Piece::End,
+        Piece::End,
+    ]
 }
 
 #[test]
@@ -295,7 +342,8 @@ fn fields_one_after_the_other() {
     told.end().unwrap();
     let key = |name: &str| Piece::Key(name.to_string());
     let text = |text: &str| Piece::Text(text.to_string());
-    assert_eq!(told.pieces, [
-        Piece::Map, key("id"), Piece::Int(7), key("name"), text("x"), key("path"), text("a/b"), Piece::End,
-    ]);
+    assert_eq!(
+        told.pieces,
+        [Piece::Map, key("id"), Piece::Int(7), key("name"), text("x"), key("path"), text("a/b"), Piece::End,]
+    );
 }

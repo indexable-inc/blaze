@@ -158,7 +158,8 @@ impl<A: Allocator + Copy> Run<A> {
         if lesson.steps.is_empty() {
             return None;
         }
-        let mut run = Self::new(course, Of::Lesson(lesson.id.clone_in(alloc)), lesson.steps.len().min(STEPS_MAX), seed, alloc);
+        let mut run =
+            Self::new(course, Of::Lesson(lesson.id.clone_in(alloc)), lesson.steps.len().min(STEPS_MAX), seed, alloc);
         for s in lesson.steps.iter() {
             run.enqueue(&lesson.id, s);
         }
@@ -171,7 +172,9 @@ impl<A: Allocator + Copy> Run<A> {
     pub fn review(course: &Course<A>, due: &[(&str, &str)], seed: u64, alloc: A) -> Option<Run<A>> {
         let mut run = Self::new(course, Of::Review, due.len().min(256), seed, alloc);
         for &(l, c) in due {
-            let Some(step) = course.lesson(l).and_then(|x| x.steps.iter().find(|s| s.check_id() == Some(c))) else { continue };
+            let Some(step) = course.lesson(l).and_then(|x| x.steps.iter().find(|s| s.check_id() == Some(c))) else {
+                continue
+            };
             run.enqueue(l, step);
         }
         if run.items.is_empty() {
@@ -222,7 +225,9 @@ impl<A: Allocator + Copy> Run<A> {
             item.seen = item.seen.saturating_add(1);
             if let Step::Order { items, .. } = &item.step {
                 let storage = Erased::new(&self.alloc);
-                with alloc = storage.handle() { shuffle_into(&mut self.order, items.len(), &mut self.seed); }
+                with alloc = storage.handle() {
+                    shuffle_into(&mut self.order, items.len(), &mut self.seed);
+                }
             }
         }
     }
@@ -258,12 +263,16 @@ impl<A: Allocator + Copy> Run<A> {
             Input::Type(s) if self.mark.is_none() && matches!(item.step, Step::Fill { .. }) => {
                 self.typed.clear();
                 let storage = Erased::new(&self.alloc);
-                with alloc = storage.handle() { self.typed.push_str(s); }
+                with alloc = storage.handle() {
+                    self.typed.push_str(s);
+                }
             }
             Input::Move { from, to } if self.mark.is_none() && from < self.order.len() && to < self.order.len() => {
                 let x = self.order.remove_shift(from);
                 let storage = Erased::new(&self.alloc);
-                with alloc = storage.handle() { self.order.insert_shift(to, x); }
+                with alloc = storage.handle() {
+                    self.order.insert_shift(to, x);
+                }
             }
             Input::Choose(_) | Input::Type(_) | Input::Move { .. } => {}
         }
@@ -294,7 +303,9 @@ impl<A: Allocator + Copy> Run<A> {
                 core::mem::swap(slot, &mut front);
             }
             let storage = Erased::new(&self.alloc);
-            with alloc = storage.handle() { self.queue.push_front(front); }
+            with alloc = storage.handle() {
+                self.queue.push_front(front);
+            }
         } else {
             item.passed = true;
         }
@@ -365,9 +376,9 @@ impl<A: Allocator> Run<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_assert::test_asserts::expect_ok;
     use blaze_own::DefaultIn;
     use blaze_own::testing::TestHeap;
-    use blaze_assert::test_asserts::expect_ok;
 
     const H: TestHeap = TestHeap;
 
@@ -387,8 +398,19 @@ mod tests {
                     answer: 1,
                     why: s("b"),
                 },
-                Step::Fill { id: s("f"), prompt: s("_"), answer: s("Mutable"), accept: OwnedVec::from_array_in([s("unique")], H), why: s("w") },
-                Step::Order { id: s("o"), prompt: s("order"), items: OwnedVec::from_array_in([s("1"), s("2"), s("3")], H), why: s("w") },
+                Step::Fill {
+                    id: s("f"),
+                    prompt: s("_"),
+                    answer: s("Mutable"),
+                    accept: OwnedVec::from_array_in([s("unique")], H),
+                    why: s("w"),
+                },
+                Step::Order {
+                    id: s("o"),
+                    prompt: s("order"),
+                    items: OwnedVec::from_array_in([s("1"), s("2"), s("3")], H),
+                    why: s("w"),
+                },
             ],
             H,
         );
@@ -403,7 +425,8 @@ mod tests {
     /// Put an order's items right, one move at a time.
     fn sort(run: &mut Run<TestHeap>, p: &mut Progress<TestHeap>) -> Result<(), &'static str> {
         for want in 0..3 {
-            let from = run.view().ok_or("missing step")?.order.iter().position(|&x| x == want).ok_or("missing order item")?;
+            let from =
+                run.view().ok_or("missing step")?.order.iter().position(|&x| x == want).ok_or("missing order item")?;
             run.step(Input::Move { from, to: want }, p, 0);
         }
         Ok(())

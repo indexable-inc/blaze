@@ -21,10 +21,7 @@ pub type Region(
 )
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub type State(
-    active: Option<Region>,
-    depth: usize,
-)
+pub type State(active: Option<Region>, depth: usize)
 
 /// Word tables contain space-separated spellings and a capture name.
 /// A prefix or suffix matches punctuation adjacent to a word. A suffix
@@ -90,14 +87,7 @@ fn number(bytes: &[u8]) -> usize {
 }
 
 impl Language {
-    fn word(
-        self,
-        word: &str,
-        before: &str,
-        after: &str,
-        pending: Option<&'static str>,
-        command: bool,
-    ) -> &'static str {
+    fn word(self, word: &str, before: &str, after: &str, pending: Option<&'static str>, command: bool) -> &'static str {
         if let Some(kind) = pending {
             return kind;
         }
@@ -184,9 +174,7 @@ impl Language {
                             state.depth -= 1;
                             if state.depth == 0 {
                                 state.active = None;
-                                if !self.quoted_key.is_empty()
-                                    && text[i..].trim_start().starts_with(self.quoted_key)
-                                {
+                                if !self.quoted_key.is_empty() && text[i..].trim_start().starts_with(self.quoted_key) {
                                     kind = "property";
                                 }
                                 break;

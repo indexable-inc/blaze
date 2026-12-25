@@ -29,14 +29,13 @@ use core::{
 };
 
 use blaze_own::{AllocFailure, Refused};
-use blaze_swiss::{append, At, Ctrl, DEAD, EMPTY, Slots, find, find_or_vacant, home, live_tag, vacant};
+use blaze_swiss::{At, Ctrl, DEAD, EMPTY, Slots, append, find, find_or_vacant, home, live_tag, vacant};
 
 /// Slots per group: one control word holds eight tags.
 pub(crate) const SLOTS: usize = 8;
 
 /// The cache line: 128 bytes on Apple's arm64 cores, 64 elsewhere.
-const LINE: usize =
-    if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) { 128 } else { 64 };
+const LINE: usize = if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) { 128 } else { 64 };
 
 /// How many keys the slice forms (`get_many_into`) prefetch ahead of the one they probe:
 /// with a home word and a slot line each, eight keys keep about the 30 misses an Apple core
@@ -93,7 +92,8 @@ pub(crate) fn groups_for(capacity: usize) -> Result<usize, AllocFailure> {
         return Ok(0);
     }
     let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: capacity };
-    groups_needed(capacity, SLOTS - 1).checked_next_power_of_two()
+    groups_needed(capacity, SLOTS - 1)
+        .checked_next_power_of_two()
         .filter(|groups| *groups <= usize::MAX / SLOTS)
         .ok_or(overflow)
 }
@@ -296,10 +296,7 @@ impl<T, A: Allocator> RawTable<T, A> {
         }
     }
 
-    pub(crate) fn try_with_capacity_in(
-        capacity: usize,
-        alloc: A,
-    ) -> Result<RawTable<T, A>, AllocFailure> {
+    pub(crate) fn try_with_capacity_in(capacity: usize, alloc: A) -> Result<RawTable<T, A>, AllocFailure> {
         let groups = groups_for(capacity)?;
         let mut table = RawTable::new_in(alloc);
         if groups != 0 {
@@ -380,10 +377,16 @@ impl<T, A: Allocator> RawTable<T, A> {
         if self.groups == 0 {
             return None;
         }
-        find(hash, live_tag(hash), self.groups, |group| self.word(group), |at| {
-            let index = index(at.group, at.slot);
-            eq(self.get(index)).then_some(index)
-        })
+        find(
+            hash,
+            live_tag(hash),
+            self.groups,
+            |group| self.word(group),
+            |at| {
+                let index = index(at.group, at.slot);
+                eq(self.get(index)).then_some(index)
+            },
+        )
     }
 
     /// Whether a group's slots are at most two lines, so a prefetch loads them all before its
@@ -426,9 +429,7 @@ impl<T, A: Allocator> RawTable<T, A> {
         for &hash in hashes {
             let group = home(hash, self.groups);
             if let Some(slot) = self.word(group).matching(live_tag(hash)).first() {
-                blaze_swiss::prefetch(
-                    self.slots.as_ptr().wrapping_add(group * SLOTS + slot).cast_const(),
-                );
+                blaze_swiss::prefetch(self.slots.as_ptr().wrapping_add(group * SLOTS + slot).cast_const());
             }
         }
     }
@@ -442,12 +443,7 @@ impl<T, A: Allocator> RawTable<T, A> {
     /// Puts `value` of `hash` in a new slot, which it returns; `hasher` hashes a held value if
     /// the table is made again first. The caller has checked no equal value is held.
     #[inline]
-    pub(crate) fn insert_unique(
-        &mut self,
-        hash: u64,
-        value: T,
-        hasher: impl Fn(&T) -> u64,
-    ) -> usize {
+    pub(crate) fn insert_unique(&mut self, hash: u64, value: T, hasher: impl Fn(&T) -> u64) -> usize {
         if self.growth_left == 0 {
             self.reserve(1, hasher);
         }
@@ -518,16 +514,18 @@ impl<T, A: Allocator> RawTable<T, A> {
     /// it takes ([`RawTable::insert_at`]), from one probe. The table has room for one more
     /// (`growth_left > 0`), so the vacancy needs no growth first.
     #[inline]
-    pub(crate) fn find_or_vacant(
-        &self,
-        hash: u64,
-        mut eq: impl FnMut(&T) -> bool,
-    ) -> Result<usize, At<SLOTS>> {
+    pub(crate) fn find_or_vacant(&self, hash: u64, mut eq: impl FnMut(&T) -> bool) -> Result<usize, At<SLOTS>> {
         debug_assert!(self.growth_left > 0);
-        find_or_vacant(hash, live_tag(hash), self.groups, |group| self.word(group), |at| {
-            let index = index(at.group, at.slot);
-            eq(self.get(index)).then_some(index)
-        })
+        find_or_vacant(
+            hash,
+            live_tag(hash),
+            self.groups,
+            |group| self.word(group),
+            |at| {
+                let index = index(at.group, at.slot);
+                eq(self.get(index)).then_some(index)
+            },
+        )
     }
 
     /// [`RawTable::find_or_vacant`] of any table: a miss in a full one has no slot yet.
@@ -545,8 +543,11 @@ impl<T, A: Allocator> RawTable<T, A> {
     pub(crate) fn insert_at(&mut self, at: At<SLOTS>, hash: u64, value: T) -> usize {
         // Publishing the cached word must preserve every other slot's current tag.
         assert!(
-            self.growth_left > 0 && at.group < self.groups && at.slot < SLOTS
-                && self.word(at.group) == at.ctrl && at.ctrl.tag_at(at.slot) == EMPTY,
+            self.growth_left > 0
+                && at.group < self.groups
+                && at.slot < SLOTS
+                && self.word(at.group) == at.ctrl
+                && at.ctrl.tag_at(at.slot) == EMPTY,
             "blaze_hash: an insert at a slot that is not this table's vacancy"
         );
         let index = index(at.group, at.slot);
@@ -580,11 +581,7 @@ impl<T, A: Allocator> RawTable<T, A> {
         }
     }
 
-    pub(crate) fn try_reserve(
-        &mut self,
-        additional: usize,
-        hasher: impl Fn(&T) -> u64,
-    ) -> Result<(), AllocFailure> {
+    pub(crate) fn try_reserve(&mut self, additional: usize, hasher: impl Fn(&T) -> u64) -> Result<(), AllocFailure> {
         match growth_plan(self.items, self.growth_left, self.groups, additional)? {
             None => Ok(()),
             Some(capacity) => self.resize(capacity, hasher),
@@ -843,10 +840,7 @@ impl<T, A: Allocator> Drop for Moving<'_, T, A> {
 }
 
 /// `groups` groups' memory in `alloc`, every control word written empty.
-pub(crate) fn allocate<T, A: Allocator>(
-    alloc: &A,
-    groups: usize,
-) -> Result<(NonNull<u64>, NonNull<T>), AllocFailure> {
+pub(crate) fn allocate<T, A: Allocator>(alloc: &A, groups: usize) -> Result<(NonNull<u64>, NonNull<T>), AllocFailure> {
     let (layout, offset) = layout::<T>(groups)?;
     let block = alloc.allocate(layout).map_err(|core::alloc::AllocError| AllocFailure::Refused { what: WHAT, layout })?;
     let ctrl: NonNull<u64> = block.cast();
@@ -961,13 +955,7 @@ pub(crate) struct Iter<'a, T> {
 
 impl<T> Clone for Iter<'_, T> {
     fn clone(&self) -> Self {
-        Iter {
-            live: self.live.clone(),
-            ctrl: self.ctrl,
-            groups: self.groups,
-            slots: self.slots,
-            marker: PhantomData,
-        }
+        Iter { live: self.live.clone(), ctrl: self.ctrl, groups: self.groups, slots: self.slots, marker: PhantomData }
     }
 }
 

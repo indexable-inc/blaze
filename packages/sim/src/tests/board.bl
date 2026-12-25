@@ -13,16 +13,13 @@
 //! every case, and its plant (`Plant::OpensTorn`, a reader that takes "writing the case's tape"
 //! as running) is caught saying "a torn board opened".
 
-#![expect(
-    blaze::error_debug,
-    reason = "a test's failure message shows the values it compared as they are"
-)]
+#![expect(blaze::error_debug, reason = "a test's failure message shows the values it compared as they are")]
 
 use core::fmt::Debug;
 
 use crate::board::{
-    Board, BoardError, Budget, Bytes, CaseOrigin, Counts, Declared, End, Ending, Page, PageError,
-    Plant, Progress, Seeds, Shape, Spec, Tally, TailWord, TEXT_CAP, Writer, encode,
+    Board, BoardError, Budget, Bytes, CaseOrigin, Counts, Declared, End, Ending, Page, PageError, Plant, Progress,
+    Seeds, Shape, Spec, TEXT_CAP, TailWord, Tally, Writer, encode,
 };
 use crate::tape::{Choice, Record, Span};
 use crate::{Broke, Config, Tape, check, control};
@@ -42,9 +39,7 @@ struct Drawn {
 impl Drawn {
     fn draw(tape: &Tape) -> Drawn {
         let record_cap = tape.int_in(1..=40u32, "record cap");
-        let given = tape.vec(0..=4, "given", |t| {
-            t.vec(0..=to_usize(record_cap), "tape", |v| v.int::<u64>("value"))
-        });
+        let given = tape.vec(0..=4, "given", |t| t.vec(0..=to_usize(record_cap), "tape", |v| v.int::<u64>("value")));
         let seeds = if tape.coin("range") {
             Seeds::Range { first: tape.int("first"), count: tape.int("count") }
         } else {
@@ -226,7 +221,11 @@ fn round_trips(tape: &Tape) -> Result<(), Broke> {
     same("the origin", &read_origin, &origin)?;
     same("the record's values", &read_record.values().collect::<Vec<u64>>(), &values)?;
     same("the record's spans", &read_record.spans().collect::<Vec<(u32, u32)>>(), &spans)?;
-    same("whether the record was cut", &read_record.cut, &(kept < failed.choices.len() || spans.len() < failed.spans.len()))?;
+    same(
+        "whether the record was cut",
+        &read_record.cut,
+        &(kept < failed.choices.len() || spans.len() < failed.spans.len()),
+    )?;
     same("the text", &read_text, &want_text)?;
     same("whether the text was cut", &text_cut, &want_cut)?;
 
@@ -320,9 +319,9 @@ fn opens_only_whole(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             "a torn board opened: killed after {left} of {total} writes, it read as {:?}",
             board.progress()
         ))),
-        (_, other) => Err(Broke::Harness(format!(
-            "killed after {left} of {total} writes, the board opened as {other:?}"
-        ))),
+        (_, other) => {
+            Err(Broke::Harness(format!("killed after {left} of {total} writes, the board opened as {other:?}")))
+        }
     }
 }
 

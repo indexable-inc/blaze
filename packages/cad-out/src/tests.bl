@@ -46,15 +46,14 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_sim::{Broken, Config, Tape, controls};
 
 use crate::{
-    Anisotropy, Clearcoat, Collider, DEFAULT_FILL, DEFAULT_STROKE, Encoding, FlecsOpts, FlecsPlant,
-    GlbError, GlbOpts, GlbPlant, GlbReadError, GlbReadOpts, Image, ImageData, ImageId, Joint, JointKind,
-    Limits, Lod, MassFacts, Material, MaterialField, MaterialTextures, Matrix, NormalBits, NormalTexture,
-    ObjOpts, ObjPart, ObjReadError, ObjReadOpts, ObjUnit, Part, PbrTextures, PngError, PngKind, PngOpts,
-    PngPlant, Scene, SectionGrid, Sheen, Socket, StepOpts, StepPrimitive, StepUnit, StlError, StlOpts,
-    StlPlant, StlUnit, SummaryOpts, SummaryPlant, SvgError, SvgOpts, SvgPlant, TextureImage, TexturePack,
-    TextureRef, ThreeMfCompression, ThreeMfOpts, ThreeMfUnit, Transform, Transmission, Trs, Up,
-    flecs_prefab, flecs_prefab_planted, glb, glb_planted, glb_textured, obj, png, png_planted, read_glb,
-    read_obj, step_mesh, step_primitive, stl, stl_planted, summary_planted, svg, svg_planted, threemf_mesh,
+    Anisotropy, Clearcoat, Collider, DEFAULT_FILL, DEFAULT_STROKE, Encoding, FlecsOpts, FlecsPlant, GlbError, GlbOpts,
+    GlbPlant, GlbReadError, GlbReadOpts, Image, ImageData, ImageId, Joint, JointKind, Limits, Lod, MassFacts, Material,
+    MaterialField, MaterialTextures, Matrix, NormalBits, NormalTexture, ObjOpts, ObjPart, ObjReadError, ObjReadOpts,
+    ObjUnit, Part, PbrTextures, PngError, PngKind, PngOpts, PngPlant, Scene, SectionGrid, Sheen, Socket, StepOpts,
+    StepPrimitive, StepUnit, StlError, StlOpts, StlPlant, StlUnit, SummaryOpts, SummaryPlant, SvgError, SvgOpts,
+    SvgPlant, TextureImage, TexturePack, TextureRef, ThreeMfCompression, ThreeMfOpts, ThreeMfUnit, Transform,
+    Transmission, Trs, Up, flecs_prefab, flecs_prefab_planted, glb, glb_planted, glb_textured, obj, png, png_planted,
+    read_glb, read_obj, step_mesh, step_primitive, stl, stl_planted, summary_planted, svg, svg_planted, threemf_mesh,
 };
 
 #[track_caller]
@@ -177,10 +176,11 @@ impl blaze_sim::Plant<OutBroken> for GlbPlant {
                 stringify!(OutBroken::Invalid { why: Invalid::AccessorPastView { .. } }),
                 |broken| matches!(broken, OutBroken::Invalid { why: Invalid::AccessorPastView { .. } }),
             ),
-            Self::WrongMinMax => blaze_sim::Expect::new(
-                stringify!(OutBroken::Invalid { why: Invalid::MinMax { .. } }),
-                |broken| matches!(broken, OutBroken::Invalid { why: Invalid::MinMax { .. } }),
-            ),
+            Self::WrongMinMax => {
+                blaze_sim::Expect::new(stringify!(OutBroken::Invalid { why: Invalid::MinMax { .. } }), |broken| {
+                    matches!(broken, OutBroken::Invalid { why: Invalid::MinMax { .. } })
+                })
+            }
         }
     }
 }
@@ -200,14 +200,12 @@ impl blaze_sim::Plant<OutBroken> for PngPlant {
     fn breaks(self) -> blaze_sim::Expect<OutBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::CrcWithoutType => blaze_sim::Expect::new(
-                stringify!(OutBroken::CrcMismatch { .. }),
-                |broken| matches!(broken, OutBroken::CrcMismatch { .. }),
-            ),
-            Self::PaethTie => blaze_sim::Expect::new(
-                stringify!(OutBroken::PixelsDiffer { .. }),
-                |broken| matches!(broken, OutBroken::PixelsDiffer { .. }),
-            ),
+            Self::CrcWithoutType => blaze_sim::Expect::new(stringify!(OutBroken::CrcMismatch { .. }), |broken| {
+                matches!(broken, OutBroken::CrcMismatch { .. })
+            }),
+            Self::PaethTie => blaze_sim::Expect::new(stringify!(OutBroken::PixelsDiffer { .. }), |broken| {
+                matches!(broken, OutBroken::PixelsDiffer { .. })
+            }),
         }
     }
 }
@@ -226,23 +224,17 @@ impl blaze_sim::Plant<OutBroken> for SummaryPlant {
     fn breaks(self) -> blaze_sim::Expect<OutBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::SkipGroups => blaze_sim::Expect::new(
-                stringify!(OutBroken::SummaryWrong { .. }),
-                |broken| matches!(broken, OutBroken::SummaryWrong { .. }),
-            ),
+            Self::SkipGroups => blaze_sim::Expect::new(stringify!(OutBroken::SummaryWrong { .. }), |broken| {
+                matches!(broken, OutBroken::SummaryWrong { .. })
+            }),
         }
     }
 }
 
 impl blaze_sim::Plant<OutBroken> for StlPlant {
     const NONE: Self = Self::None;
-    const ALL: &'static [Self] = &[
-        Self::SolidHeader,
-        Self::WrongTriCount,
-        Self::FlipNormal,
-        Self::FlipWinding,
-        Self::NegativeZero,
-    ];
+    const ALL: &'static [Self] =
+        &[Self::SolidHeader, Self::WrongTriCount, Self::FlipNormal, Self::FlipWinding, Self::NegativeZero];
 
     fn name(self) -> &'static str {
         match self {
@@ -258,10 +250,11 @@ impl blaze_sim::Plant<OutBroken> for StlPlant {
     fn breaks(self) -> blaze_sim::Expect<OutBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::SolidHeader => blaze_sim::Expect::new(
-                stringify!(OutBroken::StlInvalid { why: StlInvalid::AsciiHeader }),
-                |broken| matches!(broken, OutBroken::StlInvalid { why: StlInvalid::AsciiHeader }),
-            ),
+            Self::SolidHeader => {
+                blaze_sim::Expect::new(stringify!(OutBroken::StlInvalid { why: StlInvalid::AsciiHeader }), |broken| {
+                    matches!(broken, OutBroken::StlInvalid { why: StlInvalid::AsciiHeader })
+                })
+            }
             Self::WrongTriCount => blaze_sim::Expect::new(
                 stringify!(OutBroken::StlInvalid { why: StlInvalid::LengthMismatch { .. } }),
                 |broken| matches!(broken, OutBroken::StlInvalid { why: StlInvalid::LengthMismatch { .. } }),
@@ -284,13 +277,8 @@ impl blaze_sim::Plant<OutBroken> for StlPlant {
 
 impl blaze_sim::Plant<OutBroken> for SvgPlant {
     const NONE: Self = Self::None;
-    const ALL: &'static [Self] = &[
-        Self::WrongSaddle,
-        Self::WrongInterp,
-        Self::DropZClose,
-        Self::NoYFlip,
-        Self::OmitEvenOdd,
-    ];
+    const ALL: &'static [Self] =
+        &[Self::WrongSaddle, Self::WrongInterp, Self::DropZClose, Self::NoYFlip, Self::OmitEvenOdd];
 
     fn name(self) -> &'static str {
         match self {
@@ -419,7 +407,9 @@ fn whole(v: &J, key: &str, at: &str) -> Result<u64, Invalid> {
 fn whole_or(v: &J, key: &str, default: u64, at: &str) -> Result<u64, Invalid> {
     match v.get(key) {
         None => Ok(default),
-        Some(x) => x.as_u64().ok_or_else(|| Invalid::Field { at: format(format_args!("{at}.{key}")), why: "not a whole number" }),
+        Some(x) => x
+            .as_u64()
+            .ok_or_else(|| Invalid::Field { at: format(format_args!("{at}.{key}")), why: "not a whole number" }),
     }
 }
 
@@ -589,7 +579,10 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
             Some(_) => {
                 let t = whole(view, "target", &here)?;
                 if t != ARRAY_BUFFER && t != ELEMENT_ARRAY_BUFFER {
-                    return Err(Invalid::Field { at: format(format_args!("{here}.target")), why: "not a buffer target" });
+                    return Err(Invalid::Field {
+                        at: format(format_args!("{here}.target")),
+                        why: "not a buffer target",
+                    });
                 }
                 Some(t)
             }
@@ -606,9 +599,11 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
         if acc.get("sparse").is_some() {
             return Err(Invalid::Field { at: here, why: "sparse accessors are not written" });
         }
-        let view = reference(whole(acc, "bufferView", &here)?, g.views.len(), format(format_args!("{here}.bufferView")))?;
+        let view =
+            reference(whole(acc, "bufferView", &here)?, g.views.len(), format(format_args!("{here}.bufferView")))?;
         let component = whole(acc, "componentType", &here)?;
-        let size = component_size(component).ok_or(Invalid::Field { at: format(format_args!("{here}.componentType")), why: "unknown" })?;
+        let size = component_size(component)
+            .ok_or(Invalid::Field { at: format(format_args!("{here}.componentType")), why: "unknown" })?;
         let comps = acc
             .get("type")
             .and_then(|t| t.as_str())
@@ -682,16 +677,27 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
                 .and_then(|x| x.as_map())
                 .ok_or(Invalid::Field { at: here.clone(), why: "no attributes" })?;
             let position = attrs.get("POSITION").ok_or(Invalid::Field { at: here.clone(), why: "no POSITION" })?;
-            let position = reference(position.as_u64().unwrap_or(u64::MAX), g.accs.len(), format(format_args!("{here}.POSITION")))?;
+            let position = reference(
+                position.as_u64().unwrap_or(u64::MAX),
+                g.accs.len(),
+                format(format_args!("{here}.POSITION")),
+            )?;
             let vertices = g.accs[position].count;
             for (name, value) in attrs.iter() {
-                let a = reference(value.as_u64().unwrap_or(u64::MAX), g.accs.len(), format(format_args!("{here}.{name}")))?;
+                let a =
+                    reference(value.as_u64().unwrap_or(u64::MAX), g.accs.len(), format(format_args!("{here}.{name}")))?;
                 let acc = &g.accs[a];
                 if acc.count != vertices {
-                    return Err(Invalid::Field { at: format(format_args!("{here}.{name}")), why: "a count unlike POSITION's" });
+                    return Err(Invalid::Field {
+                        at: format(format_args!("{here}.{name}")),
+                        why: "a count unlike POSITION's",
+                    });
                 }
                 if g.views[acc.view].target.is_some_and(|t| t != ARRAY_BUFFER) {
-                    return Err(Invalid::Field { at: format(format_args!("{here}.{name}")), why: "a vertex view not ARRAY_BUFFER" });
+                    return Err(Invalid::Field {
+                        at: format(format_args!("{here}.{name}")),
+                        why: "a vertex view not ARRAY_BUFFER",
+                    });
                 }
                 if (name == "POSITION" || name == "NORMAL") && acc.component != FLOAT {
                     quantized = true;
@@ -699,16 +705,27 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
                 match name {
                     "POSITION" => {
                         if acc.comps != 3 || (acc.component != FLOAT && acc.normalized) {
-                            return Err(Invalid::Field { at: format(format_args!("{here}.POSITION")), why: "not VEC3 of float or integers" });
+                            return Err(Invalid::Field {
+                                at: format(format_args!("{here}.POSITION")),
+                                why: "not VEC3 of float or integers",
+                            });
                         }
-                        if g.json.get("accessors").and_then(|x| x.as_list()).is_some_and(|l| l[a].get("min").is_none()) {
-                            return Err(Invalid::Field { at: format(format_args!("{here}.POSITION")), why: "no min and max" });
+                        if g.json.get("accessors").and_then(|x| x.as_list()).is_some_and(|l| l[a].get("min").is_none())
+                        {
+                            return Err(Invalid::Field {
+                                at: format(format_args!("{here}.POSITION")),
+                                why: "no min and max",
+                            });
                         }
                     }
                     "NORMAL" => {
-                        let normal_type = acc.component == FLOAT || (acc.normalized && (acc.component == 5120 || acc.component == 5122));
+                        let normal_type = acc.component == FLOAT
+                            || (acc.normalized && (acc.component == 5120 || acc.component == 5122));
                         if acc.comps != 3 || !normal_type {
-                            return Err(Invalid::Field { at: format(format_args!("{here}.NORMAL")), why: "not VEC3 of float or normalized signed" });
+                            return Err(Invalid::Field {
+                                at: format(format_args!("{here}.NORMAL")),
+                                why: "not VEC3 of float or normalized signed",
+                            });
                         }
                         let tolerance = if acc.component == FLOAT { 1e-5 } else { 0.01 };
                         for i in 0..acc.count {
@@ -721,12 +738,18 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
                     }
                     "TEXCOORD_0" => {
                         if acc.comps != 2 || acc.component != FLOAT || acc.normalized {
-                            return Err(Invalid::Field { at: format(format_args!("{here}.TEXCOORD_0")), why: "not VEC2 of float" });
+                            return Err(Invalid::Field {
+                                at: format(format_args!("{here}.TEXCOORD_0")),
+                                why: "not VEC2 of float",
+                            });
                         }
                     }
                     "TANGENT" => {
                         if acc.comps != 4 || acc.component != FLOAT || acc.normalized {
-                            return Err(Invalid::Field { at: format(format_args!("{here}.TANGENT")), why: "not VEC4 of float" });
+                            return Err(Invalid::Field {
+                                at: format(format_args!("{here}.TANGENT")),
+                                why: "not VEC4 of float",
+                            });
                         }
                         for i in 0..acc.count {
                             let t = g.vector(a, i);
@@ -735,21 +758,35 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
                                 return Err(Invalid::NotUnit { accessor: a, element: at(i), length });
                             }
                             if t[3] != 1.0 && t[3] != -1.0 {
-                                return Err(Invalid::Field { at: format(format_args!("{here}.TANGENT")), why: "handedness w not +-1" });
+                                return Err(Invalid::Field {
+                                    at: format(format_args!("{here}.TANGENT")),
+                                    why: "handedness w not +-1",
+                                });
                             }
                         }
                     }
                     "COLOR_0" => {
                         if acc.comps != 4 || acc.component != 5121 || !acc.normalized {
-                            return Err(Invalid::Field { at: format(format_args!("{here}.COLOR_0")), why: "not normalized RGBA8 VEC4" });
+                            return Err(Invalid::Field {
+                                at: format(format_args!("{here}.COLOR_0")),
+                                why: "not normalized RGBA8 VEC4",
+                            });
                         }
                     }
-                    _ => return Err(Invalid::Field { at: format(format_args!("{here}.{name}")), why: "an attribute this writer never writes" }),
+                    _ => {
+                        return Err(Invalid::Field {
+                            at: format(format_args!("{here}.{name}")),
+                            why: "an attribute this writer never writes",
+                        })
+                    }
                 }
             }
-            let indices = reference(whole(prim, "indices", &here)?, g.accs.len(), format(format_args!("{here}.indices")))?;
+            let indices =
+                reference(whole(prim, "indices", &here)?, g.accs.len(), format(format_args!("{here}.indices")))?;
             let acc = &g.accs[indices];
-            if acc.comps != 1 || acc.normalized || !(acc.component == 5121 || acc.component == UNSIGNED_SHORT || acc.component == UNSIGNED_INT)
+            if acc.comps != 1
+                || acc.normalized
+                || !(acc.component == 5121 || acc.component == UNSIGNED_SHORT || acc.component == UNSIGNED_INT)
             {
                 return Err(Invalid::Field { at: format(format_args!("{here}.indices")), why: "not unsigned SCALAR" });
             }
@@ -757,7 +794,10 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
                 return Err(Invalid::Field { at: format(format_args!("{here}.indices")), why: "not whole triangles" });
             }
             if g.views[acc.view].target.is_some_and(|t| t != ELEMENT_ARRAY_BUFFER) {
-                return Err(Invalid::Field { at: format(format_args!("{here}.indices")), why: "an index view not ELEMENT_ARRAY_BUFFER" });
+                return Err(Invalid::Field {
+                    at: format(format_args!("{here}.indices")),
+                    why: "an index view not ELEMENT_ARRAY_BUFFER",
+                });
             }
             for i in 0..acc.count {
                 let index = u64::from(g.index(indices, i));
@@ -849,9 +889,13 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
     let images_len = g.list("images").len();
     for (im, image) in g.list("images").iter().enumerate() {
         let here = format(format_args!("images[{im}]"));
-        let bv = reference(whole(image, "bufferView", &here)?, g.views.len(), format(format_args!("{here}.bufferView")))?;
+        let bv =
+            reference(whole(image, "bufferView", &here)?, g.views.len(), format(format_args!("{here}.bufferView")))?;
         if g.views[bv].target.is_some() {
-            return Err(Invalid::Field { at: format(format_args!("{here}.bufferView")), why: "image bufferView must omit target" });
+            return Err(Invalid::Field {
+                at: format(format_args!("{here}.bufferView")),
+                why: "image bufferView must omit target",
+            });
         }
         if image.get("mimeType").and_then(|v| v.as_str()) != Some("image/png") {
             return Err(Invalid::Field { at: format(format_args!("{here}.mimeType")), why: "not image/png" });
@@ -921,7 +965,8 @@ const NORMALS: [P3; 8] = [
     [1.0, 1.0, 1.0],
 ];
 
-const ROTATIONS: [[f64; 4]; 4] = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0], [0.6, 0.0, 0.0, 0.8], [0.5, 0.5, 0.5, 0.5]];
+const ROTATIONS: [[f64; 4]; 4] =
+    [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0], [0.6, 0.0, 0.0, 0.8], [0.5, 0.5, 0.5, 0.5]];
 
 const SCALES: [[f64; 3]; 3] = [[1.0, 1.0, 1.0], [2.0, 0.5, 3.0], [0.25, 4.0, 1.0]];
 
@@ -950,8 +995,10 @@ impl Soup {
         positions[1][0] = 5.0;
         let normals = positions.iter().map(|_| *tape.pick(&NORMALS, "normal").unwrap_or(&NORMALS[4])).collect();
         let nv = positions.len();
-        let triangles = tape.vec(1..=8, "triangle", |t| [0, 1, 2].map(|_| u32::try_from(t.index(nv, "corner")).unwrap_or(0)));
-        let roles = triangles.iter().map(|_| MaterialRole(u32::try_from(tape.below(roles, "role")).unwrap_or(0))).collect();
+        let triangles =
+            tape.vec(1..=8, "triangle", |t| [0, 1, 2].map(|_| u32::try_from(t.index(nv, "corner")).unwrap_or(0)));
+        let roles =
+            triangles.iter().map(|_| MaterialRole(u32::try_from(tape.below(roles, "role")).unwrap_or(0))).collect();
         let parts = core::iter::repeat(PartId(0)).take(triangles.len()).collect();
         Soup { positions, normals, triangles, parts, roles }
     }
@@ -1038,9 +1085,16 @@ impl Drawn {
         let mut parts = StdVec::new();
         let count = tape.int_in(1..=6usize, "parts");
         for i in 0..count {
-            let name = if tape.one_in(4, "awkward name") { format(format_args!("p\t{i}\"")) } else { format(format_args!("p{i}")) };
-            let parent =
-                if i > 0 && tape.coin("has a parent") { Some(u32::try_from(tape.index(i, "parent")).unwrap_or(0)) } else { None };
+            let name = if tape.one_in(4, "awkward name") {
+                format(format_args!("p\t{i}\""))
+            } else {
+                format(format_args!("p{i}"))
+            };
+            let parent = if i > 0 && tape.coin("has a parent") {
+                Some(u32::try_from(tape.index(i, "parent")).unwrap_or(0))
+            } else {
+                None
+            };
             let translation = [0, 1, 2].map(|_| sixteenth(tape, "translation"));
             let transform = if tape.one_in(4, "mirrored placement") {
                 // A mirror across one axis, then a quarter turn about another: det −1, no TRS.
@@ -1058,10 +1112,19 @@ impl Drawn {
                     scale: *tape.pick(&SCALES, "scale").unwrap_or(&SCALES[0]),
                 })
             };
-            let mesh = if i == 0 || tape.coin("has a mesh") { Some(keep(&mut soups, Soup::draw(tape, 3))) } else { None };
-            let lod = if mesh.is_some() && tape.coin("has a level") { Some(keep(&mut soups, Soup::draw(tape, 3))) } else { None };
+            let mesh =
+                if i == 0 || tape.coin("has a mesh") { Some(keep(&mut soups, Soup::draw(tape, 3))) } else { None };
+            let lod = if mesh.is_some() && tape.coin("has a level") {
+                Some(keep(&mut soups, Soup::draw(tape, 3)))
+            } else {
+                None
+            };
             let mass = if tape.coin("has mass") {
-                let (a, b, c) = (sixteenth(tape, "inertia").abs(), sixteenth(tape, "inertia").abs(), sixteenth(tape, "inertia").abs());
+                let (a, b, c) = (
+                    sixteenth(tape, "inertia").abs(),
+                    sixteenth(tape, "inertia").abs(),
+                    sixteenth(tape, "inertia").abs(),
+                );
                 let (d, e, f) = (sixteenth(tape, "product"), sixteenth(tape, "product"), sixteenth(tape, "product"));
                 Some(MassFacts {
                     mass: sixteenth(tape, "mass").abs(),
@@ -1091,12 +1154,25 @@ impl Drawn {
     }
 
     /// `body` run on the scene these columns make.
-    fn with_scene<R>(&self, body: impl FnOnce(&Scene<'_>) -> Result<R, Broken<OutBroken>>) -> Result<R, Broken<OutBroken>> {
+    fn with_scene<R>(
+        &self,
+        body: impl FnOnce(&Scene<'_>) -> Result<R, Broken<OutBroken>>,
+    ) -> Result<R, Broken<OutBroken>> {
         let views = self.soups.iter().map(Soup::view).collect::<Result<StdVec<MeshView<'_>>, _>>()?;
         let lods: StdVec<StdVec<Lod<'_>>> = self
             .parts
             .iter()
-            .map(|p| p.lod.map(|s| StdVec::from([Lod { mesh: views[s], error: blaze_units::Length::mm(125.0), switch_distance: blaze_units::Length::m(20.0) }])).unwrap_or_default())
+            .map(|p| {
+                p.lod
+                    .map(|s| {
+                        StdVec::from([Lod {
+                            mesh: views[s],
+                            error: blaze_units::Length::mm(125.0),
+                            switch_distance: blaze_units::Length::m(20.0),
+                        }])
+                    })
+                    .unwrap_or_default()
+            })
             .collect();
         let hulls: StdVec<StdVec<MeshView<'_>>> = self
             .parts
@@ -1179,7 +1255,8 @@ fn quant_bound(offset: f64, scale: f64) -> f64 {
     let extent = scale * 65535.0;
     let m = offset.abs().max((offset + extent).abs());
     let ulp24 = 1.0 / 16_777_216.0;
-    (scale * 0.5 + 65535.0 * ulp24 * scale + 4.0 * ulp24 * (extent + m) + (extent + m) / 1_099_511_627_776.0) * (1.0 + 1e-6)
+    (scale * 0.5 + 65535.0 * ulp24 * scale + 4.0 * ulp24 * (extent + m) + (extent + m) / 1_099_511_627_776.0)
+        * (1.0 + 1e-6)
 }
 
 fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(), Broken<OutBroken>> {
@@ -1237,7 +1314,8 @@ fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(
                     let mut e = [0.0; 3];
                     e[col] = 1.0;
                     let back = unturned(e, up);
-                    let image = [0, 1, 2].map(|r| m.linear[r][0] * back[0] + m.linear[r][1] * back[1] + m.linear[r][2] * back[2]);
+                    let image = [0, 1, 2]
+                        .map(|r| m.linear[r][0] * back[0] + m.linear[r][1] * back[1] + m.linear[r][2] * back[2]);
                     want.extend_from_slice(&turned(image, up));
                     want.push(0.0);
                 }
@@ -1273,7 +1351,9 @@ fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(
             continue;
         };
         let (mesh, dequant) = if quantized {
-            let Some(c) = node_named(nodes, &format(format_args!("{}.mesh", part.name))) else { return Err(wrong(i, "no .mesh node")) };
+            let Some(c) = node_named(nodes, &format(format_args!("{}.mesh", part.name))) else {
+                return Err(wrong(i, "no .mesh node"))
+            };
             if !node_indices(node, "children").contains(&c) {
                 return Err(wrong(i, ".mesh node not the part's child"));
             }
@@ -1285,8 +1365,11 @@ fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(
             (node.get("mesh").and_then(|x| x.as_u64()), None)
         };
         let Some(mesh) = mesh.map(at).and_then(|m| meshes.get(m)) else { return Err(wrong(i, "no mesh")) };
-        let Some(position) =
-            list(mesh, "primitives").first().and_then(|p| p.get("attributes")).and_then(|a| a.get("POSITION")).and_then(|x| x.as_u64())
+        let Some(position) = list(mesh, "primitives")
+            .first()
+            .and_then(|p| p.get("attributes"))
+            .and_then(|a| a.get("POSITION"))
+            .and_then(|x| x.as_u64())
         else {
             return Err(wrong(i, "no POSITION"));
         };
@@ -1341,7 +1424,10 @@ fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(
 fn triangles_of(g: &Parsed, mesh: &J) -> StdVec<(Option<u32>, [u32; 3])> {
     let mut out = StdVec::new();
     for prim in list(mesh, "primitives") {
-        let material = prim.get("material").and_then(|x| x.as_u64()).map(|m| checked(u32::try_from(m), "validated material index"));
+        let material = prim
+            .get("material")
+            .and_then(|x| x.as_u64())
+            .map(|m| checked(u32::try_from(m), "validated material index"));
         let Some(indices) = prim.get("indices").and_then(|x| x.as_u64()).map(at) else { continue };
         for k in 0..g.accs[indices].count / 3 {
             let corner = |c: u64| g.index(indices, 3 * k + c);
@@ -1360,7 +1446,11 @@ fn glb_case(tape: &Tape, plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
     let drawn = Drawn::draw(tape);
     let encoding = *tape
         .pick(
-            &[Encoding::Float, Encoding::Quantized { normals: NormalBits::Eight }, Encoding::Quantized { normals: NormalBits::Sixteen }],
+            &[
+                Encoding::Float,
+                Encoding::Quantized { normals: NormalBits::Eight },
+                Encoding::Quantized { normals: NormalBits::Sixteen },
+            ],
             "encoding",
         )
         .unwrap_or(&Encoding::Float);
@@ -1436,11 +1526,8 @@ const TRIANGLE: Columns<'static> = Columns {
     creases: &[],
 };
 
-const TEXTURED_TRIANGLE: Columns<'static> = Columns {
-    tangents: &[[1.0, 0.0, 0.0, 1.0]; 3],
-    uvs: &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
-    ..TRIANGLE
-};
+const TEXTURED_TRIANGLE: Columns<'static> =
+    Columns { tangents: &[[1.0, 0.0, 0.0, 1.0]; 3], uvs: &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], ..TRIANGLE };
 
 fn mesh_part<'a>(name: &'a str, view: MeshView<'a>) -> Part<'a> {
     Part {
@@ -1462,19 +1549,17 @@ fn golden_case(plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
     }
     let view = MeshView::new(TRIANGLE).map_err(harness)?;
     let parts = [mesh_part("tri", view)];
-    let materials = [Material {
-        name: "paint.hull",
-        base_colour: [1.0; 4],
-        metallic: 0.0,
-        roughness: 1.0,
-        ..
-    }];
+    let materials = [Material { name: "paint.hull", base_colour: [1.0; 4], metallic: 0.0, roughness: 1.0, .. }];
     let scene = Scene { parts: &parts, materials: &materials, .. };
     let got = crate::guard(glb_planted(&scene, glb_opts(Encoding::Float, Up::Y), plant).map_err(harness)?, heap());
     parse(&got).map_err(|why| Broken::Oracle(OutBroken::Invalid { why }))?;
     let want = golden_bytes();
     if let Some(i) = (0..got.len().max(want.len())).find(|&i| got.get(i) != want.get(i)) {
-        return Err(Broken::Oracle(OutBroken::GoldenDiffers { at: i, got: got.get(i).copied(), want: want.get(i).copied() }));
+        return Err(Broken::Oracle(OutBroken::GoldenDiffers {
+            at: i,
+            got: got.get(i).copied(),
+            want: want.get(i).copied(),
+        }));
     }
     Ok(())
 }
@@ -1491,9 +1576,15 @@ fn golden_single_triangle() {
         let got = golden_case(plant);
         let named = match plant {
             GlbPlant::None => got.is_ok(),
-            GlbPlant::MisalignView => matches!(&got, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::MisalignedView { .. } }))),
-            GlbPlant::AccessorPastView => matches!(&got, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::AccessorPastView { .. } }))),
-            GlbPlant::WrongMinMax => matches!(&got, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::MinMax { .. } }))),
+            GlbPlant::MisalignView => {
+                matches!(&got, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::MisalignedView { .. } })))
+            }
+            GlbPlant::AccessorPastView => {
+                matches!(&got, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::AccessorPastView { .. } })))
+            }
+            GlbPlant::WrongMinMax => {
+                matches!(&got, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::MinMax { .. } })))
+            }
         };
         assert!(named, "the planted {plant:?} was not named by the parser on the golden triangle: {got:?}");
     }
@@ -1606,7 +1697,10 @@ fn decode_png_oracle(file: &[u8]) -> Result<Decoded, OutBroken> {
     let stride = blaze_int::idx(width) * bpp;
     let rows = blaze_int::idx(height);
     let raw_len = (stride + 1) * rows;
-    let mut raw = crate::guard(checked(with alloc = heap() { cap::Vec::try_from_elem(0u8, raw_len) }, "PNG filtered rows"), heap());
+    let mut raw = crate::guard(
+        checked(with alloc = heap() { cap::Vec::try_from_elem(0u8, raw_len) }, "PNG filtered rows"),
+        heap(),
+    );
     let limits = blaze_deflate::Limits { most_out: raw_len.widen_to::<u64>(), most_ratio: MAX_RATIO, most_header: 0 };
     let mut decoder = ZlibInto::new(limits);
     decoder.feed(&idat, &mut raw).and_then(|_| decoder.finish()).map_err(OutBroken::Inflate)?;
@@ -1616,7 +1710,10 @@ fn decode_png_oracle(file: &[u8]) -> Result<Decoded, OutBroken> {
     if decoder.written() != raw_len.widen_to::<u64>() {
         return Err(bad("IDAT inflates to the wrong length"));
     }
-    let mut pixels = crate::guard(checked(with alloc = heap() { cap::Vec::try_from_elem(0u8, stride * rows) }, "PNG oracle pixels"), heap());
+    let mut pixels = crate::guard(
+        checked(with alloc = heap() { cap::Vec::try_from_elem(0u8, stride * rows) }, "PNG oracle pixels"),
+        heap(),
+    );
     for y in 0..rows {
         let kind = raw[y * (stride + 1)];
         for x in 0..stride {
@@ -1653,7 +1750,13 @@ fn png_case(tape: &Tape, plant: PngPlant) -> Result<(), Broken<OutBroken>> {
         let small = tape.coin("few values");
         let len = blaze_int::idx(width * height * kind.channels());
         let pixels = (0..len)
-            .map(|_| if small { *tape.pick(&[0u8, 2, 4, 6, 8, 10, 12], "value").unwrap_or(&0) } else { tape.int_in(0..=255u8, "value") })
+            .map(|_| {
+                if small {
+                    *tape.pick(&[0u8, 2, 4, 6, 8, 10, 12], "value").unwrap_or(&0)
+                } else {
+                    tape.int_in(0..=255u8, "value")
+                }
+            })
             .collect();
         (width, height, kind, pixels)
     };
@@ -1699,22 +1802,30 @@ fn expected_summary(scene: &Scene<'_>) -> StdVec<String> {
         .parts
         .iter()
         .map(|p| {
-            let parent = p.parent.map_or_else(|| "-".to_string(), |q| format(format_args!("{:?}", scene.parts[blaze_int::idx(q)].name)));
+            let parent = p
+                .parent
+                .map_or_else(|| "-".to_string(), |q| format(format_args!("{:?}", scene.parts[blaze_int::idx(q)].name)));
             let (triangles, vertices) = p.mesh.map_or((0, 0), |m| (m.triangle_count(), m.vertex_count()));
             let mut roles: StdVec<u32> = p.mesh.map(|m| m.roles().iter().map(|r| r.0).collect()).unwrap_or_default();
             roles.sort_unstable();
             roles.dedup();
-            let roles: StdVec<String> = roles.iter().map(|&r| {
-                let Some(material) = scene.materials.get(blaze_int::idx(r)) else {
-                    return format(format_args!("#{r}"));
-                };
-                let name = material.name;
-                if name.is_empty() || name.starts_with('#') || name.chars().any(|c| c.is_control() || matches!(c, ',' | '"' | '\\')) {
-                    format(format_args!("{name:?}"))
-                } else {
-                    name.to_string()
-                }
-            }).collect();
+            let roles: StdVec<String> = roles
+                .iter()
+                .map(|&r| {
+                    let Some(material) = scene.materials.get(blaze_int::idx(r)) else {
+                        return format(format_args!("#{r}"));
+                    };
+                    let name = material.name;
+                    if name.is_empty()
+                        || name.starts_with('#')
+                        || name.chars().any(|c| c.is_control() || matches!(c, ',' | '"' | '\\'))
+                    {
+                        format(format_args!("{name:?}"))
+                    } else {
+                        name.to_string()
+                    }
+                })
+                .collect();
             let mass = p.mass.map_or_else(|| "-".to_string(), |m| format(format_args!("{}", m.mass)));
             format(format_args!(
                 "{:?}\tparent={parent}\ttriangles={triangles}\tvertices={vertices}\troles={}\tmass={mass}\tlods={}\n",
@@ -1734,7 +1845,10 @@ fn summary_case(tape: &Tape, plant: SummaryPlant) -> Result<(), Broken<OutBroken
         roles[1].name = "#1";
         roles[2].name = "paint,\tglass\n";
         let scene = &Scene { materials: &roles, ..*scene };
-        let text = crate::guard(summary_planted(scene, SummaryOpts { alloc: heap(), scratch: heap() }, plant).map_err(harness)?, heap());
+        let text = crate::guard(
+            summary_planted(scene, SummaryOpts { alloc: heap(), scratch: heap() }, plant).map_err(harness)?,
+            heap(),
+        );
         let text = core::str::from_utf8(&text).map_err(harness)?;
         let got: StdVec<String> = text.split_inclusive('\n').map(String::from).collect();
         let want = expected_summary(scene);
@@ -1851,12 +1965,18 @@ impl Soup {
             [lo[0], hi[1], hi[2]], // 7
         ]);
         let triangles = StdVec::from([
-            [0, 2, 1], [0, 3, 2], // -Z
-            [4, 5, 6], [4, 6, 7], // +Z
-            [0, 1, 5], [0, 5, 4], // -Y
-            [2, 3, 7], [2, 7, 6], // +Y
-            [0, 4, 7], [0, 7, 3], // -X
-            [1, 2, 6], [1, 6, 5], // +X
+            [0, 2, 1],
+            [0, 3, 2], // -Z
+            [4, 5, 6],
+            [4, 6, 7], // +Z
+            [0, 1, 5],
+            [0, 5, 4], // -Y
+            [2, 3, 7],
+            [2, 7, 6], // +Y
+            [0, 4, 7],
+            [0, 7, 3], // -X
+            [1, 2, 6],
+            [1, 6, 5], // +X
         ]);
         Self::from_verts_tris(positions, triangles)
     }
@@ -1883,10 +2003,8 @@ impl Soup {
             [cx, cy, cz + rz], // 4: +Z
             [cx, cy, cz - rz], // 5: -Z
         ]);
-        let triangles = StdVec::from([
-            [0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4],
-            [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5],
-        ]);
+        let triangles =
+            StdVec::from([[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]]);
         Self::from_verts_tris(positions, triangles)
     }
 }
@@ -1959,15 +2077,13 @@ fn stl_case(tape: &Tape, plant: StlPlant) -> Result<(), Broken<OutBroken>> {
         let v0 = [f64::from(facet.verts[0][0]), f64::from(facet.verts[0][1]), f64::from(facet.verts[0][2])];
         let v1 = [f64::from(facet.verts[1][0]), f64::from(facet.verts[1][1]), f64::from(facet.verts[1][2])];
         let v2 = [f64::from(facet.verts[2][0]), f64::from(facet.verts[2][1]), f64::from(facet.verts[2][2])];
-        let cross = [
-            v1[1] * v2[2] - v1[2] * v2[1],
-            v1[2] * v2[0] - v1[0] * v2[2],
-            v1[0] * v2[1] - v1[1] * v2[0],
-        ];
+        let cross = [v1[1] * v2[2] - v1[2] * v2[1], v1[2] * v2[0] - v1[0] * v2[2], v1[0] * v2[1] - v1[1] * v2[0]];
         signed_vol6 += v0[0] * cross[0] + v0[1] * cross[1] + v0[2] * cross[2];
     }
     if !(signed_vol6 > 0.0) {
-        return Err(Broken::Oracle(OutBroken::StlInvalid { why: StlInvalid::VolumeWrong { volume: signed_vol6 / 6.0 } }));
+        return Err(Broken::Oracle(OutBroken::StlInvalid {
+            why: StlInvalid::VolumeWrong { volume: signed_vol6 / 6.0 },
+        }));
     }
     Ok(())
 }
@@ -2014,8 +2130,12 @@ fn obj_default_role_does_not_inherit_previous_part_material() {
     ];
     let unit = ObjUnit::Meter;
     let limits = Limits::SHIPPED;
-    let bytes = crate::guard(checked(obj(&parts, ObjOpts { title: "", unit, limits, alloc: heap(), .. }), "obj"), heap());
-    let loaded = crate::guard(checked(read_obj(&bytes, ObjReadOpts { unit, limits, alloc: heap(), scratch: heap(), .. }), "read_obj"), heap());
+    let bytes =
+        crate::guard(checked(obj(&parts, ObjOpts { title: "", unit, limits, alloc: heap(), .. }), "obj"), heap());
+    let loaded = crate::guard(
+        checked(read_obj(&bytes, ObjReadOpts { unit, limits, alloc: heap(), scratch: heap(), .. }), "read_obj"),
+        heap(),
+    );
     assert_eq!(loaded.roles.as_slice(), &[MaterialRole(0), MaterialRole(1)]);
 }
 
@@ -2024,9 +2144,8 @@ fn manufacturing_exports_close_shading_seams_and_step_separates_shells() {
     // Two disjoint tetrahedra. The first has a split vertex on its bottom face.
     let mut soup = Soup::from_verts_tris(
         StdVec::from([
-            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
-            [2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0], [2.0, 0.0, 1.0],
-            [-0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0], [2.0, 0.0, 1.0], [-0.0, 0.0, 0.0],
         ]),
         StdVec::from([[8, 2, 1], [4, 6, 5], [0, 1, 3], [4, 5, 7], [0, 3, 2], [4, 7, 6], [1, 2, 3], [5, 6, 7]]),
     );
@@ -2043,8 +2162,13 @@ fn manufacturing_exports_close_shading_seams_and_step_separates_shells() {
     assert_eq!(text.matches("=MANIFOLD_SOLID_BREP(").count(), 2);
 
     let opts = ThreeMfOpts {
-        title: "split", unit: ThreeMfUnit::Meter, compression: ThreeMfCompression::Stored,
-        limits, alloc: heap(), scratch: heap(), ..
+        title: "split",
+        unit: ThreeMfUnit::Meter,
+        compression: ThreeMfCompression::Stored,
+        limits,
+        alloc: heap(),
+        scratch: heap(),
+        ..
     };
     let archive = crate::guard(checked(threemf_mesh(&mesh, opts), "threemf_mesh"), heap());
     let count = |tag: &[u8]| archive.windows(tag.len()).filter(|&w| w == tag).count();
@@ -2059,10 +2183,13 @@ fn golden_stl_tetrahedron_and_errors() {
     let view = checked(solid.view(), "tet view");
     let verified = checked(check(view, CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }), "verified tet");
 
-    let got = crate::guard(checked(stl(
-        &verified,
-        StlOpts { title: "tet", unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap() },
-    ), "golden stl"), heap());
+    let got = crate::guard(
+        checked(
+            stl(&verified, StlOpts { title: "tet", unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap() }),
+            "golden stl",
+        ),
+        heap(),
+    );
 
     // Expected 284 bytes = 80 header + 4 count + 4 * 50 facets.
     let mut want = StdVec::with_capacity(284);
@@ -2102,9 +2229,15 @@ fn golden_stl_tetrahedron_and_errors() {
 
     // Millimetres overflow refusal on huge f32 coordinate.
     let huge = Soup::tet_solid([0.0, 0.0, 0.0], [1.0e37, 1.0e37, 1.0e37]);
-    let huge_v = checked(check(checked(huge.view(), "huge view"), CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }), "verified huge");
+    let huge_v = checked(
+        check(checked(huge.view(), "huge view"), CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }),
+        "verified huge",
+    );
     assert_eq!(
-        discard(stl(&huge_v, StlOpts { title: "", unit: StlUnit::Millimetres, limits: Limits::SHIPPED, alloc: heap() })),
+        discard(stl(
+            &huge_v,
+            StlOpts { title: "", unit: StlUnit::Millimetres, limits: Limits::SHIPPED, alloc: heap() }
+        )),
         Err(StlError::Overflow { triangle: 0, corner: 1 }),
     );
 }
@@ -2354,7 +2487,8 @@ fn svg_case(tape: &Tape, plant: SvgPlant) -> Result<(), Broken<OutBroken>> {
             let nx = grid_width(half, step, 28);
             let ny = nx;
             let origin = [cx - half, cy - half];
-            let values = sample_grid(nx, ny, origin, step, |x, y| blaze_cad_mesh::geom::length([x - cx, y - cy, 0.0]) - r);
+            let values =
+                sample_grid(nx, ny, origin, step, |x, y| blaze_cad_mesh::geom::length([x - cx, y - cy, 0.0]) - r);
             (nx, ny, origin, step, values, SvgScenario::Circle { cx, cy, r, step })
         }
         1 => {
@@ -2513,7 +2647,11 @@ fn svg_case(tape: &Tape, plant: SvgPlant) -> Result<(), Broken<OutBroken>> {
                     let d = blaze_cad_mesh::geom::length([x - cx_mm, -y_svg - want_cy, 0.0]);
                     if (d - target_r).abs() > 0.25 * step_mm {
                         return Err(Broken::Oracle(OutBroken::SvgInvalid {
-                            why: SvgInvalid::GeometryError { why: "annulus vertex off level set", got: d, want: target_r },
+                            why: SvgInvalid::GeometryError {
+                                why: "annulus vertex off level set",
+                                got: d,
+                                want: target_r,
+                            },
                         }));
                     }
                 }
@@ -2578,7 +2716,16 @@ fn svg_edge_cases_open_empty_zero_and_errors() {
 
     // 1. Open contour: half-plane x <= 0.005 slicing through the grid boundary.
     let vals_open = crate::guard(sample_grid(10, 10, [0.0, 0.0], 0.002, |x, _y| x - 0.005), heap());
-    let open_svg = crate::guard(checked(svg(&SectionGrid { nx: 10, ny: 10, origin: [0.0, 0.0], step: 0.002, values: &vals_open }, base_opts(Limits::SHIPPED)), "open svg"), heap());
+    let open_svg = crate::guard(
+        checked(
+            svg(
+                &SectionGrid { nx: 10, ny: 10, origin: [0.0, 0.0], step: 0.002, values: &vals_open },
+                base_opts(Limits::SHIPPED),
+            ),
+            "open svg",
+        ),
+        heap(),
+    );
     let parsed_open = checked(parse_svg(&open_svg), "parse open svg");
     assert!(parsed_open.silhouette.is_empty(), "open half-plane has no closed loops");
     assert_eq!(parsed_open.open_contours.len(), 1, "expected one open contour polyline");
@@ -2588,7 +2735,16 @@ fn svg_edge_cases_open_empty_zero_and_errors() {
 
     // 2. Empty contour (all positive samples) still produces valid standalone SVG with viewBox.
     let vals_empty = [1.0f64; 16];
-    let empty_svg = crate::guard(checked(svg(&SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &vals_empty }, base_opts(Limits::SHIPPED)), "empty svg"), heap());
+    let empty_svg = crate::guard(
+        checked(
+            svg(
+                &SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &vals_empty },
+                base_opts(Limits::SHIPPED),
+            ),
+            "empty svg",
+        ),
+        heap(),
+    );
     let parsed_empty = checked(parse_svg(&empty_svg), "parse empty svg");
     assert!(parsed_empty.silhouette.is_empty());
     assert!(parsed_empty.open_contours.is_empty());
@@ -2597,9 +2753,19 @@ fn svg_edge_cases_open_empty_zero_and_errors() {
     // 3. Exact zeros on grid vertices: power-of-two step (1/128 m = 7.8125 mm) so every boundary
     //    sample evaluates to bit-exact 0.0 without FP drift.
     let h = 1.0 / 128.0;
-    let vals_zero = crate::guard(sample_grid(9, 9, [-4.0 * h, -4.0 * h], h, |x, y| x.abs().max(y.abs()) - 2.0 * h), heap());
+    let vals_zero =
+        crate::guard(sample_grid(9, 9, [-4.0 * h, -4.0 * h], h, |x, y| x.abs().max(y.abs()) - 2.0 * h), heap());
     assert!(vals_zero.contains(&0.0), "grid must hit bit-exact 0.0 on boundary nodes");
-    let zero_svg = crate::guard(checked(svg(&SectionGrid { nx: 9, ny: 9, origin: [-4.0 * h, -4.0 * h], step: h, values: &vals_zero }, base_opts(Limits::SHIPPED)), "exact zero svg"), heap());
+    let zero_svg = crate::guard(
+        checked(
+            svg(
+                &SectionGrid { nx: 9, ny: 9, origin: [-4.0 * h, -4.0 * h], step: h, values: &vals_zero },
+                base_opts(Limits::SHIPPED),
+            ),
+            "exact zero svg",
+        ),
+        heap(),
+    );
     let parsed_zero = checked(parse_svg(&zero_svg), "parse exact zero svg");
     assert_eq!(parsed_zero.silhouette.len(), 1);
     let (_p, area, _c) = loop_metrics_math_mm(&parsed_zero.silhouette[0]);
@@ -2610,27 +2776,42 @@ fn svg_edge_cases_open_empty_zero_and_errors() {
 
     // 4. Error refusals.
     assert_eq!(
-        discard(svg(&SectionGrid { nx: 1, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &[0.0; 4] }, base_opts(Limits::SHIPPED))),
+        discard(svg(
+            &SectionGrid { nx: 1, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &[0.0; 4] },
+            base_opts(Limits::SHIPPED)
+        )),
         Err(SvgError::EmptyGrid { nx: 1, ny: 4 }),
     );
     let mut tiny = Limits::SHIPPED;
     tiny.most_svg_cells = 4;
     assert_eq!(
-        discard(svg(&SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &vals_empty }, base_opts(tiny))),
+        discard(svg(
+            &SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &vals_empty },
+            base_opts(tiny)
+        )),
         Err(SvgError::TooManyCells { cells: 9, most: 4 }),
     );
     assert_eq!(
-        discard(svg(&SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &[0.0; 10] }, base_opts(Limits::SHIPPED))),
+        discard(svg(
+            &SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &[0.0; 10] },
+            base_opts(Limits::SHIPPED)
+        )),
         Err(SvgError::Length { want: 16, got: 10 }),
     );
     assert_eq!(
-        discard(svg(&SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.0, values: &vals_empty }, base_opts(Limits::SHIPPED))),
+        discard(svg(
+            &SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.0, values: &vals_empty },
+            base_opts(Limits::SHIPPED)
+        )),
         Err(SvgError::BadGrid),
     );
     let mut nan_vals = [1.0f64; 16];
     nan_vals[7] = f64::NAN;
     assert_eq!(
-        discard(svg(&SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &nan_vals }, base_opts(Limits::SHIPPED))),
+        discard(svg(
+            &SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &nan_vals },
+            base_opts(Limits::SHIPPED)
+        )),
         Err(SvgError::NonFinite { index: 7 }),
     );
     let mut bad_style = base_opts(Limits::SHIPPED);
@@ -2730,11 +2911,17 @@ fn png_round_trips_rgba8_and_grey8_all_filters() {
 
     for (kind, pixels) in [(PngKind::Rgba8, &rgba[..]), (PngKind::Grey8, &grey[..])] {
         for level in [Level::Store, Level::Fast, Level::Default] {
-            let encoded = checked(png(
-                Image { width: w, height: h, kind, pixels },
-                PngOpts { level, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() },
-            ), "png encode");
-            let decoded = crate::guard(checked(crate::decode_png(encoded.as_slice(), Limits::SHIPPED, heap(), heap()), "png decode"), heap());
+            let encoded = checked(
+                png(
+                    Image { width: w, height: h, kind, pixels },
+                    PngOpts { level, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() },
+                ),
+                "png encode",
+            );
+            let decoded = crate::guard(
+                checked(crate::decode_png(encoded.as_slice(), Limits::SHIPPED, heap(), heap()), "png decode"),
+                heap(),
+            );
             assert_eq!(decoded.width, w);
             assert_eq!(decoded.height, h);
             assert_eq!(decoded.kind, kind);
@@ -2745,12 +2932,18 @@ fn png_round_trips_rgba8_and_grey8_all_filters() {
     // 2. Explicitly exercise every filter type 0..=4 for Grey8, RGBA8, and RGB8 (expanded to RGBA8).
     let filters = [0u8, 1, 2, 3, 4, 4, 3, 2, 1, 0];
     let grey_all = craft_png_with_filters(w, h, 0, &filters, &grey);
-    let dec_grey = crate::guard(checked(crate::decode_png(&grey_all, Limits::SHIPPED, heap(), heap()), "decode grey all filters"), heap());
+    let dec_grey = crate::guard(
+        checked(crate::decode_png(&grey_all, Limits::SHIPPED, heap(), heap()), "decode grey all filters"),
+        heap(),
+    );
     assert_eq!(dec_grey.kind, PngKind::Grey8);
     assert_eq!(&dec_grey.pixels[..], &grey[..]);
 
     let rgba_all = craft_png_with_filters(w, h, 6, &filters, &rgba);
-    let dec_rgba = crate::guard(checked(crate::decode_png(&rgba_all, Limits::SHIPPED, heap(), heap()), "decode rgba all filters"), heap());
+    let dec_rgba = crate::guard(
+        checked(crate::decode_png(&rgba_all, Limits::SHIPPED, heap(), heap()), "decode rgba all filters"),
+        heap(),
+    );
     assert_eq!(dec_rgba.kind, PngKind::Rgba8);
     assert_eq!(&dec_rgba.pixels[..], &rgba[..]);
 
@@ -2758,10 +2951,16 @@ fn png_round_trips_rgba8_and_grey8_all_filters() {
     let mut rgb_as_rgba = checked(crate::work_vec(blaze_int::idx(w * h * 4), heap()), "PNG test pixels");
     for chunk in rgba.chunks_exact(4) {
         checked(with alloc = heap() { rgb.try_extend_from_slice(&chunk[0..3]) }, "append pixel");
-        checked(with alloc = heap() { rgb_as_rgba.try_extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]) }, "append pixel");
+        checked(
+            with alloc = heap() { rgb_as_rgba.try_extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]) },
+            "append pixel",
+        );
     }
     let rgb_all = craft_png_with_filters(w, h, 2, &filters, &rgb);
-    let dec_rgb = crate::guard(checked(crate::decode_png(&rgb_all, Limits::SHIPPED, heap(), heap()), "decode rgb8 all filters"), heap());
+    let dec_rgb = crate::guard(
+        checked(crate::decode_png(&rgb_all, Limits::SHIPPED, heap(), heap()), "decode rgb8 all filters"),
+        heap(),
+    );
     assert_eq!(dec_rgb.kind, PngKind::Rgba8);
     assert_eq!(&dec_rgb.pixels[..], &rgb_as_rgba[..]);
 
@@ -2779,7 +2978,10 @@ fn png_round_trips_rgba8_and_grey8_all_filters() {
     ));
 
     let truncated = &rgba_all[..rgba_all.len() - 5];
-    assert!(matches!(discard(crate::decode_png(truncated, Limits::SHIPPED, heap(), heap())), Err(PngError::Truncated { .. })));
+    assert!(matches!(
+        discard(crate::decode_png(truncated, Limits::SHIPPED, heap(), heap())),
+        Err(PngError::Truncated { .. })
+    ));
 
     let mut trailing = rgba_all.clone();
     trailing.push(0x42);
@@ -2801,7 +3003,8 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
     // Three deterministic RGBA8 textures for base colour, metallic roughness and normals.
     let base_pixels: StdVec<u8> = (0u8..64).map(|i| i.wrapping_mul(7).wrapping_add(13)).collect();
     let mr_pixels: StdVec<u8> = StdVec::from([0, 128, 64, 255, 0, 200, 32, 255, 0, 96, 192, 255, 0, 160, 240, 255]);
-    let norm_pixels: StdVec<u8> = StdVec::from([128, 128, 255, 255, 140, 118, 250, 255, 118, 140, 250, 255, 128, 128, 255, 255]);
+    let norm_pixels: StdVec<u8> =
+        StdVec::from([128, 128, 255, 255, 140, 118, 250, 255, 118, 140, 250, 255, 128, 128, 255, 255]);
 
     let texture = |size, pixels: &[u8]| {
         png(
@@ -2814,30 +3017,11 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
     let norm_png = checked(texture(2, &norm_pixels), "norm png");
 
     // 2. Multi-material mesh on a non-cubic bounding box (so quantized normal inverse-transpose scaling is exercised!).
-    let positions: [P3; 6] = [
-        [0.0, 0.0, 0.0],
-        [4.0, 0.0, 0.0],
-        [4.0, 1.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [2.0, 0.5, 2.0],
-        [2.0, 0.5, -0.5],
-    ];
-    let normals: [P3; 6] = [
-        [0.0, 0.0, 1.0],
-        [0.0, 0.6, 0.8],
-        [0.6, 0.0, 0.8],
-        [0.0, -0.8, 0.6],
-        [0.0, 0.0, 1.0],
-        [0.0, 0.0, -1.0],
-    ];
-    let uvs: [[f32; 2]; 6] = [
-        [0.0, 0.0],
-        [1.0, 0.0],
-        [1.0, 1.0],
-        [0.0, 1.0],
-        [0.5, 0.5],
-        [0.25, 0.75],
-    ];
+    let positions: [P3; 6] =
+        [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 1.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.5, 2.0], [2.0, 0.5, -0.5]];
+    let normals: [P3; 6] =
+        [[0.0, 0.0, 1.0], [0.0, 0.6, 0.8], [0.6, 0.0, 0.8], [0.0, -0.8, 0.6], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+    let uvs: [[f32; 2]; 6] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.5, 0.5], [0.25, 0.75]];
     let tangents: [[f32; 4]; 6] = [
         [1.0, 0.0, 0.0, 1.0],
         [1.0, 0.0, 0.0, -1.0],
@@ -2849,30 +3033,33 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
     let triangles: [[u32; 3]; 4] = [[0, 1, 2], [0, 2, 3], [0, 1, 4], [2, 3, 5]];
     let tri_parts = [PartId(0); 4];
     let tri_roles = [MaterialRole(0), MaterialRole(0), MaterialRole(1), MaterialRole(1)];
-    let main_view = checked(MeshView::new(Columns {
-        positions: &positions,
-        normals: &normals,
-        tangents: &tangents,
-        uvs: &uvs,
-        colours: &[],
-        triangles: &triangles,
-        parts: &tri_parts,
-        roles: &tri_roles,
-        creases: &[],
-    }), "main view");
+    let main_view = checked(
+        MeshView::new(Columns {
+            positions: &positions,
+            normals: &normals,
+            tangents: &tangents,
+            uvs: &uvs,
+            colours: &[],
+            triangles: &triangles,
+            parts: &tri_parts,
+            roles: &tri_roles,
+            creases: &[],
+        }),
+        "main view",
+    );
 
     // Child part mesh (1 triangle, role 1, UVs + tangents).
-    let child_view = checked(MeshView::new(Columns {
-        positions: &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.5]],
-        roles: &[MaterialRole(1)],
-        ..TEXTURED_TRIANGLE
-    }), "child view");
+    let child_view = checked(
+        MeshView::new(Columns {
+            positions: &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.5]],
+            roles: &[MaterialRole(1)],
+            ..TEXTURED_TRIANGLE
+        }),
+        "child view",
+    );
 
-    let root_trs = Transform::Trs(Trs {
-        translation: [1.5, -2.0, 0.75],
-        rotation: [0.0, 0.6, 0.0, 0.8],
-        scale: [2.0, 1.0, 0.5],
-    });
+    let root_trs =
+        Transform::Trs(Trs { translation: [1.5, -2.0, 0.75], rotation: [0.0, 0.6, 0.0, 0.8], scale: [2.0, 1.0, 0.5] });
     let child_mat = Transform::Matrix(Matrix {
         linear: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
         translation: [0.25, 0.5, -0.75],
@@ -2882,11 +3069,8 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
         centre: [1.0, 0.5, 0.25],
         inertia: [[2.0, 0.25, -0.5], [0.25, 3.0, 0.125], [-0.5, 0.125, 4.0]],
     };
-    let lods = [Lod {
-        mesh: child_view,
-        error: blaze_units::Length::mm(5.0),
-        switch_distance: blaze_units::Length::m(15.0),
-    }];
+    let lods =
+        [Lod { mesh: child_view, error: blaze_units::Length::mm(5.0), switch_distance: blaze_units::Length::m(15.0) }];
 
     let parts = [
         Part { transform: root_trs, lods: &lods, mass: Some(root_mass), ..mesh_part("hull", main_view) },
@@ -2924,18 +3108,8 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
         },
     ];
     let mat_textures = [
-        MaterialTextures {
-            base_colour: Some(0),
-            metallic_roughness: Some(1),
-            normal: Some(2),
-            normal_scale: 0.75,
-        },
-        MaterialTextures {
-            base_colour: Some(0),
-            metallic_roughness: None,
-            normal: Some(2),
-            normal_scale: 1.0,
-        },
+        MaterialTextures { base_colour: Some(0), metallic_roughness: Some(1), normal: Some(2), normal_scale: 0.75 },
+        MaterialTextures { base_colour: Some(0), metallic_roughness: None, normal: Some(2), normal_scale: 1.0 },
     ];
     let png_slices = [base_png.as_slice(), mr_png.as_slice(), norm_png.as_slice()];
     let scene = Scene { parts: &parts, materials: &mats, .. };
@@ -2947,7 +3121,8 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
         Encoding::Quantized { normals: NormalBits::Eight },
     ] {
         for up in [Up::Z, Up::Y] {
-            let first = crate::guard(checked(glb_textured(&scene, &tex_pack, glb_opts(encoding, up)), "glb_textured"), heap());
+            let first =
+                crate::guard(checked(glb_textured(&scene, &tex_pack, glb_opts(encoding, up)), "glb_textured"), heap());
             let second = checked(glb_textured(&scene, &tex_pack, glb_opts(encoding, up)), "glb_textured deterministic");
             let identical = first.as_slice() == second.as_slice();
             second.drop_with(heap());
@@ -2957,10 +3132,13 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
             checked(parse(&first), "validating glTF parser");
 
             // Read back through `read_glb` in the same `up` frame.
-            let loaded = crate::guard(checked(read_glb(
-                &first,
-                GlbReadOpts { up, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() },
-            ), "read_glb"), heap());
+            let loaded = crate::guard(
+                checked(
+                    read_glb(&first, GlbReadOpts { up, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() }),
+                    "read_glb",
+                ),
+                heap(),
+            );
 
             // Hierarchy & transforms.
             assert_eq!(loaded.parts.len(), 3);
@@ -2993,7 +3171,9 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
 
             // Decoded embedded PNG images.
             assert_eq!(loaded.images.len(), 3);
-            for (i, (size, pixels)) in [(4, &base_pixels), (2, &mr_pixels), (2, &norm_pixels)].iter().copied().enumerate() {
+            for (i, (size, pixels)) in
+                [(4, &base_pixels), (2, &mr_pixels), (2, &norm_pixels)].iter().copied().enumerate()
+            {
                 let image = &loaded.images[i];
                 assert_eq!((image.width, image.height), (size, size));
                 assert_eq!(&image.rgba[..], &pixels[..]);
@@ -3016,7 +3196,12 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
             let check_xyz = |label: &str, got: &[f32], want: &[f32], tol: f64, v: usize| {
                 for a in 0..3 {
                     let diff = (f64::from(got[a]) - f64::from(want[a])).abs();
-                    assert!(diff <= tol, "{label}[{v}][{a}] mismatch ({encoding:?}, {up:?}): got {} want {}", got[a], want[a]);
+                    assert!(
+                        diff <= tol,
+                        "{label}[{v}][{a}] mismatch ({encoding:?}, {up:?}): got {} want {}",
+                        got[a],
+                        want[a]
+                    );
                 }
             };
             for (v, (got, want)) in mv.positions().iter().zip(positions.iter()).enumerate() {
@@ -3048,7 +3233,11 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
         Err(GlbError::InvalidPngImage { image: 0 }),
     );
     let export = |material_textures: &[MaterialTextures]| {
-        glb_textured(&scene, &TexturePack { png_images: &png_slices, material_textures }, glb_opts(Encoding::Float, Up::Y))
+        glb_textured(
+            &scene,
+            &TexturePack { png_images: &png_slices, material_textures },
+            glb_opts(Encoding::Float, Up::Y),
+        )
     };
     assert_eq!(
         discard(export(&[MaterialTextures { base_colour: Some(9), ..MaterialTextures::NONE }])),
@@ -3077,7 +3266,8 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
 
 #[test]
 fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
-    let view = checked(MeshView::new(Columns { colours: &[[240, 180, 220, 128]; 3], ..TEXTURED_TRIANGLE }), "MeshView::new");
+    let view =
+        checked(MeshView::new(Columns { colours: &[[240, 180, 220, 128]; 3], ..TEXTURED_TRIANGLE }), "MeshView::new");
 
     let albedo_px = [180u8, 120, 80, 255, 190, 130, 90, 255, 170, 110, 70, 255, 185, 125, 85, 255];
     let normal_px = [128u8, 128, 255, 255, 132, 126, 255, 255, 124, 130, 255, 255, 128, 128, 255, 255];
@@ -3085,7 +3275,10 @@ fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
         TextureImage { name: "wood_albedo", data: ImageData::Rgba8 { width: 2, height: 2, pixels: &albedo_px } },
         TextureImage { name: "wood_normal", data: ImageData::Rgba8 { width: 2, height: 2, pixels: &normal_px } },
     ];
-    let sockets = [Socket { name: "light.port", transform: Transform::Trs(Trs { translation: [0.5, 0.2, 0.1], ..Trs::IDENTITY }) }];
+    let sockets = [Socket {
+        name: "light.port",
+        transform: Transform::Trs(Trs { translation: [0.5, 0.2, 0.1], ..Trs::IDENTITY }),
+    }];
     let parts = [Part { sockets: &sockets, ..mesh_part("hull.plate", view) }];
     let materials = [Material {
         name: "hull.painted",
@@ -3138,7 +3331,10 @@ fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
         ..
     }];
     let bad_scene = Scene { parts: &parts, materials: &bad_mat, images: &images };
-    assert_eq!(discard(glb(&bad_scene, glb_opts(Encoding::Float, Up::Z))), Err(GlbError::UnknownImage { material: 0, image: ImageId(99) }));
+    assert_eq!(
+        discard(glb(&bad_scene, glb_opts(Encoding::Float, Up::Z))),
+        Err(GlbError::UnknownImage { material: 0, image: ImageId(99) })
+    );
 }
 
 #[test]
@@ -3147,7 +3343,11 @@ fn flecs_v42_prefab_emits_hierarchy_materials_sockets_and_catches_planted_bugs()
     let sockets = [Socket { name: "nav.port", transform: Transform::IDENTITY }];
     let parts = [
         Part {
-            mass: Some(MassFacts { mass: 420.0, centre: [0.0; 3], inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }),
+            mass: Some(MassFacts {
+                mass: 420.0,
+                centre: [0.0; 3],
+                inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            }),
             collider: Some(Collider::Mesh),
             sockets: &sockets,
             ..mesh_part("ship.hull", view)
@@ -3155,7 +3355,12 @@ fn flecs_v42_prefab_emits_hierarchy_materials_sockets_and_catches_planted_bugs()
         Part {
             parent: Some(0),
             transform: Transform::Trs(Trs { translation: [0.0, 0.0, 1.2], ..Trs::IDENTITY }),
-            joint: Some(Joint { name: "yaw", kind: JointKind::Revolute, axis: [0.0, 0.0, 1.0], limits: Some([-3.14, 3.14]) }),
+            joint: Some(Joint {
+                name: "yaw",
+                kind: JointKind::Revolute,
+                axis: [0.0, 0.0, 1.0],
+                limits: Some([-3.14, 3.14]),
+            }),
             ..mesh_part("ship.turret", view)
         },
     ];
@@ -3193,8 +3398,14 @@ fn flecs_v42_prefab_emits_hierarchy_materials_sockets_and_catches_planted_bugs()
     assert!(text.contains("cc0://ambientcg/PaintedMetal017_2K"));
     assert!(text.contains("(cad.UsesMaterial, materials_Frigate.paint_hull)"));
 
-    let no_tree = crate::guard(checked(flecs_prefab_planted(&scene, opts, FlecsPlant::OmitTreeChildOf), "flecs_prefab_planted"), heap());
+    let no_tree = crate::guard(
+        checked(flecs_prefab_planted(&scene, opts, FlecsPlant::OmitTreeChildOf), "flecs_prefab_planted"),
+        heap(),
+    );
     assert!(!checked(core::str::from_utf8(&no_tree), "tree prefab UTF-8").contains("@tree ChildOf"));
-    let no_sock = crate::guard(checked(flecs_prefab_planted(&scene, opts, FlecsPlant::SkipSockets), "flecs_prefab_planted"), heap());
+    let no_sock = crate::guard(
+        checked(flecs_prefab_planted(&scene, opts, FlecsPlant::SkipSockets), "flecs_prefab_planted"),
+        heap(),
+    );
     assert!(!checked(core::str::from_utf8(&no_sock), "socket prefab UTF-8").contains("socket_nav_port"));
 }

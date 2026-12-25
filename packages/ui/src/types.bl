@@ -115,8 +115,10 @@ impl Rect {
 
     /// A positive extent must still span distinct coordinates after f32 rounding.
     pub(crate) fn is_valid(self) -> bool {
-        self.x.is_finite() && self.y.is_finite()
-            && self.right().is_finite() && self.bottom().is_finite()
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.right().is_finite()
+            && self.bottom().is_finite()
             && (self.w == 0.0 || self.right() > self.x)
             && (self.h == 0.0 || self.bottom() > self.y)
     }

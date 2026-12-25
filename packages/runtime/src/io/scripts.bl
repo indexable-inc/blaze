@@ -1,10 +1,13 @@
 #![blaze::limit(block)]
 //! Per-world simulated host data.
 
-use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
-use core::{any::{Any, TypeId}, net::IpAddr};
-use blaze_locale::Locale;
 use super::{Anchor, Tty};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
+use blaze_locale::Locale;
+use core::{
+    any::{Any, TypeId},
+    net::IpAddr,
+};
 
 /// The simulated host: what its devices will say (scripted) and what was done to them
 /// (recorded). Made by [`SimHost::new`] with every simulated world; changed and read by a test

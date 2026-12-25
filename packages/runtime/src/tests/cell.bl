@@ -3,8 +3,8 @@
 //! compile is `refusals/token_two_borrows.bl`, compiled by `tests/refusals.bl`.
 
 use super::{Plant, root, world};
-use blaze_cell::{Token, TokenCell};
 use crate::sync::Lock;
+use blaze_cell::{Token, TokenCell};
 
 #[test]
 fn a_token_behind_one_lock_guards_every_cell_across_threads() {

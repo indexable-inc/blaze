@@ -130,13 +130,7 @@ fn a_uniq_the_lookahead_keeps_a_name_parses_as_without_the_gate() {
         let with = gated(names);
         let without = ungated(names);
         assert_eq!(spelled_uniq(&with), 0, "{}", with.debug_dump());
-        assert_eq!(
-            kinds(&with),
-            kinds(&without),
-            "{}\n{}",
-            with.debug_dump(),
-            without.debug_dump()
-        );
+        assert_eq!(kinds(&with), kinds(&without), "{}\n{}", with.debug_dump(), without.debug_dump());
         assert_eq!(with.errors(), without.errors());
     }
 }

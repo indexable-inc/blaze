@@ -106,10 +106,7 @@ impl Size {
 }
 impl Rect {
     pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
-        Self {
-            origin: Point::new(x, y),
-            size: Size::new(width, height),
-        }
+        Self { origin: Point::new(x, y), size: Size::new(width, height) }
     }
     const ZERO: Rect = Rect::new(0.0, 0.0, 0.0, 0.0);
 }
@@ -151,16 +148,8 @@ pub struct CatesMomentum {
 /// snap to the nearest integer when within 1/8, then round half toward zero.
 fn round_point_value(x: f64) -> f64 {
     let nearest = round(x); // frinta: ties away from zero
-    let x = if (x - nearest).abs() < 0.125 {
-        nearest
-    } else {
-        x
-    };
-    if x > 0.0 {
-        ceil(x + -0.5)
-    } else {
-        floor(x + 0.5)
-    }
+    let x = if (x - nearest).abs() < 0.125 { nearest } else { x };
+    if x > 0.0 { ceil(x + -0.5) } else { floor(x + 0.5) }
 }
 
 /// Keep direction separate so the destination calculation can fuse the origin addition.
@@ -173,44 +162,24 @@ fn free_displacement(v: f64, k: f64) -> (f64, f64) {
 /// the inner sum an `fmadd`.
 fn elastic_delta(position: f64, velocity: f64, t: f64, stiffness: f64) -> f64 {
     let decay = exp(-(t * stiffness) / RUBBERBAND_PERIOD);
-    let capped = if velocity < SCROLL_VELOCITY_MAX {
-        velocity
-    } else {
-        SCROLL_VELOCITY_MAX
-    };
-    let negated = if capped < -SCROLL_VELOCITY_MAX {
-        SCROLL_VELOCITY_MAX
-    } else {
-        -capped
-    };
+    let capped = if velocity < SCROLL_VELOCITY_MAX { velocity } else { SCROLL_VELOCITY_MAX };
+    let negated = if capped < -SCROLL_VELOCITY_MAX { SCROLL_VELOCITY_MAX } else { -capped };
     decay * mul_add(t * negated, RUBBERBAND_AMPLITUDE, position)
 }
 
 /// Foundation `NSIntersectionRect` at 0x18382de24.
 fn intersection(a: Rect, b: Rect) -> Rect {
-    if !(a.size.width > 0.0)
-        || !(b.size.width > 0.0)
-        || !(a.size.height > 0.0)
-        || !(b.size.height > 0.0)
-    {
+    if !(a.size.width > 0.0) || !(b.size.width > 0.0) || !(a.size.height > 0.0) || !(b.size.height > 0.0) {
         return Rect::ZERO;
     }
-    let x0 = if a.origin.x > b.origin.x {
-        a.origin.x
-    } else {
-        b.origin.x
-    };
+    let x0 = if a.origin.x > b.origin.x { a.origin.x } else { b.origin.x };
     let a_max_x = a.origin.x + a.size.width;
     let b_max_x = b.origin.x + b.size.width;
     let x1 = if a_max_x < b_max_x { a_max_x } else { b_max_x };
     if !(x1 > x0) {
         return Rect::ZERO;
     }
-    let y0 = if a.origin.y > b.origin.y {
-        a.origin.y
-    } else {
-        b.origin.y
-    };
+    let y0 = if a.origin.y > b.origin.y { a.origin.y } else { b.origin.y };
     let a_max_y = a.origin.y + a.size.height;
     let b_max_y = b.origin.y + b.size.height;
     let y1 = if a_max_y < b_max_y { a_max_y } else { b_max_y };
@@ -244,51 +213,19 @@ fn stretch_of_clip(origin: Point, clip_size: Size, document: Rect, clip_origin: 
     let clip = Rect::new(origin.x, origin.y, clip_size.width, clip_size.height);
     let overlap = intersection(clip, e);
     let (rx, ry, rw, rh) = if overlap == Rect::ZERO {
-        let column = intersection(
-            Rect::new(origin.x, e.origin.y, clip_size.width, e.size.height),
-            e,
-        );
-        let row = intersection(
-            Rect::new(e.origin.x, origin.y, e.size.width, clip_size.height),
-            e,
-        );
-        (
-            column.origin.x,
-            row.origin.y,
-            column.size.width,
-            row.size.height,
-        )
+        let column = intersection(Rect::new(origin.x, e.origin.y, clip_size.width, e.size.height), e);
+        let row = intersection(Rect::new(e.origin.x, origin.y, e.size.width, clip_size.height), e);
+        (column.origin.x, row.origin.y, column.size.width, row.size.height)
     } else {
-        (
-            overlap.origin.x,
-            overlap.origin.y,
-            overlap.size.width,
-            overlap.size.height,
-        )
+        (overlap.origin.x, overlap.origin.y, overlap.size.width, overlap.size.height)
     };
     if clip == Rect::new(rx, ry, rw, rh) {
         return Point::new(0.0, 0.0);
     }
-    let (w, x) = if rw == 0.0 {
-        (e.size.width, e.origin.x)
-    } else {
-        (rw, rx)
-    };
-    let sx = if origin.x < x {
-        origin.x - x
-    } else {
-        (origin.x + clip_size.width) - (w + x)
-    };
-    let (h, y) = if rh == 0.0 {
-        (e.size.height, e.origin.y)
-    } else {
-        (rh, ry)
-    };
-    let sy = if origin.y < y {
-        y - origin.y
-    } else {
-        (h + y) - (origin.y + clip_size.height)
-    };
+    let (w, x) = if rw == 0.0 { (e.size.width, e.origin.x) } else { (rw, rx) };
+    let sx = if origin.x < x { origin.x - x } else { (origin.x + clip_size.width) - (w + x) };
+    let (h, y) = if rh == 0.0 { (e.size.height, e.origin.y) } else { (rh, ry) };
+    let sy = if origin.y < y { y - origin.y } else { (h + y) - (origin.y + clip_size.height) };
     // flipped = 1 negates the vertical term (+412..+420).
     Point::new(sx, -sy)
 }
@@ -357,19 +294,11 @@ impl CatesMomentum {
     }
 
     fn k(&self) -> f64 {
-        if self.deceleration_rate > 0.0 {
-            self.deceleration_rate
-        } else {
-            MOMENTUM_CONSTANT
-        }
+        if self.deceleration_rate > 0.0 { self.deceleration_rate } else { MOMENTUM_CONSTANT }
     }
 
     fn round_if(&self, x: f64) -> f64 {
-        if self.should_round {
-            round_point_value(x)
-        } else {
-            x
-        }
+        if self.should_round { round_point_value(x) } else { x }
     }
 
     /// Where the scroll comes to rest (`destinationOrigin`).
@@ -435,10 +364,7 @@ impl CatesMomentum {
             }
         }
         if !(self.linear_displacement_ignoring_rubberbanding > 0.0) {
-            return Point::new(
-                self.round_if(self.destination_origin.x),
-                self.round_if(self.destination_origin.y),
-            );
+            return Point::new(self.round_if(self.destination_origin.x), self.round_if(self.destination_origin.y));
         }
         let k = self.k();
         let lin = self.linear_displacement_ignoring_rubberbanding;
@@ -446,17 +372,13 @@ impl CatesMomentum {
         let remaining = (self.duration_until_stop_ignoring_rubberbanding - t).max(0.0);
         let fraction = (lin - k * pow(remaining, 4.0)) / lin;
         if !(rubber && self.rubber_banding_axis == RubberBandAxis::Horizontal) {
-            let d = self.round_if(
-                fraction * (self.destination_ignoring_rubberbanding.x - self.initial_origin.x),
-            );
+            let d = self.round_if(fraction * (self.destination_ignoring_rubberbanding.x - self.initial_origin.x));
             r.x = self.initial_origin.x + d;
             if rubber && self.rubber_banding_axis == RubberBandAxis::Vertical {
                 return r;
             }
         }
-        let d = self.round_if(
-            fraction * (self.destination_ignoring_rubberbanding.y - self.initial_origin.y),
-        );
+        let d = self.round_if(fraction * (self.destination_ignoring_rubberbanding.y - self.initial_origin.y));
         r.y = self.initial_origin.y + d;
         r
     }
@@ -497,8 +419,7 @@ impl CatesMomentum {
         let k = self.k();
         let o = self.initial_origin;
         let d = self.destination_ignoring_rubberbanding;
-        self.abs_displacement_ignoring_rubberbanding =
-            Size::new((o.x - d.x).abs(), (o.y - d.y).abs());
+        self.abs_displacement_ignoring_rubberbanding = Size::new((o.x - d.x).abs(), (o.y - d.y).abs());
         let abs = self.abs_displacement_ignoring_rubberbanding;
         self.linear_displacement_ignoring_rubberbanding = hypot(abs.width, abs.height);
         self.duration_until_stop_ignoring_rubberbanding =
@@ -508,10 +429,7 @@ impl CatesMomentum {
             return;
         }
         // Bisection for the first time both elastic offsets fall under 0.5 pt.
-        let (ro, rv) = (
-            self.initial_rubberbanding_origin,
-            self.initial_rubberbanding_velocity,
-        );
+        let (ro, rv) = (self.initial_rubberbanding_origin, self.initial_rubberbanding_velocity);
         let mut lo = 0.0;
         let mut hi = SETTLE_SEARCH_MAX;
         let mut span = SETTLE_SEARCH_MAX;
@@ -544,11 +462,8 @@ impl CatesMomentum {
         self.destination_ignoring_rubberbanding.y = self.round_if(mul_add(sy, dy, self.initial_origin.y));
         self.calculate_cached_properties();
 
-        let expanded = expanded_document_frame(
-            self.document_frame,
-            self.constrained_clipping_origin,
-            self.clipping_size,
-        );
+        let expanded =
+            expanded_document_frame(self.document_frame, self.constrained_clipping_origin, self.clipping_size);
         let s = stretch_of_clip(
             self.destination_ignoring_rubberbanding,
             self.clipping_size,
@@ -597,10 +512,8 @@ impl CatesMomentum {
                     self.duration_until_rubberband = t_rb;
                     let speed = k4 * pow(total - t_rb, 3.0);
                     let abs = self.abs_displacement_ignoring_rubberbanding;
-                    self.initial_rubberbanding_velocity = Point::new(
-                        sx * (abs.width / lin * speed),
-                        sy * (abs.height / lin * speed),
-                    );
+                    self.initial_rubberbanding_velocity =
+                        Point::new(sx * (abs.width / lin * speed), sy * (abs.height / lin * speed));
                 } else {
                     // Already stretched when momentum begins: bounce from here.
                     self.initial_rubberbanding_origin = s0;
@@ -719,4 +632,3 @@ impl MomentumCalculator for CatesCalculator {
         self.0.is_rubber_banding_after(t)
     }
 }
-

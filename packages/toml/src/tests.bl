@@ -221,7 +221,11 @@ k = 2
     assert_eq!(lower("a = 1\r\nb = 2\r\n"), Value::record(heap()).field("a", &1).field("b", &2).build(), "CRLF");
     let b = Value::record(heap()).field("c", &1).build();
     let a = Value::record(heap()).entry("b", b).field("d", &2).build();
-    assert_eq!(lower("[a.b]\nc = 1\n[a]\nd = 2"), Value::record(heap()).entry("a", a).build(), "implicit, then defined");
+    assert_eq!(
+        lower("[a.b]\nc = 1\n[a]\nd = 2"),
+        Value::record(heap()).entry("a", a).build(),
+        "implicit, then defined"
+    );
 }
 
 #[test]
@@ -231,15 +235,27 @@ fn datetimes_are_typed_and_checked() {
         |doc| {
             with alloc = heap() {
                 let mut shown = cap::Vec::new();
-                shown.extend_from_iter(doc.root().children().map(|item| format(heap(), format_args!("{}", some(item.as_datetime())))));
+                shown.extend_from_iter(
+                    doc.root().children().map(|item| format(heap(), format_args!("{}", some(item.as_datetime())))),
+                );
                 assert_eq!(
                     shown.as_slice(),
-                    ["1979-05-27T07:32:00.999999-07:00", "1979-05-27T07:32:00Z", "2024-02-29", "00:32:00.5", "1979-05-27T07:32:60"]
+                    [
+                        "1979-05-27T07:32:00.999999-07:00",
+                        "1979-05-27T07:32:00Z",
+                        "2024-02-29",
+                        "00:32:00.5",
+                        "1979-05-27T07:32:60"
+                    ]
                 );
                 shown.free();
             }
             assert_eq!(some(doc.root().get("ld")).kind(), Kind::Datetime);
-            assert_eq!(doc.to_value_in(heap()).get("lt"), Some(&Value::text("00:32:00.5", heap())), "lowered as RFC 3339 text");
+            assert_eq!(
+                doc.to_value_in(heap()).get("lt"),
+                Some(&Value::text("00:32:00.5", heap())),
+                "lowered as RFC 3339 text"
+            );
         },
     );
     assert_eq!(refused("a = 2026-02-29"), Error { at: 4, what: What::NoSuchDatetime });
@@ -273,7 +289,10 @@ fn refusals_name_the_byte_and_the_first_place() {
         ("a = 1 b", Error { at: 6, what: What::Unexpected { found: 'b', expected: Expected::EndOfLine } }),
         ("a = { , }", Error { at: 6, what: What::Unexpected { found: ',', expected: Expected::Key } }),
         ("a = { b = 1,, }", Error { at: 12, what: What::Unexpected { found: ',', expected: Expected::Key } }),
-        ("a = {\n x = 1\n y = 2 }", Error { at: 14, what: What::Unexpected { found: 'y', expected: Expected::CommaOrEndInline } }),
+        (
+            "a = {\n x = 1\n y = 2 }",
+            Error { at: 14, what: What::Unexpected { found: 'y', expected: Expected::CommaOrEndInline } },
+        ),
         ("a = 07:32.5", Error { at: 9, what: What::Unexpected { found: '.', expected: Expected::EndOfLine } }),
         ("a = \"\\x4\"", Error { at: 8, what: What::Unexpected { found: '"', expected: Expected::Hex } }),
         ("a = [1 2]", Error { at: 7, what: What::Unexpected { found: '2', expected: Expected::CommaOrEndArray } }),
@@ -344,8 +363,13 @@ fn toml_1_1_forms_read() {
     with_doc("lt = 07:32\nldt = 1979-05-27T07:32\nodt = 1979-05-27 07:32Z\noff = 1979-05-27T07:32+05:30", |doc| {
         with alloc = heap() {
             let mut shown = cap::Vec::new();
-            shown.extend_from_iter(doc.root().children().map(|item| format(heap(), format_args!("{}", some(item.as_datetime())))));
-            assert_eq!(shown.as_slice(), ["07:32:00", "1979-05-27T07:32:00", "1979-05-27T07:32:00Z", "1979-05-27T07:32:00+05:30"]);
+            shown.extend_from_iter(
+                doc.root().children().map(|item| format(heap(), format_args!("{}", some(item.as_datetime())))),
+            );
+            assert_eq!(
+                shown.as_slice(),
+                ["07:32:00", "1979-05-27T07:32:00", "1979-05-27T07:32:00Z", "1979-05-27T07:32:00+05:30"]
+            );
             shown.free();
         }
     });
@@ -355,7 +379,8 @@ fn toml_1_1_forms_read() {
 /// read from the text, so every result is TOML and keeps its comments.
 #[test]
 fn edits_keep_a_toml_1_1_inline_table() {
-    let set = |text: &str| edited(text, |doc, e| ok(e.set(some(doc.root().get("a")), "k", &Value::from_in(&3, heap()))));
+    let set =
+        |text: &str| edited(text, |doc, e| ok(e.set(some(doc.root().get("a")), "k", &Value::from_in(&3, heap()))));
     let removed = |text: &str, key: &str| edited(text, |doc, e| ok(e.remove(some(some(doc.root().get("a")).get(key)))));
     let cases: &[(TestString, &str)] = &[
         (removed("a = {\n  x = 1, # one\n  y = 2,\n}\n", "x"), "a = {\n  # one\n  y = 2,\n}\n"),
@@ -365,7 +390,10 @@ fn edits_keep_a_toml_1_1_inline_table() {
         (removed("a = { x = 1, }\n", "x"), "a = { }\n"),
         // An entry of a dotted table stands between `x` and its next sibling `y`.
         (removed("a = { b.c = 1, x = 2, b.d = 3, y = 4 }\n", "x"), "a = { b.c = 1, b.d = 3, y = 4 }\n"),
-        (removed("a = { b.c = 1, x = 2, b.d = [{ z = 3 }], y = 4 }\n", "y"), "a = { b.c = 1, x = 2, b.d = [{ z = 3 }] }\n"),
+        (
+            removed("a = { b.c = 1, x = 2, b.d = [{ z = 3 }], y = 4 }\n", "y"),
+            "a = { b.c = 1, x = 2, b.d = [{ z = 3 }] }\n",
+        ),
         (set("a = { b.c = 1, x = 2, b.d = [3] }\n"), "a = { b.c = 1, x = 2, b.d = [3], k = 3 }\n"),
         (set("a = {\n  x = 1, # one\n  y = 2,\n}\n"), "a = {\n  x = 1, # one\n  y = 2, k = 3,\n}\n"),
         (set("a = { x = 1 # c\n}\n"), "a = { x = 1, k = 3 # c\n}\n"),
@@ -385,7 +413,9 @@ fn edits_keep_a_toml_1_1_inline_table() {
     let a = Value::record(heap()).field("k", &3).build();
     assert_eq!(lower(&set("a = {\n  # note\n}\n")), Value::record(heap()).entry("a", a).build());
     assert_eq!(
-        edited("members = [\n  # note\n]\n", |doc, e| ok(e.push(some(doc.root().get("members")), &Value::text("z", heap())))),
+        edited("members = [\n  # note\n]\n", |doc, e| ok(
+            e.push(some(doc.root().get("members")), &Value::text("z", heap()))
+        )),
         "members = [\n  # note\n\"z\"\n]\n"
     );
 }
@@ -580,7 +610,10 @@ name = "a"
 path = "src/a.rs"
 "#;
     let v = lower(text);
-    assert_eq!(v.get("package").and_then(|p| p.get("version")), Some(&Value::record(heap()).field("workspace", &true).build()));
+    assert_eq!(
+        v.get("package").and_then(|p| p.get("version")),
+        Some(&Value::record(heap()).field("workspace", &true).build())
+    );
     let targets = some(v.get("target").and_then(Value::as_map));
     assert!(targets.iter().map(|(k, _)| k).eq(["cfg(unix)", "cfg(target_os = \"macos\")"]));
     assert_eq!(
@@ -645,7 +678,8 @@ fn members_are_added_in_every_layout() {
 
 #[test]
 fn set_keeps_every_other_byte() {
-    let text = "# top\n[package]\nname = \"x\" # the name\n\n# deps\n[dependencies]\nserde = { version = \"1\" }\nempty = {}";
+    let text =
+        "# top\n[package]\nname = \"x\" # the name\n\n# deps\n[dependencies]\nserde = { version = \"1\" }\nempty = {}";
     let out = edited(text, |doc, e| {
         let root = doc.root();
         let package = some(root.get("package"));
@@ -771,7 +805,10 @@ fn remove_takes_its_own_bytes_and_keeps_every_other() {
         let what = |r: Result<(), crate::EditError<Alloc<'static>>>| err(r).what;
         let root = doc.root();
         assert!(matches!(what(e.remove(root)), EditWhat::NotEditable { origin: Origin::Header }));
-        assert!(matches!(what(e.remove(some(some(root.get("x")).at(0)))), EditWhat::NotEditable { origin: Origin::Value }));
+        assert!(matches!(
+            what(e.remove(some(some(root.get("x")).at(0)))),
+            EditWhat::NotEditable { origin: Origin::Value }
+        ));
         let a = some(some(root.get("y")).get("a"));
         assert!(matches!(what(e.remove(a)), EditWhat::NotEditable { origin: Origin::Dotted }));
         assert!(matches!(what(e.remove(some(a.get("b")))), EditWhat::NotEditable { origin: Origin::Dotted }));
@@ -787,10 +824,19 @@ fn edits_with_no_one_place_are_refused() {
         let mut e = Edit::new_in(&*doc, heap());
         let what = |r: Result<(), crate::EditError<Alloc<'static>>>| err(r).what;
         let one = Value::from_in(&1, heap());
-        assert!(matches!(what(e.set(some(root.get("a")), "x", &one)), EditWhat::NotEditable { origin: Origin::Dotted }));
-        assert!(matches!(what(e.set(some(root.get("c")), "x", &one)), EditWhat::NotEditable { origin: Origin::Implicit }));
+        assert!(matches!(
+            what(e.set(some(root.get("a")), "x", &one)),
+            EditWhat::NotEditable { origin: Origin::Dotted }
+        ));
+        assert!(matches!(
+            what(e.set(some(root.get("c")), "x", &one)),
+            EditWhat::NotEditable { origin: Origin::Implicit }
+        ));
         assert!(matches!(what(e.set(root, "a", &one)), EditWhat::IsATable));
-        assert!(matches!(what(e.push(some(root.get("e")), &Value::empty_object(heap()))), EditWhat::NotEditable { origin: Origin::Header }));
+        assert!(matches!(
+            what(e.push(some(root.get("e")), &Value::empty_object(heap()))),
+            EditWhat::NotEditable { origin: Origin::Header }
+        ));
         let f = some(root.get("e").and_then(|e| e.at(0)).and_then(|item| item.get("f")));
         assert!(matches!(what(e.insert(f, 2, &Value::from_in(&2, heap()))), EditWhat::Index { index: 2, len: 1 }));
         assert!(matches!(what(e.set(f, "x", &one)), EditWhat::NotATable { kind: Kind::Array }));
@@ -1184,13 +1230,27 @@ fn warranted(m: Measures, what: What) -> Option<CapPoint> {
         What::TooManyNodes { most } if m.nodes > most => Some(CapPoint::Nodes),
         What::KeyTooLong { most } if m.key_parts > most => Some(CapPoint::KeyParts),
         What::NumberTooLong { most } if m.float_len > most => Some(CapPoint::FloatLen),
-        What::TooLarge { .. } | What::TooDeep { .. } | What::TooManyNodes { .. }
-        | What::KeyTooLong { .. } | What::NumberTooLong { .. } | What::End { .. }
-        | What::Unexpected { .. } | What::Control { .. } | What::BareCarriageReturn
-        | What::BadEscape { .. } | What::NotAScalar { .. } | What::LeadingZero
-        | What::Underscore | What::IntegerOutOfRange | What::FloatOutOfRange
-        | What::NoSuchDatetime | What::Duplicate { .. } | What::Redefined { .. }
-        | What::NotATable { .. } | What::Closed { .. } | What::NotAnArrayOfTables { .. }
+        What::TooLarge { .. }
+        | What::TooDeep { .. }
+        | What::TooManyNodes { .. }
+        | What::KeyTooLong { .. }
+        | What::NumberTooLong { .. }
+        | What::End { .. }
+        | What::Unexpected { .. }
+        | What::Control { .. }
+        | What::BareCarriageReturn
+        | What::BadEscape { .. }
+        | What::NotAScalar { .. }
+        | What::LeadingZero
+        | What::Underscore
+        | What::IntegerOutOfRange
+        | What::FloatOutOfRange
+        | What::NoSuchDatetime
+        | What::Duplicate { .. }
+        | What::Redefined { .. }
+        | What::NotATable { .. }
+        | What::Closed { .. }
+        | What::NotAnArrayOfTables { .. }
         | What::Memory(_) => None,
     }
 }
@@ -1261,17 +1321,33 @@ fn every_cap_refuses_exactly_what_passes_it() {
 /// oracle the conversion is held to, byte for byte.
 fn said_before(what: What) -> TestString {
     match what {
-        What::TooLarge { len, most } => format(heap(), format_args!("the text is {len} bytes, past the limit of {most}")),
+        What::TooLarge { len, most } => {
+            format(heap(), format_args!("the text is {len} bytes, past the limit of {most}"))
+        }
         What::TooDeep { most } => format(heap(), format_args!("more than {most} arrays and inline tables are open")),
-        What::Unexpected { found, expected } => format(heap(), format_args!("{found:?} where {} was wanted", expected_text(expected))),
+        What::Unexpected { found, expected } => {
+            format(heap(), format_args!("{found:?} where {} was wanted", expected_text(expected)))
+        }
         What::Control { ch } => format(heap(), format_args!("control character {ch:?} is not allowed here")),
         What::BadEscape { found } => format(heap(), format_args!("`\\{found}` is no escape")),
         What::NotAScalar { value } => format(heap(), format_args!("U+{value:04X} is not a Unicode scalar value")),
-        What::Closed { first } => format(heap(), format_args!("the inline table or array at byte {first} is closed once written")),
-        What::TooManyNodes { .. } | What::KeyTooLong { .. } | What::End { .. }
-        | What::BareCarriageReturn | What::LeadingZero | What::Underscore | What::NumberTooLong { .. }
-        | What::IntegerOutOfRange | What::FloatOutOfRange | What::NoSuchDatetime | What::Duplicate { .. }
-        | What::Redefined { .. } | What::NotATable { .. } | What::NotAnArrayOfTables { .. }
+        What::Closed { first } => {
+            format(heap(), format_args!("the inline table or array at byte {first} is closed once written"))
+        }
+        What::TooManyNodes { .. }
+        | What::KeyTooLong { .. }
+        | What::End { .. }
+        | What::BareCarriageReturn
+        | What::LeadingZero
+        | What::Underscore
+        | What::NumberTooLong { .. }
+        | What::IntegerOutOfRange
+        | What::FloatOutOfRange
+        | What::NoSuchDatetime
+        | What::Duplicate { .. }
+        | What::Redefined { .. }
+        | What::NotATable { .. }
+        | What::NotAnArrayOfTables { .. }
         | What::Memory(_) => panic!("no oracle for {what:?}"),
     }
 }
@@ -1282,8 +1358,8 @@ fn expected_text(expected: Expected) -> &'static str {
         Expected::Quote => "the closing quote",
         Expected::CommaOrEndArray => "`,` or `]`",
         Expected::Equals | Expected::Value | Expected::EndOfLine | Expected::CloseHeader
-        | Expected::CloseArrayHeader | Expected::CommaOrEndInline | Expected::Digit
-        | Expected::Hex | Expected::DatetimePart => panic!("no oracle for {expected:?}"),
+        | Expected::CloseArrayHeader | Expected::CommaOrEndInline | Expected::Digit | Expected::Hex
+        | Expected::DatetimePart => panic!("no oracle for {expected:?}"),
     }
 }
 
@@ -1319,7 +1395,12 @@ fn shows_as_before(tape: &Tape) -> Result<(), Broken<ShowBroken>> {
     let error = Error { at: n, what };
     let datetime = Datetime {
         date: tape.coin("date").then(|| crate::doc::Date { year: 1979, month: 5, day: 7 }),
-        time: tape.coin("time").then(|| crate::doc::Time { hour: 7, minute: 3, second: 0, nanosecond: tape.next_u32("ns") % 1_000_000_000 }),
+        time: tape.coin("time").then(|| crate::doc::Time {
+            hour: 7,
+            minute: 3,
+            second: 0,
+            nanosecond: tape.next_u32("ns") % 1_000_000_000,
+        }),
         offset: match tape.below(3, "offset") {
             0 => None,
             1 => Some(crate::doc::Offset::Z),
@@ -1380,13 +1461,18 @@ fn errors_and_datetimes_show_as_write_said() {
 #[test]
 fn every_refused_allocation_is_the_documents_memory_error() {
     let text = "[package]\nname = \"big\"\nversion = \"0.1.0\"\nauthors = [\"a\\tb\", 'c', '''d''']\nwhen = 1979-05-27T07:32:00Z\n\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n\n[[bin]]\nname = \"x\\u00e9\"\n";
-    let events = blaze_own::testing::every_failure(&heap(), |alloc| match Document::with_parsed(text, Limits::CARGO, alloc, |doc| doc.nodes.len()) {
-        Ok(len) => Ok(len),
-        Err(Error { what: What::Memory(_), .. }) => Err("the document's memory error"),
-        Err(other) => panic!("a refused allocation read as another error: {}", other.display(text)),
+    let events = blaze_own::testing::every_failure(&heap(), |alloc| {
+        match Document::with_parsed(text, Limits::CARGO, alloc, |doc| doc.nodes.len()) {
+            Ok(len) => Ok(len),
+            Err(Error { what: What::Memory(_), .. }) => Err("the document's memory error"),
+            Err(other) => panic!("a refused allocation read as another error: {}", other.display(text)),
+        }
     });
     match events {
-        Ok(events) => assert!(events >= 3, "the parse asked for {events} allocations: its columns, arena and datetimes are three at least"),
+        Ok(events) => assert!(
+            events >= 3,
+            "the parse asked for {events} allocations: its columns, arena and datetimes are three at least"
+        ),
         Err(broke) => panic!("{broke}"),
     }
 }
@@ -1397,10 +1483,12 @@ fn every_refused_allocation_is_the_documents_memory_error() {
 #[test]
 fn toml_1_1_every_refused_allocation_leaks_nothing() {
     let text = "[package.metadata]\nexample = {\n    # comment\n    enabled = true,\n    esc = \"a\\eb\\x41\\xe9\",\n    when = 1979-05-27T07:32Z,\n    nested = { # inner\n        t = 07:32,\n    },\n}\n";
-    let events = blaze_own::testing::every_failure(&heap(), |alloc| match Document::with_parsed(text, Limits::CARGO, alloc, |doc| doc.nodes.len()) {
-        Ok(len) => Ok(len),
-        Err(Error { what: What::Memory(_), .. }) => Err("the document's memory error"),
-        Err(other) => panic!("a refused allocation read as another error: {}", other.display(text)),
+    let events = blaze_own::testing::every_failure(&heap(), |alloc| {
+        match Document::with_parsed(text, Limits::CARGO, alloc, |doc| doc.nodes.len()) {
+            Ok(len) => Ok(len),
+            Err(Error { what: What::Memory(_), .. }) => Err("the document's memory error"),
+            Err(other) => panic!("a refused allocation read as another error: {}", other.display(text)),
+        }
     });
     match events {
         Ok(events) => assert!(events >= 3, "expected at least 3 allocations (columns, arena, datetimes), saw {events}"),

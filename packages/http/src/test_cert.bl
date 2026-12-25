@@ -29,14 +29,10 @@ pub(crate) fn self_signed_localhost(not_before_s: u64, not_after_s: u64) -> Test
     let key = must_ok(P256SigningKey::from_scalar_be(&scalar), "valid P-256 scalar");
 
     // AlgorithmIdentifier: ecdsa-with-SHA256 (1.2.840.10045.4.3.2).
-    const ECDSA_WITH_SHA256_ALG: &[u8] = &[
-        0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
-    ];
+    const ECDSA_WITH_SHA256_ALG: &[u8] = &[0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
     // Name: SEQUENCE { SET { SEQUENCE { OID(2.5.4.3 CN), UTF8String("localhost") } } }.
-    let cn_name = der_seq(&der_set(&der_seq(&concat_slices(&[
-        &[0x06, 0x03, 0x55, 0x04, 0x03],
-        &der_tlv(0x0c, b"localhost"),
-    ]))));
+    let cn_name =
+        der_seq(&der_set(&der_seq(&concat_slices(&[&[0x06, 0x03, 0x55, 0x04, 0x03], &der_tlv(0x0c, b"localhost")]))));
 
     let validity = der_seq(&concat_slices(&[&der_time(not_before_s), &der_time(not_after_s)]));
 
@@ -49,10 +45,7 @@ pub(crate) fn self_signed_localhost(not_before_s: u64, not_after_s: u64) -> Test
 
     // Extension: subjectAltName (2.5.29.17) = SEQUENCE { [2] IMPLICIT "localhost" }.
     let san_value = der_seq(&der_tlv(0x82, b"localhost"));
-    let san_ext = der_seq(&concat_slices(&[
-        &[0x06, 0x03, 0x55, 0x1d, 0x11],
-        &der_tlv(0x04, &san_value),
-    ]));
+    let san_ext = der_seq(&concat_slices(&[&[0x06, 0x03, 0x55, 0x1d, 0x11], &der_tlv(0x04, &san_value)]));
     let extensions = der_tlv(0xa3, &der_seq(&san_ext));
 
     let tbs = der_seq(&concat_slices(&[
@@ -76,8 +69,7 @@ pub(crate) fn self_signed_localhost(not_before_s: u64, not_after_s: u64) -> Test
 /// Generate a fresh self-signed P-256 certificate for `localhost` valid around the wall clock
 /// (`now - 60s` through `now + 13 days`, satisfying both TLS and WebTransport 14-day pin limits).
 pub(crate) fn self_signed_localhost_now() -> TestCert {
-    let now_s = must_ok(SystemTime::now().duration_since(UNIX_EPOCH), "wall clock past unix epoch")
-        .as_secs();
+    let now_s = must_ok(SystemTime::now().duration_since(UNIX_EPOCH), "wall clock past unix epoch").as_secs();
     self_signed_localhost(now_s.saturating_sub(60), now_s.saturating_add(13 * 86_400))
 }
 

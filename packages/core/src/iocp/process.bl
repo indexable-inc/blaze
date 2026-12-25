@@ -33,28 +33,21 @@ use blaze_sys::windows::{
     Bool, Handle,
     foundation::{GENERIC_READ, GENERIC_WRITE, STATUS_COMMITMENT_LIMIT},
     fs::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
-        PIPE_ACCESS_OUTBOUND,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
     },
-    io::{
-        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-        PIPE_WAIT,
-    },
+    io::{CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT},
     security::SECURITY_ATTRIBUTES,
     threading::{
-        AssignProcessToJobObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-        CreateJobObjectW, CreateProcessW, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        AssignProcessToJobObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateJobObjectW,
+        CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
         InitializeProcThreadAttributeList, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-        JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
-        JobObjectExtendedLimitInformation, LPPROC_THREAD_ATTRIBUTE_LIST,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-        QueryInformationJobObject, RegisterWaitForSingleObject, ResumeThread,
-        STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, SetInformationJobObject,
-        TerminateJobObject, TerminateProcess, UnregisterWaitEx, UpdateProcThreadAttribute,
+        JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, QueryInformationJobObject,
+        RegisterWaitForSingleObject, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+        SetInformationJobObject, TerminateJobObject, TerminateProcess, UnregisterWaitEx, UpdateProcThreadAttribute,
         WT_EXECUTEONLYONCE,
     },
 };
@@ -150,12 +143,7 @@ pub(super) fn start(
             env: confined.env.as_slice(),
             dir: &confined.dir,
         },
-        None => Launch {
-            program: &command.program,
-            args: &command.args,
-            env: &command.env,
-            dir: &command.dir,
-        },
+        None => Launch { program: &command.program, args: &command.args, env: &command.env, dir: &command.dir },
     };
     let made = run(&launch, &command, n);
     let started = match made {
@@ -165,22 +153,11 @@ pub(super) fn start(
                 dirs.remove(scratch);
             }
             // alloc: an error path.
-            return Err(io::Error::new(
-                error.kind(),
-                format!("starting {}: {error}", launch.program.display()),
-            ));
+            return Err(io::Error::new(error.kind(), format!("starting {}: {error}", launch.program.display())));
         }
     };
     let (process, thread, job, stdin, stdout, stderr) = started;
-    Ok(Started {
-        process,
-        thread,
-        job,
-        stdin,
-        stdout,
-        stderr,
-        finish: Finish { command, confine, scratch },
-    })
+    Ok(Started { process, thread, job, stdin, stdout, stderr, finish: Finish { command, confine, scratch } })
 }
 
 /// What a process is started as: its command's own, what its sandbox made of it, or the warm
@@ -192,8 +169,7 @@ pub(super) struct Launch<'a> {
     pub(super) dir: &'a Path,
 }
 
-type Handles =
-    (OwnedHandle, OwnedHandle, OwnedHandle, Option<OwnedHandle>, OwnedHandle, OwnedHandle);
+type Handles = (OwnedHandle, OwnedHandle, OwnedHandle, Option<OwnedHandle>, OwnedHandle, OwnedHandle);
 
 /// A run's standard handles, as a started process and a handed run have them: the driver's ends
 /// (overlapped, kept from children) and the child's (inheritable), its input's the null device
@@ -226,15 +202,10 @@ fn run(launch: &Launch<'_>, command: &Command, n: u64) -> io::Result<Handles> {
         let [input, output, error] = &theirs;
         [handle_of(input), handle_of(output), handle_of(error)]
     };
-    let flags = CREATE_UNICODE_ENVIRONMENT
-        | EXTENDED_STARTUPINFO_PRESENT
-        | CREATE_SUSPENDED
-        | CREATE_NO_WINDOW;
+    let flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW;
     let (process, thread) = create(launch, inherited, &inherited, flags)?;
     // SAFETY: the job and the process just made, which has not run.
-    if let Err(error) = sys::check(unsafe {
-        AssignProcessToJobObject(handle_of(&job), handle_of(&process))
-    }) {
+    if let Err(error) = sys::check(unsafe { AssignProcessToJobObject(handle_of(&job), handle_of(&process)) }) {
         // SAFETY: the process just made.
         unsafe { TerminateProcess(handle_of(&process), KILLED) };
         // alloc: an error path.
@@ -431,9 +402,7 @@ pub(super) fn pipe(inbound: bool, n: u64, which: &str) -> io::Result<(OwnedHandl
         false => GENERIC_READ | FILE_WRITE_ATTRIBUTES,
     };
     // SAFETY: the name just made and attributes that outlive the call.
-    let theirs = unsafe {
-        CreateFileW(wide.as_ptr(), rights, 0, &inherit, OPEN_EXISTING, 0, Handle::NULL)
-    };
+    let theirs = unsafe { CreateFileW(wide.as_ptr(), rights, 0, &inherit, OPEN_EXISTING, 0, Handle::NULL) };
     Ok((ours, sys::owned(theirs)?))
 }
 
@@ -533,12 +502,7 @@ unsafe extern "system" fn ended(context: *mut c_void, _timed_out: bool) {
 }
 
 impl Waiting {
-    pub(super) fn new(
-        process: &OwnedHandle,
-        port: &Arc<Port>,
-        key: usize,
-        id: u64,
-    ) -> io::Result<Waiting> {
+    pub(super) fn new(process: &OwnedHandle, port: &Arc<Port>, key: usize, id: u64) -> io::Result<Waiting> {
         // alloc: one stable callback context per started process, none per handed run.
         let posted = Arc::new(Posted {
             process: process.try_clone()?,

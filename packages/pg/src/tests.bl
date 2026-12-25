@@ -5,14 +5,14 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use blaze_base64::{DecodeError as Base64Error, STANDARD};
-use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sim::Tape;
+use blaze_sql::desc::{Storage, ValueRef};
 
 use crate::codec::{self, EncodeError, ValueError};
 use crate::scram;
 use crate::{
-    AuthError, Bound, Config, Connection, Error, Event, Expect, Fatal, MESSAGE_MOST, ParamType,
-    QueryId, Refused, StatementId, What,
+    AuthError, Bound, Config, Connection, Error, Event, Expect, Fatal, MESSAGE_MOST, ParamType, QueryId, Refused,
+    StatementId, What,
 };
 
 mod sim;
@@ -108,11 +108,7 @@ pub(crate) fn value(tape: &Tape, storage: Storage, nullable: bool) -> Owned {
 
 /// `sizes` characters of `Tape::char`, none of them NUL: a NUL drawn is redrawn, in its own
 /// span, at most eight times before the case is discarded.
-fn text_without_nul(
-    tape: &Tape,
-    sizes: core::ops::RangeInclusive<usize>,
-    label: &'static str,
-) -> String {
+fn text_without_nul(tape: &Tape, sizes: core::ops::RangeInclusive<usize>, label: &'static str) -> String {
     let characters = tape.vec(sizes, label, |tape| {
         for _ in 0..8 {
             match tape.char(label) {
@@ -208,24 +204,13 @@ pub(crate) mod server {
     }
 
     impl ScramServer {
-        pub(crate) fn new(
-            client_first: &[u8],
-            salt: &[u8],
-            iterations: u32,
-        ) -> Result<ScramServer, String> {
+        pub(crate) fn new(client_first: &[u8], salt: &[u8], iterations: u32) -> Result<ScramServer, String> {
             let bare = client_first.strip_prefix(b"n,,").ok_or("no GS2 header n,,")?;
-            let nonce = bare
-                .split(|&b| b == b',')
-                .find_map(|it| it.strip_prefix(b"r="))
-                .ok_or("no client nonce")?;
+            let nonce = bare.split(|&b| b == b',').find_map(|it| it.strip_prefix(b"r=")).ok_or("no client nonce")?;
             let mut full = nonce.to_vec();
             full.extend_from_slice(b"+server/nonce");
-            let server_first = format!(
-                "r={},s={},i={iterations}",
-                String::from_utf8_lossy(&full),
-                base64(salt)
-            )
-            .into_bytes();
+            let server_first =
+                format!("r={},s={},i={iterations}", String::from_utf8_lossy(&full), base64(salt)).into_bytes();
             Ok(ScramServer {
                 salt: salt.to_vec(),
                 iterations,
@@ -236,21 +221,14 @@ pub(crate) mod server {
         }
 
         /// Checks the client-final-message's proof; the server-final-message.
-        pub(crate) fn finish(
-            &self,
-            password: &[u8],
-            client_final: &[u8],
-        ) -> Result<Vec<u8>, String> {
-            let text = core::str::from_utf8(client_final)
-                .map_err(|e| format!("client-final is not UTF-8: {e}"))?;
-            let (without_proof, proof) =
-                text.rsplit_once(",p=").ok_or("client-final has no proof")?;
+        pub(crate) fn finish(&self, password: &[u8], client_final: &[u8]) -> Result<Vec<u8>, String> {
+            let text = core::str::from_utf8(client_final).map_err(|e| format!("client-final is not UTF-8: {e}"))?;
+            let (without_proof, proof) = text.rsplit_once(",p=").ok_or("client-final has no proof")?;
             let want = format!("c=biws,r={}", String::from_utf8_lossy(&self.nonce));
             if without_proof != want {
                 return Err(format!("client-final starts {without_proof:?}, not {want:?}"));
             }
-            let proof =
-                unbase64(proof.as_bytes()).map_err(|e| format!("proof is not base64: {e}"))?;
+            let proof = unbase64(proof.as_bytes()).map_err(|e| format!("proof is not base64: {e}"))?;
             let salted = scram::pbkdf2(password, &self.salt, self.iterations);
             let client_key = scram::hmac(&salted, b"Client Key");
             let stored_key = blaze_sha256::digest(&client_key);
@@ -335,11 +313,7 @@ pub(crate) mod server {
         }
 
         pub(crate) fn end(&self) -> Result<(), String> {
-            if self.0.is_empty() {
-                Ok(())
-            } else {
-                Err(format!("{} bytes after the body", self.0.len()))
-            }
+            if self.0.is_empty() { Ok(()) } else { Err(format!("{} bytes after the body", self.0.len())) }
         }
     }
 }
@@ -455,19 +429,14 @@ fn scram_is_rfc_7677() {
     let mut first = Vec::new();
     assert_eq!(scram::client_first(b"user", nonce, &mut first), Ok(()));
     assert_eq!(first, b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
-    let server_first =
-        b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    let server_first = b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
     let mut last = Vec::new();
-    let signature =
-        scram::client_final(b"pencil", &first[3..], server_first, nonce, &mut last).unwrap();
+    let signature = scram::client_final(b"pencil", &first[3..], server_first, nonce, &mut last).unwrap();
     assert_eq!(
         String::from_utf8(last).unwrap(),
         "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
     );
-    assert_eq!(
-        scram::server_final(b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", &signature),
-        Ok(())
-    );
+    assert_eq!(scram::server_final(b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", &signature), Ok(()));
     assert_eq!(
         scram::server_final(b"v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", &signature),
         Err(AuthError::Signature)
@@ -490,10 +459,7 @@ fn scram_refuses_a_server_first_message_by_name() {
     assert_eq!(first(b"r=abc,s=c2FsdA==,i=4096"), Err(AuthError::Nonce));
     assert_eq!(first(b"r=abcd,s=c2FsdA==,i=0"), Err(AuthError::Iterations { iterations: 0 }));
     assert!(matches!(first(b"r=abcd,s=c2FsdA==,i=01"), Err(AuthError::ServerFirst { .. })));
-    assert_eq!(
-        first(b"r=abcd,s=c2FsdA==,i=99999999"),
-        Err(AuthError::Iterations { iterations: 99_999_999 })
-    );
+    assert_eq!(first(b"r=abcd,s=c2FsdA==,i=99999999"), Err(AuthError::Iterations { iterations: 99_999_999 }));
     assert!(matches!(first(b"m=ext,r=abcd,s=c2FsdA==,i=1"), Err(AuthError::ServerFirst { .. })));
     assert!(matches!(first(b"r=abcd,s=c2FsdA==,i=1,x=y"), Err(AuthError::ServerFirst { .. })));
     assert!(matches!(first(b"r=abcd,s=!!,i=1"), Err(AuthError::ServerFirst { .. })));
@@ -528,8 +494,7 @@ fn an_array_round_trips() {
         let mut bytes = Vec::new();
         codec::encode_array(storage, &refs, &mut bytes).unwrap();
         let mut rest = &bytes[..];
-        let body =
-            codec::split_value(&mut rest, "array").unwrap().expect("an array is not null");
+        let body = codec::split_value(&mut rest, "array").unwrap().expect("an array is not null");
         assert!(rest.is_empty());
         let mut elements = codec::decode_array(storage, body).unwrap();
         let got: Vec<Owned> = elements.by_ref().map(|it| Owned::of(it.unwrap())).collect();
@@ -541,10 +506,7 @@ fn an_array_round_trips() {
 #[test]
 fn malformed_utf8_is_rejected_in_values_and_parameter_status() {
     for invalid in [&b"\xc0\x80"[..], &b"\xed\xa0\x80"[..]] {
-        assert_eq!(
-            codec::decode(Storage::Text, Some(invalid)),
-            Err(ValueError::NotUtf8 { valid_up_to: 0 })
-        );
+        assert_eq!(codec::decode(Storage::Text, Some(invalid)), Err(ValueError::NotUtf8 { valid_up_to: 0 }));
         let mut body = b"server_version\0".to_vec();
         body.extend_from_slice(invalid);
         body.push(0);
@@ -567,26 +529,12 @@ fn codecs_refuse_by_name() {
         codec::decode(Storage::Integer, Some(&[0; 7])),
         Err(ValueError::Length { storage: Storage::Integer, len: 7 })
     );
-    assert_eq!(
-        codec::decode(Storage::Text, Some(b"a\xff")),
-        Err(ValueError::NotUtf8 { valid_up_to: 1 })
-    );
+    assert_eq!(codec::decode(Storage::Text, Some(b"a\xff")), Err(ValueError::NotUtf8 { valid_up_to: 1 }));
     let mut out = Vec::new();
+    assert_eq!(codec::encode(ValueRef::Text("a\0b"), &mut out), Err(EncodeError::TextHasNul { at: 1 }));
     assert_eq!(
-        codec::encode(ValueRef::Text("a\0b"), &mut out),
-        Err(EncodeError::TextHasNul { at: 1 })
-    );
-    assert_eq!(
-        codec::encode_array(
-            Storage::Integer,
-            &[ValueRef::Integer(1), ValueRef::Text("x")],
-            &mut out
-        ),
-        Err(EncodeError::ElementStorage {
-            index: 1,
-            expected: Storage::Integer,
-            got: Storage::Text
-        })
+        codec::encode_array(Storage::Integer, &[ValueRef::Integer(1), ValueRef::Text("x")], &mut out),
+        Err(EncodeError::ElementStorage { index: 1, expected: Storage::Integer, got: Storage::Text })
     );
     assert!(out.is_empty());
     out.push(42);
@@ -602,8 +550,7 @@ fn codecs_refuse_by_name() {
         }
         bytes
     };
-    let refused =
-        |bytes: Vec<u8>| codec::decode_array(Storage::Integer, &bytes).map(|_| ()).unwrap_err();
+    let refused = |bytes: Vec<u8>| codec::decode_array(Storage::Integer, &bytes).map(|_| ()).unwrap_err();
     assert_eq!(refused(header(2, 0, codec::INT8, 1)), ValueError::Dimensions { dimensions: 2 });
     assert_eq!(refused(header(1, 0, codec::INT8, 0)), ValueError::LowerBound { bound: 0 });
     assert_eq!(refused(header(1, 2, codec::INT8, 1)), ValueError::NullFlag { flag: 2 });
@@ -974,9 +921,7 @@ const INTEGER_N: [(&str, Storage); 1] = [("n", Storage::Integer)];
 fn prepared(statement: StatementId) -> Connection<Global> {
     let mut connection = ready();
     let params = [ParamType::Scalar(Storage::Integer)];
-    connection
-        .prepare(statement, "select n from t where k = $1", &params, Expect::Rows(&INTEGER_N), 100)
-        .unwrap();
+    connection.prepare(statement, "select n from t where k = $1", &params, Expect::Rows(&INTEGER_N), 100).unwrap();
     sends(&mut connection);
     let mut stream = Vec::new();
     prepare_answer(&mut stream, &[codec::INT8], Some(&[("n", codec::INT8)]));
@@ -1004,9 +949,7 @@ fn a_statement_is_prepared_by_name_and_queried_without_a_describe() {
     let statement = StatementId(7);
     let mut connection = ready();
     let params = [ParamType::Scalar(Storage::Integer)];
-    connection
-        .prepare(statement, "select n from t where k = $1", &params, Expect::Rows(&INTEGER_N), 100)
-        .unwrap();
+    connection.prepare(statement, "select n from t where k = $1", &params, Expect::Rows(&INTEGER_N), 100).unwrap();
     let sent = frontend(&sends(&mut connection));
     let tags: Vec<u8> = sent.iter().map(|(tag, _)| *tag).collect();
     assert_eq!(tags, b"PDS");
@@ -1043,38 +986,24 @@ fn a_statement_is_prepared_by_name_and_queried_without_a_describe() {
 fn calls_are_refused_by_name_with_nothing_sent() {
     let statement = StatementId(1);
     let mut connection = Connection::new(config("secret"), [7; 18], Global);
-    assert_eq!(
-        connection.prepare(statement, "select 1", &[], Expect::Count, 10),
-        Err(Refused::NotReady)
-    );
+    assert_eq!(connection.prepare(statement, "select 1", &[], Expect::Count, 10), Err(Refused::NotReady));
     assert_eq!(connection.query(QueryId(0), statement, &[], 10), Err(Refused::NotReady));
     assert_eq!(connection.close_statement(statement), Err(Refused::NotReady));
 
     let mut connection = ready();
-    assert_eq!(
-        connection.query(QueryId(0), statement, &[], 10),
-        Err(Refused::NotPrepared { statement })
-    );
+    assert_eq!(connection.query(QueryId(0), statement, &[], 10), Err(Refused::NotPrepared { statement }));
     assert_eq!(connection.close_statement(statement), Err(Refused::NotPrepared { statement }));
-    assert_eq!(
-        connection.prepare(statement, "select 1\0", &[], Expect::Count, 10),
-        Err(Refused::TextHasNul { at: 8 })
-    );
+    assert_eq!(connection.prepare(statement, "select 1\0", &[], Expect::Count, 10), Err(Refused::TextHasNul { at: 8 }));
     assert!(connection.next_send().is_none());
 
     let params = [ParamType::Scalar(Storage::Integer), ParamType::Array(Storage::Integer)];
-    connection
-        .prepare(statement, "update t set x = $1 where k = any($2)", &params, Expect::Count, 100)
-        .unwrap();
+    connection.prepare(statement, "update t set x = $1 where k = any($2)", &params, Expect::Count, 100).unwrap();
     sends(&mut connection);
     assert_eq!(
         connection.prepare(statement, "select 2", &[], Expect::Count, 100),
         Err(Refused::StatementExists { statement })
     );
-    assert_eq!(
-        connection.query(QueryId(0), statement, &[], 100),
-        Err(Refused::StatementPreparing { statement })
-    );
+    assert_eq!(connection.query(QueryId(0), statement, &[], 100), Err(Refused::StatementPreparing { statement }));
     let mut stream = Vec::new();
     prepare_answer(&mut stream, &[codec::INT8, codec::INT8_ARRAY], None);
     connection.received(&stream);
@@ -1082,28 +1011,16 @@ fn calls_are_refused_by_name_with_nothing_sent() {
 
     let items = [ValueRef::Integer(1), ValueRef::Real(2.0)];
     let one = Bound::Value(ValueRef::Integer(1));
+    assert_eq!(connection.query(QueryId(0), statement, &[one], 100), Err(Refused::ValueCount { expected: 2, got: 1 }));
     assert_eq!(
-        connection.query(QueryId(0), statement, &[one], 100),
-        Err(Refused::ValueCount { expected: 2, got: 1 })
-    );
-    assert_eq!(
-        connection.query(
-            QueryId(0),
-            statement,
-            &[Bound::Value(ValueRef::Text("x")), Bound::Array(&[])],
-            100
-        ),
+        connection.query(QueryId(0), statement, &[Bound::Value(ValueRef::Text("x")), Bound::Array(&[])], 100),
         Err(Refused::ValueType { index: 0, expected: codec::INT8, got: codec::TEXT })
     );
     assert_eq!(
         connection.query(QueryId(0), statement, &[one, Bound::Array(&items)], 100),
         Err(Refused::Param {
             index: 1,
-            why: EncodeError::ElementStorage {
-                index: 1,
-                expected: Storage::Integer,
-                got: Storage::Real
-            }
+            why: EncodeError::ElementStorage { index: 1, expected: Storage::Integer, got: Storage::Real }
         })
     );
     assert!(connection.next_send().is_none());
@@ -1115,17 +1032,11 @@ fn calls_are_refused_by_name_with_nothing_sent() {
     // A null binds to a parameter of either kind.
     let nulls = [Bound::Value(ValueRef::Null), Bound::Value(ValueRef::Null)];
     assert_eq!(connection.query(QueryId(0), statement, &nulls, 20), Ok(()));
-    assert_eq!(
-        connection.query(QueryId(0), statement, &nulls, 20),
-        Err(Refused::IdInFlight { id: QueryId(0) })
-    );
+    assert_eq!(connection.query(QueryId(0), statement, &nulls, 20), Err(Refused::IdInFlight { id: QueryId(0) }));
 
     // Closed: queries after it are refused, and the id may be prepared again at once.
     connection.close_statement(statement).unwrap();
-    assert_eq!(
-        connection.query(QueryId(1), statement, &nulls, 20),
-        Err(Refused::NotPrepared { statement })
-    );
+    assert_eq!(connection.query(QueryId(1), statement, &nulls, 20), Err(Refused::NotPrepared { statement }));
     assert_eq!(connection.close_statement(statement), Err(Refused::NotPrepared { statement }));
     assert_eq!(connection.prepare(statement, "select 2", &[], Expect::Count, 100), Ok(()));
     let refused = Refused::Param { index: 0, why: EncodeError::TextHasNul { at: 3 } };
@@ -1162,10 +1073,7 @@ fn a_prepare_whose_description_differs_fails_and_its_statement_is_never_executed
             "statement 2 prepared",
         ]
     );
-    assert_eq!(
-        connection.query(QueryId(1), bad, &[], 200),
-        Err(Refused::StatementFailed { statement: bad })
-    );
+    assert_eq!(connection.query(QueryId(1), bad, &[], 200), Err(Refused::StatementFailed { statement: bad }));
     assert!(connection.next_send().is_none());
     assert_eq!(connection.query(QueryId(2), good, &[], 200), Ok(()));
 }
@@ -1247,9 +1155,7 @@ fn startup_requires_one_idle_status_byte() {
 fn describe_cannot_choose_binary_format_or_start_a_transaction() {
     for binary in [true, false] {
         let mut connection = ready();
-        connection
-            .prepare(StatementId(1), "select 1 as n", &[], Expect::Rows(&INTEGER_N), 100)
-            .unwrap();
+        connection.prepare(StatementId(1), "select 1 as n", &[], Expect::Rows(&INTEGER_N), 100).unwrap();
         sends(&mut connection);
         let mut stream = Vec::new();
         message(&mut stream, b'1', &[]);
@@ -1338,10 +1244,7 @@ fn a_close_sends_close_and_sync_and_lets_the_statement_go() {
     connection.received(&stream);
     assert_eq!(
         events(&mut connection),
-        [
-            "Row { id: QueryId(1), columns: [Integer(9)] }",
-            "Done { id: QueryId(1), changed: Some(1) }"
-        ]
+        ["Row { id: QueryId(1), columns: [Integer(9)] }", "Done { id: QueryId(1), changed: Some(1) }"]
     );
     assert_eq!(connection.next_deadline(), None);
     // An error to a close closes the connection.
@@ -1375,10 +1278,7 @@ fn a_failed_query_keeps_its_deadline_until_ready() {
         }
         connection.advance_clock(50);
         if !ready {
-            assert!(matches!(
-                connection.next_event(),
-                Some(Event::Close { why: Fatal::Deadline { .. } })
-            ));
+            assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Deadline { .. } })));
         }
         assert!(connection.next_event().is_none());
         assert_eq!(connection.next_deadline(), None);

@@ -26,12 +26,7 @@
 //! or output may depend on it (the tree's rule). A table whose order reaches an output is an
 //! [`OrderMap`](crate::OrderMap), or a sorted [`blaze_own::cap::Vec`] of pairs.
 
-use core::{
-    fmt,
-    iter::FusedIterator,
-    marker::PhantomData,
-    mem,
-};
+use core::{fmt, iter::FusedIterator, marker::PhantomData, mem};
 
 use blaze_own::{AllocFailure, Arena, Refused};
 use blaze_swiss::vacant;
@@ -80,7 +75,10 @@ where
 {
     /// An empty map on the tree's fixed seed with room for `capacity` entries: the form of
     /// `HashMap::with_capacity_in(n, alloc)`.
-    pub fn try_with_capacity_in(arena: &Arena<'a>, capacity: usize) -> Result<FrameMap<'a, K, V, FixedState>, AllocFailure> {
+    pub fn try_with_capacity_in(
+        arena: &Arena<'a>,
+        capacity: usize,
+    ) -> Result<FrameMap<'a, K, V, FixedState>, AllocFailure> {
         FrameMap::try_with_capacity_and_hasher_in(arena, capacity, FixedState)
     }
 
@@ -95,10 +93,7 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
     /// An empty map on `hasher`: no allocation, no arena.
     #[inline]
     pub const fn with_hasher(hasher: S) -> FrameMap<'a, K, V, S> {
-        FrameMap {
-            table: Compact::new(hasher),
-            _brand: PhantomData,
-        }
+        FrameMap { table: Compact::new(hasher), _brand: PhantomData }
     }
 
     /// The entries held.
@@ -309,7 +304,9 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         // just made by `allocate` for `groups` groups (words empty, `limit(groups) >= capacity
         // > len`), apart from the map's; the map takes it below only once every entry moved.
         unsafe {
-            raw::rehash(self.table.parts(), self.len(), raw::Parts { ctrl, slots, groups }, |entry: &(K, V)| self.table.hash_of(&entry.0));
+            raw::rehash(self.table.parts(), self.len(), raw::Parts { ctrl, slots, groups }, |entry: &(K, V)| {
+                self.table.hash_of(&entry.0)
+            });
         }
         self.table.ctrl = ctrl;
         self.table.groups = groups32;
@@ -320,7 +317,12 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     /// The slot `key` (of `hash`) is in, or else a slot made for it with room: one probe when
     /// there is room, a find and a growth first when there is not. A refused growth gives the
     /// key back.
-    fn slot_for(&mut self, arena: &Arena<'a>, hash: u64, key: &K) -> Result<Result<usize, blaze_swiss::At<SLOTS>>, AllocFailure> {
+    fn slot_for(
+        &mut self,
+        arena: &Arena<'a>,
+        hash: u64,
+        key: &K,
+    ) -> Result<Result<usize, blaze_swiss::At<SLOTS>>, AllocFailure> {
         if self.table.growth_left > 0 {
             return Ok(self.table.probe(hash, key));
         }
@@ -360,7 +362,11 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     /// hashbrown's `extend`). A refused growth is returned, the map holding what it held and
     /// every entry inserted before. The entry that did not fit and the rest of the iterator
     /// are dropped.
-    pub fn try_extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = (K, V)>) -> Result<(), AllocFailure> {
+    pub fn try_extend(
+        &mut self,
+        arena: &Arena<'a>,
+        items: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<(), AllocFailure> {
         let items = items.into_iter();
         let hint = items.size_hint().0;
         self.try_reserve(arena, if self.is_empty() { hint } else { crate::raw::groups_needed(hint, 2) })?;
@@ -532,7 +538,11 @@ mod tests {
         FrameMap,
         plant::{self, FrameMapPlant},
     };
-    use crate::{FixedState, cap::{Entry, Map, Set}, raw_tests::Clustered};
+    use crate::{
+        FixedState,
+        cap::{Entry, Map, Set},
+        raw_tests::Clustered,
+    };
 
     fn cases(n: u32) -> Config {
         Config::cases(if cfg!(miri) { n.min(16) } else { n })
@@ -575,7 +585,9 @@ mod tests {
                     10 => {
                         // A filter promises nothing: the table grows part way through.
                         let n = bounded::<u16>(tape.index(12, "n"));
-                        let pairs = move || (0..n).filter(|i| i % 3 != 1).map(move |i| ((key + i) % keys, value + u32::from(i)));
+                        let pairs = move || {
+                            (0..n).filter(|i| i % 3 != 1).map(move |i| ((key + i) % keys, value + u32::from(i)))
+                        };
                         map.try_extend(&arena, pairs())
                             .map_err(|failure| Broke::Oracle(format!("try_extend of {n} refused: {failure:?}")))?;
                         model.extend(pairs());
@@ -586,13 +598,17 @@ mod tests {
                             map.clone_in(&other).iter().map(|(k, v)| (*k, *v)).collect()
                         });
                         if elsewhere != walked {
-                            return Err(Broke::Oracle(String::from("a clone in another arena walks in an order that differs from the source's")));
+                            return Err(Broke::Oracle(String::from(
+                                "a clone in another arena walks in an order that differs from the source's",
+                            )));
                         }
                         let copy = map
                             .try_clone_in(&arena)
                             .map_err(|failure| Broke::Oracle(format!("try_clone_in refused: {failure:?}")))?;
                         if !copy.iter().eq(map.iter()) || copy.capacity() != map.capacity() {
-                            return Err(Broke::Oracle(String::from("a clone's walk or capacity differs from the source's")));
+                            return Err(Broke::Oracle(String::from(
+                                "a clone's walk or capacity differs from the source's",
+                            )));
                         }
                         // The steps after go on with the copy.
                         map = copy;
@@ -662,17 +678,35 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_map_matches_a_btree_map`")]
+    #[cfg_attr(
+        miri,
+        ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_map_matches_a_btree_map`"
+    )]
     fn the_oracle_catches_a_removal_that_leaves_a_full_group_empty() {
         let run = |tape: &Tape, p: FrameMapPlant| plant::with(p, || map_case::<Clustered>(tape));
-        blaze_sim::control(cases(300), FrameMapPlant::Clean, FrameMapPlant::RemoveLeavesEmpty, "differs from the model", run);
+        blaze_sim::control(
+            cases(300),
+            FrameMapPlant::Clean,
+            FrameMapPlant::RemoveLeavesEmpty,
+            "differs from the model",
+            run,
+        );
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_map_matches_a_btree_map`")]
+    #[cfg_attr(
+        miri,
+        ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_map_matches_a_btree_map`"
+    )]
     fn the_oracle_catches_a_clone_that_leaves_the_dead_slots_out() {
         let run = |tape: &Tape, p: FrameMapPlant| plant::with(p, || map_case::<Clustered>(tape));
-        blaze_sim::control(cases(300), FrameMapPlant::Clean, FrameMapPlant::CloneDropsDead, "differs from the model", run);
+        blaze_sim::control(
+            cases(300),
+            FrameMapPlant::Clean,
+            FrameMapPlant::CloneDropsDead,
+            "differs from the model",
+            run,
+        );
     }
 
     /// The entry API against `BTreeMap`'s: `or_insert`, `or_insert_with`, default insertion,
@@ -688,8 +722,7 @@ mod tests {
     }
 
     fn compare_entries(map: &mut Map<u16, u32, Clustered>, tape: &Tape) -> Result<(), Broke>
-    using alloc: blaze_own::Alloc<'_>
-    {
+    using alloc: blaze_own::Alloc<'_> {
         let mut model: BTreeMap<u16, u32> = BTreeMap::new();
         let keys = 1 + bounded::<u16>(tape.below(120, "keys"));
         for _ in 0..tape.index(150, "steps") {
@@ -759,10 +792,19 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_map_entries_match_a_btree_map`")]
+    #[cfg_attr(
+        miri,
+        ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_map_entries_match_a_btree_map`"
+    )]
     fn the_oracle_catches_an_entry_that_misses_a_held_key() {
         let run = |tape: &Tape, p: FrameMapPlant| plant::with(p, || entry_case(tape));
-        blaze_sim::control(cases(300), FrameMapPlant::Clean, FrameMapPlant::EntryMissesHeld, "differs from the model", run);
+        blaze_sim::control(
+            cases(300),
+            FrameMapPlant::Clean,
+            FrameMapPlant::EntryMissesHeld,
+            "differs from the model",
+            run,
+        );
     }
 
     #[test]
@@ -842,7 +884,11 @@ mod tests {
                 });
                 assert_eq!(elsewhere, walked, "a clone in another arena too");
                 for key in 0..40u64 {
-                    assert_eq!(copy.contains(&key), set.contains(&key), "key {key}: the clone's probes are the source's");
+                    assert_eq!(
+                        copy.contains(&key),
+                        set.contains(&key),
+                        "key {key}: the clone's probes are the source's"
+                    );
                 }
                 copy.drop_in_bump();
                 set.drop_in_bump();
@@ -862,7 +908,9 @@ mod tests {
         let sized = test_arena.used();
         for key in 0..100 {
             map.insert(&arena, key, key + 1);
-            with alloc = arena.alloc() { set.insert(key); }
+            with alloc = arena.alloc() {
+                set.insert(key);
+            }
         }
         assert_eq!(test_arena.used(), sized, "a fill up to the size asked grew a table");
         assert_eq!((map.len(), set.len()), (100, 100));

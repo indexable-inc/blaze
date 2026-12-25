@@ -80,7 +80,8 @@ exclude = [
 "../crates/blaze/front/blaze-scope",
 ]
 "#;
-    let wildcard_4 = Members::of("[workspace]\nmembers = [\"crates/*/*/*\"]\nexclude = [\"crates/blaze/engine/blaze-hvbox\"]\n");
+    let wildcard_4 =
+        Members::of("[workspace]\nmembers = [\"crates/*/*/*\"]\nexclude = [\"crates/blaze/engine/blaze-hvbox\"]\n");
     assert!(wildcard_4.holds("crates/blaze/front/blaze-scope"));
     assert!(wildcard_4.holds("crates/apps/harness/harness"));
     assert!(!wildcard_4.holds("crates/blaze/engine/blaze-hvbox"));

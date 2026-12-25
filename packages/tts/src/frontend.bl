@@ -12,14 +12,14 @@
 //!    generates natural `F0` intonation contours (declination, stress peaks, statement fall,
 //!    question rise, exclamation peak).
 
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::{CompactString, CompactVec}};
+use blaze_own::{
+    Alloc, DropWith, LinearGuard,
+    cap::{CompactString, CompactVec},
+};
 
 use crate::{
     TtsError,
-    num::{
-        f32_clamp, f32_sanitize, f32_to_u32_floor, u32_to_f32, u32_to_usize, usize_to_f32,
-        usize_to_u32,
-    },
+    num::{f32_clamp, f32_sanitize, f32_to_u32_floor, u32_to_f32, u32_to_usize, usize_to_f32, usize_to_u32},
 };
 
 /// Native TTS output sample rate (`24,000 Hz`).
@@ -149,16 +149,7 @@ impl Phoneme {
     pub const fn is_voiced(self) -> bool {
         !matches!(
             self,
-            Self::Sil
-                | Self::HH
-                | Self::F
-                | Self::TH
-                | Self::S
-                | Self::SH
-                | Self::CH
-                | Self::P
-                | Self::T
-                | Self::K
+            Self::Sil | Self::HH | Self::F | Self::TH | Self::S | Self::SH | Self::CH | Self::P | Self::T | Self::K
         )
     }
 
@@ -383,9 +374,7 @@ impl UtterancePlan {
     /// Total utterance duration in milliseconds.
     #[inline]
     pub fn duration_ms(&self) -> u32 {
-        usize_to_u32(self.frames.len())
-            .unwrap_or(u32::MAX)
-            .saturating_mul(FRAME_HOP_MS)
+        usize_to_u32(self.frames.len()).unwrap_or(u32::MAX).saturating_mul(FRAME_HOP_MS)
     }
 
     /// Releases all owned buffers back into `alloc`.
@@ -408,15 +397,9 @@ impl<'a> DropWith<Alloc<'a>> for UtterancePlan {
 // 1. Text Normalizer (Numbers, Decimals, Abbreviations, Punctuation)
 // =================================================================================================
 
-fn push_bounded_str(
-    out: &mut CompactString,
-    s: &str,
-) -> Result<(), TtsError> using alloc: Alloc<'_> {
+fn push_bounded_str(out: &mut CompactString, s: &str) -> Result<(), TtsError> using alloc: Alloc<'_> {
     if out.len().saturating_add(s.len()) > MAX_NORMALIZED_BYTES {
-        return Err(TtsError::OutputLimitExceeded {
-            what: "normalized_text",
-            limit: MAX_NORMALIZED_BYTES,
-        });
+        return Err(TtsError::OutputLimitExceeded { what: "normalized_text", limit: MAX_NORMALIZED_BYTES });
     }
     out.try_push_str(s).map_err(TtsError::Allocation)
 }
@@ -428,10 +411,7 @@ fn push_word_sep(out: &mut CompactString) -> Result<(), TtsError> using alloc: A
     Ok(())
 }
 
-fn push_word(
-    out: &mut CompactString,
-    word: &str,
-) -> Result<(), TtsError> using alloc: Alloc<'_> {
+fn push_word(out: &mut CompactString, word: &str) -> Result<(), TtsError> using alloc: Alloc<'_> {
     if word.is_empty() {
         return Ok(());
     }
@@ -440,36 +420,13 @@ fn push_word(
 }
 
 const ONES: [&str; 20] = [
-    "zero",
-    "one",
-    "two",
-    "three",
-    "four",
-    "five",
-    "six",
-    "seven",
-    "eight",
-    "nine",
-    "ten",
-    "eleven",
-    "twelve",
-    "thirteen",
-    "fourteen",
-    "fifteen",
-    "sixteen",
-    "seventeen",
-    "eighteen",
-    "nineteen",
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
 ];
 
-const TENS: [&str; 10] = [
-    "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
-];
+const TENS: [&str; 10] = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
 
-fn expand_under_1000(
-    n: u32,
-    out: &mut CompactString,
-) -> Result<(), TtsError> using alloc: Alloc<'_> {
+fn expand_under_1000(n: u32, out: &mut CompactString) -> Result<(), TtsError> using alloc: Alloc<'_> {
     let hundreds = n / 100;
     let rem = n % 100;
     if hundreds > 0 {
@@ -499,10 +456,7 @@ fn expand_under_1000(
     Ok(())
 }
 
-fn expand_u32_words(
-    n: u32,
-    out: &mut CompactString,
-) -> Result<(), TtsError> using alloc: Alloc<'_> {
+fn expand_u32_words(n: u32, out: &mut CompactString) -> Result<(), TtsError> using alloc: Alloc<'_> {
     if n == 0 {
         return push_word(out, "zero");
     }
@@ -543,10 +497,7 @@ fn parse_u32_ascii(bytes: &[u8]) -> Option<u32> {
     Some(acc)
 }
 
-fn expand_digit_by_digit(
-    digits: &[u8],
-    out: &mut CompactString,
-) -> Result<(), TtsError> using alloc: Alloc<'_> {
+fn expand_digit_by_digit(digits: &[u8], out: &mut CompactString) -> Result<(), TtsError> using alloc: Alloc<'_> {
     for &b in digits {
         if b.is_ascii_digit() {
             let idx = usize::from(b - b'0');
@@ -558,10 +509,7 @@ fn expand_digit_by_digit(
     Ok(())
 }
 
-fn expand_numeric_token(
-    token: &str,
-    out: &mut CompactString,
-) -> Result<bool, TtsError> using alloc: Alloc<'_> {
+fn expand_numeric_token(token: &str, out: &mut CompactString) -> Result<bool, TtsError> using alloc: Alloc<'_> {
     let signless = token.strip_prefix('-');
     let body = signless.unwrap_or(token);
     let number = body.trim_end_matches(|c: char| c.is_ascii_alphabetic());
@@ -639,10 +587,7 @@ fn expand_abbreviation(token: &str) -> Option<&'static str> {
     }
 }
 
-fn push_lowercase_word(
-    word: &str,
-    out: &mut CompactString,
-) -> Result<(), TtsError> using alloc: Alloc<'_> {
+fn push_lowercase_word(word: &str, out: &mut CompactString) -> Result<(), TtsError> using alloc: Alloc<'_> {
     let mut first = true;
     for &b in word.as_bytes() {
         if b.is_ascii_alphabetic() || b == b'\'' {
@@ -664,10 +609,7 @@ fn is_clause_punct(c: char) -> bool {
 // A word can emit no phonemes at all, so the output limit alone cannot bound scanning.
 fn check_input_len(input: &str) -> Result<(), TtsError> {
     if input.len() > MAX_INPUT_BYTES {
-        return Err(TtsError::InputTooLarge {
-            len: input.len(),
-            max: MAX_INPUT_BYTES,
-        });
+        return Err(TtsError::InputTooLarge { len: input.len(), max: MAX_INPUT_BYTES });
     }
     Ok(())
 }
@@ -683,12 +625,9 @@ pub fn normalize_text(input: &str) -> Result<CompactString, TtsError> using allo
     check_input_len(input)?;
     let mut out = LinearGuard::new(CompactString::new(), |s| s.drop_with(alloc));
     for raw in input.split_ascii_whitespace() {
-        let token = raw.trim_start_matches(|c: char| {
-            !c.is_ascii_alphanumeric() && c != '-' && !is_clause_punct(c)
-        });
+        let token = raw.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && !is_clause_punct(c));
         let core_tok = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'');
-        let trailing_punct = token.strip_prefix(core_tok)
-            .and_then(|tail| tail.chars().rfind(|&c| is_clause_punct(c)));
+        let trailing_punct = token.strip_prefix(core_tok).and_then(|tail| tail.chars().rfind(|&c| is_clause_punct(c)));
         if !core_tok.is_empty() {
             if let Some(expanded) = expand_abbreviation(core_tok) {
                 push_word(&mut out, expanded)?;
@@ -838,9 +777,7 @@ const LEXICON: &[(&str, &[PhStress])] = {
         // Audio, DSP, & systems vocabulary
         ("kilohertz", &[p0(K), p1(IH), p0(L), p0(OW), p0(HH), p2(ER), p0(T), p0(S)]),
         ("hertz", &[p0(HH), p1(ER), p0(T), p0(S)]),
-        ("milliseconds", &[
-            p0(M), p1(IH), p0(L), p0(IH), p0(S), p2(EH), p0(K), p0(AH), p0(N), p0(D), p0(Z),
-        ]),
+        ("milliseconds", &[p0(M), p1(IH), p0(L), p0(IH), p0(S), p2(EH), p0(K), p0(AH), p0(N), p0(D), p0(Z)]),
         ("megabytes", &[p0(M), p1(EH), p0(G), p0(AH), p0(B), p2(AY), p0(T), p0(S)]),
         ("gigabytes", &[p0(G), p1(IH), p0(G), p0(AH), p0(B), p2(AY), p0(T), p0(S)]),
         ("kilobytes", &[p0(K), p1(IH), p0(L), p0(OW), p0(B), p2(AY), p0(T), p0(S)]),
@@ -880,10 +817,8 @@ fn lookup_lexicon(word: &str) -> Option<&'static [PhStress]> {
 
 /// Deterministic English grapheme-to-phoneme conversion for a single lowercase word.
 /// Words exceeding [`MAX_INPUT_BYTES`] are rejected before modifying `out`.
-pub fn word_to_phonemes(
-    word: &str,
-    out: &mut CompactVec<(Phoneme, Stress)>,
-) -> Result<(), TtsError> using alloc: Alloc<'_> {
+pub fn word_to_phonemes(word: &str, out: &mut CompactVec<(Phoneme, Stress)>) -> Result<(), TtsError>
+using alloc: Alloc<'_> {
     check_input_len(word)?;
     if word.is_empty() {
         return Ok(());
@@ -891,10 +826,7 @@ pub fn word_to_phonemes(
     if let Some(entries) = lookup_lexicon(word) {
         for &PhStress(ph, st) in entries {
             if out.len() >= MAX_PLANNED_PHONEMES {
-                return Err(TtsError::OutputLimitExceeded {
-                    what: "planned_phonemes",
-                    limit: MAX_PLANNED_PHONEMES,
-                });
+                return Err(TtsError::OutputLimitExceeded { what: "planned_phonemes", limit: MAX_PLANNED_PHONEMES });
             }
             out.try_push((ph, st)).map_err(|err| TtsError::Allocation(err.why))?;
         }
@@ -910,10 +842,7 @@ pub fn word_to_phonemes(
 
     let push_ph = |ph: Phoneme, vec: &mut CompactVec<(Phoneme, Stress)>| -> Result<(), TtsError> {
         if vec.len() >= MAX_PLANNED_PHONEMES {
-            return Err(TtsError::OutputLimitExceeded {
-                what: "planned_phonemes",
-                limit: MAX_PLANNED_PHONEMES,
-            });
+            return Err(TtsError::OutputLimitExceeded { what: "planned_phonemes", limit: MAX_PLANNED_PHONEMES });
         }
         vec.try_push((ph, Stress::None)).map_err(|err| TtsError::Allocation(err.why))
     };
@@ -1100,7 +1029,9 @@ pub fn word_to_phonemes(
             b'r' => push_ph(R, out)?,
             b's' => {
                 // Word-final 's' after a voiced phoneme becomes /z/.
-                let voiced_prev = out.as_slice().get(start_idx..)
+                let voiced_prev = out
+                    .as_slice()
+                    .get(start_idx..)
                     .and_then(|phones| phones.last())
                     .is_some_and(|&(prev, _)| prev.is_voiced());
                 let ph = if i + 1 == len && voiced_prev { Z } else { S };
@@ -1148,25 +1079,17 @@ fn scale_duration_frames(base: u16, stress: Stress, phrase_final: bool, speech_r
     u16::try_from(rounded).unwrap_or(2)
 }
 
-fn push_planned(
-    planned: &mut CompactVec<PlannedPhoneme>,
-    item: PlannedPhoneme,
-) -> Result<(), TtsError> using alloc: Alloc<'_> {
+fn push_planned(planned: &mut CompactVec<PlannedPhoneme>, item: PlannedPhoneme) -> Result<(), TtsError>
+using alloc: Alloc<'_> {
     if planned.len() >= MAX_PLANNED_PHONEMES {
-        return Err(TtsError::OutputLimitExceeded {
-            what: "planned_phonemes",
-            limit: MAX_PLANNED_PHONEMES,
-        });
+        return Err(TtsError::OutputLimitExceeded { what: "planned_phonemes", limit: MAX_PLANNED_PHONEMES });
     }
     planned.try_push(item).map_err(|err| TtsError::Allocation(err.why))
 }
 
 /// Normalizes `text`, converts to phonemes, and plans `10 ms` prosody frames with natural `F0`
 /// contours.
-pub fn plan_utterance(
-    text: &str,
-    opts: ProsodyOpts,
-) -> Result<UtterancePlan, TtsError> using alloc: Alloc<'_> {
+pub fn plan_utterance(text: &str, opts: ProsodyOpts) -> Result<UtterancePlan, TtsError> using alloc: Alloc<'_> {
     let base_f0 = f32_clamp(opts.base_f0_hz, 60.0, 400.0);
     let pitch_range = f32_clamp(opts.pitch_range, 0.05, 0.70);
     let speech_rate = f32_clamp(opts.speech_rate, 0.5, 2.0);
@@ -1180,14 +1103,17 @@ pub fn plan_utterance(
     let mut tokens = norm.split_ascii_whitespace().peekable();
 
     // Leading brief silence for clean attack.
-    push_planned(&mut planned, PlannedPhoneme {
-        phoneme: Phoneme::Sil,
-        stress: Stress::None,
-        duration_frames: 4,
-        target_f0_hz: 0.0,
-        energy: 0.0,
-        tone: BoundaryTone::Continuation,
-    })?;
+    push_planned(
+        &mut planned,
+        PlannedPhoneme {
+            phoneme: Phoneme::Sil,
+            stress: Stress::None,
+            duration_frames: 4,
+            target_f0_hz: 0.0,
+            energy: 0.0,
+            tone: BoundaryTone::Continuation,
+        },
+    )?;
 
     let mut clause_start_idx = planned.len();
 
@@ -1219,14 +1145,17 @@ pub fn plan_utterance(
                 } else {
                     0.48
                 };
-                push_planned(&mut planned, PlannedPhoneme {
-                    phoneme: ph,
-                    stress: st,
-                    duration_frames: dur,
-                    target_f0_hz: if ph.is_voiced() { base_f0 } else { 0.0 },
-                    energy,
-                    tone: BoundaryTone::StatementFall,
-                })?;
+                push_planned(
+                    &mut planned,
+                    PlannedPhoneme {
+                        phoneme: ph,
+                        stress: st,
+                        duration_frames: dur,
+                        target_f0_hz: if ph.is_voiced() { base_f0 } else { 0.0 },
+                        energy,
+                        tone: BoundaryTone::StatementFall,
+                    },
+                )?;
             }
         }
 
@@ -1240,25 +1169,31 @@ pub fn plan_utterance(
                 tone,
             );
             let pause_frames = scale_duration_frames(pause.frames(), Stress::None, false, speech_rate);
-            push_planned(&mut planned, PlannedPhoneme {
-                phoneme: Phoneme::Sil,
-                stress: Stress::None,
-                duration_frames: pause_frames,
-                target_f0_hz: 0.0,
-                energy: 0.0,
-                tone,
-            })?;
+            push_planned(
+                &mut planned,
+                PlannedPhoneme {
+                    phoneme: Phoneme::Sil,
+                    stress: Stress::None,
+                    duration_frames: pause_frames,
+                    target_f0_hz: 0.0,
+                    energy: 0.0,
+                    tone,
+                },
+            )?;
             clause_start_idx = planned.len();
         } else if tokens.peek().is_some() {
             // Brief inter-word micro-gap for crisp word boundaries.
-            push_planned(&mut planned, PlannedPhoneme {
-                phoneme: Phoneme::Sil,
-                stress: Stress::None,
-                duration_frames: PauseKind::WordGap.frames(),
-                target_f0_hz: 0.0,
-                energy: 0.0,
-                tone: BoundaryTone::Continuation,
-            })?;
+            push_planned(
+                &mut planned,
+                PlannedPhoneme {
+                    phoneme: Phoneme::Sil,
+                    stress: Stress::None,
+                    duration_frames: PauseKind::WordGap.frames(),
+                    target_f0_hz: 0.0,
+                    energy: 0.0,
+                    tone: BoundaryTone::Continuation,
+                },
+            )?;
         }
     }
 
@@ -1276,14 +1211,17 @@ pub fn plan_utterance(
             speech_rate,
             BoundaryTone::StatementFall,
         );
-        push_planned(&mut planned, PlannedPhoneme {
-            phoneme: Phoneme::Sil,
-            stress: Stress::None,
-            duration_frames: 8,
-            target_f0_hz: 0.0,
-            energy: 0.0,
-            tone: BoundaryTone::StatementFall,
-        })?;
+        push_planned(
+            &mut planned,
+            PlannedPhoneme {
+                phoneme: Phoneme::Sil,
+                stress: Stress::None,
+                duration_frames: 8,
+                target_f0_hz: 0.0,
+                energy: 0.0,
+                tone: BoundaryTone::StatementFall,
+            },
+        )?;
     }
 
     // Expand planned phonemes into per-10ms ProsodyFrames.
@@ -1293,24 +1231,13 @@ pub fn plan_utterance(
     let mut previous_pitch = 0.0;
     while let Some(cur) = phones.next() {
         let next = phones.peek().copied().unwrap_or(cur);
-        let prev_f0 = if previous_pitch > 0.0 {
-            previous_pitch
-        } else {
-            cur.target_f0_hz
-        };
+        let prev_f0 = if previous_pitch > 0.0 { previous_pitch } else { cur.target_f0_hz };
         previous_pitch = cur.target_f0_hz;
-        let next_f0 = if next.target_f0_hz > 0.0 {
-            next.target_f0_hz
-        } else {
-            cur.target_f0_hz
-        };
+        let next_f0 = if next.target_f0_hz > 0.0 { next.target_f0_hz } else { cur.target_f0_hz };
 
         let n_frames = usize::from(cur.duration_frames.max(1));
         if frames.len().saturating_add(n_frames) > MAX_PROSODY_FRAMES {
-            return Err(TtsError::OutputLimitExceeded {
-                what: "prosody_frames",
-                limit: MAX_PROSODY_FRAMES,
-            });
+            return Err(TtsError::OutputLimitExceeded { what: "prosody_frames", limit: MAX_PROSODY_FRAMES });
         }
         let denom = u32_to_f32(u32::from(cur.duration_frames.max(1)));
 
@@ -1340,16 +1267,18 @@ pub fn plan_utterance(
                 0.0
             };
 
-            frames.try_push(ProsodyFrame {
-                phoneme: cur.phoneme,
-                next_phoneme: next.phoneme,
-                progress,
-                coart_blend,
-                f0_hz,
-                energy: cur.energy,
-                stress: cur.stress,
-                tone: cur.tone,
-            }).map_err(|err| TtsError::Allocation(err.why))?;
+            frames
+                .try_push(ProsodyFrame {
+                    phoneme: cur.phoneme,
+                    next_phoneme: next.phoneme,
+                    progress,
+                    coart_blend,
+                    f0_hz,
+                    energy: cur.energy,
+                    stress: cur.stress,
+                    tone: cur.tone,
+                })
+                .map_err(|err| TtsError::Allocation(err.why))?;
         }
     }
 
@@ -1381,12 +1310,7 @@ fn shape_clause_intonation(
     for (i, item) in clause.iter_mut().enumerate() {
         item.tone = tone;
         if Some(i) == last_vowel {
-            item.duration_frames = scale_duration_frames(
-                item.phoneme.base_frames(),
-                item.stress,
-                true,
-                speech_rate,
-            );
+            item.duration_frames = scale_duration_frames(item.phoneme.base_frames(), item.stress, true, speech_rate);
         }
         if !item.phoneme.is_voiced() {
             item.target_f0_hz = 0.0;

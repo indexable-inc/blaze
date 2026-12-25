@@ -15,8 +15,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use crate::ast::{
-    CallArgs, ChainOp, CompareOp, Expr, ExprKind, JoinKind, Name, ResultColumn, Statement,
-    TableRef, UnaryOp,
+    CallArgs, ChainOp, CompareOp, Expr, ExprKind, JoinKind, Name, ResultColumn, Statement, TableRef, UnaryOp,
 };
 use crate::desc::Storage;
 use crate::lex::{BLOB_OPEN, Keyword, keyword, keyword_text};
@@ -191,10 +190,7 @@ impl<W: fmt::Write> Printer<'_, W> {
             }
             Statement::Insert(insert) => {
                 // An `insert` names one column or more and has one row or more, none empty.
-                if insert.columns.is_empty()
-                    || insert.rows.is_empty()
-                    || insert.rows.iter().any(|row| row.is_empty())
-                {
+                if insert.columns.is_empty() || insert.rows.is_empty() || insert.rows.iter().any(|row| row.is_empty()) {
                     return Err(fmt::Error);
                 }
                 self.lead(Keyword::Insert)?;
@@ -248,11 +244,7 @@ impl<W: fmt::Write> Printer<'_, W> {
     }
 
     /// ` keyword expr`, if there is an `expr`.
-    fn clause<A: Allocator>(
-        &mut self,
-        keyword: Keyword,
-        expr: Option<&Expr<'_, A>>,
-    ) -> fmt::Result {
+    fn clause<A: Allocator>(&mut self, keyword: Keyword, expr: Option<&Expr<'_, A>>) -> fmt::Result {
         match expr {
             Some(expr) => {
                 self.pad(keyword)?;
@@ -380,9 +372,7 @@ impl<W: fmt::Write> Printer<'_, W> {
         let below = depth + 1;
         match &expr.kind {
             ExprKind::Null => self.word(Keyword::Null),
-            ExprKind::Boolean(value) => {
-                self.word(if *value { Keyword::True } else { Keyword::False })
-            }
+            ExprKind::Boolean(value) => self.word(if *value { Keyword::True } else { Keyword::False }),
             ExprKind::Integer(value) => write!(self.out, "{value}"),
             ExprKind::Real(value) => {
                 if !value.is_finite() || value.is_sign_negative() {
@@ -539,12 +529,7 @@ impl<W: fmt::Write> Printer<'_, W> {
             }
             ExprKind::Cast {
                 operand,
-                to:
-                    to @ (Storage::Boolean
-                    | Storage::Integer
-                    | Storage::Real
-                    | Storage::Text
-                    | Storage::Blob),
+                to: to @ (Storage::Boolean | Storage::Integer | Storage::Real | Storage::Text | Storage::Blob),
             } => {
                 self.word(Keyword::Cast)?;
                 self.str("(")?;

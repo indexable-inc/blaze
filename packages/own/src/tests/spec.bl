@@ -129,9 +129,11 @@ fn specialized_case_in(tape: &Tape, alloc: &Counting) -> Result<(), Broke> {
     equal("collect_in, the model", &trusted, &counted)?;
 
     // `contains`, `position`, over bytes, signed bytes and bools.
-    let bytes: StdVec<u8> = (0..tape.index(80, "bytes")).map(|_| u8::try_from(tape.below(6, "byte")).unwrap()).collect();
+    let bytes: StdVec<u8> =
+        (0..tape.index(80, "bytes")).map(|_| u8::try_from(tape.below(6, "byte")).unwrap()).collect();
     let needle = u8::try_from(tape.below(7, "needle")).unwrap();
-    let (fast_bytes, plain_bytes) = (Vec::from_slice_in(&bytes, alloc), Vec::from_iter_in(bytes.iter().copied().map(Plain), alloc));
+    let (fast_bytes, plain_bytes) =
+        (Vec::from_slice_in(&bytes, alloc), Vec::from_iter_in(bytes.iter().copied().map(Plain), alloc));
     let signed: StdVec<i8> = bytes.iter().map(|b| i8::try_from(*b).unwrap() - 3).collect();
     let signed_needle = i8::try_from(needle).unwrap() - 3;
     let fast_signed = Vec::from_slice_in(&signed, alloc);

@@ -22,8 +22,8 @@ use blaze_vt::input::key::{EncodeOpts, KeyEvent, OptionAsAlt, Platform};
 use blaze_vt::style::{Color as VtColor, Rgb as VtRgb};
 use blaze_vt::terminal::{DeviceAttributes, Effect, Opts, Terminal, Which};
 
-pub use blaze_vt::input::{key, mouse};
 pub use blaze_vt::input::key::{Action as KeyAction, Key, KittyFlags as KittyKeyFlags, Mods as KeyMods};
+pub use blaze_vt::input::{key, mouse};
 pub use blaze_vt::style::Underline as UnderlineStyle;
 pub use blaze_vt::terminal::{Mode, MouseEvents as MouseTracking, MouseFormat};
 pub use harness_ghostty_config as ghostty_config;
@@ -675,11 +675,7 @@ impl Term {
         }
         let page_row = |r| usize::try_from(top.saturating_add(r)).unwrap_or(0);
         let start = if r0 < -top { (0, 0) } else { (page_row(r0), usize::from(c0)) };
-        let end = if r1 > last {
-            (pages.total() - 1, pages.cols())
-        } else {
-            (page_row(r1), usize::from(c1) + 1)
-        };
+        let end = if r1 > last { (pages.total() - 1, pages.cols()) } else { (page_row(r1), usize::from(c1) + 1) };
         Ok(LinearGuard::new(self.read_text(start, end, true, alloc)?, guard))
     }
 

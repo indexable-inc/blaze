@@ -86,7 +86,14 @@ pub const fn check_literal(raw: &str) {
 }
 
 impl VarName {
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "Arc::from(raw) allocates a fresh immutable Arc<str> and never mutates ambient state")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "Arc::from(raw) allocates a fresh immutable Arc<str> and never mutates ambient state"
+    )]
     #[blaze::limit(block)]
     pub fn new(raw: &str) -> Result<VarName, VarNameError> {
         if let Some(why) = refused(raw) {
@@ -155,7 +162,14 @@ impl<'a> EnvVar<'a> {
     }
 
     /// Converts this validated borrowed name into an owned [`VarName`] without re-validating.
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "Arc::from allocates an immutable Arc<str> for a pre-validated name")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "Arc::from allocates an immutable Arc<str> for a pre-validated name"
+    )]
     #[blaze::limit(block)]
     pub fn to_var_name(&self) -> VarName {
         VarName(Arc::from(self.0))
@@ -227,7 +241,11 @@ pub struct NotAllowed {
 
 impl fmt::Display for NotAllowed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "blaze_env get of {}: this Env was narrowed to other variables (Env::only) and may not read it", self.name)
+        write!(
+            f,
+            "blaze_env get of {}: this Env was narrowed to other variables (Env::only) and may not read it",
+            self.name
+        )
     }
 }
 
@@ -340,8 +358,7 @@ impl Env {
     /// [`Stopped::OutOfMemory`] naming `blaze_env pairs_in` and the bytes asked; nothing is
     /// read from the process here, the world's environment was read when it was made.
     /// The allocator may block. Use [`Env::each_os`] for nonblocking iteration.
-    pub fn pairs_in(&self) -> Result<blaze_own::cap::Vec<(&OsStr, &OsStr)>, Stopped>
-    using alloc: blaze_own::Alloc<'_> {
+    pub fn pairs_in(&self) -> Result<blaze_own::cap::Vec<(&OsStr, &OsStr)>, Stopped> using alloc: blaze_own::Alloc<'_> {
         let count = self.each_os().count();
         let mut pairs = blaze_own::cap::Vec::try_with_capacity(count)
             .map_err(|error| blaze_runtime::mem::scratch_oom(error, "blaze_env pairs_in"))?;
@@ -449,7 +466,8 @@ mod tests {
 
     #[test]
     fn pairs_hand_down_exactly_what_the_env_allows() {
-        let env = env_of(&[("HOME", "/home/b"), ("TOKEN", "secret"), ("LANG", "C")]).only(&[name("HOME"), name("LANG")]);
+        let env =
+            env_of(&[("HOME", "/home/b"), ("TOKEN", "secret"), ("LANG", "C")]).only(&[name("HOME"), name("LANG")]);
         let h = blaze_own::testing::heap();
         let result = with alloc = h.alloc() { env.pairs_in() };
         let pairs = match result {
@@ -520,9 +538,9 @@ enum Plant {
 }
 
 #[cfg(test)]
-mod narrowing;
-#[cfg(test)]
 mod names;
+#[cfg(test)]
+mod narrowing;
 
 #[test]
 fn an_env_says_not_allowed_apart_from_not_set() {

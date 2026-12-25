@@ -91,11 +91,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::FIT, h: Sizing::fixed(badge_h) })
         .set(Padding { l: 0.0, r: 0.0, t: 0.0, b: 0.0 });
-    badge
-        .child("code")
-        .is_a(ui_line)
-        .set(tone_error)
-        .set(TextStyle { size: size_badge, line: line_badge, role: 0, bold: 1, ..TextStyle::default() });
+    badge.child("code").is_a(ui_line).set(tone_error).set(TextStyle {
+        size: size_badge,
+        line: line_badge,
+        role: 0,
+        bold: 1,
+        ..TextStyle::default()
+    });
 
     // hn::DeviceRow
     let device_row = w
@@ -132,11 +134,14 @@ pub fn build(w: WorldRef<'_>) {
             ..Vector::default()
         })
         .set(Tooltip { text: ScriptString::from("Local machine \u{B7} connected to the daemon on this computer") });
-    device_row
-        .child("name")
-        .is_a(ui_lead)
-        .is_a(faint)
-        .set(TextStyle { size: size_label, line: 14.0, role: 0, bold: 1, weight: weight_label, ..TextStyle::default() });
+    device_row.child("name").is_a(ui_lead).is_a(faint).set(TextStyle {
+        size: size_label,
+        line: 14.0,
+        role: 0,
+        bold: 1,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
     device_row.child("spacer").is_a(ui_spacer);
     device_row
         .child("count")
@@ -180,19 +185,33 @@ pub fn build(w: WorldRef<'_>) {
         .set(Edge { dark: tone_line_strong.dark, light: tone_line_strong.light })
         .set(Shape { radius: menu_radius, n: 4.0, border: 1.0, feather: 0.0 })
         .set(Side { edge: Opens::Bottom, dx: tooltip_offset, dy: tooltip_offset, align: Align::Start })
-        .set(Flex { axis: FlexAxis::Column, gap: tooltip_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size { w: Sizing { kind: harness_native_ui_layout_api::SizeKind::Fit, value: 0.0, min: 0.0, max: tooltip_max_w }, h: Sizing::FIT })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: tooltip_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
+        .set(Size {
+            w: Sizing { kind: harness_native_ui_layout_api::SizeKind::Fit, value: 0.0, min: 0.0, max: tooltip_max_w },
+            h: Sizing::FIT,
+        })
         .set(Padding { l: tooltip_pad_x, r: tooltip_pad_x, t: tooltip_pad_y, b: tooltip_pad_y });
-    hover_help
-        .child("title")
-        .is_a(ui_words)
-        .is_a(strong)
-        .set(TextStyle { size: size_body, line: line_menu, role: 0, bold: 1, weight: weight_label, ..TextStyle::default() });
-    hover_help
-        .child("detail")
-        .is_a(ui_words)
-        .is_a(muted)
-        .set(TextStyle { size: size_menu_meta, line: line_menu, role: 0, bold: 0, ..TextStyle::default() });
+    hover_help.child("title").is_a(ui_words).is_a(strong).set(TextStyle {
+        size: size_body,
+        line: line_menu,
+        role: 0,
+        bold: 1,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
+    hover_help.child("detail").is_a(ui_words).is_a(muted).set(TextStyle {
+        size: size_menu_meta,
+        line: line_menu,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     // hn::ChatBarControl
     w.prefab("hn::ChatBarControl")
@@ -207,11 +226,14 @@ pub fn build(w: WorldRef<'_>) {
         .set(Padding { l: chat_pick_pad_x, r: chat_pick_pad_x, t: 0.0, b: 0.0 });
 
     // hn::ChatBarWord
-    w.prefab("hn::ChatBarWord")
-        .is_a(ui_line)
-        .set(tone_ink_muted)
-        .set(FixedSize { h: true, v: false })
-        .set(TextStyle { size: size_chrome, line: line_chrome, role: 0, bold: 0, weight: weight_row, ..TextStyle::default() });
+    w.prefab("hn::ChatBarWord").is_a(ui_line).set(tone_ink_muted).set(FixedSize { h: true, v: false }).set(TextStyle {
+        size: size_chrome,
+        line: line_chrome,
+        role: 0,
+        bold: 0,
+        weight: weight_row,
+        ..TextStyle::default()
+    });
 
     // hn::ChatSendLook
     let send_look = w
@@ -252,10 +274,7 @@ pub fn build(w: WorldRef<'_>) {
         });
 
     // hn::ChatSendOff
-    let chat_send_off = w
-        .prefab("hn::ChatSendOff")
-        .is_a(send_look)
-        .set(tone_wash);
+    let chat_send_off = w.prefab("hn::ChatSendOff").is_a(send_look).set(tone_wash);
     chat_send_off
         .child("arrow")
         .is_a(ui_node)

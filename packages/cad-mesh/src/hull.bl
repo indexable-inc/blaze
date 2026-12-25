@@ -185,7 +185,12 @@ const _: () = assert!(core::mem::size_of::<PlaneRange>() == 64);
 
 impl PlaneRange {
     fn build(
-        nodes: &mut V<'_, Self>, faces: &[Face], start: u32, end: u32, depth: u32, invalid: HullError,
+        nodes: &mut V<'_, Self>,
+        faces: &[Face],
+        start: u32,
+        end: u32,
+        depth: u32,
+        invalid: HullError,
     ) -> Result<(), HullError> {
         let root = nodes.len();
         let group = faces.get(at(start)..at(end)).ok_or(invalid)?;
@@ -537,7 +542,12 @@ fn simplex(st: &State<'_, '_>, n: u32) -> Result<[u32; 4], HullError> {
 
 /// The neighbours of `faces[ids]` among themselves, by matching each directed edge with its
 /// reverse.
-fn link(faces: &mut V<'_, Face>, ids: core::ops::Range<u32>, s: Alloc<'_>, invalid: HullError) -> Result<(), HullError> {
+fn link(
+    faces: &mut V<'_, Face>,
+    ids: core::ops::Range<u32>,
+    s: Alloc<'_>,
+    invalid: HullError,
+) -> Result<(), HullError> {
     let mut edges: V<'_, (u32, u32, u32, u32)> = V::new_in(s);
     for f in ids {
         let [a, b, c] = faces.as_slice().get(at(f)).ok_or(invalid)?.v;

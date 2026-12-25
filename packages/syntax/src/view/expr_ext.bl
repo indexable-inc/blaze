@@ -4,17 +4,17 @@
 use crate::{
     SyntaxError,
     SyntaxKind::{
-        self, BYTE, BYTE_STRING, CHAR, C_STRING, FALSE_KW, FLOAT_NUMBER, F_STRING, INT_NUMBER,
-        RECORD_EXPR_FIELD_LIST, REGEX_STRING, STRING, TRUE_KW,
+        self, BYTE, BYTE_STRING, C_STRING, CHAR, F_STRING, FALSE_KW, FLOAT_NUMBER, INT_NUMBER, RECORD_EXPR_FIELD_LIST,
+        REGEX_STRING, STRING, TRUE_KW,
     },
     ast::expr_ext::{
-        binary_details, first_two, is_block_like, is_full_range, leading_token,
-        range_details, standalone_block, unary_op,
+        binary_details, first_two, is_block_like, is_full_range, leading_token, range_details, standalone_block,
+        unary_op,
     },
     ast::node_ext::{block_head, second_or_first},
     view::{
-        self as ast, AstChildren, AstNode, BinaryOp, HasArgList, HasAttrs, Node,
-        RangeItem, RangeOp, Token, UnaryOp, support,
+        self as ast, AstChildren, AstNode, BinaryOp, HasArgList, HasAttrs, Node, RangeItem, RangeOp, Token, UnaryOp,
+        support,
     },
 };
 
@@ -164,18 +164,12 @@ impl<'t> RangeItem<'t> for ast::RangeExpr<'t> {
 
     fn start(&self) -> Option<ast::Expr<'t>> {
         let op_ix = self.op_details()?.0;
-        self.syntax
-            .children_with_tokens()
-            .take(op_ix)
-            .find_map(|it| ast::Expr::cast(it.into_node()?))
+        self.syntax.children_with_tokens().take(op_ix).find_map(|it| ast::Expr::cast(it.into_node()?))
     }
 
     fn end(&self) -> Option<ast::Expr<'t>> {
         let op_ix = self.op_details()?.0;
-        self.syntax
-            .children_with_tokens()
-            .skip(op_ix + 1)
-            .find_map(|it| ast::Expr::cast(it.into_node()?))
+        self.syntax.children_with_tokens().skip(op_ix + 1).find_map(|it| ast::Expr::cast(it.into_node()?))
     }
 
     fn op_token(&self) -> Option<Token<'t>> {
@@ -213,8 +207,7 @@ pub enum ArrayExprKind<'t> {
 impl<'t> ast::ArrayExpr<'t> {
     pub fn kind(self) -> ArrayExprKind<'t> {
         if self.semicolon_token().is_some() {
-            let (initializer, repeat) =
-                first_two::<ast::Expr<'t>>(support::children::<ast::Expr<'t>>(self.syntax));
+            let (initializer, repeat) = first_two::<ast::Expr<'t>>(support::children::<ast::Expr<'t>>(self.syntax));
             ArrayExprKind::Repeat { initializer, repeat }
         } else {
             ArrayExprKind::ElementList(support::children(self.syntax))
@@ -291,11 +284,7 @@ impl<'t> ast::Literal<'t> {
 pub enum BlockModifier<'t> {
     Async(Token<'t>),
     Unsafe(Token<'t>),
-    Try {
-        try_token: Token<'t>,
-        bikeshed_token: Option<Token<'t>>,
-        result_type: Option<ast::Type<'t>>,
-    },
+    Try { try_token: Token<'t>, bikeshed_token: Option<Token<'t>>, result_type: Option<ast::Type<'t>> },
     Const(Token<'t>),
     AsyncGen(Token<'t>),
     Gen(Token<'t>),
@@ -318,13 +307,10 @@ impl<'t> ast::BlockExpr<'t> {
     pub fn modifier(self) -> Option<BlockModifier<'t>> {
         let async_token = self.async_token();
         if let Some(token) = self.gen_token() {
-            return Some(if async_token.is_some() {
-                BlockModifier::AsyncGen(token)
-            } else {
-                BlockModifier::Gen(token)
-            });
+            return Some(if async_token.is_some() { BlockModifier::AsyncGen(token) } else { BlockModifier::Gen(token) });
         }
-        async_token.map(BlockModifier::Async)
+        async_token
+            .map(BlockModifier::Async)
             .or_else(|| self.unsafe_token().map(BlockModifier::Unsafe))
             .or_else(|| {
                 let modifier = self.try_block_modifier()?;
@@ -346,12 +332,7 @@ impl<'t> ast::BlockExpr<'t> {
     /// const FOO: () = { stand_alone };
     /// ```
     pub fn is_standalone(self) -> bool {
-        standalone_block(
-            &self.syntax,
-            self.syntax.parent(),
-            |node| node.kind(),
-            |node| node.children(),
-        )
+        standalone_block(&self.syntax, self.syntax.parent(), |node| node.kind(), |node| node.children())
     }
 }
 
@@ -404,8 +385,7 @@ impl<'t> AstNode<'t> for CallableExpr<'t> {
 
 impl<'t> ast::MacroDef<'t> {
     pub fn args(self) -> Option<ast::TokenTree<'t>> {
-        let (first, second) =
-            first_two::<ast::TokenTree<'t>>(support::children::<ast::TokenTree<'t>>(self.syntax));
+        let (first, second) = first_two::<ast::TokenTree<'t>>(support::children::<ast::TokenTree<'t>>(self.syntax));
         second.and(first)
     }
 

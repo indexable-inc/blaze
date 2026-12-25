@@ -20,8 +20,10 @@
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 
 // A failed push returns the still-owned element, outside the guarded vector.
-fn push_owned<'a, T: DropWith<Alloc<'a>>>(out: &mut Vec<T>, #[blaze::consumes] move value: T) -> Result<(), AllocFailure>
-using alloc: Alloc<'a> {
+fn push_owned<'a, T: DropWith<Alloc<'a>>>(
+    out: &mut Vec<T>,
+    #[blaze::consumes] move value: T,
+) -> Result<(), AllocFailure> using alloc: Alloc<'a> {
     out.try_push(move value).map_err(|refused| {
         refused.value.drop_with(alloc);
         refused.why
@@ -38,12 +40,9 @@ pub mod tokenizer;
 mod tests;
 
 pub use crate::dom::{
-    Attr, ColorScheme, Document, HtmlLimits, Node, NodeId, NodeKind, PictureChoice, Tag,
-    TextAlign, parse_html,
+    Attr, ColorScheme, Document, HtmlLimits, Node, NodeId, NodeKind, PictureChoice, Tag, TextAlign, parse_html,
 };
 pub use crate::entities::decode_entities;
 pub use crate::href::safe_href;
-pub use crate::render::{
-    InlineStyle, RenderBlock, RenderSpan, RenderTable, render_document, render_html,
-};
+pub use crate::render::{InlineStyle, RenderBlock, RenderSpan, RenderTable, render_document, render_html};
 pub use crate::tokenizer::{RawAttr, Token, Tokenizer};

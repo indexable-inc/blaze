@@ -8,8 +8,8 @@ use blaze_lir::polyhedral::{AffineBoundsProof, AffineIndependenceProof, Permutab
 
 use crate::layout::{BankConflict, ConflictFreeProof, CuteLayout, Swizzle};
 use crate::schedule::{
-    BoundKernel, LateConfig, LoopCursor, LoopNest, RewriteError, Schedule, ScheduleError,
-    TargetModel, VerifiedSchedule, bind_config, verify_schedule,
+    BoundKernel, LateConfig, LoopCursor, LoopNest, RewriteError, Schedule, ScheduleError, TargetModel,
+    VerifiedSchedule, bind_config, verify_schedule,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,10 +95,7 @@ impl TileProofKind {
             }
             Self::Permutable(proof) => {
                 if !proof.covers(first, second) {
-                    return Err(PolyhedralBridgeError::BandNotPermutable {
-                        outer: first,
-                        inner: second,
-                    });
+                    return Err(PolyhedralBridgeError::BandNotPermutable { outer: first, inner: second });
                 }
             }
         }
@@ -177,8 +174,7 @@ impl ProvenTilePlan {
         &self,
         graph: &crate::mugraph::MuGraph,
         budget: crate::mugraph::SuperoptBudget,
-    ) -> Result<crate::mugraph::VerifiedMuGraph, crate::mugraph::MuGraphError>
-    using alloc: blaze_own::Alloc<'_> {
+    ) -> Result<crate::mugraph::VerifiedMuGraph, crate::mugraph::MuGraphError> using alloc: blaze_own::Alloc<'_> {
         crate::mugraph::superoptimize_mugraph_with_tile(
             graph,
             &self.target,
@@ -197,19 +193,14 @@ pub fn apply_independence_proof_to_nest(
     proof: &AffineIndependenceProof,
 ) -> Result<(), PolyhedralBridgeError> {
     if nest.num_loops != proof.depth() {
-        return Err(PolyhedralBridgeError::DepthMismatch {
-            expected: nest.num_loops,
-            actual: proof.depth(),
-        });
+        return Err(PolyhedralBridgeError::DepthMismatch { expected: nest.num_loops, actual: proof.depth() });
     }
     let active = nest
         .loops
         .get_mut(..usize::from(nest.num_loops))
         .ok_or(PolyhedralBridgeError::Rewrite(RewriteError::TooManyLoops))?;
     if let Some((missing, _)) = (0..nest.num_loops).zip(active.iter()).find(|(_, slot)| slot.is_none()) {
-        return Err(PolyhedralBridgeError::Rewrite(RewriteError::InvalidCursor(LoopCursor(
-            missing,
-        ))));
+        return Err(PolyhedralBridgeError::Rewrite(RewriteError::InvalidCursor(LoopCursor(missing))));
     }
     for (level, axis) in (0..nest.num_loops).zip(active.iter_mut().flatten()) {
         if proof.is_level_independent(level) {
@@ -254,12 +245,10 @@ fn tile_plan(
         }));
     }
     let banks = target.bank_config();
-    let tile_a_conflict_free = tile_a_layout
-        .check_bank_conflicts(schedule.elem_bytes, banks)
-        .map_err(PolyhedralBridgeError::BankConflict)?;
-    let tile_b_conflict_free = tile_b_layout
-        .check_bank_conflicts(schedule.elem_bytes, banks)
-        .map_err(PolyhedralBridgeError::BankConflict)?;
+    let tile_a_conflict_free =
+        tile_a_layout.check_bank_conflicts(schedule.elem_bytes, banks).map_err(PolyhedralBridgeError::BankConflict)?;
+    let tile_b_conflict_free =
+        tile_b_layout.check_bank_conflicts(schedule.elem_bytes, banks).map_err(PolyhedralBridgeError::BankConflict)?;
     Ok(ProvenTilePlan {
         verified_schedule,
         tile_a_layout,
@@ -307,20 +296,14 @@ pub fn attach_bounds_proofs(
     bounds: &[AffineBoundsProof],
 ) -> Result<ProvenTilePlan, PolyhedralBridgeError> {
     if bounds.len() > usize::from(MAX_BOUNDS_PROOFS) {
-        return Err(PolyhedralBridgeError::TooManyBoundsProofs {
-            max: MAX_BOUNDS_PROOFS,
-            actual: bounds.len(),
-        });
+        return Err(PolyhedralBridgeError::TooManyBoundsProofs { max: MAX_BOUNDS_PROOFS, actual: bounds.len() });
     }
     let expected = plan.tile_proof.depth();
     plan.bounds_proofs.fill(None);
     plan.bounds_count = 0;
     for (slot, &proof) in plan.bounds_proofs.iter_mut().zip(bounds) {
         if proof.depth() != expected {
-            return Err(PolyhedralBridgeError::BoundsDepthMismatch {
-                expected,
-                actual: proof.depth(),
-            });
+            return Err(PolyhedralBridgeError::BoundsDepthMismatch { expected, actual: proof.depth() });
         }
         *slot = Some(proof);
         plan.bounds_count += 1;
@@ -343,8 +326,7 @@ pub fn bind_proven_tile_nest(
     }
     let tile_proof = TileProofKind::Independent(*proof);
     tile_proof.validate(tiled_axes)?;
-    let bound = bind_config(&updated, LateConfig::from_schedule(schedule), target)
-        .map_err(schedule_error)?;
+    let bound = bind_config(&updated, LateConfig::from_schedule(schedule), target).map_err(schedule_error)?;
     let plan = tile_plan(bound.verified(), target, tile_proof, tiled_axes)?;
     *nest = updated;
     Ok((plan, bound))
@@ -355,12 +337,12 @@ mod tests {
         PolyhedralBridgeError, TileProofKind, attach_bounds_proofs, bind_proven_tile_nest,
         prove_permutable_tiled_schedule, prove_tiled_schedule,
     };
-    use alloc::boxed::Box;
     use crate::layout::{CuteLayout, Swizzle};
     use crate::schedule::{LoopAxis, LoopCursor, LoopNest, OptGoal, Schedule, ScheduleError, TargetModel};
+    use alloc::boxed::Box;
     use blaze_lir::polyhedral::{
-        AffineAccess, AffineExpr, LoopDomain, PolyhedralError, prove_bounds_in_range,
-        prove_level_independence, prove_loop_independence, prove_permutable_band,
+        AffineAccess, AffineExpr, LoopDomain, PolyhedralError, prove_bounds_in_range, prove_level_independence,
+        prove_loop_independence, prove_permutable_band,
     };
 
     fn rectangular_domain(depth: u8, extent: i64) -> Result<LoopDomain, PolyhedralError> {
@@ -418,9 +400,7 @@ mod tests {
         let stats = optimized.stats();
         let cert = optimized.cert();
         let fused = optimized.graph();
-        let output = fused.output().map(|id| {
-            (fused.ops().get(crate::usize_from_u32(id.0)).copied(), fused.layout(id))
-        });
+        let output = fused.output().map(|id| (fused.ops().get(crate::usize_from_u32(id.0)).copied(), fused.layout(id)));
         optimized.drop_with(alloc);
 
         assert_eq!(actual_target, target);
@@ -484,11 +464,9 @@ mod tests {
         let len = AffineExpr::constant(32);
         let bounds = with alloc = alloc { prove_bounds_in_range(&domain, &m, &len) }?;
         let wrong_domain = rectangular_domain(2, 32)?;
-        let wrong_bounds =
-            with alloc = alloc { prove_bounds_in_range(&wrong_domain, &m, &len) }?;
+        let wrong_bounds = with alloc = alloc { prove_bounds_in_range(&wrong_domain, &m, &len) }?;
         for target in [TargetModel::NVIDIA_SM90, TargetModel::APPLE_M4, TargetModel::CPU_NEON_SME] {
-            let (plan, bound) =
-                bind_proven_tile_nest(&mut nest, &proof, &target, configured, [0, 1])?;
+            let (plan, bound) = bind_proven_tile_nest(&mut nest, &proof, &target, configured, [0, 1])?;
             assert_eq!(bound.nest(), &nest);
             assert_eq!(plan.verified_schedule(), bound.verified());
             assert_eq!(bound.verified().prove_polyhedral_tile(&target, proof, [0, 1]), Ok(plan));
@@ -537,17 +515,10 @@ mod tests {
         ));
 
         let cpu = TargetModel { shared_mem_bytes: 896, ..TargetModel::CPU_NEON_SME };
-        let padded = Schedule {
-            tile_m: 12,
-            tile_n: 16,
-            tile_k: 8,
-            ..schedule(Swizzle::xor(6, 0, 1))
-        };
+        let padded = Schedule { tile_m: 12, tile_n: 16, tile_k: 8, ..schedule(Swizzle::xor(6, 0, 1)) };
         // The 96-element A tile needs 128 backing elements with this swizzle.
-        let error = PolyhedralBridgeError::Schedule(ScheduleError::SharedMemExceeded {
-            required: 1024,
-            available: 896,
-        });
+        let error =
+            PolyhedralBridgeError::Schedule(ScheduleError::SharedMemExceeded { required: 1024, available: 896 });
         assert_eq!(prove_tiled_schedule(padded, &cpu, proof, [0, 1]), Err(error));
 
         let mut nest = LoopNest::new();
@@ -576,8 +547,7 @@ mod tests {
         let schedule = schedule(Swizzle::xor(5, 0, 5));
         let all_levels = with alloc = alloc { prove_loop_independence(&domain, &accesses) };
         assert_eq!(all_levels, Err(PolyhedralError::DependenceFound { level: 0 }));
-        let independence =
-            with alloc = alloc { prove_level_independence(&domain, &accesses, 0) }?;
+        let independence = with alloc = alloc { prove_level_independence(&domain, &accesses, 0) }?;
         assert_eq!(
             prove_tiled_schedule(schedule, target, independence, [0, 1]),
             Err(PolyhedralBridgeError::AxisNotIndependent { axis: 0 }),
@@ -596,15 +566,9 @@ mod tests {
         let domain = rectangular_domain(3, 32)?;
         let [i, j, k] = [0, 1, 2].map(AffineExpr::var);
         let accesses = [AffineAccess::write_2d(0, i, j.checked_add(k).ok_or(PolyhedralError::Overflow)?)];
-        let endpoints =
-            with alloc = alloc { prove_level_independence(&domain, &accesses, 0b101) }?;
+        let endpoints = with alloc = alloc { prove_level_independence(&domain, &accesses, 0b101) }?;
         assert_eq!(
-            prove_tiled_schedule(
-                schedule(Swizzle::xor(5, 0, 5)),
-                &TargetModel::NVIDIA_SM90,
-                endpoints,
-                [0, 2],
-            ),
+            prove_tiled_schedule(schedule(Swizzle::xor(5, 0, 5)), &TargetModel::NVIDIA_SM90, endpoints, [0, 2],),
             Err(PolyhedralBridgeError::AxisNotIndependent { axis: 1 }),
         );
         Ok(())

@@ -1,17 +1,17 @@
 //! Object requirements may use the same projection at several binder depths.
 
-use blaze_own::cap::Vec as CapVec;
-use blaze_own::Vec;
-use crate::guarded::guard;
 use crate::assembly::{Cx, EnvId, Goal, Langs, Via};
 use crate::builtin::{Callable, ClosureKind, callable, projection_index, replace_projections};
 use crate::error::{Limit, SolveError, Stop};
 use crate::facts::Ask;
 use crate::fold::Scratch;
+use crate::guarded::guard;
 use crate::readlog::ReadLog;
 use crate::term::{AliasKind, CONST_SLOT, Def, FnPtrHeader, List, Mutbl, Pred, Rigid, Ty, TyKind, TypingMode};
 use crate::testing::{tys::TestTys, world::World};
 use crate::tys::{FnBinder, Tys};
+use blaze_own::Vec;
+use blaze_own::cap::Vec as CapVec;
 
 fn in_context(run: impl FnOnce(&mut Cx<'_, '_, TestTys, World>) -> Result<(), Stop>) -> Result<(), Stop> {
     let alloc = blaze_own::testing::heap().alloc();
@@ -21,10 +21,18 @@ fn in_context(run: impl FnOnce(&mut Cx<'_, '_, TestTys, World>) -> Result<(), St
     };
     let mut added = guard(CapVec::new(), alloc);
     let mut cx = Cx {
-        tys: &mut TestTys::new(), ask: Ask::new(&world), reads: &mut ReadLog::new_in(alloc),
-        added: &mut added.0, deferred: &mut Vec::new_in(alloc),
-        scratch: &mut Scratch::new_in(alloc), langs: &mut Langs::new(),
-        universe: &mut 0, via: Via::None, env: &[], mode: TypingMode::Analysis, alloc,
+        tys: &mut TestTys::new(),
+        ask: Ask::new(&world),
+        reads: &mut ReadLog::new_in(alloc),
+        added: &mut added.0,
+        deferred: &mut Vec::new_in(alloc),
+        scratch: &mut Scratch::new_in(alloc),
+        langs: &mut Langs::new(),
+        universe: &mut 0,
+        via: Via::None,
+        env: &[],
+        mode: TypingMode::Analysis,
+        alloc,
         goal: Goal { env: EnvId(0), pred: Pred::DynCompatible(Def(1)), bound: 0 },
     };
     run(&mut cx)
@@ -101,15 +109,19 @@ fn projection_overflow_leaves_the_fold_reusable() -> Result<(), Stop> {
         let index = projection_index(cx, bounds);
         let mut found = guard(CapVec::new(), cx.alloc);
         let mut ambiguous = false;
-        assert_eq!(replace_projections(cx, ptr, obj, &index, &mut found.0, &mut ambiguous),
-            Err(Stop::Error(SolveError::Limit(Limit::Walk))));
+        assert_eq!(
+            replace_projections(cx, ptr, obj, &index, &mut found.0, &mut ambiguous),
+            Err(Stop::Error(SolveError::Limit(Limit::Walk)))
+        );
         assert!(found.0.is_empty());
         assert_eq!(replace_projections(cx, alias, obj, &index, &mut found.0, &mut ambiguous)?, value);
         let bad = cx.mk(TyKind::ExProj(Def(2), List::EMPTY, len))?;
         let bounds = cx.mk_list(&[bad])?;
         let index = projection_index(cx, bounds);
-        assert!(matches!(replace_projections(cx, alias, obj, &index, &mut found.0, &mut ambiguous),
-            Err(Stop::Error(SolveError::Malformed(_)))));
+        assert!(matches!(
+            replace_projections(cx, alias, obj, &index, &mut found.0, &mut ambiguous),
+            Err(Stop::Error(SolveError::Malformed(_)))
+        ));
         Ok(())
     })
 }
@@ -120,13 +132,14 @@ fn callable_opens_one_shared_slot_for_inputs_and_output() -> Result<(), Stop> {
         let slot = cx.mk(TyKind::Bound(0, 0))?;
         let io = cx.mk_list(&[slot, slot])?;
         let ptr = cx.tys.mk_fn_ptr(io, FnPtrHeader::RUST, FnBinder { bound_vars: 1, effects: None })?;
-        let Callable::Sig(inputs, output) = callable(cx, ptr, ClosureKind::FnOnce)? else { panic!("missing signature") };
+        let Callable::Sig(inputs, output) = callable(cx, ptr, ClosureKind::FnOnce)? else {
+            panic!("missing signature")
+        };
         let TyKind::Tuple(args) = cx.kind(inputs) else { panic!("missing input tuple") };
         assert!(matches!(cx.kind(output), TyKind::Infer(_)));
         assert_eq!(cx.arg(args, 0), output);
         let unbound = cx.tys.mk_fn_ptr(io, FnPtrHeader::RUST, FnBinder::default())?;
-        assert!(matches!(callable(cx, unbound, ClosureKind::FnOnce),
-            Err(Stop::Error(SolveError::Malformed(_)))));
+        assert!(matches!(callable(cx, unbound, ClosureKind::FnOnce), Err(Stop::Error(SolveError::Malformed(_)))));
         Ok(())
     })
 }
@@ -151,8 +164,10 @@ fn callable_and_wf_require_type_operands_and_an_output() -> Result<(), Stop> {
             let mut reads = Vec::new_in(cx.alloc);
             let env = solver.env(cx.tys, &world, &[], &mut reads)?;
             let goal = Goal { env, pred: Pred::WellFormed(ptr), bound: 0 };
-            assert!(matches!(solver.evaluate(cx.tys, &world, TypingMode::Analysis, goal, &mut reads),
-                Err(Stop::Error(SolveError::Malformed(_)))));
+            assert!(matches!(
+                solver.evaluate(cx.tys, &world, TypingMode::Analysis, goal, &mut reads),
+                Err(Stop::Error(SolveError::Malformed(_)))
+            ));
         }
         Ok(())
     })

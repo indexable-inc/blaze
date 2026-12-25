@@ -405,126 +405,141 @@ pub fn audit_dfm_planted(
         ),
         // An interrupted verification says nothing about whether the mesh is watertight.
         Err(Defect::Alloc(error)) => return Err(PrintError::Alloc(error)),
-        Err(d) => (
-            WatertightCheck { severity: DfmSeverity::Fail, watertight: false, components: 0, defect: Some(d) },
-            None,
-        ),
+        Err(d) => {
+            (WatertightCheck { severity: DfmSeverity::Fail, watertight: false, components: 0, defect: Some(d) }, None)
+        }
     };
 
     // Build rotated geometry and shared welded adjacency once in `scratch` (zero stored-allocator structs).
     let layer_h_m = effective_layer_height_m(&opts);
     let plate_tol_m = opts.plate_tolerance.as_m().max(0.0);
 
-    with_tri_geom(&view, rotation, opts.bed_placement, opts.printer, opts.limits.most_wall_samples > 0, scratch, |geom| {
-        // Check 2: Build volume + exclusion zones.
-        let build_volume = if plant.has(DfmPlant::SkipBuildVolume) {
-            BuildVolumeCheck {
-                severity: DfmSeverity::Pass,
-                fits_volume: true,
-                part_size: geom.size_lengths(),
-                build_volume: opts.printer.build_volume,
-                overflow: [Length::ZERO; 3],
-                exclusion_hits: 0,
-                first_exclusion: None,
-            }
-        } else {
-            check_build_volume(&geom, opts.printer)?
-        };
-
-        // Check 3: Overhang angle audit.
-        let overhang = if plant.has(DfmPlant::SkipOverhangs) {
-            OverhangCheck {
-                severity: DfmSeverity::Pass,
-                overhang_faces: 0,
-                severe_overhang_faces: 0,
-                overhang_area: Area::ZERO,
-                total_surface_area: Area::m2(geom.total_area),
-                worst_angle: Angle::ZERO,
-                max_allowed: opts.material.max_overhang,
-                worst_at: [Length::ZERO; 3],
-            }
-        } else {
-            check_overhangs(&geom, opts.material, plate_tol_m)
-        };
-
-        // Shared welded triangle adjacency for Checks 4 and 5.
-        let (floating_islands, bridges) = with_triangle_adjacency(&view, scratch, |adj| {
-            // Check 4: Floating islands detection (Z-layer connectivity).
-            let floating_islands = if plant.has(DfmPlant::SkipFloatingIslands) {
-                FloatingIslandsCheck {
+    with_tri_geom(
+        &view,
+        rotation,
+        opts.bed_placement,
+        opts.printer,
+        opts.limits.most_wall_samples > 0,
+        scratch,
+        |geom| {
+            // Check 2: Build volume + exclusion zones.
+            let build_volume = if plant.has(DfmPlant::SkipBuildVolume) {
+                BuildVolumeCheck {
                     severity: DfmSeverity::Pass,
-                    island_count: 0,
-                    island_faces: 0,
-                    layers_checked: 1,
-                    first_island_z: None,
-                    first_island_at: None,
+                    fits_volume: true,
+                    part_size: geom.size_lengths(),
+                    build_volume: opts.printer.build_volume,
+                    overflow: [Length::ZERO; 3],
+                    exclusion_hits: 0,
+                    first_exclusion: None,
                 }
             } else {
-                check_floating_islands(&geom, &adj, opts.material, layer_h_m, plate_tol_m, opts.limits.most_layers, scratch)?
+                check_build_volume(&geom, opts.printer)?
             };
 
-            // Check 5: Bridge span vs unsupported flat ceiling.
-            let bridges = check_bridges_and_ceilings(&geom, &adj, opts.material, plate_tol_m, scratch)?;
-            Ok((floating_islands, bridges))
-        })?;
+            // Check 3: Overhang angle audit.
+            let overhang = if plant.has(DfmPlant::SkipOverhangs) {
+                OverhangCheck {
+                    severity: DfmSeverity::Pass,
+                    overhang_faces: 0,
+                    severe_overhang_faces: 0,
+                    overhang_area: Area::ZERO,
+                    total_surface_area: Area::m2(geom.total_area),
+                    worst_angle: Angle::ZERO,
+                    max_allowed: opts.material.max_overhang,
+                    worst_at: [Length::ZERO; 3],
+                }
+            } else {
+                check_overhangs(&geom, opts.material, plate_tol_m)
+            };
 
-        // Check 6: Minimum wall thickness (mesh ray cast).
-        let min_wall_res = if plant.has(DfmPlant::SkipMinWall) {
-            MinWallCheck {
-                severity: DfmSeverity::Pass,
-                min_measured_wall: Some(opts.material.min_wall),
-                min_required_wall: opts.material.min_wall,
-                thin_faces: 0,
-                samples_cast: 0,
-                worst_at: None,
-            }
-        } else {
-            check_min_wall_mesh(&geom, opts.material, opts.limits.most_wall_samples)?
-        };
+            // Shared welded triangle adjacency for Checks 4 and 5.
+            let (floating_islands, bridges) = with_triangle_adjacency(&view, scratch, |adj| {
+                // Check 4: Floating islands detection (Z-layer connectivity).
+                let floating_islands = if plant.has(DfmPlant::SkipFloatingIslands) {
+                    FloatingIslandsCheck {
+                        severity: DfmSeverity::Pass,
+                        island_count: 0,
+                        island_faces: 0,
+                        layers_checked: 1,
+                        first_island_z: None,
+                        first_island_at: None,
+                    }
+                } else {
+                    check_floating_islands(
+                        &geom,
+                        &adj,
+                        opts.material,
+                        layer_h_m,
+                        plate_tol_m,
+                        opts.limits.most_layers,
+                        scratch,
+                    )?
+                };
 
-        // Exact polyhedral volume & COM (reusing verified mass_properties when identity + verified).
-        let (solid_vol_m3, com_placed) = compute_volume_and_com(&geom, verified_proof.as_ref(), rotation);
+                // Check 5: Bridge span vs unsupported flat ceiling.
+                let bridges = check_bridges_and_ceilings(&geom, &adj, opts.material, plate_tol_m, scratch)?;
+                Ok((floating_islands, bridges))
+            })?;
 
-        // Check 7: Bed adhesion contact area & COM tip-over stability ratio.
-        let stability = if plant.has(DfmPlant::SkipStability) {
-            validate_com(com_placed, &geom)?;
-            StabilityCheck {
-                severity: DfmSeverity::Pass,
-                bed_contact_area: Area::mm2(100.0),
-                bed_contact_faces: 1,
-                com: vec3_to_lengths(com_placed),
-                com_height: Length::m((com_placed.z - geom.min.z).max(0.0)),
-                support_margin: Length::mm(10.0),
-                com_inside_base: true,
-                tip_over_ratio: 0.5,
-                max_tip_over_ratio: opts.max_tip_over_ratio,
-            }
-        } else {
-            check_stability(&geom, com_placed, &opts, plate_tol_m, scratch)?
-        };
+            // Check 6: Minimum wall thickness (mesh ray cast).
+            let min_wall_res = if plant.has(DfmPlant::SkipMinWall) {
+                MinWallCheck {
+                    severity: DfmSeverity::Pass,
+                    min_measured_wall: Some(opts.material.min_wall),
+                    min_required_wall: opts.material.min_wall,
+                    thin_faces: 0,
+                    samples_cast: 0,
+                    worst_at: None,
+                }
+            } else {
+                check_min_wall_mesh(&geom, opts.material, opts.limits.most_wall_samples)?
+            };
 
-        // Check 8: Multi-part clearance across distinct PartIds in `view`.
-        let required_clearance = opts.min_clearance.unwrap_or(opts.material.recommended_clearance);
-        let clearance = check_clearance_in_mesh(&view, &geom, required_clearance, opts.limits.most_parts, scratch)?;
+            // Exact polyhedral volume & COM (reusing verified mass_properties when identity + verified).
+            let (solid_vol_m3, com_placed) = compute_volume_and_com(&geom, verified_proof.as_ref(), rotation);
 
-        // Check 9: Multi-color AMS filament swaps, purge mass, and print time.
-        let ams = check_ams_estimate(&view, &geom, solid_vol_m3, &opts, layer_h_m, scratch)?;
+            // Check 7: Bed adhesion contact area & COM tip-over stability ratio.
+            let stability = if plant.has(DfmPlant::SkipStability) {
+                validate_com(com_placed, &geom)?;
+                StabilityCheck {
+                    severity: DfmSeverity::Pass,
+                    bed_contact_area: Area::mm2(100.0),
+                    bed_contact_faces: 1,
+                    com: vec3_to_lengths(com_placed),
+                    com_height: Length::m((com_placed.z - geom.min.z).max(0.0)),
+                    support_margin: Length::mm(10.0),
+                    com_inside_base: true,
+                    tip_over_ratio: 0.5,
+                    max_tip_over_ratio: opts.max_tip_over_ratio,
+                }
+            } else {
+                check_stability(&geom, com_placed, &opts, plate_tol_m, scratch)?
+            };
 
-        let mut report = DfmReport {
-            overall: DfmSeverity::Pass,
-            watertight,
-            build_volume,
-            overhang,
-            floating_islands,
-            bridges,
-            min_wall: min_wall_res,
-            stability,
-            clearance,
-            ams,
-        };
-        report.overall = report.severities().into_iter().fold(DfmSeverity::Pass, DfmSeverity::combine);
-        Ok(report)
-    })
+            // Check 8: Multi-part clearance across distinct PartIds in `view`.
+            let required_clearance = opts.min_clearance.unwrap_or(opts.material.recommended_clearance);
+            let clearance = check_clearance_in_mesh(&view, &geom, required_clearance, opts.limits.most_parts, scratch)?;
+
+            // Check 9: Multi-color AMS filament swaps, purge mass, and print time.
+            let ams = check_ams_estimate(&view, &geom, solid_vol_m3, &opts, layer_h_m, scratch)?;
+
+            let mut report = DfmReport {
+                overall: DfmSeverity::Pass,
+                watertight,
+                build_volume,
+                overhang,
+                floating_islands,
+                bridges,
+                min_wall: min_wall_res,
+                stability,
+                clearance,
+                ams,
+            };
+            report.overall = report.severities().into_iter().fold(DfmSeverity::Pass, DfmSeverity::combine);
+            Ok(report)
+        },
+    )
 }
 
 /// Multi-mesh assembly clearance check across independent meshes `meshes`.
@@ -568,17 +583,27 @@ pub fn audit_assembly_dfm(
         }
         push(scratch, &mut groups, (len_u32(i), start..order.len()))?;
     }
-    pair_clearance(req, &groups, &mut order, |id, t| {
-        let mesh = meshes.get(idx(id)).ok_or(PrintError::Argument {
-            function: "audit_assembly_dfm", arg: "part", accepted: "an assembly mesh index",
-        })?;
-        mesh_corners(mesh, t)
-    }, scratch)
+    pair_clearance(
+        req,
+        &groups,
+        &mut order,
+        |id, t| {
+            let mesh = meshes.get(idx(id)).ok_or(PrintError::Argument {
+                function: "audit_assembly_dfm",
+                arg: "part",
+                accepted: "an assembly mesh index",
+            })?;
+            mesh_corners(mesh, t)
+        },
+        scratch,
+    )
 }
 
 pub(crate) fn mesh_corners(view: &MeshView<'_>, t: u32) -> Result<[Vec3; 3], PrintError> {
     let points = view.get_corners(TriId(t)).ok_or(PrintError::Argument {
-        function: "mesh_corners", arg: "triangle", accepted: "a triangle index in the supplied mesh",
+        function: "mesh_corners",
+        arg: "triangle",
+        accepted: "a triangle index in the supplied mesh",
     })?;
     Ok(points.map(mesh_point))
 }
@@ -614,11 +639,7 @@ fn pair_clearance(
     let pairs = u64::from(n) * u64::from(n.saturating_sub(1)) / 2;
     let mut check = empty_clearance(n, req);
     let Ok(pair_count) = u32::try_from(pairs) else {
-        return Err(PrintError::LimitExceeded {
-            what: "clearance part pairs",
-            got: pairs,
-            most: u64::from(u32::MAX),
-        });
+        return Err(PrintError::LimitExceeded { what: "clearance part pairs", got: pairs, most: u64::from(u32::MAX) });
     };
     check.part_pairs_checked = pair_count;
 
@@ -693,11 +714,7 @@ pub fn audit_min_wall_sdf<K: Ex + AtLeastInside>(
     material: &MaterialProfile,
     scratch: Alloc<'_>,
 ) -> Result<MinWallCheck, PrintError> {
-    let checked = min_wall(
-        graph,
-        part,
-        MinWallOpts { wall: material.min_wall, scratch, .. },
-    )?;
+    let checked = min_wall(graph, part, MinWallOpts { wall: material.min_wall, scratch, .. })?;
     let samples = checked.samples.saturate::<u32>();
     match checked.verdict {
         Verdict::Pass => Ok(MinWallCheck {
@@ -743,11 +760,7 @@ pub fn audit_clearance_assembly_sdf(
     }
     let n = len_u32(parts.len());
     let pairs = n * n.saturating_sub(1) / 2;
-    let checked = no_interference_assembly(
-        graph,
-        parts,
-        InterferenceOpts { clearance, scratch, .. },
-    )?;
+    let checked = no_interference_assembly(graph, parts, InterferenceOpts { clearance, scratch, .. })?;
     match checked.verdict {
         Verdict::Pass => Ok(ClearanceCheck {
             severity: DfmSeverity::Pass,
@@ -864,7 +877,11 @@ fn canon_f32_bits(x: f32) -> u32 {
     if x == 0.0 { 0.0f32.to_bits() } else { x.to_bits() }
 }
 
-pub(crate) fn validate_opts(fn_name: &'static str, view: &MeshView<'_>, opts: &DfmOpts<'_, '_>) -> Result<(), PrintError> {
+pub(crate) fn validate_opts(
+    fn_name: &'static str,
+    view: &MeshView<'_>,
+    opts: &DfmOpts<'_, '_>,
+) -> Result<(), PrintError> {
     let tris = view.triangle_count();
     if tris == 0 {
         return Err(PrintError::EmptyMesh { function: fn_name });
@@ -886,7 +903,8 @@ pub(crate) fn validate_opts(fn_name: &'static str, view: &MeshView<'_>, opts: &D
         });
     }
     crate::profiles::validate_profiles(opts.printer, opts.material)?;
-    if opts.plate_tolerance.as_m() < 0.0 || opts.min_clearance.is_some_and(|v| v.as_m() < 0.0)
+    if opts.plate_tolerance.as_m() < 0.0
+        || opts.min_clearance.is_some_and(|v| v.as_m() < 0.0)
         || opts.limits.most_layers == 0
     {
         return Err(PrintError::Argument {
@@ -896,10 +914,17 @@ pub(crate) fn validate_opts(fn_name: &'static str, view: &MeshView<'_>, opts: &D
         });
     }
     // 4 * sqrt(3) * 1e9 m fits i64 nanometres, even for doubled bridge spans.
-    if !view.triangles().iter().flatten().all(|&i| {
-        view.positions().get(idx(i)).is_some_and(|p| p.iter().all(|v| v.abs() <= 1e9))
-    }) {
-        return Err(PrintError::Argument { function: fn_name, arg: "positions", accepted: "finite coordinates within ±1e9 m" });
+    if !view
+        .triangles()
+        .iter()
+        .flatten()
+        .all(|&i| view.positions().get(idx(i)).is_some_and(|p| p.iter().all(|v| v.abs() <= 1e9)))
+    {
+        return Err(PrintError::Argument {
+            function: fn_name,
+            arg: "positions",
+            accepted: "finite coordinates within ±1e9 m",
+        });
     }
     if opts.printer.exclusion_zones.len() > idx(u32::MAX / tris) {
         return Err(PrintError::LimitExceeded {
@@ -910,11 +935,7 @@ pub(crate) fn validate_opts(fn_name: &'static str, view: &MeshView<'_>, opts: &D
     }
     if let Some(lh) = opts.layer_height {
         if !lh.is_positive() {
-            return Err(PrintError::Argument {
-                function: fn_name,
-                arg: "layer_height",
-                accepted: "a positive Length",
-            });
+            return Err(PrintError::Argument { function: fn_name, arg: "layer_height", accepted: "a positive Length" });
         }
     }
     if !(opts.infill_fraction.is_finite() && opts.infill_fraction >= 0.0 && opts.infill_fraction <= 1.0) {
@@ -926,7 +947,9 @@ pub(crate) fn validate_opts(fn_name: &'static str, view: &MeshView<'_>, opts: &D
     }
     if opts.min_bed_contact_area.is_some_and(|area| !(area.as_mm2().is_finite() && area.as_mm2() > 0.0)) {
         return Err(PrintError::Argument {
-            function: fn_name, arg: "min_bed_contact_area", accepted: "a positive finite area",
+            function: fn_name,
+            arg: "min_bed_contact_area",
+            accepted: "a positive finite area",
         });
     }
     if !(opts.max_tip_over_ratio.is_finite() && opts.max_tip_over_ratio > 0.0) {
@@ -949,8 +972,10 @@ pub(crate) fn validate_rotation(rotation: Mat3) -> Result<(), PrintError> {
     let x = rotation.row(0);
     let y = rotation.row(1);
     let z = rotation.row(2);
-    if (x.dot(x) - 1.0).abs() <= 1e-6 && (y.dot(y) - 1.0).abs() <= 1e-6
-        && x.dot(y).abs() <= 1e-6 && (x.cross(y) - z).length() <= 1e-6
+    if (x.dot(x) - 1.0).abs() <= 1e-6
+        && (y.dot(y) - 1.0).abs() <= 1e-6
+        && x.dot(y).abs() <= 1e-6
+        && (x.cross(y) - z).length() <= 1e-6
     {
         Ok(())
     } else {
@@ -1079,14 +1104,7 @@ pub(crate) fn with_triangle_adjacency<R>(
 
     let mut keys = work_vec::<PosKey>(vcount, scratch)?;
     for (i, p) in view.positions().iter().enumerate() {
-        push(
-            scratch,
-            &mut keys,
-            PosKey {
-                bits: p.map(canon_f32_bits),
-                vert: len_u32(i),
-            },
-        )?;
+        push(scratch, &mut keys, PosKey { bits: p.map(canon_f32_bits), vert: len_u32(i) })?;
     }
     keys.sort_unstable_by(|a, b| a.bits.cmp(&b.bits).then(a.vert.cmp(&b.vert)));
 
@@ -1145,7 +1163,11 @@ pub(crate) fn with_triangle_adjacency<R>(
             let add_each = len_u32(run - 1);
             entries += u64::from(len_u32(run)) * u64::from(add_each);
             if entries > max_entries {
-                return Err(PrintError::LimitExceeded { what: "welded adjacency entries", got: entries, most: max_entries });
+                return Err(PrintError::LimitExceeded {
+                    what: "welded adjacency entries",
+                    got: entries,
+                    most: max_entries,
+                });
             }
             for h in edges {
                 *deg.get_mut(idx(h.tri)).ok_or(INVALID_INDEX)? += add_each;
@@ -1186,7 +1208,10 @@ pub(crate) fn with_triangle_adjacency<R>(
 
 // ---- Individual Check Implementations -------------------------------------------------------
 
-pub(crate) fn check_build_volume(geom: &TriGeomView<'_>, printer: &PrinterProfile) -> Result<BuildVolumeCheck, PrintError> {
+pub(crate) fn check_build_volume(
+    geom: &TriGeomView<'_>,
+    printer: &PrinterProfile,
+) -> Result<BuildVolumeCheck, PrintError> {
     let [width, depth, height] = printer.build_volume.map(|d| d.as_m());
     let over_x = ((geom.max.x - geom.min.x) - width).max(0.0).max(geom.max.x - width).max(-geom.min.x);
     let over_y = ((geom.max.y - geom.min.y) - depth).max(0.0).max(geom.max.y - depth).max(-geom.min.y);
@@ -1246,7 +1271,8 @@ pub(crate) fn check_overhangs(geom: &TriGeomView<'_>, material: &MaterialProfile
     let mut worst_pos = Vec3::ZERO;
 
     let plate_z = plate_tol_m;
-    for ((([a, b, c], &max_z), normal), &area) in geom.triangles().zip(geom.tri_max_z).zip(geom.normals).zip(geom.areas) {
+    for ((([a, b, c], &max_z), normal), &area) in geom.triangles().zip(geom.tri_max_z).zip(geom.normals).zip(geom.areas)
+    {
         // Triangles lying flat on the build plate are supported by the plate.
         if max_z <= plate_z {
             continue;
@@ -1459,11 +1485,8 @@ pub(crate) fn detect_floating_islands_faces<'s>(
         }
     }
 
-    let severity = if material.self_supporting_powder || island_count == 0 {
-        DfmSeverity::Pass
-    } else {
-        DfmSeverity::Fail
-    };
+    let severity =
+        if material.self_supporting_powder || island_count == 0 { DfmSeverity::Pass } else { DfmSeverity::Fail };
 
     Ok((
         FloatingIslandsCheck {
@@ -1540,9 +1563,7 @@ impl Anchor {
             if dir.y >= 0.0 { root.lo.y } else { root.hi.y },
         );
         dir.dot(corner) < BRIDGE_OPPOSE_DOT
-            && (dir.dot(root.point) < BRIDGE_OPPOSE_DOT
-                || Self::opposes(left, dir)
-                || Self::opposes(right, dir))
+            && (dir.dot(root.point) < BRIDGE_OPPOSE_DOT || Self::opposes(left, dir) || Self::opposes(right, dir))
     }
 
     fn nearest_sq(nodes: &[Self], p: Vec2, best: f64) -> f64 {
@@ -1788,11 +1809,7 @@ pub(crate) fn check_min_wall_mesh(
     }
 
     // A miss contributes no thickness. Warn when no sample measured a wall.
-    let severity = if min_wall_m.is_finite() {
-        wall_severity(min_wall_m, req_m)
-    } else {
-        DfmSeverity::Warn
-    };
+    let severity = if min_wall_m.is_finite() { wall_severity(min_wall_m, req_m) } else { DfmSeverity::Warn };
 
     let min_measured_wall = if !min_wall_m.is_finite() {
         None
@@ -1862,12 +1879,19 @@ fn build_nodes(
         // The bounds pass resolved every face. Keep a total order and propagate
         // any lookup failure even though the comparator cannot return it.
         let mut failure = None;
-        order.sort_unstable_by(|&i, &j| {
-            match (center(i), center(j)) {
-                (Ok(a), Ok(b)) => a.total_cmp(&b).then(i.cmp(&j)),
-                (Err(e), Ok(_)) => { failure = Some(e); core::cmp::Ordering::Less }
-                (Ok(_), Err(e)) => { failure = Some(e); core::cmp::Ordering::Greater }
-                (Err(e), Err(_)) => { failure = Some(e); i.cmp(&j) }
+        order.sort_unstable_by(|&i, &j| match (center(i), center(j)) {
+            (Ok(a), Ok(b)) => a.total_cmp(&b).then(i.cmp(&j)),
+            (Err(e), Ok(_)) => {
+                failure = Some(e);
+                core::cmp::Ordering::Less
+            }
+            (Ok(_), Err(e)) => {
+                failure = Some(e);
+                core::cmp::Ordering::Greater
+            }
+            (Err(e), Err(_)) => {
+                failure = Some(e);
+                i.cmp(&j)
             }
         });
         if let Some(e) = failure {
@@ -1885,7 +1909,9 @@ fn build_nodes(
 impl TriNode {
     fn hit(&self, origin: Vec3, dir: Vec3, mut far: f64) -> bool {
         let mut near = 0.0f64;
-        for ((d, lo), hi) in dir.to_array().into_iter().zip((self.min - origin).to_array()).zip((self.max - origin).to_array()) {
+        for ((d, lo), hi) in
+            dir.to_array().into_iter().zip((self.min - origin).to_array()).zip((self.max - origin).to_array())
+        {
             if !d.is_finite() {
                 return false;
             }
@@ -1950,7 +1976,11 @@ pub(crate) fn measure_face_wall_m(geom: &TriGeomView<'_>, t: usize) -> Result<Op
     Ok(wall_sample(geom, t)?.and_then(|sample| sample.distance_m))
 }
 
-pub(crate) fn compute_volume_and_com(geom: &TriGeomView<'_>, verified: Option<&Verified<'_>>, rotation: Mat3) -> (f64, Vec3) {
+pub(crate) fn compute_volume_and_com(
+    geom: &TriGeomView<'_>,
+    verified: Option<&Verified<'_>>,
+    rotation: Mat3,
+) -> (f64, Vec3) {
     if let Some(v) = verified {
         let mp = mesh_mass_properties(v);
         let c = rotation.apply(Vec3::from_array(mp.centroid)) + geom.offset;
@@ -1986,7 +2016,8 @@ pub(crate) fn compute_volume_and_com(geom: &TriGeomView<'_>, verified: Option<&V
 // almost zero, moving the estimated COM far outside the Length grid.
 fn validate_com(com: Vec3, geom: &TriGeomView<'_>) -> Result<(), PrintError> {
     if com.to_array().iter().all(|v| v.abs() <= 9e9)
-        && (com - geom.min).length() <= 9e9 && (com - geom.max).length() <= 9e9
+        && (com - geom.min).length() <= 9e9
+        && (com - geom.max).length() <= 9e9
     {
         Ok(())
     } else {
@@ -2052,16 +2083,8 @@ pub(crate) fn check_stability(
     let tip_over_ratio = if com_inside_base { com_height_m / margin_m } else { f64::MAX };
 
     let custom_min_mm2 = opts.min_bed_contact_area.map_or(0.0, |a| a.as_mm2());
-    let warn_area_mm2 = if custom_min_mm2 > 0.0 {
-        custom_min_mm2
-    } else {
-        DEFAULT_BED_WARN_MM2
-    };
-    let fail_area_mm2 = if custom_min_mm2 > 0.0 {
-        custom_min_mm2 * 0.25
-    } else {
-        DEFAULT_BED_FAIL_MM2
-    };
+    let warn_area_mm2 = if custom_min_mm2 > 0.0 { custom_min_mm2 } else { DEFAULT_BED_WARN_MM2 };
+    let fail_area_mm2 = if custom_min_mm2 > 0.0 { custom_min_mm2 * 0.25 } else { DEFAULT_BED_FAIL_MM2 };
     let bed_mm2 = bed_area * 1e6;
 
     let severity = if opts.material.self_supporting_powder {
@@ -2129,9 +2152,7 @@ fn check_clearance_in_mesh(
         push(scratch, &mut groups, (id, start..end))?;
         start = end;
     }
-    pair_clearance(req, &groups, &mut order, |_, t| {
-        geom.corners(idx(t)).ok_or(INVALID_INDEX)
-    }, scratch)
+    pair_clearance(req, &groups, &mut order, |_, t| geom.corners(idx(t)).ok_or(INVALID_INDEX), scratch)
 }
 
 pub(crate) fn check_ams_estimate(
@@ -2158,7 +2179,9 @@ pub(crate) fn check_ams_estimate(
     let layer_count = layer_count_for(geom, layer_h_m, opts.limits.most_layers)?;
     if layer_count > u32::MAX / color_count {
         return Err(PrintError::LimitExceeded {
-            what: "AMS layer roles", got: u64::from(layer_count) * u64::from(color_count), most: u64::from(u32::MAX),
+            what: "AMS layer roles",
+            got: u64::from(layer_count) * u64::from(color_count),
+            most: u64::from(u32::MAX),
         });
     }
     let dz = layer_h_m;
@@ -2174,7 +2197,9 @@ pub(crate) fn check_ams_estimate(
         let r_idx = unique_roles.partition_point(|&id| id < role.0);
         if unique_roles.get(r_idx) != Some(&role.0) {
             return Err(PrintError::Argument {
-                function: "check_ams_estimate", arg: "roles", accepted: "a known material role",
+                function: "check_ams_estimate",
+                arg: "roles",
+                accepted: "a known material role",
             });
         }
         let lo = f64_floor_to_u32((min_z - geom.min.z) / dz, last_layer);
@@ -2211,11 +2236,7 @@ pub(crate) fn check_ams_estimate(
         }
         // A forced first role cannot also finish a multicolor layer without
         // an extra swap. With two or more starts any final role is possible.
-        endings = if m > 1 && shared.is_power_of_two() {
-            mask & !shared
-        } else {
-            mask
-        };
+        endings = if m > 1 && shared.is_power_of_two() { mask & !shared } else { mask };
     }
 
     let solid_mm3 = solid_vol_m3 * 1e9;
@@ -2243,7 +2264,8 @@ pub(crate) fn check_ams_estimate(
         });
     }
     let slots = u32::from(opts.printer.ams_slots);
-    let unsupported_multicolor = color_count > 1 && (!opts.printer.supports_multi_color || (slots > 0 && color_count > slots));
+    let unsupported_multicolor =
+        color_count > 1 && (!opts.printer.supports_multi_color || (slots > 0 && color_count > slots));
     let severity = if unsupported_multicolor {
         DfmSeverity::Fail
     } else if swaps > 200 || (purge_g > part_g && swaps > 0) {
@@ -2335,9 +2357,7 @@ fn convex_hull_2d<'s>(
 
     let mut unique = work_vec::<Vec2>(0, scratch)?;
     for &p in pts.iter() {
-        let dup = unique
-            .last()
-            .is_some_and(|q| (p.x - q.x).abs() <= 1e-9 && (p.y - q.y).abs() <= 1e-9);
+        let dup = unique.last().is_some_and(|q| (p.x - q.x).abs() <= 1e-9 && (p.y - q.y).abs() <= 1e-9);
         if !dup {
             push(scratch, &mut unique, p)?;
         }

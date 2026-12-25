@@ -1,9 +1,7 @@
 //! Independent Moore refinement and quotient verification.
 
 use super::QuotientError::{InvalidMetadata, InvalidOriginal};
-use super::{
-    IndexedGraph, NONE_U16, QuotientError, StateEquivalenceMap, UnverifiedMinimization, advance, to_u16,
-};
+use super::{IndexedGraph, NONE_U16, QuotientError, StateEquivalenceMap, UnverifiedMinimization, advance, to_u16};
 use crate::graph::{EdgeKind, GraphEdge, MAX_GRAPH_STATES, MachineGraph, StateId};
 
 /// Proof token minted exclusively by [`verify_minimality`] confirming that a
@@ -85,8 +83,10 @@ pub fn verify_minimality_with_terminals(
     if min.entry != StateId(0) || actual != Some(min.entry) {
         return Err(QuotientError::EntryMismatch { expected: StateId(0), actual });
     }
-    if min.name != original.name || min.grace_max_steps != original.grace_max_steps
-        || map.entries().len() != original.states.len() || map.class_count() != count
+    if min.name != original.name
+        || min.grace_max_steps != original.grace_max_steps
+        || map.entries().len() != original.states.len()
+        || map.class_count() != count
         || map.reachable_count() != index.order.len()
     {
         return Err(InvalidMetadata);
@@ -113,9 +113,7 @@ pub fn verify_minimality_with_terminals(
             let b = usize::from(*classes.get(u).ok_or(InvalidMetadata)?);
             let head = first.get_mut(b).ok_or(InvalidMetadata)?;
             let mut rep = *head;
-            while rep != NONE_U16
-                && !index.same_signature(u, usize::from(rep), &classes)?
-            {
+            while rep != NONE_U16 && !index.same_signature(u, usize::from(rep), &classes)? {
                 rep = *next.get(usize::from(rep)).ok_or(InvalidMetadata)?;
             }
             let class = if rep == NONE_U16 {
@@ -145,8 +143,8 @@ pub fn verify_minimality_with_terminals(
     let mut deterministic = true;
     for &u in index.order.as_slice() {
         let state = original.states.get(u).ok_or(InvalidOriginal)?.id;
-        let class = map.entries().get(u).ok_or(InvalidMetadata)?.minimized
-            .ok_or(QuotientError::UnmappedReachableState(state))?;
+        let class =
+            map.entries().get(u).ok_or(InvalidMetadata)?.minimized.ok_or(QuotientError::UnmappedReachableState(state))?;
         let c = usize::from(class.0);
         if c >= count {
             return Err(QuotientError::InvalidClassId { state, class, class_count: map.class_count });
@@ -181,9 +179,7 @@ pub fn verify_minimality_with_terminals(
             let Some(target) = *index.target.get(i).ok_or(InvalidOriginal)? else { continue };
             for &other in rows.iter().take(k) {
                 let j = usize::from(other);
-                if Some(target) != *index.target.get(j).ok_or(InvalidOriginal)?
-                    && index.same_symbol(i, j)?
-                {
+                if Some(target) != *index.target.get(j).ok_or(InvalidOriginal)? && index.same_symbol(i, j)? {
                     deterministic = false;
                     break 'pairs;
                 }
@@ -202,7 +198,8 @@ pub fn verify_minimality_with_terminals(
         let rep = original.states.get(u).ok_or(InvalidOriginal)?;
         let initial_handles = if c == 0 { rep.initial_handles } else { 0 };
         if *classes.get(u).ok_or(InvalidMetadata)? != class.0
-            || node.id != class || node.name != rep.name
+            || node.id != class
+            || node.name != rep.name
             || node.loop_state != rep.loop_state
             || node.initial_handles != initial_handles
         {

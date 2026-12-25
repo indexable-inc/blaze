@@ -1,5 +1,8 @@
-use blaze_runtime::{Plant, test::{root, world}};
 use blaze_file_system::test::write_synced;
+use blaze_runtime::{
+    Plant,
+    test::{root, world},
+};
 
 #[test]
 fn the_user_is_the_hosts() {

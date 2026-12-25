@@ -212,7 +212,9 @@ fn main() {
         "text_in: \"{}: {} of {}\" into a new string",
         |i| {
             let (name, done) = (names[i & 3], spread[i] >> 40);
-            let made = blaze_text::text_in(alloc, |out| out.str(black_box(name)).str(": ").int(done).str(" of ").int(done + 7));
+            let made = blaze_text::text_in(alloc, |out| {
+                out.str(black_box(name)).str(": ").int(done).str(" of ").int(done + 7)
+            });
             black_box(made.as_str());
         },
         |i| {
@@ -225,7 +227,9 @@ fn main() {
         "text_exact_in: the same, one exact allocation",
         |i| {
             let (name, done) = (names[i & 3], spread[i] >> 40);
-            let made = blaze_text::text_exact_in(alloc, |out| out.str(black_box(name)).str(": ").int(done).str(" of ").int(done + 7));
+            let made = blaze_text::text_exact_in(alloc, |out| {
+                out.str(black_box(name)).str(": ").int(done).str(" of ").int(done + 7)
+            });
             black_box(made.as_str());
         },
         |i| {
@@ -318,7 +322,8 @@ fn main() {
         }
         let text = &bytes[..=len];
         bench.pair(
-            blaze_text::text_in(alloc, |out| out.str("  next escape byte after ").int(len).str(" plain bytes")).as_str(),
+            blaze_text::text_in(alloc, |out| out.str("  next escape byte after ").int(len).str(" plain bytes"))
+                .as_str(),
             |_| _ = black_box(twins::next_special(black_box(text))),
             |_| _ = black_box(twins::next_special_scalar(black_box(text))),
         );

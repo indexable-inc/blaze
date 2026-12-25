@@ -1,9 +1,9 @@
 use blaze_sim::{Config, Tape};
 
 use super::Put;
+use crate::{must_err, must_ok};
 use blaze_format_core::cursor::{Error, Reader, Wanted};
 use blaze_leb128::LebError;
-use crate::{must_err, must_ok};
 
 /// The copies this module replaced, kept as the spec: `blaze-history`'s `Bytes` (fixed-width
 /// fields) and `blaze-usercode`'s test-wire `Cursor` (with `u32`-length-prefixed bytes and
@@ -182,8 +182,7 @@ fn reads_back_what_put_wrote() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let (a, b, c, d, e): (u8, u16, u32, u64, u128) =
             (tape.int("a"), tape.int("b"), tape.int("c"), tape.int("d"), tape.u128("e"));
-        let (f, g, h, i): (i8, i16, i32, i64) =
-            (tape.int("f"), tape.int("g"), tape.int("h"), tape.int("i"));
+        let (f, g, h, i): (i8, i16, i32, i64) = (tape.int("f"), tape.int("g"), tape.int("h"), tape.int("i"));
         let (uleb, sleb): (u64, i64) = (tape.int("uleb"), tape.int("sleb"));
         let raw: Vec<u8> = tape.bytes(0..=19, "raw");
         let text = tape.text_from("abcdefghijklmnopqrstuvwxyzé", 0..=12, "text");
@@ -271,10 +270,7 @@ fn a_short_read_names_where_and_what_and_moves_nothing() {
     must_ok(read.skip(3), "read skip");
     assert_eq!(read.u32(), Err(Error { at: 3, wanted: Wanted::Bytes { len: 4, left: 3 } }));
     assert_eq!(read.take(7), Err(Error { at: 3, wanted: Wanted::Bytes { len: 7, left: 3 } }));
-    assert_eq!(
-        read.take(usize::MAX),
-        Err(Error { at: 3, wanted: Wanted::Bytes { len: usize::MAX, left: 3 } })
-    );
+    assert_eq!(read.take(usize::MAX), Err(Error { at: 3, wanted: Wanted::Bytes { len: usize::MAX, left: 3 } }));
     assert_eq!(read.at(), 3);
     assert_eq!(read.array::<3>(), Ok(&[4, 5, 6]));
     assert_eq!(read.u8(), Err(Error { at: 6, wanted: Wanted::Bytes { len: 1, left: 0 } }));
@@ -299,10 +295,7 @@ fn a_prefix_past_the_end_is_refused_and_unread() {
     let mut out = Vec::new();
     out.put_u64(u64::MAX);
     let mut read = Reader::new(&out);
-    assert!(matches!(
-        read.bytes_u64(),
-        Err(Error { at: 8, wanted: Wanted::Bytes { left: 0, .. } })
-    ));
+    assert!(matches!(read.bytes_u64(), Err(Error { at: 8, wanted: Wanted::Bytes { left: 0, .. } })));
     assert_eq!(read.at(), 0);
     let mut out = Vec::new();
     out.put_bytes_u32(&[0xff, 0xfe]);
@@ -320,18 +313,12 @@ fn a_count_is_checked_against_the_bytes_left() {
     assert_eq!(Reader::new(&out).count_u32(4), Ok(3));
     assert_eq!(Reader::new(&out).count_u32(0), Ok(3), "each is at least a byte");
     let mut read = Reader::new(&out);
-    assert_eq!(
-        read.count_u32(5),
-        Err(Error { at: 4, wanted: Wanted::Count { count: 3, left: 12 } })
-    );
+    assert_eq!(read.count_u32(5), Err(Error { at: 4, wanted: Wanted::Count { count: 3, left: 12 } }));
     assert_eq!(read.at(), 0);
     let mut out = Vec::new();
     out.put_u64(u64::MAX / 2);
     out.put_bytes(&[0; 8]);
-    assert!(matches!(
-        Reader::new(&out).count_u64(4),
-        Err(Error { wanted: Wanted::Count { .. }, .. })
-    ));
+    assert!(matches!(Reader::new(&out).count_u64(4), Err(Error { wanted: Wanted::Count { .. }, .. })));
     let mut out = Vec::new();
     out.put_uleb(2);
     out.put_bytes(&[7, 7]);
@@ -390,10 +377,7 @@ fn uleb_limits() {
     assert_eq!(read.uleb(), Ok(u64::MAX));
     assert!(read.is_done());
     let over = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02];
-    assert_eq!(
-        Reader::new(&over).uleb(),
-        Err(Error { at: 0, wanted: Wanted::Leb(LebError::Overflow) })
-    );
+    assert_eq!(Reader::new(&over).uleb(), Err(Error { at: 0, wanted: Wanted::Leb(LebError::Overflow) }));
 }
 
 #[test]

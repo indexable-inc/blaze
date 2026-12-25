@@ -157,9 +157,7 @@ fn pick_scalar<S: Selection<K>, const K: usize>(block: &[u8; 64]) -> [u64; K] {
     for (at, &byte) in block.iter().enumerate() {
         let low = usize::from(byte & 0x0F);
         let high = usize::from(byte >> 4);
-        let bits = |lo: &[u8; 16], hi: &[u8; 16]| {
-            lo.get(low).zip(hi.get(high)).map_or(0, |(&l, &h)| l & h)
-        };
+        let bits = |lo: &[u8; 16], hi: &[u8; 16]| lo.get(low).zip(hi.get(high)).map_or(0, |(&l, &h)| l & h);
         let a = if S::USES_A { bits(&S::LOW_A, &S::HIGH_A) } else { 0 };
         let b = if S::USES_B { bits(&LOW_B, &HIGH_B) } else { 0 };
         for (mask, sel) in out.iter_mut().zip(&S::SELS) {
@@ -199,9 +197,7 @@ fn eval_sel<const N: usize>(
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn bitmask64(m0: Mask<i8, 16>, m1: Mask<i8, 16>, m2: Mask<i8, 16>, m3: Mask<i8, 16>) -> u64 {
-    const BITS: Simd<u8, 16> = Simd::from_array([
-        1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
-    ]);
+    const BITS: Simd<u8, 16> = Simd::from_array([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]);
     let t0 = m0.to_simd().cast::<u8>() & BITS;
     let t1 = m1.to_simd().cast::<u8>() & BITS;
     let t2 = m2.to_simd().cast::<u8>() & BITS;
@@ -232,16 +228,7 @@ fn pick_16<L: Lookup<16>, S: Selection<K>, const K: usize>(lookup: L, block: &[u
     let b3 = bytes.extract::<48, 16>();
 
     let (l0, h0, l1, h1, l2, h2, l3, h3) = if S::USES_A || S::USES_B {
-        (
-            b0 & nibble,
-            b0 >> four,
-            b1 & nibble,
-            b1 >> four,
-            b2 & nibble,
-            b2 >> four,
-            b3 & nibble,
-            b3 >> four,
-        )
+        (b0 & nibble, b0 >> four, b1 & nibble, b1 >> four, b2 & nibble, b2 >> four, b3 & nibble, b3 >> four)
     } else {
         (zero, zero, zero, zero, zero, zero, zero, zero)
     };
@@ -284,10 +271,7 @@ fn pick_16<L: Lookup<16>, S: Selection<K>, const K: usize>(lookup: L, block: &[u
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            *mask = m0.to_bitmask()
-                | (m1.to_bitmask() << 16)
-                | (m2.to_bitmask() << 32)
-                | (m3.to_bitmask() << 48);
+            *mask = m0.to_bitmask() | (m1.to_bitmask() << 16) | (m2.to_bitmask() << 32) | (m3.to_bitmask() << 48);
         }
     }
     out

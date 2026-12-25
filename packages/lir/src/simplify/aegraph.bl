@@ -23,14 +23,14 @@
 //!      liveness through chosen `best_node`s (integrated DCE), and one linear SSA emission pass
 //!      with forward-operand fixups for non-RPO dominating blocks, verified with `verify_in`.
 
+use crate::GuardedVec;
 use blaze_hash::{FixedState, OrderSet, OrderSetOpts};
 use blaze_own::Alloc;
-use crate::GuardedVec;
 
 use super::{
-    scratch_filled, scratch_vec,
     AlgebraicLawTable, SimplifyError,
     bce::{eval_const_range, implies},
+    scratch_filled, scratch_vec,
 };
 use crate::{
     AlgebraicLaws, Block, Flags, FloatCond, Func, IntCond, Op, Scalar, Ty, View,
@@ -90,10 +90,7 @@ fn compute_magic_udiv64(d: u64) -> Option<MagicUdiv64> {
         let m = (two_p + delta) / d128;
         if m > max_n && m < (two64 << 1) && nc.checked_mul(delta).is_some_and(|p| p < two_p) {
             if let Ok(magic) = u64::try_from(m - two64) {
-                return Some(MagicUdiv64::MulAddShift {
-                    magic,
-                    post_shift: shift - 1,
-                });
+                return Some(MagicUdiv64::MulAddShift { magic, post_shift: shift - 1 });
             }
         }
     }
@@ -232,19 +229,12 @@ fn scalar_int_bits(ty: Ty, ptr_bits: u32) -> Option<(u32, u128)> {
 
 #[inline]
 fn is_pow2_gt1(v: u128) -> Option<u32> {
-    if v > 1 && (v & (v - 1)) == 0 {
-        Some(v.trailing_zeros())
-    } else {
-        None
-    }
+    if v > 1 && (v & (v - 1)) == 0 { Some(v.trailing_zeros()) } else { None }
 }
 
 #[inline]
 pub(super) fn is_commutative(op: Op) -> bool {
-    matches!(
-        op,
-        Op::Add | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Umin | Op::Umax | Op::Smin | Op::Smax
-    )
+    matches!(op, Op::Add | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Umin | Op::Umax | Op::Smin | Op::Smax)
 }
 
 #[inline]
@@ -279,10 +269,8 @@ impl GvnKey {
 
     #[inline]
     fn hash(self) -> u64 {
-        let mut h = u64::from(self.op)
-            | (u64::from(self.cond) << 8)
-            | (u64::from(self.ty) << 16)
-            | (u64::from(self.a) << 32);
+        let mut h =
+            u64::from(self.op) | (u64::from(self.cond) << 8) | (u64::from(self.ty) << 16) | (u64::from(self.a) << 32);
         h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= u64::from(self.b) | (u64::from(self.c) << 32);
         // Avalanche both halves before truncating to the host's index width.
@@ -365,15 +353,8 @@ impl<'a> ScopedGvn<'a> {
         self.probe(key).ok()
     }
 
-    fn lookup_color_unary(
-        &self,
-        key: GvnKey,
-        ctx: &ScopedCtxEq<'_>,
-        eg: &AeGraph<'_>,
-    ) -> Option<EClassId> {
-        ctx.aliases(EClassId(key.a), eg)
-            .skip(1)
-            .find_map(|alias| self.lookup(GvnKey { a: alias.0, ..key }))
+    fn lookup_color_unary(&self, key: GvnKey, ctx: &ScopedCtxEq<'_>, eg: &AeGraph<'_>) -> Option<EClassId> {
+        ctx.aliases(EClassId(key.a), eg).skip(1).find_map(|alias| self.lookup(GvnKey { a: alias.0, ..key }))
     }
 
     /// An ancestor may have interned the expression before the active color equated its
@@ -582,13 +563,15 @@ impl<'a> ScopedCtxEq<'a> {
     fn enter(&mut self, block: u32, edge: bool) -> u32 {
         let id = ColorId(block);
         let edge_depth = self.frames.last().map_or(0, |f| f.edge_depth) + u32::from(edge);
-        with alloc = self.frames.1 { self.frames.push(ColorFrame {
-            id,
-            parent: self.active,
-            fact_mark: self.relations.len(),
-            link_mark: self.links.len(),
-            edge_depth,
-        }) };
+        with alloc = self.frames.1 {
+            self.frames.push(ColorFrame {
+                id,
+                parent: self.active,
+                fact_mark: self.relations.len(),
+                link_mark: self.links.len(),
+                edge_depth,
+            })
+        };
         self.active = id;
         edge_depth
     }
@@ -616,10 +599,9 @@ impl<'a> ScopedCtxEq<'a> {
     }
 
     fn class(&self, id: EClassId) -> ColorClass {
-        self.versions.get(u32_ix(self.version(id))).map_or(
-            ColorClass { parent: id, rank: 0, rep: id, constant: ConstId(NONE) },
-            |v| v.class,
-        )
+        self.versions
+            .get(u32_ix(self.version(id)))
+            .map_or(ColorClass { parent: id, rank: 0, rep: id, constant: ConstId(NONE) }, |v| v.class)
     }
 
     fn update(&mut self, id: EClassId, class: ColorClass) -> Result<(), SimplifyError> {
@@ -627,22 +609,19 @@ impl<'a> ScopedCtxEq<'a> {
             with alloc = self.heads.1 { self.heads.push(core::cell::Cell::new(NONE)) };
         }
         let previous = self.version(id);
-        if let Some(version) = self.versions.get_mut(u32_ix(previous))
-            .filter(|version| version.frame == self.active)
-        {
+        if let Some(version) = self.versions.get_mut(u32_ix(previous)).filter(|version| version.frame == self.active) {
             version.class = class;
             return Ok(());
         }
         let index = pool_id(self.versions.len(), 0)?;
-        let depth = self.frames.len().checked_sub(1).ok_or(SimplifyError::Refused {
-            inst: 0, what: "aegraph update without active color",
-        })?;
-        with alloc = self.versions.1 { self.versions.push(ColorVersion {
-            frame: self.active,
-            depth: pool_id(depth, 0)?,
-            previous,
-            class,
-        }) };
+        let depth = self
+            .frames
+            .len()
+            .checked_sub(1)
+            .ok_or(SimplifyError::Refused { inst: 0, what: "aegraph update without active color" })?;
+        with alloc = self.versions.1 {
+            self.versions.push(ColorVersion { frame: self.active, depth: pool_id(depth, 0)?, previous, class })
+        };
         self.heads.get(id.idx()).ok_or(BAD_POOL)?.set(index);
         Ok(())
     }
@@ -694,11 +673,8 @@ impl<'a> ScopedCtxEq<'a> {
         if const_a.zip(const_b).is_some_and(|(a, b)| a != b) {
             return Ok(());
         }
-        let (parent, mut parent_class, child, mut child_class) = if ca.rank >= cb.rank {
-            (ra, ca, rb, cb)
-        } else {
-            (rb, cb, ra, ca)
-        };
+        let (parent, mut parent_class, child, mut child_class) =
+            if ca.rank >= cb.rank { (ra, ca, rb, cb) } else { (rb, cb, ra, ca) };
         child_class.parent = parent;
         if ca.rank == cb.rank {
             parent_class.rank = parent_class.rank.saturating_add(1);
@@ -709,9 +685,7 @@ impl<'a> ScopedCtxEq<'a> {
         parent_class.rep = match (eg.const_of(rep_a), eg.const_of(rep_b)) {
             (Some(_), None) => rep_a,
             (None, Some(_)) => rep_b,
-            (None, None) | (Some(_), Some(_)) => {
-                if rep_a.0 <= rep_b.0 { rep_a } else { rep_b }
-            }
+            (None, None) | (Some(_), Some(_)) => if rep_a.0 <= rep_b.0 { rep_a } else { rep_b },
         };
         parent_class.constant = const_a.or(const_b).unwrap_or(ConstId(NONE));
         with alloc = self.links.1 { self.links.push((ca.rep, cb.rep)) };
@@ -724,15 +698,15 @@ impl<'a> ScopedCtxEq<'a> {
         with alloc = self.relations.1 { self.relations.push(ColorRelation { cond, a, b }) };
     }
 
-    fn aliases<'b>(
-        &'b self,
-        rep: EClassId,
-        eg: &'b AeGraph<'_>,
-    ) -> impl Iterator<Item = EClassId> + 'b {
+    fn aliases<'b>(&'b self, rep: EClassId, eg: &'b AeGraph<'_>) -> impl Iterator<Item = EClassId> + 'b {
         core::iter::once(rep).chain(
             // Bound optional GVN probes before filtering. Otherwise unrelated
             // equalities force a full scope scan on every miss.
-            self.links.iter().rev().take(8).copied()
+            self.links
+                .iter()
+                .rev()
+                .take(8)
+                .copied()
                 .flat_map(|(a, b)| [a, b])
                 .filter(move |&alias| alias != rep && self.rep_of(alias, eg) == rep),
         )
@@ -750,14 +724,9 @@ impl<'a> ScopedCtxEq<'a> {
         let b = self.rep_of(b, eg);
         let ca = self.const_of(a, eg);
         let cb = self.const_of(b, eg);
-        let (cond, a, ca, b, cb) = if ca.is_some() && cb.is_none() {
-            (cond.swap(), b, cb, a, ca)
-        } else {
-            (cond, a, ca, b, cb)
-        };
-        let same = |x, cx: Option<u128>, y, cy| {
-            x == y || (cx.is_some() && cx == cy && eg.ty_of(x) == eg.ty_of(y))
-        };
+        let (cond, a, ca, b, cb) =
+            if ca.is_some() && cb.is_none() { (cond.swap(), b, cb, a, ca) } else { (cond, a, ca, b, cb) };
+        let same = |x, cx: Option<u128>, y, cy| x == y || (cx.is_some() && cx == cy && eg.ty_of(x) == eg.ty_of(y));
         // A miss only forgoes a fold. Probe a bounded window of nearby facts.
         for fact in self.relations.iter().rev().take(32) {
             let left = self.rep_of(fact.a, eg);
@@ -788,12 +757,7 @@ impl<'a> ScopedCtxEq<'a> {
 
 /// If `idom_b` ends in `Op::Br(cond, then_blk, else_blk)` with distinct targets and `b` has
 /// exactly one predecessor, returns `Some((cond, branch_truth))`.
-fn dominating_br_edge_fact(
-    view: &View<'_>,
-    dom: &CfgAnalysis<Alloc<'_>>,
-    idom_b: u32,
-    b: u32,
-) -> Option<(u32, bool)> {
+fn dominating_br_edge_fact(view: &View<'_>, dom: &CfgAnalysis<Alloc<'_>>, idom_b: u32, b: u32) -> Option<(u32, bool)> {
     let term = view.terminator(Block(idom_b));
     if view.op(term) != Op::Br {
         return None;
@@ -843,15 +807,7 @@ fn assert_contextual_fact<'a>(
 
     // Unwrap structural boolean negations (`Not`, `Xor(_, 1)`, `Select(c, 0, 1)`).
     if let ClassShape::Not(inner) = eg.shape_of(cond_root) {
-        assert_contextual_fact(
-            view,
-            eg,
-            inst_class,
-            inner,
-            !truth,
-            ctx_eq,
-            depth.saturating_add(1),
-        )?;
+        assert_contextual_fact(view, eg, inst_class, inner, !truth, ctx_eq, depth.saturating_add(1))?;
         return Ok(());
     }
 
@@ -917,8 +873,14 @@ fn assert_contextual_fact<'a>(
                         ctx_eq.record_relation(eff, a, b);
                     }
                 }
-                IntCond::Ult | IntCond::Ule | IntCond::Ugt | IntCond::Uge
-                | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => {
+                IntCond::Ult
+                | IntCond::Ule
+                | IntCond::Ugt
+                | IntCond::Uge
+                | IntCond::Slt
+                | IntCond::Sle
+                | IntCond::Sgt
+                | IntCond::Sge => {
                     if op_ty.is_int() {
                         ctx_eq.record_relation(eff, a, b);
                     }
@@ -927,43 +889,22 @@ fn assert_contextual_fact<'a>(
         }
         Rewrite::Not => {
             if let Some(inner) = view.data.get(ci).copied().and_then(resolve_const) {
-                assert_contextual_fact(
-                    view,
-                    eg,
-                    inst_class,
-                    inner,
-                    !truth,
-                    ctx_eq,
-                    depth.saturating_add(1),
-                )?;
+                assert_contextual_fact(view, eg, inst_class, inner, !truth, ctx_eq, depth.saturating_add(1))?;
             }
         }
         Rewrite::Binary(BinaryRule::Xor) => {
-            let pair = view.data.get(ci).and_then(|&at| extra_pair(view, u32_ix(at)))
+            let pair = view
+                .data
+                .get(ci)
+                .and_then(|&at| extra_pair(view, u32_ix(at)))
                 .and_then(|(ra, rb)| resolve_const(ra).zip(resolve_const(rb)));
             if let Some((a0, b0)) = pair {
                 let ca = ctx_eq.const_of(ctx_eq.rep_of(a0, eg), eg);
                 let cb = ctx_eq.const_of(ctx_eq.rep_of(b0, eg), eg);
                 if cb == Some(1) {
-                    assert_contextual_fact(
-                        view,
-                        eg,
-                        inst_class,
-                        a0,
-                        !truth,
-                        ctx_eq,
-                        depth.saturating_add(1),
-                    )?;
+                    assert_contextual_fact(view, eg, inst_class, a0, !truth, ctx_eq, depth.saturating_add(1))?;
                 } else if ca == Some(1) {
-                    assert_contextual_fact(
-                        view,
-                        eg,
-                        inst_class,
-                        b0,
-                        !truth,
-                        ctx_eq,
-                        depth.saturating_add(1),
-                    )?;
+                    assert_contextual_fact(view, eg, inst_class, b0, !truth, ctx_eq, depth.saturating_add(1))?;
                 }
             }
         }
@@ -972,19 +913,35 @@ fn assert_contextual_fact<'a>(
                 if let Some((ra, rb)) = view.data.get(ci).and_then(|&at| extra_pair(view, u32_ix(at))) {
                     for raw in [ra, rb] {
                         if let Some(inner) = resolve_const(raw) {
-                            assert_contextual_fact(view, eg, inst_class, inner, truth, ctx_eq, depth.saturating_add(1))?;
+                            assert_contextual_fact(
+                                view,
+                                eg,
+                                inst_class,
+                                inner,
+                                truth,
+                                ctx_eq,
+                                depth.saturating_add(1),
+                            )?;
                         }
                     }
                 }
             }
         }
-        Rewrite::Binary(BinaryRule::Add | BinaryRule::Sub | BinaryRule::Mul
-            | BinaryRule::Shl | BinaryRule::Lshr | BinaryRule::ShiftRotate
-            | BinaryRule::Udiv | BinaryRule::Urem | BinaryRule::Sdiv | BinaryRule::Srem
-            | BinaryRule::MinMax | BinaryRule::Saturating)
-        | Rewrite::Keep | Rewrite::Unary | Rewrite::Convert | Rewrite::PtrAdd
-        | Rewrite::FromExposed | Rewrite::PtrAddr | Rewrite::Select | Rewrite::FloatUnary
-        | Rewrite::FloatBinary | Rewrite::Fcmp => {}
+        Rewrite::Binary(
+            BinaryRule::Add | BinaryRule::Sub | BinaryRule::Mul | BinaryRule::Shl | BinaryRule::Lshr
+            | BinaryRule::ShiftRotate | BinaryRule::Udiv | BinaryRule::Urem | BinaryRule::Sdiv | BinaryRule::Srem
+            | BinaryRule::MinMax | BinaryRule::Saturating,
+        )
+        | Rewrite::Keep
+        | Rewrite::Unary
+        | Rewrite::Convert
+        | Rewrite::PtrAdd
+        | Rewrite::FromExposed
+        | Rewrite::PtrAddr
+        | Rewrite::Select
+        | Rewrite::FloatUnary
+        | Rewrite::FloatBinary
+        | Rewrite::Fcmp => {}
     }
     Ok(())
 }
@@ -1149,7 +1106,8 @@ impl<'a> AeGraph<'a> {
 
     #[inline]
     fn best(&self, class: EClassId) -> ENode {
-        self.best_node.get(class.idx())
+        self.best_node
+            .get(class.idx())
             .and_then(|&index| self.enodes.get(u32_ix(index)))
             .copied()
             .unwrap_or(ENode::Orig(NONE))
@@ -1228,7 +1186,14 @@ impl<'a> AeGraph<'a> {
         Ok(())
     }
 
-    fn add_division(&mut self, class: EClassId, a: EClassId, divisor: u64, plan: MagicUdiv64, is_rem: bool) -> Result<(), SimplifyError> {
+    fn add_division(
+        &mut self,
+        class: EClassId,
+        a: EClassId,
+        divisor: u64,
+        plan: MagicUdiv64,
+        is_rem: bool,
+    ) -> Result<(), SimplifyError> {
         let id = pool_id(self.divisions.len(), 0)?;
         with alloc = self.divisions.1 { self.divisions.push((divisor, plan)) };
         self.add_enode(class, ENode::MagicDiv64 { a, plan: DivId(id), is_rem })?;
@@ -1236,7 +1201,12 @@ impl<'a> AeGraph<'a> {
     }
 
     #[inline]
-    fn set_const_shape(&mut self, class: EClassId, value: u128, shape: impl FnOnce(ConstId) -> ClassShape) -> Result<(), SimplifyError> {
+    fn set_const_shape(
+        &mut self,
+        class: EClassId,
+        value: u128,
+        shape: impl FnOnce(ConstId) -> ClassShape,
+    ) -> Result<(), SimplifyError> {
         let id = self.intern_const(value)?;
         self.set_shape(class, shape(id));
         Ok(())
@@ -1336,9 +1306,9 @@ impl<'a> AeGraph<'a> {
                 let is_sr = matches!(
                     (orig_op, cur_best),
                     (Op::Mul, ENode::Binary { op: Op::Shl, .. } | ENode::Unary { op: Op::Neg, .. })
-                    | (Op::Udiv, ENode::Binary { op: Op::Lshr, .. })
-                    | (Op::Urem, ENode::Binary { op: Op::And, .. })
-                    | (Op::Udiv | Op::Urem, ENode::MagicDiv64 { .. })
+                        | (Op::Udiv, ENode::Binary { op: Op::Lshr, .. })
+                        | (Op::Urem, ENode::Binary { op: Op::And, .. })
+                        | (Op::Udiv | Op::Urem, ENode::MagicDiv64 { .. })
                 );
                 if is_sr {
                     strength_chosen = strength_chosen.saturating_add(1);
@@ -1370,11 +1340,10 @@ impl<'a> AeGraph<'a> {
                 let op_c = rewrite_and_cost(op).1;
                 op_c.saturating_add(c_a).saturating_add(c_b)
             }
-            ENode::Fma { a, b, c, .. } => {
-                5u32.saturating_add(self.class_tree_cost(a))
-                    .saturating_add(self.class_tree_cost(b))
-                    .saturating_add(self.class_tree_cost(c))
-            }
+            ENode::Fma { a, b, c, .. } => 5u32
+                .saturating_add(self.class_tree_cost(a))
+                .saturating_add(self.class_tree_cost(b))
+                .saturating_add(self.class_tree_cost(c)),
             ENode::MagicDiv64 { a, plan, is_rem } => {
                 let base: u32 = match self.divisions.get(u32_ix(plan.0)).ok_or(BAD_POOL)?.1 {
                     MagicUdiv64::CompareGe(_) => 3,
@@ -1388,10 +1357,17 @@ impl<'a> AeGraph<'a> {
                 let i = u32_ix(inst);
                 let op = view.op(i);
                 match op.constant_kind() {
-                    ConstKind::Null | ConstKind::Uninit | ConstKind::SlotAddr
-                    | ConstKind::FuncAddr | ConstKind::DataAddr | ConstKind::TlsAddr => 0,
-                    ConstKind::Int | ConstKind::WideInt | ConstKind::Float
-                    | ConstKind::WideFloat | ConstKind::Vector => 1,
+                    ConstKind::Null
+                    | ConstKind::Uninit
+                    | ConstKind::SlotAddr
+                    | ConstKind::FuncAddr
+                    | ConstKind::DataAddr
+                    | ConstKind::TlsAddr => 0,
+                    ConstKind::Int
+                    | ConstKind::WideInt
+                    | ConstKind::Float
+                    | ConstKind::WideFloat
+                    | ConstKind::Vector => 1,
                     ConstKind::None => {
                         // Include direct operand costs so shallower reassociations win.
                         let child_cost = |word: Option<&u32>| {
@@ -1417,10 +1393,9 @@ impl<'a> AeGraph<'a> {
                                                 cost = cost.saturating_add(child_cost(view.extra.get(at)));
                                             }
                                             Field::IntCond | Field::FloatCond | Field::Imm | Field::Offset => {}
-                                            Field::Rmw | Field::Ref | Field::Sig | Field::Slot
-                                            | Field::Intrinsic | Field::Asm | Field::Block | Field::Target
-                                            | Field::Values | Field::Blocks | Field::Mask | Field::Const
-                                            | Field::Cases => break,
+                                            Field::Rmw | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic
+                                            | Field::Asm | Field::Block | Field::Target | Field::Values
+                                            | Field::Blocks | Field::Mask | Field::Const | Field::Cases => break,
                                         }
                                         at += 1;
                                     }
@@ -1506,30 +1481,28 @@ const fn rewrite_and_cost(op: Op) -> (Rewrite, u32) {
         Op::Fneg | Op::Fabs => (Rewrite::FloatUnary, 2),
         Op::Sqrt => (Rewrite::FloatUnary, 14),
         Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround => (Rewrite::FloatUnary, 4),
-        Op::Fadd | Op::Fsub | Op::Fmul | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
-        | Op::Fcopysign => (Rewrite::FloatBinary, 4),
+        Op::Fadd | Op::Fsub | Op::Fmul | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign => {
+            (Rewrite::FloatBinary, 4)
+        }
         Op::Fdiv => (Rewrite::FloatBinary, 14),
         Op::Fcmp => (Rewrite::Fcmp, 4),
         Op::Expose | Op::PtrWithAddr => (Rewrite::Keep, 2),
         Op::Fma => (Rewrite::Keep, 5),
         Op::Umulhi | Op::Smulhi => (Rewrite::Keep, 6),
         Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
-        | Op::SmulOverflow | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp
-        | Op::SitoFp | Op::Bitcast | Op::Frem | Op::Fmuladd | Op::Freeze | Op::Assume
-        | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead
-        | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
-        | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence
-        | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd
-        | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin
-        | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul
-        | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore
-        | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic
-        | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
-        | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume
-        | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr
-        | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
-        | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
-        | Op::DynAlloca | Op::StackSave | Op::StackRestore => (Rewrite::Keep, 4),
+        | Op::SmulOverflow | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp
+        | Op::Bitcast | Op::Frem | Op::Fmuladd | Op::Freeze | Op::Assume | Op::FuncAddr | Op::DataAddr
+        | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy
+        | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg
+        | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd
+        | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+        | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect
+        | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
+        | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
+        | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled
+        | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+        | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => (Rewrite::Keep, 4),
     }
 }
 
@@ -1567,9 +1540,7 @@ fn is_pure_call_or_intrinsic(view: &View<'_>, inst: usize) -> bool {
         return false;
     };
     let sig = view.sig(SigId(sig_raw));
-    !sig.params
-        .iter()
-        .any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret))
+    !sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret))
 }
 
 /// Intern argument prefixes by exact equality. Only the call result is
@@ -1622,14 +1593,7 @@ fn pure_call_key(
             prefixes.insert(key);
         }
     }
-    Ok(Some(GvnKey {
-        op: op.to_byte(),
-        cond: 0,
-        ty,
-        a: callee,
-        b: sig,
-        c: prefix,
-    }))
+    Ok(Some(GvnKey { op: op.to_byte(), cond: 0, ty, a: callee, b: sig, c: prefix }))
 }
 
 /// Both the local forwarding table and its frontier must see the same writes
@@ -1676,9 +1640,11 @@ fn memory_frontier<'a>(
     let mut scheduled = scratch_filled(blocks, false, alloc);
     for b in 0..blocks {
         let block = usize_u32(b);
-        if dom.is_reachable(block) && view.block(Block(block)).any(|inst| {
-            matches!(memory_action(view, inst), MemoryAction::Write | MemoryAction::Barrier)
-        }) {
+        if dom.is_reachable(block)
+            && view
+                .block(Block(block))
+                .any(|inst| matches!(memory_action(view, inst), MemoryAction::Write | MemoryAction::Barrier))
+        {
             let level = u32_ix(dom.dom_level(block));
             *next.get_mut(b).ok_or(BAD_BLOCK)? = *heads.get(level).ok_or(BAD_BLOCK)?;
             *heads.get_mut(level).ok_or(BAD_BLOCK)? = block;
@@ -1730,19 +1696,20 @@ pub(super) fn unstable_values(view: &View<'_>) -> bool {
     // Freeze, would require initialized bytes even on the other path.
     let has_uninit = view.ops.contains(&Op::Uninit.to_byte());
     let has_freeze = view.ops.contains(&Op::Freeze.to_byte());
-    let unstable = (has_uninit || has_freeze) && (0..view.len()).any(|inst| {
-        if view.op(inst) == Op::Freeze {
-            return super::dce::frozen_load(view, inst).is_some();
-        }
-        if !has_uninit {
-            return false;
-        }
-        let mut found = false;
-        super::dce::for_each_use(view, inst, |raw| {
-            found |= view.op(u32_ix(raw)) == Op::Uninit;
+    let unstable = (has_uninit || has_freeze)
+        && (0..view.len()).any(|inst| {
+            if view.op(inst) == Op::Freeze {
+                return super::dce::frozen_load(view, inst).is_some();
+            }
+            if !has_uninit {
+                return false;
+            }
+            let mut found = false;
+            super::dce::for_each_use(view, inst, |raw| {
+                found |= view.op(u32_ix(raw)) == Op::Uninit;
+            });
+            found
         });
-        found
-    });
     unstable || view.has_suspend()
 }
 
@@ -1793,11 +1760,7 @@ pub fn aegraph_optimize_with_laws<'a>(
         }
     }
 
-    let mut stats = AegraphStats {
-        insts_before: usize_u32(len),
-        natural_loops,
-        ..AegraphStats::default()
-    };
+    let mut stats = AegraphStats { insts_before: usize_u32(len), natural_loops, ..AegraphStats::default() };
 
     let mut eg = AeGraph::new(len, alloc);
     let mut gvn = ScopedGvn::new(len, alloc);
@@ -1823,11 +1786,8 @@ pub fn aegraph_optimize_with_laws<'a>(
     let mut mem_known: GuardedVec<'a, (u32, i32, u16, u8, u32, u32)> =
         scratch_vec(if has_loads { MAX_MEM_FACTS } else { 0 }, alloc);
     let mut mem_saved: GuardedVec<'a, (u32, i32, u16, u8, u32, u32)> = scratch_vec(0, alloc);
-    let mem_frontier = if has_loads && blocks > 1 {
-        memory_frontier(&view, &dom, alloc)?
-    } else {
-        scratch_vec(0, alloc)
-    };
+    let mem_frontier =
+        if has_loads && blocks > 1 { memory_frontier(&view, &dom, alloc)? } else { scratch_vec(0, alloc) };
 
     let mut prefixes = OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: None });
     let mut reorder_calls = false;
@@ -1835,10 +1795,7 @@ pub fn aegraph_optimize_with_laws<'a>(
     // Phase 1: Single linear dominator-tree preorder DFS with scoped GVN + contextual eq/diseq + inline rewrites.
     enum DomVisit {
         Enter(u32),
-        Exit {
-            gvn_mark: usize,
-            mem_mark: usize,
-        },
+        Exit { gvn_mark: usize, mem_mark: usize },
     }
     let mut dfs: GuardedVec<'a, DomVisit> = scratch_vec(blocks.saturating_mul(2), alloc);
     if dom.is_reachable(0) {
@@ -1875,7 +1832,13 @@ pub fn aegraph_optimize_with_laws<'a>(
                     stats.max_color_depth = stats.max_color_depth.max(color_depth);
                     if let Some(cond_cid) = inst_class.get(u32_ix(br_cond)).copied().filter(|&id| id != NONE) {
                         assert_contextual_fact(
-                            &view, &eg, &inst_class, EClassId(cond_cid), branch_truth, &mut ctx_eq, 0,
+                            &view,
+                            &eg,
+                            &inst_class,
+                            EClassId(cond_cid),
+                            branch_truth,
+                            &mut ctx_eq,
+                            0,
                         )?;
                     }
                 }
@@ -1905,9 +1868,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
-                            let read = extra_pair(&view, u32_ix(*view.data.get(inst).ok_or(BAD_POOL)?)).and_then(|(ptr, off)| {
-                                Some((resolve(&mut eg, &inst_class, ptr)?, off))
-                            });
+                            let read = extra_pair(&view, u32_ix(*view.data.get(inst).ok_or(BAD_POOL)?))
+                                .and_then(|(ptr, off)| Some((resolve(&mut eg, &inst_class, ptr)?, off)));
                             if let Some((ptr_cls, raw_off)) = read {
                                 let off = i32::from_le_bytes(raw_off.to_le_bytes());
                                 let mem_attrs = view.mem_attrs(inst);
@@ -1944,12 +1906,13 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 *slot = c.0;
                             }
                             mem_known.clear();
-                            let write = extra_triple(&view, u32_ix(*view.data.get(inst).ok_or(BAD_POOL)?))
-                                .and_then(|(val, ptr, off)| {
+                            let write = extra_triple(&view, u32_ix(*view.data.get(inst).ok_or(BAD_POOL)?)).and_then(
+                                |(val, ptr, off)| {
                                     let value = resolve(&mut eg, &inst_class, val)?;
                                     let address = resolve(&mut eg, &inst_class, ptr)?;
                                     Some((value, address, off, *view.tys.get(u32_ix(val))?))
-                                });
+                                },
+                            );
                             if let Some((val_cls, ptr_cls, raw_off, val_ty)) = write {
                                 let off = i32::from_le_bytes(raw_off.to_le_bytes());
                                 let align = view.mem_attrs(inst).map_or(0, |m| m.align);
@@ -1969,9 +1932,9 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 let b = resolve(&mut eg, &inst_class, rhs).ok_or(BAD_POOL)?;
                                 let proof = spec.rewrite_laws();
                                 let commutes = proof.contains(AlgebraicLaws::COMMUTATIVE);
-                                let identity = |class| spec.identity_const().is_some_and(|e| {
-                                    eg.const_of(class) == Some(u128::from(e))
-                                });
+                                let identity = |class| {
+                                    spec.identity_const().is_some_and(|e| eg.const_of(class) == Some(u128::from(e)))
+                                };
                                 let replacement = if proof.contains(AlgebraicLaws::LEFT_IDENTITY) && identity(a) {
                                     Some(b)
                                 } else if (proof.contains(AlgebraicLaws::RIGHT_IDENTITY) && identity(b))
@@ -2037,16 +2000,9 @@ pub fn aegraph_optimize_with_laws<'a>(
                         if let Some(slot) = inst_class.get_mut(inst) {
                             *slot = c.0;
                         }
-                        if let Some(cond_cls) = view.data.get(inst).and_then(|&raw| resolve(&mut eg, &inst_class, raw)) {
-                            assert_contextual_fact(
-                                &view,
-                                &eg,
-                                &inst_class,
-                                cond_cls,
-                                true,
-                                &mut ctx_eq,
-                                0,
-                            )?;
+                        if let Some(cond_cls) = view.data.get(inst).and_then(|&raw| resolve(&mut eg, &inst_class, raw))
+                        {
+                            assert_contextual_fact(&view, &eg, &inst_class, cond_cls, true, &mut ctx_eq, 0)?;
                         }
                         continue;
                     }
@@ -2058,46 +2014,30 @@ pub fn aegraph_optimize_with_laws<'a>(
                         if let Some(slot) = inst_class.get_mut(inst) {
                             *slot = c.0;
                         }
-                        let condition = view.data.get(inst)
-                            .and_then(|&at| view.extra.get(u32_ix(at)))
-                            .and_then(|&raw| {
+                        let condition =
+                            view.data.get(inst).and_then(|&at| view.extra.get(u32_ix(at))).and_then(|&raw| {
                                 let cls = resolve(&mut eg, &inst_class, raw)?;
                                 Some((raw, cls, ctx_eq.const_id(cls, &eg)?))
                             });
                         if let Some((raw, cls, value)) = condition {
                             *term_const.get_mut(inst).ok_or(BAD_POOL)? = value;
-                            *contextual_term.get_mut(inst).ok_or(BAD_POOL)? = eg.const_of(cls).is_none() || *contextual_value.get(u32_ix(raw)).ok_or(BAD_POOL)?;
+                            *contextual_term.get_mut(inst).ok_or(BAD_POOL)? =
+                                eg.const_of(cls).is_none() || *contextual_value.get(u32_ix(raw)).ok_or(BAD_POOL)?;
                         }
                         continue;
                     }
                     // Deduplicate `Op::Null` and `Op::SlotAddr` so pointer comparisons see
                     // canonical allocation e-classes.
                     if op == Op::Null && ty == Ty::PTR {
-                        let key = GvnKey {
-                            op: Op::Null.to_byte(),
-                            cond: 0,
-                            ty: ty.0,
-                            a: 0,
-                            b: 0,
-                            c: 0,
-                        };
-                        *inst_class.get_mut(inst).ok_or(BAD_POOL)? = gvn.intern_leaf(
-                            key, None, inst_u32, &mut eg, &mut stats,
-                        )?.0;
+                        let key = GvnKey { op: Op::Null.to_byte(), cond: 0, ty: ty.0, a: 0, b: 0, c: 0 };
+                        *inst_class.get_mut(inst).ok_or(BAD_POOL)? =
+                            gvn.intern_leaf(key, None, inst_u32, &mut eg, &mut stats)?.0;
                         continue;
                     }
                     if let (Op::SlotAddr, Ty::PTR, Some(&slot_id)) = (op, ty, view.data.get(inst)) {
-                        let key = GvnKey {
-                            op: Op::SlotAddr.to_byte(),
-                            cond: 0,
-                            ty: ty.0,
-                            a: slot_id,
-                            b: 0,
-                            c: 0,
-                        };
-                        *inst_class.get_mut(inst).ok_or(BAD_POOL)? = gvn.intern_leaf(
-                            key, None, inst_u32, &mut eg, &mut stats,
-                        )?.0;
+                        let key = GvnKey { op: Op::SlotAddr.to_byte(), cond: 0, ty: ty.0, a: slot_id, b: 0, c: 0 };
+                        *inst_class.get_mut(inst).ok_or(BAD_POOL)? =
+                            gvn.intern_leaf(key, None, inst_u32, &mut eg, &mut stats)?.0;
                         continue;
                     }
 
@@ -2114,9 +2054,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                                     b: low_u32(val >> 32),
                                     c: 0,
                                 };
-                                *inst_class.get_mut(inst).ok_or(BAD_POOL)? = gvn.intern_leaf(
-                                    key, Some(val), inst_u32, &mut eg, &mut stats,
-                                )?.0;
+                                *inst_class.get_mut(inst).ok_or(BAD_POOL)? =
+                                    gvn.intern_leaf(key, Some(val), inst_u32, &mut eg, &mut stats)?.0;
                                 continue;
                             }
                             let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
@@ -2142,9 +2081,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                                         b: low_u32(val >> 32),
                                         c: 0,
                                     };
-                                    *inst_class.get_mut(inst).ok_or(BAD_POOL)? = gvn.intern_leaf(
-                                        key, Some(val), inst_u32, &mut eg, &mut stats,
-                                    )?.0;
+                                    *inst_class.get_mut(inst).ok_or(BAD_POOL)? =
+                                        gvn.intern_leaf(key, Some(val), inst_u32, &mut eg, &mut stats)?.0;
                                     continue;
                                 }
                                 let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
@@ -2159,17 +2097,22 @@ pub fn aegraph_optimize_with_laws<'a>(
                     if op == Op::Fconst && ty.is_scalar() && ty.is_float() {
                         let bits = view.data.get(inst).copied().unwrap_or(0);
                         let key = GvnKey { op: Op::Fconst.to_byte(), cond: 0, ty: ty.0, a: bits, b: 0, c: 0 };
-                        *inst_class.get_mut(inst).ok_or(BAD_POOL)? = gvn.intern_leaf(
-                            key, Some(u128::from(bits)), inst_u32, &mut eg, &mut stats,
-                        )?.0;
+                        *inst_class.get_mut(inst).ok_or(BAD_POOL)? =
+                            gvn.intern_leaf(key, Some(u128::from(bits)), inst_u32, &mut eg, &mut stats)?.0;
                         continue;
                     }
                     if op == Op::FconstWide && ty.is_scalar() && ty.is_float() && ty.const_words() == 2 {
                         if let Some((lo, hi)) = view.data.get(inst).and_then(|&at| extra_pair(&view, u32_ix(at))) {
                             let key = GvnKey { op: Op::FconstWide.to_byte(), cond: 0, ty: ty.0, a: lo, b: hi, c: 0 };
-                            *inst_class.get_mut(inst).ok_or(BAD_POOL)? = gvn.intern_leaf(
-                                key, Some(u128::from(lo) | (u128::from(hi) << 32)), inst_u32, &mut eg, &mut stats,
-                            )?.0;
+                            *inst_class.get_mut(inst).ok_or(BAD_POOL)? = gvn
+                                .intern_leaf(
+                                    key,
+                                    Some(u128::from(lo) | (u128::from(hi) << 32)),
+                                    inst_u32,
+                                    &mut eg,
+                                    &mut stats,
+                                )?
+                                .0;
                             continue;
                         }
                     }
@@ -2233,7 +2176,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 }
                                 continue;
                             };
-                            let Some(a_raw) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
+                            let Some(a_raw) =
+                                view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             else {
                                 let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
@@ -2244,8 +2188,7 @@ pub fn aegraph_optimize_with_laws<'a>(
                             let a = ctx_eq.rep_of(a_raw, &eg);
 
                             // 1. Constant fold unary integer op (including contextually known constants).
-                            if let Some(res) = ctx_eq.const_of(a, &eg)
-                                .and_then(|ca| arith::unary(op, ca & mask, bits))
+                            if let Some(res) = ctx_eq.const_of(a, &eg).and_then(|ca| arith::unary(op, ca & mask, bits))
                             {
                                 let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats)?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
@@ -2255,7 +2198,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                             }
 
                             // 2. Double-neg / double-not involution: `neg(neg(x)) -> x`, `not(not(x)) -> x`.
-                            if let (Op::Neg, ClassShape::Neg(x)) | (Op::Not, ClassShape::Not(x)) = (op, eg.shape_of(a)) {
+                            if let (Op::Neg, ClassShape::Neg(x)) | (Op::Not, ClassShape::Not(x)) = (op, eg.shape_of(a))
+                            {
                                 let r = eg.find(x);
                                 let inner = ctx_eq.rep_of(r, &eg);
                                 if let Some(cv) = ctx_eq.const_of(inner, &eg) {
@@ -2274,7 +2218,9 @@ pub fn aegraph_optimize_with_laws<'a>(
                             let key = GvnKey { op: op.to_byte(), cond: 0, ty: ty.0, a: a.0, b: 0, c: 0 };
                             let base_hit = gvn.lookup(GvnKey { a: a_raw.0, ..key });
                             if let Some(prev) = base_hit.or_else(|| {
-                                (a != a_raw).then(|| gvn.lookup(key)).flatten()
+                                (a != a_raw)
+                                    .then(|| gvn.lookup(key))
+                                    .flatten()
                                     .or_else(|| gvn.lookup_color_unary(key, &ctx_eq, &eg))
                             }) {
                                 let prev_root = eg.find(prev);
@@ -2288,7 +2234,11 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 if base_hit.is_some() {
                                     intersect_owner_flags(&eg, prev_root, flags.0, &mut flags_and);
                                 }
-                                note_contextual_rewrite(base_hit.is_none(), contextual_value.get_mut(inst).ok_or(BAD_POOL)?, &mut stats);
+                                note_contextual_rewrite(
+                                    base_hit.is_none(),
+                                    contextual_value.get_mut(inst).ok_or(BAD_POOL)?,
+                                    &mut stats,
+                                );
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = prev_root.0;
                                 }
@@ -2358,7 +2308,11 @@ pub fn aegraph_optimize_with_laws<'a>(
                             // 1. Exact constant folding (never drops trapping div/rem).
                             if let (true, Some(va), Some(vb)) = (safe_div, ca, cb) {
                                 if let Ok(res) = arith::binary(op, va & mask, vb & mask, bits) {
-                                    note_contextual_rewrite(contextual_operands, contextual_value.get_mut(inst).ok_or(BAD_POOL)?, &mut stats);
+                                    note_contextual_rewrite(
+                                        contextual_operands,
+                                        contextual_value.get_mut(inst).ok_or(BAD_POOL)?,
+                                        &mut stats,
+                                    );
                                     let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
@@ -2474,7 +2428,11 @@ pub fn aegraph_optimize_with_laws<'a>(
                             }
 
                             if let Some(target) = folded_cls {
-                                note_contextual_rewrite(contextual_operands, contextual_value.get_mut(inst).ok_or(BAD_POOL)?, &mut stats);
+                                note_contextual_rewrite(
+                                    contextual_operands,
+                                    contextual_value.get_mut(inst).ok_or(BAD_POOL)?,
+                                    &mut stats,
+                                );
                                 if let Some(cv) = ctx_eq.const_of(target, &eg) {
                                     let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
@@ -2492,7 +2450,11 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 continue;
                             }
                             if let Some(cval) = folded_const {
-                                note_contextual_rewrite(contextual_operands, contextual_value.get_mut(inst).ok_or(BAD_POOL)?, &mut stats);
+                                note_contextual_rewrite(
+                                    contextual_operands,
+                                    contextual_value.get_mut(inst).ok_or(BAD_POOL)?,
+                                    &mut stats,
+                                );
                                 let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cval, &mut stats)?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
@@ -2511,18 +2473,7 @@ pub fn aegraph_optimize_with_laws<'a>(
                             //    `(x * c1) * c2 -> x * (c1 * c2)`, `(x & c1) & c2`, `(x | c1) | c2`,
                             //    `(x ^ c1) ^ c2`, and shift chaining `shl(shl(x, k1), k2)`.
                             if let Some(reassoc_cls) = try_inline_reassoc(
-                                &mut eg,
-                                &mut gvn,
-                                rule,
-                                ty.0,
-                                bits,
-                                mask,
-                                inst_u32,
-                                a,
-                                b,
-                                ca,
-                                cb,
-                                &mut stats,
+                                &mut eg, &mut gvn, rule, ty.0, bits, mask, inst_u32, a, b, ca, cb, &mut stats,
                             )? {
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = reassoc_cls.0;
@@ -2620,14 +2571,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                                     } else if cb == Some(mask) || ca == Some(mask) {
                                         // `x * -1 -> neg(x)` (cost 2 vs mul cost 6).
                                         let base = if cb == Some(mask) { a } else { b };
-                                        let neg_key = GvnKey {
-                                            op: Op::Neg.to_byte(),
-                                            cond: 0,
-                                            ty: ty.0,
-                                            a: base.0,
-                                            b: 0,
-                                            c: 0,
-                                        };
+                                        let neg_key =
+                                            GvnKey { op: Op::Neg.to_byte(), cond: 0, ty: ty.0, a: base.0, b: 0, c: 0 };
                                         if let Some(prev) = gvn.lookup(neg_key) {
                                             let prev_root = eg.find(prev);
                                             eg.union_into(prev_root, c);
@@ -2721,14 +2666,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 BinaryRule::Xor => {
                                     if cb == Some(mask) || ca == Some(mask) {
                                         let base = if cb == Some(mask) { a } else { b };
-                                        let not_key = GvnKey {
-                                            op: Op::Not.to_byte(),
-                                            cond: 0,
-                                            ty: ty.0,
-                                            a: base.0,
-                                            b: 0,
-                                            c: 0,
-                                        };
+                                        let not_key =
+                                            GvnKey { op: Op::Not.to_byte(), cond: 0, ty: ty.0, a: base.0, b: 0, c: 0 };
                                         if let Some(prev) = gvn.lookup(not_key) {
                                             let prev_root = eg.find(prev);
                                             eg.union_into(prev_root, c);
@@ -2746,9 +2685,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                                     }
                                 }
                                 BinaryRule::Add | BinaryRule::Sub | BinaryRule::And | BinaryRule::Or
-                                | BinaryRule::Shl | BinaryRule::Lshr | BinaryRule::ShiftRotate
-                                | BinaryRule::Sdiv | BinaryRule::Srem | BinaryRule::MinMax
-                                | BinaryRule::Saturating => {}
+                                | BinaryRule::Shl | BinaryRule::Lshr | BinaryRule::ShiftRotate | BinaryRule::Sdiv
+                                | BinaryRule::Srem | BinaryRule::MinMax | BinaryRule::Saturating => {}
                             }
 
                             if let Some(slot) = inst_class.get_mut(inst) {
@@ -2764,7 +2702,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 }
                                 continue;
                             };
-                            let Some(a_raw) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
+                            let Some(a_raw) =
+                                view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             else {
                                 let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
@@ -2776,7 +2715,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                             let src_ty = Ty(eg.ty_of(a));
                             if src_ty == ty {
                                 if let Some(cv) = ctx_eq.const_of(a, &eg) {
-                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats)?;
+                                    let c =
+                                        register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
@@ -2792,7 +2732,14 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 let inner_root = ctx_eq.rep_of(r, &eg);
                                 if eg.ty_of(inner_root) == ty.0 {
                                     if let Some(cv) = ctx_eq.const_of(inner_root, &eg) {
-                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats)?;
+                                        let c = register_folded_int(
+                                            &mut eg,
+                                            &mut gvn,
+                                            ty.0,
+                                            inst_u32,
+                                            cv & mask,
+                                            &mut stats,
+                                        )?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -2804,7 +2751,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 }
                             }
                             // Constant fold scalar int conversions (including contextually known constants).
-                            if let Some(res) = ctx_eq.const_of(a, &eg)
+                            if let Some(res) = ctx_eq
+                                .const_of(a, &eg)
                                 .zip(scalar_int_bits(src_ty, ptr_bits))
                                 .and_then(|(ca, (src_bits, _))| arith::convert(op, ca, src_bits, bits))
                             {
@@ -2817,12 +2765,15 @@ pub fn aegraph_optimize_with_laws<'a>(
                             let key = GvnKey { op: op.to_byte(), cond: 0, ty: ty.0, a: a.0, b: 0, c: 0 };
                             let base_hit = gvn.lookup(GvnKey { a: a_raw.0, ..key });
                             if let Some(prev) = base_hit.or_else(|| {
-                                (a != a_raw).then(|| gvn.lookup(key)).flatten()
+                                (a != a_raw)
+                                    .then(|| gvn.lookup(key))
+                                    .flatten()
                                     .or_else(|| gvn.lookup_color_unary(key, &ctx_eq, &eg))
                             }) {
                                 let prev_root = eg.find(prev);
                                 if let Some(cv) = ctx_eq.const_of(prev_root, &eg) {
-                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats)?;
+                                    let c =
+                                        register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
@@ -2831,7 +2782,11 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 if base_hit.is_some() {
                                     intersect_owner_flags(&eg, prev_root, flags.0, &mut flags_and);
                                 }
-                                note_contextual_rewrite(base_hit.is_none(), contextual_value.get_mut(inst).ok_or(BAD_POOL)?, &mut stats);
+                                note_contextual_rewrite(
+                                    base_hit.is_none(),
+                                    contextual_value.get_mut(inst).ok_or(BAD_POOL)?,
+                                    &mut stats,
+                                );
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = prev_root.0;
                                 }
@@ -2851,11 +2806,11 @@ pub fn aegraph_optimize_with_laws<'a>(
                         }
 
                         Rewrite::PtrAdd => {
-                            let pair = view.data.get(inst)
-                                .and_then(|&at| extra_pair(&view, u32_ix(at)))
-                                .and_then(|(ra, rb)| {
+                            let pair = view.data.get(inst).and_then(|&at| extra_pair(&view, u32_ix(at))).and_then(
+                                |(ra, rb)| {
                                     Some((resolve(&mut eg, &inst_class, ra)?, resolve(&mut eg, &inst_class, rb)?))
-                                });
+                                },
+                            );
                             if let Some((a, b)) = pair {
                                 if eg.const_of(b) == Some(0) {
                                     if let Some(slot) = inst_class.get_mut(inst) {
@@ -2943,14 +2898,15 @@ pub fn aegraph_optimize_with_laws<'a>(
                         }
 
                         Rewrite::Icmp => {
-                            let operands = view.data.get(inst)
-                                .and_then(|&at| extra_triple(&view, u32_ix(at)))
-                                .and_then(|(word, ra, rb)| {
-                                    let cond = IntCond::from_word(word)?;
-                                    let a = resolve(&mut eg, &inst_class, ra)?;
-                                    let b = resolve(&mut eg, &inst_class, rb)?;
-                                    Some((cond, ra, rb, a, b))
-                                });
+                            let operands =
+                                view.data.get(inst).and_then(|&at| extra_triple(&view, u32_ix(at))).and_then(
+                                    |(word, ra, rb)| {
+                                        let cond = IntCond::from_word(word)?;
+                                        let a = resolve(&mut eg, &inst_class, ra)?;
+                                        let b = resolve(&mut eg, &inst_class, rb)?;
+                                        Some((cond, ra, rb, a, b))
+                                    },
+                                );
                             if let Some((cond, ra, rb, a_raw, b_raw)) = operands {
                                 let op_ty = Ty(eg.ty_of(a_raw));
                                 let a = ctx_eq.rep_of(a_raw, &eg);
@@ -2965,9 +2921,14 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 if ty == Ty::I1 {
                                     // 1. Exact constant comparison fold (including contextually known constants).
                                     if let (Some(va), Some(vb), Some((op_bits, mask))) = (ca, cb, int_bits) {
-                                        note_contextual_rewrite(contextual_operands, contextual_value.get_mut(inst).ok_or(BAD_POOL)?, &mut stats);
+                                        note_contextual_rewrite(
+                                            contextual_operands,
+                                            contextual_value.get_mut(inst).ok_or(BAD_POOL)?,
+                                            &mut stats,
+                                        );
                                         let truth = u128::from(arith::compare(cond, va & mask, vb & mask, op_bits));
-                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats)?;
+                                        let c =
+                                            register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats)?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -2981,20 +2942,21 @@ pub fn aegraph_optimize_with_laws<'a>(
                                             || a_raw == b_raw
                                             || matches!(cond, IntCond::Eq | IntCond::Ne))
                                     {
-                                        note_contextual_rewrite(a_raw != b_raw, contextual_value.get_mut(inst).ok_or(BAD_POOL)?, &mut stats);
+                                        note_contextual_rewrite(
+                                            a_raw != b_raw,
+                                            contextual_value.get_mut(inst).ok_or(BAD_POOL)?,
+                                            &mut stats,
+                                        );
                                         let truth = match cond {
-                                            IntCond::Eq
-                                            | IntCond::Ule
-                                            | IntCond::Uge
-                                            | IntCond::Sle
-                                            | IntCond::Sge => 1u128,
-                                            IntCond::Ne
-                                            | IntCond::Ult
-                                            | IntCond::Ugt
-                                            | IntCond::Slt
-                                            | IntCond::Sgt => 0u128,
+                                            IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge => {
+                                                1u128
+                                            }
+                                            IntCond::Ne | IntCond::Ult | IntCond::Ugt | IntCond::Slt | IntCond::Sgt => {
+                                                0u128
+                                            }
                                         };
-                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats)?;
+                                        let c =
+                                            register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats)?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -3012,14 +2974,19 @@ pub fn aegraph_optimize_with_laws<'a>(
                                     };
                                     let distinct_allocations = matches!(cond, IntCond::Eq | IntCond::Ne)
                                         && is_distinct_slot_or_null(&view, &eg, a, b);
-                                    if let Some(truth) = contextual_truth
-                                        .or_else(|| distinct_allocations.then_some(cond == IntCond::Ne))
+                                    if let Some(truth) =
+                                        contextual_truth.or_else(|| distinct_allocations.then_some(cond == IntCond::Ne))
                                     {
                                         let context_used = contextual_truth.is_some()
                                             || !is_distinct_slot_or_null(&view, &eg, a_raw, b_raw);
-                                        note_contextual_rewrite(context_used, contextual_value.get_mut(inst).ok_or(BAD_POOL)?, &mut stats);
+                                        note_contextual_rewrite(
+                                            context_used,
+                                            contextual_value.get_mut(inst).ok_or(BAD_POOL)?,
+                                            &mut stats,
+                                        );
                                         let truth = u128::from(truth);
-                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats)?;
+                                        let c =
+                                            register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats)?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -3051,15 +3018,20 @@ pub fn aegraph_optimize_with_laws<'a>(
                                         IntCond::Eq if ca == Some(1) => {
                                             unwrap_bool(&eg, b_raw).or_else(|| unwrap_bool(&eg, b))
                                         }
-                                        IntCond::Eq | IntCond::Ne | IntCond::Ult | IntCond::Ule
-                                        | IntCond::Ugt | IntCond::Uge | IntCond::Slt | IntCond::Sle
-                                        | IntCond::Sgt | IntCond::Sge => None,
+                                        IntCond::Eq | IntCond::Ne | IntCond::Ult | IntCond::Ule | IntCond::Ugt
+                                        | IntCond::Uge | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => {
+                                            None
+                                        }
                                     };
                                     if let Some(inner) = bool_folded {
                                         let inner_rep = ctx_eq.rep_of(inner, &eg);
                                         if let Some(cv) = ctx_eq.const_of(inner_rep, &eg) {
                                             let context_used = contextual_operands || eg.const_of(inner) != Some(cv);
-                                            note_contextual_rewrite(context_used, contextual_value.get_mut(inst).ok_or(BAD_POOL)?, &mut stats);
+                                            note_contextual_rewrite(
+                                                context_used,
+                                                contextual_value.get_mut(inst).ok_or(BAD_POOL)?,
+                                                &mut stats,
+                                            );
                                             let c = register_folded_int(
                                                 &mut eg,
                                                 &mut gvn,
@@ -3078,7 +3050,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                                         continue;
                                     }
                                     // 5. Canonicalize `icmp(c, a, b)` for GVN (commute `Eq`/`Ne` and swap order).
-                                    let (a_gvn, b_gvn) = if op_ty.is_ptr() && !matches!(cond, IntCond::Eq | IntCond::Ne) {
+                                    let (a_gvn, b_gvn) = if op_ty.is_ptr() && !matches!(cond, IntCond::Eq | IntCond::Ne)
+                                    {
                                         (a_raw, b_raw)
                                     } else {
                                         (a, b)
@@ -3093,14 +3066,26 @@ pub fn aegraph_optimize_with_laws<'a>(
                                     } else {
                                         (a_gvn, b_gvn, cond.byte())
                                     };
-                                    let key = GvnKey { op: Op::Icmp.to_byte(), cond: kcond, ty: ty.0, a: ka.0, b: kb.0, c: 0 };
+                                    let key = GvnKey {
+                                        op: Op::Icmp.to_byte(),
+                                        cond: kcond,
+                                        ty: ty.0,
+                                        a: ka.0,
+                                        b: kb.0,
+                                        c: 0,
+                                    };
                                     if let Some(prev) = gvn.lookup(key) {
                                         let prev_root = eg.find(prev);
                                         if let Some(cv) = ctx_eq.const_of(prev_root, &eg) {
                                             let context_used = contextual_operands
-                                                || a != a_raw || b != b_raw
+                                                || a != a_raw
+                                                || b != b_raw
                                                 || eg.const_of(prev_root) != Some(cv);
-                                            note_contextual_rewrite(context_used, contextual_value.get_mut(inst).ok_or(BAD_POOL)?, &mut stats);
+                                            note_contextual_rewrite(
+                                                context_used,
+                                                contextual_value.get_mut(inst).ok_or(BAD_POOL)?,
+                                                &mut stats,
+                                            );
                                             let c = register_folded_int(
                                                 &mut eg,
                                                 &mut gvn,
@@ -3136,15 +3121,16 @@ pub fn aegraph_optimize_with_laws<'a>(
                         }
 
                         Rewrite::Select => {
-                            let operands = view.data.get(inst)
-                                .and_then(|&at| extra_triple(&view, u32_ix(at)))
-                                .and_then(|(rc, rt, rf)| {
-                                    Some((
-                                        resolve(&mut eg, &inst_class, rc)?,
-                                        resolve(&mut eg, &inst_class, rt)?,
-                                        resolve(&mut eg, &inst_class, rf)?,
-                                    ))
-                                });
+                            let operands =
+                                view.data.get(inst).and_then(|&at| extra_triple(&view, u32_ix(at))).and_then(
+                                    |(rc, rt, rf)| {
+                                        Some((
+                                            resolve(&mut eg, &inst_class, rc)?,
+                                            resolve(&mut eg, &inst_class, rt)?,
+                                            resolve(&mut eg, &inst_class, rf)?,
+                                        ))
+                                    },
+                                );
                             if let Some((cond_raw_cls, t_raw_cls, f_raw_cls)) = operands {
                                 let cond_c = ctx_eq.rep_of(cond_raw_cls, &eg);
                                 // Only unify `Select` arms through contextual equality for scalar
@@ -3158,14 +3144,7 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 // 1. `select(c, x, x) -> x`.
                                 if t == f {
                                     if let (true, Some(cv)) = (is_scalar_int, ctx_eq.const_of(t, &eg)) {
-                                        let c = register_folded_int(
-                                            &mut eg,
-                                            &mut gvn,
-                                            ty.0,
-                                            inst_u32,
-                                            cv,
-                                            &mut stats,
-                                        )?;
+                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats)?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -3179,14 +3158,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                                 if let (true, Some(cv)) = (eg.ty_of(cond_c) == Ty::I1.0, ctx_eq.const_of(cond_c, &eg)) {
                                     let chosen = if (cv & 1) != 0 { t } else { f };
                                     if let (true, Some(cval)) = (is_scalar_int, ctx_eq.const_of(chosen, &eg)) {
-                                        let c = register_folded_int(
-                                            &mut eg,
-                                            &mut gvn,
-                                            ty.0,
-                                            inst_u32,
-                                            cval,
-                                            &mut stats,
-                                        )?;
+                                        let c =
+                                            register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cval, &mut stats)?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -3237,25 +3210,12 @@ pub fn aegraph_optimize_with_laws<'a>(
                                         continue;
                                     }
                                 }
-                                let key = GvnKey {
-                                    op: Op::Select.to_byte(),
-                                    cond: 0,
-                                    ty: ty.0,
-                                    a: cond_c.0,
-                                    b: t.0,
-                                    c: f.0,
-                                };
+                                let key =
+                                    GvnKey { op: Op::Select.to_byte(), cond: 0, ty: ty.0, a: cond_c.0, b: t.0, c: f.0 };
                                 if let Some(prev) = gvn.lookup(key) {
                                     let prev_root = eg.find(prev);
                                     if let (true, Some(cv)) = (is_scalar_int, ctx_eq.const_of(prev_root, &eg)) {
-                                        let c = register_folded_int(
-                                            &mut eg,
-                                            &mut gvn,
-                                            ty.0,
-                                            inst_u32,
-                                            cv,
-                                            &mut stats,
-                                        )?;
+                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats)?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -3285,8 +3245,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                             if let Some(a) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             {
                                 // Exact IEEE-754 bit-exact unary float constant folding (`fneg`, `fabs`).
-                                let folded = float_const_bits(&eg, a, ty)
-                                    .and_then(|ca| arith::fold_float_unary(op, ty, ca));
+                                let folded =
+                                    float_const_bits(&eg, a, ty).and_then(|ca| arith::fold_float_unary(op, ty, ca));
                                 if let Some(res) = folded {
                                     let c = register_folded_float(&mut eg, &mut gvn, ty, inst_u32, res, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
@@ -3350,9 +3310,11 @@ pub fn aegraph_optimize_with_laws<'a>(
                         }
 
                         Rewrite::FloatBinary if ty.is_scalar() && ty.is_float() => {
-                            let pair = extra_pair(&view, u32_ix(*view.data.get(inst).ok_or(BAD_POOL)?)).and_then(|(ra, rb)| {
-                                Some((resolve(&mut eg, &inst_class, ra)?, resolve(&mut eg, &inst_class, rb)?))
-                            });
+                            let pair = extra_pair(&view, u32_ix(*view.data.get(inst).ok_or(BAD_POOL)?)).and_then(
+                                |(ra, rb)| {
+                                    Some((resolve(&mut eg, &inst_class, ra)?, resolve(&mut eg, &inst_class, rb)?))
+                                },
+                            );
                             if let Some((a, b)) = pair {
                                 let folded = float_const_bits(&eg, a, ty)
                                     .zip(float_const_bits(&eg, b, ty))
@@ -3392,14 +3354,15 @@ pub fn aegraph_optimize_with_laws<'a>(
                         }
 
                         Rewrite::Fcmp => {
-                            let operands = view.data.get(inst)
-                                .and_then(|&at| extra_triple(&view, u32_ix(at)))
-                                .and_then(|(word, ra, rb)| {
-                                    let cond = FloatCond::from_word(word)?;
-                                    let a = resolve(&mut eg, &inst_class, ra)?;
-                                    let b = resolve(&mut eg, &inst_class, rb)?;
-                                    Some((word, cond, a, b))
-                                });
+                            let operands =
+                                view.data.get(inst).and_then(|&at| extra_triple(&view, u32_ix(at))).and_then(
+                                    |(word, ra, rb)| {
+                                        let cond = FloatCond::from_word(word)?;
+                                        let a = resolve(&mut eg, &inst_class, ra)?;
+                                        let b = resolve(&mut eg, &inst_class, rb)?;
+                                        Some((word, cond, a, b))
+                                    },
+                                );
                             if let Some((cond_raw, cond, a, b)) = operands {
                                 let op_ty = Ty(eg.ty_of(a));
                                 let folded = if ty == Ty::I1 {
@@ -3424,7 +3387,8 @@ pub fn aegraph_optimize_with_laws<'a>(
                                     continue;
                                 }
                                 let [cond_u8, _, _, _] = cond_raw.to_le_bytes();
-                                let key = GvnKey { op: Op::Fcmp.to_byte(), cond: cond_u8, ty: ty.0, a: a.0, b: b.0, c: 0 };
+                                let key =
+                                    GvnKey { op: Op::Fcmp.to_byte(), cond: cond_u8, ty: ty.0, a: a.0, b: b.0, c: 0 };
                                 if let Some(prev) = gvn.lookup(key) {
                                     let prev_root = eg.find(prev);
                                     intersect_owner_flags(&eg, prev_root, flags.0, &mut flags_and);
@@ -3467,16 +3431,7 @@ pub fn aegraph_optimize_with_laws<'a>(
 
     // Phase 3: Constant-branch folding + liveness-guided single-pass SSA elaboration.
     let func = elaborate(
-        &view,
-        &eg,
-        &inst_class,
-        &term_const,
-        &contextual_term,
-        &flags_and,
-        &inst_kept,
-        &trap_free,
-        &mut stats,
-        alloc,
+        &view, &eg, &inst_class, &term_const, &contextual_term, &flags_and, &inst_kept, &trap_free, &mut stats, alloc,
     )?;
 
     // GVN changes SSA order and use counts. Normalize the resulting single-use
@@ -3507,8 +3462,7 @@ fn intersect_owner_flags(eg: &AeGraph<'_>, root: EClassId, flags: u8, flags_and:
 fn note_contextual_rewrite(used_color: bool, value: &mut bool, stats: &mut AegraphStats) {
     if used_color {
         *value = true;
-        stats.contextual_equalities_rewritten =
-            stats.contextual_equalities_rewritten.saturating_add(1);
+        stats.contextual_equalities_rewritten = stats.contextual_equalities_rewritten.saturating_add(1);
     }
 }
 
@@ -3522,14 +3476,7 @@ fn register_folded_int<'a>(
 ) -> Result<EClassId, SimplifyError> {
     stats.constants_folded = stats.constants_folded.saturating_add(1);
     if val <= u128::from(u64::MAX) {
-        let key = GvnKey {
-            op: Op::Iconst.to_byte(),
-            cond: 0,
-            ty,
-            a: low_u32(val),
-            b: low_u32(val >> 32),
-            c: 0,
-        };
+        let key = GvnKey { op: Op::Iconst.to_byte(), cond: 0, ty, a: low_u32(val), b: low_u32(val >> 32), c: 0 };
         let (class, hit) = gvn.intern(key, || eg.make_int_const(ty, inst_u32, val))?;
         if hit {
             stats.cse_hits = stats.cse_hits.saturating_add(1);
@@ -3549,10 +3496,7 @@ fn register_folded_float<'a>(
     stats: &mut AegraphStats,
 ) -> Result<EClassId, SimplifyError> {
     let Ok(bits) = u64::try_from(bits) else {
-        return Err(SimplifyError::Refused {
-            inst: u32_ix(inst_u32),
-            what: "aegraph float constant exceeds 64 bits",
-        });
+        return Err(SimplifyError::Refused { inst: u32_ix(inst_u32), what: "aegraph float constant exceeds 64 bits" });
     };
     let (op, node) = match ty.elem() {
         Scalar::F32 => {
@@ -3565,9 +3509,8 @@ fn register_folded_float<'a>(
             (Op::Fconst, ENode::F32Const(narrow))
         }
         Scalar::F64 => (Op::FconstWide, ENode::F64Const(bits)),
-        Scalar::None | Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32
-        | Scalar::I64 | Scalar::I128 | Scalar::F16 | Scalar::F128 | Scalar::Ptr
-        | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => {
+        Scalar::None | Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128
+        | Scalar::F16 | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => {
             return Err(SimplifyError::Refused {
                 inst: u32_ix(inst_u32),
                 what: "unsupported aegraph folded float width",
@@ -3667,8 +3610,12 @@ fn record_binary_shape(
                 }
             }
         }
-        BinaryRule::ShiftRotate | BinaryRule::Udiv | BinaryRule::Urem
-        | BinaryRule::Sdiv | BinaryRule::Srem | BinaryRule::MinMax
+        BinaryRule::ShiftRotate
+        | BinaryRule::Udiv
+        | BinaryRule::Urem
+        | BinaryRule::Sdiv
+        | BinaryRule::Srem
+        | BinaryRule::MinMax
         | BinaryRule::Saturating => {}
     }
     Ok(())
@@ -3895,8 +3842,12 @@ fn try_inline_reassoc<'a>(
             Some(c)
         }
 
-        BinaryRule::ShiftRotate | BinaryRule::Udiv | BinaryRule::Urem
-        | BinaryRule::Sdiv | BinaryRule::Srem | BinaryRule::MinMax
+        BinaryRule::ShiftRotate
+        | BinaryRule::Udiv
+        | BinaryRule::Urem
+        | BinaryRule::Sdiv
+        | BinaryRule::Srem
+        | BinaryRule::MinMax
         | BinaryRule::Saturating => None,
     })
 }
@@ -3911,14 +3862,7 @@ fn lookup_or_synth_int_const<'a>(
     val: u128,
 ) -> Result<EClassId, SimplifyError> {
     if val <= u128::from(u64::MAX) {
-        let key = GvnKey {
-            op: Op::Iconst.to_byte(),
-            cond: 0,
-            ty,
-            a: low_u32(val),
-            b: low_u32(val >> 32),
-            c: 0,
-        };
+        let key = GvnKey { op: Op::Iconst.to_byte(), cond: 0, ty, a: low_u32(val), b: low_u32(val >> 32), c: 0 };
         if let Some(prev) = gvn.lookup(key) {
             return Ok(eg.find(prev));
         }
@@ -4004,7 +3948,8 @@ fn elaborate<'a>(
                             .and_then(|id| eg.constant_bits(id))
                             .or_else(|| class_of_inst(cond_raw).and_then(|c| eg.const_of(c)));
                         if let Some(cv) = cond_const {
-                            *jump_choice.get_mut(term).ok_or(BAD_POOL)? = JumpChoice(if (cv & 1) != 0 { at + 1 } else { else_at });
+                            *jump_choice.get_mut(term).ok_or(BAD_POOL)? =
+                                JumpChoice(if (cv & 1) != 0 { at + 1 } else { else_at });
                             stats.branches_folded = stats.branches_folded.saturating_add(1);
                         } else if then_blk == else_blk && then_n == else_n {
                             let same_args = (0..then_n).all(|k| {
@@ -4024,7 +3969,9 @@ fn elaborate<'a>(
             if let Some(&at_raw) = view.data.get(term) {
                 let at = u32_ix(at_raw);
                 let scrutinee = view.extra.get(at).copied().and_then(class_of_inst).and_then(|s_cls| {
-                    let sv = term_const.get(term).copied()
+                    let sv = term_const
+                        .get(term)
+                        .copied()
                         .filter(|id| id.0 != NONE)
                         .and_then(|id| eg.constant_bits(id))
                         .or_else(|| eg.const_of(s_cls))?;
@@ -4101,14 +4048,11 @@ fn elaborate<'a>(
         let Some((taken, _, _)) = jump_choice.get(term).ok_or(BAD_POOL)?.target(view.extra) else { continue };
         stats.contextual_branches_folded = stats.contextual_branches_folded.saturating_add(1);
         if view.op(term) == Op::Br {
-            let is_trap = |block| {
-                matches!(view.op(view.terminator(Block(block))), Op::Trap | Op::Unreachable)
-            };
+            let is_trap = |block| matches!(view.op(view.terminator(Block(block))), Op::Trap | Op::Unreachable);
             if !is_trap(taken) {
                 crate::cfg::for_each_succ(view, usize_u32(b), |succ| {
                     if succ != taken && is_trap(succ) {
-                        stats.contextual_checks_eliminated =
-                            stats.contextual_checks_eliminated.saturating_add(1);
+                        stats.contextual_checks_eliminated = stats.contextual_checks_eliminated.saturating_add(1);
                     }
                 });
             }
@@ -4256,15 +4200,8 @@ fn elaborate<'a>(
                 if let Some(args) = view.extra.get(arg_start..arg_start + arg_len) {
                     for &raw in args {
                         let val_pos = func.extra.len();
-                        let val_word = resolve_emitted_operand(
-                            raw,
-                            eg,
-                            inst_class,
-                            &class_emitted,
-                            &mut fixups,
-                            true,
-                            val_pos,
-                        )?;
+                        let val_word =
+                            resolve_emitted_operand(raw, eg, inst_class, &class_emitted, &mut fixups, true, val_pos)?;
                         push_extra(&mut func, val_word)?;
                     }
                 }
@@ -4323,10 +4260,7 @@ fn elaborate<'a>(
         let r = eg.find_const(fx.target_class);
         let mapped = class_emitted.get(r.idx()).copied().unwrap_or(NONE);
         if mapped == NONE {
-            return Err(SimplifyError::Refused {
-                inst: 0,
-                what: "aegraph forward value fixup unresolved",
-            });
+            return Err(SimplifyError::Refused { inst: 0, what: "aegraph forward value fixup unresolved" });
         }
         let column = if fx.in_extra { &mut func.extra } else { &mut func.data };
         *column.get_mut(fx.pos).ok_or(BAD_POOL)? = mapped;
@@ -4392,10 +4326,14 @@ fn push_raw_inst(
     Ok(id)
 }
 
-pub(super) fn try_emit_int_const(func: &mut Func<Alloc<'_>>, ty: Ty, val: u128, loc: u32) -> Result<u32, SimplifyError> {
-    let (bits, mask) = scalar_int_bits(ty, func.head.ptr_bits).ok_or(SimplifyError::Refused {
-        inst: func.ops.len(), what: "aegraph constant needs a scalar integer",
-    })?;
+pub(super) fn try_emit_int_const(
+    func: &mut Func<Alloc<'_>>,
+    ty: Ty,
+    val: u128,
+    loc: u32,
+) -> Result<u32, SimplifyError> {
+    let (bits, mask) = scalar_int_bits(ty, func.head.ptr_bits)
+        .ok_or(SimplifyError::Refused { inst: func.ops.len(), what: "aegraph constant needs a scalar integer" })?;
     let masked = val & mask;
     if bits <= 32 {
         return push_raw_inst(func, Op::Iconst, Flags::NONE, ty, low_u32(masked), 0, loc);
@@ -4436,7 +4374,8 @@ fn resolve_emitted_operand(
     if mapped != NONE {
         Ok(mapped)
     } else {
-        fixups.try_push(ClassFixup { in_extra, pos, target_class: root })
+        fixups
+            .try_push(ClassFixup { in_extra, pos, target_class: root })
             .map_err(|error| SimplifyError::allocation(u32_ix(raw_inst), "aegraph forward fixups", error.why))?;
         Ok(0)
     }
@@ -4464,7 +4403,8 @@ fn resolve_class_operand(
             return try_emit_int_const(func, Ty(ty), eg.constant_bits(val).ok_or(BAD_POOL)?, loc);
         }
     }
-    fixups.try_push(ClassFixup { in_extra, pos, target_class: root })
+    fixups
+        .try_push(ClassFixup { in_extra, pos, target_class: root })
         .map_err(|error| SimplifyError::allocation(func.ops.len(), "aegraph forward fixups", error.why))?;
     Ok(0)
 }
@@ -4689,9 +4629,9 @@ fn emit_orig_inst(
             mapped_index(block_map, raw).ok_or(BAD_BLOCK)?
         }
         Layout::Data(
-            Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
-            | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm
-            | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
+            Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw | Field::Ref | Field::Sig
+            | Field::Slot | Field::Intrinsic | Field::Asm | Field::Target | Field::Values | Field::Blocks | Field::Mask
+            | Field::Const | Field::Cases,
         ) => view.data.get(inst).copied().unwrap_or(0),
         Layout::Extra(fields) => {
             let start = output_index(func.extra.len(), 1)?;
@@ -4701,7 +4641,8 @@ fn emit_orig_inst(
 
             let emit_target = |at: &mut usize,
                                func: &mut Func<Alloc<'_>>,
-                               fixups: &mut GuardedVec<'_, ClassFixup>| -> Result<(), SimplifyError> {
+                               fixups: &mut GuardedVec<'_, ClassFixup>|
+             -> Result<(), SimplifyError> {
                 let raw_blk = *words.get(*at).ok_or(BAD_BLOCK)?;
                 let n = u32_ix(*words.get(*at + 1).ok_or(BAD_POOL)?);
                 push_extra(func, mapped_index(block_map, raw_blk).ok_or(BAD_BLOCK)?)?;
@@ -4731,16 +4672,8 @@ fn emit_orig_inst(
                         push_extra(func, mapped_index(block_map, raw_blk).ok_or(BAD_BLOCK)?)?;
                         at += 1;
                     }
-                    Field::Imm
-                    | Field::Offset
-                    | Field::IntCond
-                    | Field::FloatCond
-                    | Field::Rmw
-                    | Field::Ref
-                    | Field::Sig
-                    | Field::Slot
-                    | Field::Intrinsic
-                    | Field::Asm => {
+                    Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw | Field::Ref
+                    | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm => {
                         push_extra(func, words.get(at).copied().unwrap_or(0))?;
                         at += 1;
                     }
@@ -4751,8 +4684,7 @@ fn emit_orig_inst(
                         for k in 0..n {
                             let raw_v = *words.get(at + 1 + k).ok_or(BAD_POOL)?;
                             let pos = func.extra.len();
-                            let w =
-                                resolve_emitted_operand(raw_v, eg, inst_class, class_emitted, fixups, true, pos)?;
+                            let w = resolve_emitted_operand(raw_v, eg, inst_class, class_emitted, fixups, true, pos)?;
                             push_extra(func, w)?;
                         }
                         at += 1 + n;
@@ -4885,13 +4817,7 @@ mod tests {
         let v = out.func.view();
         must_ok(verify_in(v, alloc));
         let mut calls = (0..v.len()).filter(|&i| v.op(i) == Op::TargetIntrinsic);
-        for (id, args) in [
-            (h, [0, 1, 2]),
-            (h, [0, 1, 0]),
-            (h2, [0, 1, 2]),
-            (h2, [3, 3, 4]),
-            (h, [6, 5, 2]),
-        ] {
+        for (id, args) in [(h, [0, 1, 2]), (h, [0, 1, 0]), (h2, [0, 1, 2]), (h2, [3, 3, 4]), (h, [6, 5, 2])] {
             let i = must_some(calls.next());
             assert_eq!(v.tys[i], ty.0);
             let mut operands = v.operands(i);
@@ -4932,12 +4858,7 @@ mod tests {
     /// - Cross-block dominating CSE: `(x + y)` computed in entry and reused (commuted `y + x`) in a dominated block!
     fn build_torture_fn(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
         let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         let dom_child = b.create_block(BlockKind::Normal);
@@ -5089,9 +5010,7 @@ mod tests {
         gvn.mask = 1;
         let a = GvnKey::binary(Op::Add, Ty::I32, EClassId(1), EClassId(2));
         let b = must_some_msg(
-            (3..100)
-                .map(|id| GvnKey { b: id, ..a })
-                .find(|key| key.hash() & 1 == a.hash() & 1),
+            (3..100).map(|id| GvnKey { b: id, ..a }).find(|key| key.hash() & 1 == a.hash() & 1),
             "second key in the same bucket",
         );
         gvn.insert(a, EClassId(7));
@@ -5123,8 +5042,8 @@ mod tests {
 
     #[test]
     fn wide_constant_allocation_failure_keeps_all_columns_empty() {
-        use blaze_own::testing::{FailAt, TestHeap};
         use crate::func::{Func, Head};
+        use blaze_own::testing::{FailAt, TestHeap};
 
         let head = Head { ptr_bits: 64, sig: 0, attrs: 0 };
         let mut invalid = Func::new_in(head, blaze_own::testing::heap().alloc());
@@ -5140,7 +5059,8 @@ mod tests {
             assert!(matches!(
                 super::try_emit_int_const(&mut func, Ty::I128, 1u128 << 100, 0),
                 Err(crate::simplify::SimplifyError::Build(crate::BuildError::Allocation {
-                    cause: blaze_own::AllocFailure::Refused { .. }, ..
+                    cause: blaze_own::AllocFailure::Refused { .. },
+                    ..
                 }))
             ));
             assert!(func.extra.is_empty() && func.ops.is_empty() && func.flags.is_empty());
@@ -5237,16 +5157,16 @@ mod tests {
                 let func = must_ok_msg(b.finish_verified(), "rotate inputs");
                 let out = must_ok_msg(aegraph_optimize(func.view(), AegraphOpts::new(true), alloc), "fold rotates");
                 let rules = crate::simplify::rules::apply_rules(
-                    func.view(), crate::simplify::rules::RuleFuel::default(), alloc,
+                    func.view(),
+                    crate::simplify::rules::RuleFuel::default(),
+                    alloc,
                 );
-                let rules = must_some_msg(
-                    must_ok_msg(rules, "apply verified rules"),
-                    "rotate constants must fold",
-                );
+                let rules = must_some_msg(must_ok_msg(rules, "apply verified rules"), "rotate constants must fold");
                 assert_eq!(out.stats.constants_folded, 2);
                 for view in [out.func.view(), rules.view()] {
                     assert!((0..view.len()).all(|i| !matches!(view.op(i), Op::Rotl | Op::Rotr)));
-                    let Outcome::Returned(vals) = must_ok_msg(eval::run_in(view, &[], 100, alloc), "folded values") else {
+                    let Outcome::Returned(vals) = must_ok_msg(eval::run_in(view, &[], 100, alloc), "folded values")
+                    else {
                         panic!("rotate did not return at width {width} count {count}");
                     };
                     assert_eq!(vals.as_slice(), &[Val::Int(l), Val::Int(r)], "width {width} count {count}");
@@ -5268,11 +5188,7 @@ mod tests {
         );
         assert!(out.stats.cse_hits > 0, "expected CSE hits > 0, got {}", out.stats.cse_hits);
         assert!(out.stats.rewrites > 0, "expected rewrites > 0, got {}", out.stats.rewrites);
-        assert!(
-            out.stats.constants_folded > 0,
-            "expected constant folds > 0, got {}",
-            out.stats.constants_folded
-        );
+        assert!(out.stats.constants_folded > 0, "expected constant folds > 0, got {}", out.stats.constants_folded);
         assert!(
             out.stats.strength_reductions >= 3,
             "expected >= 3 strength reductions (mul/udiv/urem), got {}",
@@ -5296,29 +5212,12 @@ mod tests {
         assert_eq!(opt_view.blocks(), 2, "dead_blk must be pruned after constant branch folding");
 
         // 2. Reference evaluator equivalence across edge inputs.
-        let inputs: &[(i64, i64)] = &[
-            (0, 0),
-            (1, 2),
-            (7, 33),
-            (-5, 100),
-            (i64::MAX, 17),
-            (i64::MIN, -1),
-            (0x1234_5678, 0x9ABC_DEF0),
-        ];
+        let inputs: &[(i64, i64)] =
+            &[(0, 0), (1, 2), (7, 33), (-5, 100), (i64::MAX, 17), (i64::MIN, -1), (0x1234_5678, 0x9ABC_DEF0)];
         for &(x, y) in inputs {
             let args = [x, y].map(|n| Val::Int(u128::from(u64::from_ne_bytes(n.to_ne_bytes()))));
-            let ref_res = must_ok_msg(eval::run_in(
-                func.view(),
-                &args,
-                10_000,
-                alloc,
-            ), "reference eval");
-            let opt_res = must_ok_msg(eval::run_in(
-                opt_view,
-                &args,
-                10_000,
-                alloc,
-            ), "aegraph eval");
+            let ref_res = must_ok_msg(eval::run_in(func.view(), &args, 10_000, alloc), "reference eval");
+            let opt_res = must_ok_msg(eval::run_in(opt_view, &args, 10_000, alloc), "aegraph eval");
             assert_eq!(ref_res, opt_res, "eval mismatch on ({x}, {y})");
         }
     }
@@ -5336,11 +5235,7 @@ mod tests {
             b.begin(entry);
             let p = b.param(Ty::PTR);
             let x = b.param(Ty::I64);
-            let first = if loads {
-                b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3))
-            } else {
-                x
-            };
+            let first = if loads { b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3)) } else { x };
             let zero = b.iconst(Ty::I64, 0);
             let cond = b.icmp(IntCond::Eq, x, zero);
             b.br(Flags::NONE, cond, (arm, &[]), (join, &[]));
@@ -5351,11 +5246,7 @@ mod tests {
             b.jump((join, &[]));
             b.begin(join);
             let duplicate = b.iconst(Ty::I64, 0);
-            let last = if loads {
-                b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3))
-            } else {
-                duplicate
-            };
+            let last = if loads { b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3)) } else { duplicate };
             let result = b.binary(Op::Add, Flags::NONE, first, last);
             b.ret(&[result]);
             let func = must_ok(b.finish_verified());
@@ -5400,11 +5291,7 @@ mod tests {
             aegraph_optimize(func.view(), AegraphOpts::new(true), alloc),
             "aegraph magic udiv/urem succeeds",
         );
-        assert!(
-            out.stats.cse_hits >= 1,
-            "store-to-load forward must register CSE hit: {}",
-            out.stats.cse_hits
-        );
+        assert!(out.stats.cse_hits >= 1, "store-to-load forward must register CSE hit: {}", out.stats.cse_hits);
         assert!(
             out.stats.strength_reductions >= 2,
             "udiv/urem 10 must strength reduce: {}",
@@ -5434,12 +5321,7 @@ mod tests {
         // then Block 2 jumps to Block 1 (which computes commuted `y + x` and `v * 8`).
         let func = {
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let [b0, b1, b2] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
             b.begin(b0);
@@ -5470,18 +5352,8 @@ mod tests {
 
         for &(x, y) in &[(3i64, 4i64), (-11, 29), (1000, -500)] {
             let args = [x, y].map(|n| Val::Int(u128::from(u64::from_ne_bytes(n.to_ne_bytes()))));
-            let r1 = must_ok(eval::run_in(
-                func.view(),
-                &args,
-                10_000,
-                alloc,
-            ));
-            let r2 = must_ok(eval::run_in(
-                ov,
-                &args,
-                10_000,
-                alloc,
-            ));
+            let r1 = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+            let r2 = must_ok(eval::run_in(ov, &args, 10_000, alloc));
             assert_eq!(r1, r2);
         }
     }
@@ -5518,12 +5390,7 @@ mod tests {
         // 1. Diamond branch `if a == b` with downstream checks in both arms + post-merge checks.
         let func = {
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let entry = b.create_block(BlockKind::Normal);
             let then_blk = b.create_block(BlockKind::Normal);
@@ -5580,10 +5447,8 @@ mod tests {
             must_ok_msg(b.finish_verified(), "diamond contextual eq/diseq LIR verifies")
         };
 
-        let out = must_ok_msg(
-            aegraph_optimize(func.view(), AegraphOpts::new(true), alloc),
-            "aegraph_optimize succeeds",
-        );
+        let out =
+            must_ok_msg(aegraph_optimize(func.view(), AegraphOpts::new(true), alloc), "aegraph_optimize succeeds");
         let ov = out.func.view();
         must_ok_msg(verify_in(ov, alloc), "optimized diamond IR verifies");
 
@@ -5598,10 +5463,7 @@ mod tests {
             "false arm must fold downstream `a == b` and `a != b` via DiseqTable"
         );
         let total_icmps = (0..ov.len()).filter(|&i| ov.op(i) == Op::Icmp).count();
-        assert!(
-            total_icmps <= 2,
-            "expected <= 2 icmps after arm folding + GVN, got {total_icmps}"
-        );
+        assert!(total_icmps <= 2, "expected <= 2 icmps after arm folding + GVN, got {total_icmps}");
 
         for (av, bv_val) in [
             (0u128, 0u128),
@@ -5692,13 +5554,7 @@ mod tests {
             tv.block(Block(2)).any(|i| tv.op(i) == Op::Icmp),
             "false arm must NOT inherit `a == b` after dominator-scope rollback"
         );
-        for (av, bv_val, cv) in [
-            (1u128, 1u128, 2u128),
-            (1, 2, 2),
-            (1, 3, 2),
-            (10, 10, 20),
-            (10, 20, 20),
-        ] {
+        for (av, bv_val, cv) in [(1u128, 1u128, 2u128), (1, 2, 2), (1, 3, 2), (10, 10, 20), (10, 20, 20)] {
             let args = [Val::Int(av), Val::Int(bv_val), Val::Int(cv)];
             let before = must_ok_msg(eval::run_in(trans_fn.view(), &args, 10_000, alloc), "eval before");
             let after = must_ok_msg(eval::run_in(tv, &args, 10_000, alloc), "eval after");
@@ -5742,10 +5598,8 @@ mod tests {
             must_ok_msg(b.finish_verified(), "assume(x != 0) LIR verifies")
         };
 
-        let out = must_ok_msg(
-            aegraph_optimize(func.view(), AegraphOpts::new(true), alloc),
-            "aegraph_optimize succeeds",
-        );
+        let out =
+            must_ok_msg(aegraph_optimize(func.view(), AegraphOpts::new(true), alloc), "aegraph_optimize succeeds");
         let ov = out.func.view();
         must_ok_msg(verify_in(ov, alloc), "optimized assume IR verifies");
 
@@ -5761,10 +5615,7 @@ mod tests {
             !(0..ov.len()).any(|i| ov.op(i) == Op::Trap),
             "dead trap block must be pruned after constant branch fold"
         );
-        assert!(
-            !(0..ov.len()).any(|i| ov.op(i) == Op::Br),
-            "redundant zero-check branch must fold to Jump"
-        );
+        assert!(!(0..ov.len()).any(|i| ov.op(i) == Op::Br), "redundant zero-check branch must fold to Jump");
         let icmp_count = (0..ov.len()).filter(|&i| ov.op(i) == Op::Icmp).count();
         assert_eq!(icmp_count, 1, "only the `icmp ne x, 0` feeding `Op::Assume` should remain");
 
@@ -5901,9 +5752,6 @@ mod tests {
             "ZST slot address comparison must remain indeterminate in eval after opt"
         );
         let zst_icmps = (0..zv.len()).filter(|&i| zv.op(i) == Op::Icmp).count();
-        assert_eq!(
-            zst_icmps, 2,
-            "ZST stack slot comparisons must not be folded as disequal, got {zst_icmps} icmps"
-        );
+        assert_eq!(zst_icmps, 2, "ZST stack slot comparisons must not be folded as disequal, got {zst_icmps} icmps");
     }
 }

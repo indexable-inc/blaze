@@ -7,10 +7,7 @@ use core::fmt::{self, Write};
 
 use blaze_ids::ContentId;
 
-use crate::gpu::{
-    ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, IndexSpace, MonoidOp, ScalarTy,
-    Shape,
-};
+use crate::gpu::{ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, IndexSpace, MonoidOp, ScalarTy, Shape};
 
 /// Mandatory `IOSurface` row alignment in bytes for Apple Neural Engine (ANE) unified memory.
 pub const ANE_IOSURFACE_ROW_ALIGN: u32 = 64;
@@ -46,10 +43,9 @@ pub enum NpuIneligibleReason {
 impl fmt::Display for NpuIneligibleReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::ContainsDynamicWorklist { node } => write!(
-                f,
-                "NPU ineligible: node {node:?} is a dynamic Worklist unsupported on static ANE graphs"
-            ),
+            Self::ContainsDynamicWorklist { node } => {
+                write!(f, "NPU ineligible: node {node:?} is a dynamic Worklist unsupported on static ANE graphs")
+            }
             Self::UnsupportedDynamicIndexSpace { node, space } => {
                 write!(f, "NPU ineligible: node {node:?} uses dynamic index space {space:?}")
             }
@@ -57,27 +53,21 @@ impl fmt::Display for NpuIneligibleReason {
                 f,
                 "NPU ineligible: working set ({required} bytes) exceeds on-chip SRAM budget ({available} bytes)"
             ),
-            Self::UnsupportedScalarTy { node, ty } => write!(
-                f,
-                "NPU ineligible: node {node:?} uses scalar type {ty:?} unsupported on ANE"
-            ),
-            Self::UnsupportedOp { node, op } => write!(
-                f,
-                "NPU ineligible: node {node:?} op `{op}` is unsupported on static ANE graphs"
-            ),
+            Self::UnsupportedScalarTy { node, ty } => {
+                write!(f, "NPU ineligible: node {node:?} uses scalar type {ty:?} unsupported on ANE")
+            }
+            Self::UnsupportedOp { node, op } => {
+                write!(f, "NPU ineligible: node {node:?} op `{op}` is unsupported on static ANE graphs")
+            }
             Self::EmptyTensor { node } => {
                 write!(f, "NPU ineligible: node {node:?} has a zero-extent tensor")
             }
-            Self::AbiOverflow => {
-                f.write_str("NPU ineligible: FP16 tensor ABI or working set overflows")
-            }
+            Self::AbiOverflow => f.write_str("NPU ineligible: FP16 tensor ABI or working set overflows"),
             Self::DuplicateInputSlot { slot } => {
                 write!(f, "NPU ineligible: duplicate input slot {slot}")
             }
             Self::EmptyGraph => f.write_str("NPU ineligible: graph has no live nodes or outputs"),
-            Self::UnverifiedGraph => {
-                f.write_str("NPU ineligible: graph failed compute graph structural verification")
-            }
+            Self::UnverifiedGraph => f.write_str("NPU ineligible: graph failed compute graph structural verification"),
         }
     }
 }
@@ -198,10 +188,7 @@ pub fn ane_tensor_abi_for(shape: Shape) -> AneTensorAbi {
 }
 
 /// Verifies a static dense graph and accounts for live tensors and expanded MIL intermediates.
-pub fn check_npu_eligible(
-    graph: &ComputeGraph,
-    sram_bytes: u64,
-) -> Result<NpuProof, NpuIneligibleReason> {
+pub fn check_npu_eligible(graph: &ComputeGraph, sram_bytes: u64) -> Result<NpuProof, NpuIneligibleReason> {
     if graph.outputs().is_empty() || graph.live_node_count() == 0 {
         return Err(NpuIneligibleReason::EmptyGraph);
     }
@@ -230,9 +217,7 @@ pub fn check_npu_eligible(
         match node.op {
             ComputeOp::Input { slot, .. } => {
                 let slot_index = usize::from(slot);
-                let word = input_slots
-                    .get_mut(slot_index / SLOT_WORD_BITS)
-                    .ok_or(NpuIneligibleReason::AbiOverflow)?;
+                let word = input_slots.get_mut(slot_index / SLOT_WORD_BITS).ok_or(NpuIneligibleReason::AbiOverflow)?;
                 let bit = 1u64 << (slot_index % SLOT_WORD_BITS);
                 if *word & bit != 0 {
                     return Err(NpuIneligibleReason::DuplicateInputSlot { slot });
@@ -242,10 +227,7 @@ pub fn check_npu_eligible(
             ComputeOp::Worklist { .. } => {
                 return Err(NpuIneligibleReason::ContainsDynamicWorklist { node: id });
             }
-            ComputeOp::Map {
-                space: space @ (IndexSpace::Ragged { .. } | IndexSpace::Sparse { .. }),
-                ..
-            } => {
+            ComputeOp::Map { space: space @ (IndexSpace::Ragged { .. } | IndexSpace::Sparse { .. }), .. } => {
                 return Err(NpuIneligibleReason::UnsupportedDynamicIndexSpace { node: id, space });
             }
             ComputeOp::Fft2d { .. } => {
@@ -259,8 +241,7 @@ pub fn check_npu_eligible(
             }
             // MIL tensors stay FP16 throughout. An FP16 identity cast cannot
             // implement integer truncation, saturation or boolean conversion.
-            ComputeOp::Map { kind: ElemOp::Cast, .. }
-            | ComputeOp::FusedMapReduce { map_op: ElemOp::Cast, .. }
+            ComputeOp::Map { kind: ElemOp::Cast, .. } | ComputeOp::FusedMapReduce { map_op: ElemOp::Cast, .. }
                 if !node.ty.is_float() =>
             {
                 return Err(NpuIneligibleReason::UnsupportedScalarTy { node: id, ty: node.ty });
@@ -270,10 +251,7 @@ pub fn check_npu_eligible(
             | ComputeOp::FusedFlashAttention { scale_bits: bits, .. } => {
                 let scale = f32::from_bits(bits);
                 // At or below half the smallest FP16 subnormal, ties-to-even gives zero.
-                if !scale.is_finite()
-                    || scale.abs() > 65504.0
-                    || (scale != 0.0 && scale.abs() <= 1.0 / 33_554_432.0)
-                {
+                if !scale.is_finite() || scale.abs() > 65504.0 || (scale != 0.0 && scale.abs() <= 1.0 / 33_554_432.0) {
                     return Err(NpuIneligibleReason::UnsupportedOp { node: id, op: "FP16 scale" });
                 }
             }
@@ -321,24 +299,21 @@ pub fn check_npu_eligible(
             if scratch.row_stride_bytes == u32::MAX || usize::try_from(shape.elem_count()).is_err() {
                 return Err(NpuIneligibleReason::AbiOverflow);
             }
-            required_sram = scratch.total_bytes
+            required_sram = scratch
+                .total_bytes
                 .checked_mul(count)
                 .and_then(|total| required_sram.checked_add(total))
                 .ok_or(NpuIneligibleReason::AbiOverflow)?;
         }
         let abi = ane_tensor_abi_for(node.shape);
         let dims = abi.dims();
-        if let ComputeOp::Reduce { input, axis, .. }
-        | ComputeOp::FusedMapReduce { input, axis, .. } = node.op
-        {
+        if let ComputeOp::Reduce { input, axis, .. } | ComputeOp::FusedMapReduce { input, axis, .. } = node.op {
             let shape = graph.node(input).ok_or(NpuIneligibleReason::UnverifiedGraph)?.shape;
             let reduced = mil_reduction_abi(shape, axis)?;
             // A keep_dims reduction can occupy many more padded rows than its
             // reshaped result. Charge the intermediate only when MIL emits both.
             if reduced.dims() != dims {
-                required_sram = required_sram
-                    .checked_add(reduced.total_bytes)
-                    .ok_or(NpuIneligibleReason::AbiOverflow)?;
+                required_sram = required_sram.checked_add(reduced.total_bytes).ok_or(NpuIneligibleReason::AbiOverflow)?;
             }
         }
         if dims.contains(&0) {
@@ -353,15 +328,11 @@ pub fn check_npu_eligible(
         {
             return Err(NpuIneligibleReason::AbiOverflow);
         }
-        required_sram =
-            required_sram.checked_add(abi.total_bytes).ok_or(NpuIneligibleReason::AbiOverflow)?;
+        required_sram = required_sram.checked_add(abi.total_bytes).ok_or(NpuIneligibleReason::AbiOverflow)?;
     }
 
     if required_sram > sram_bytes {
-        return Err(NpuIneligibleReason::ExceedsSramBudget {
-            required: required_sram,
-            available: sram_bytes,
-        });
+        return Err(NpuIneligibleReason::ExceedsSramBudget { required: required_sram, available: sram_bytes });
     }
 
     Ok(NpuProof { graph_id: verified.digest(), required_sram_bytes: required_sram })
@@ -427,13 +398,7 @@ const fn mil_reduce_op(op: MonoidOp) -> &'static str {
 const fn mil_axis_4d(in_shape: Shape, axis: u8) -> i32 {
     match in_shape.rank {
         0 | 1 => -1,
-        2 => {
-            if axis == 0 {
-                2
-            } else {
-                -1
-            }
-        }
+        2 => if axis == 0 { 2 } else { -1 },
         3 => match axis {
             0 => 1,
             1 => 2,
@@ -456,11 +421,7 @@ const fn mil_axis_4d(in_shape: Shape, axis: u8) -> i32 {
 /// `[1, 1, rows, cols]` in both the MIL signature and the IOSurface binding.
 ///
 /// The proof must come from eligibility checking the same graph.
-pub fn emit_ane_mil<W: Write>(
-    graph: &ComputeGraph,
-    proof: &NpuProof,
-    out: &mut W,
-) -> Result<(), AneEmitError> {
+pub fn emit_ane_mil<W: Write>(graph: &ComputeGraph, proof: &NpuProof, out: &mut W) -> Result<(), AneEmitError> {
     require_matching_graph(graph, proof)?;
 
     writeln!(out, "program(1.3)")?;
@@ -514,11 +475,7 @@ fn require_matching_graph(graph: &ComputeGraph, proof: &NpuProof) -> Result<(), 
 
 /// Returns the IOSurface ABI for a live graph input. The returned `slot` is the input's
 /// position in the emitted MIL signature, which the ANE runtime uses for binding.
-pub fn ane_input_abi(
-    graph: &ComputeGraph,
-    proof: &NpuProof,
-    graph_slot: u16,
-) -> Result<AneTensorAbi, AneEmitError> {
+pub fn ane_input_abi(graph: &ComputeGraph, proof: &NpuProof, graph_slot: u16) -> Result<AneTensorAbi, AneEmitError> {
     require_matching_graph(graph, proof)?;
     for (index, (input, shape)) in live_inputs(graph).enumerate() {
         if input == graph_slot {
@@ -541,11 +498,7 @@ fn live_inputs<'g>(graph: &'g ComputeGraph) -> impl Iterator<Item = (u16, Shape)
 }
 
 /// Returns the IOSurface ABI for a result by its position in the MIL return tuple.
-pub fn ane_output_abi(
-    graph: &ComputeGraph,
-    proof: &NpuProof,
-    slot: u16,
-) -> Result<AneTensorAbi, AneEmitError> {
+pub fn ane_output_abi(graph: &ComputeGraph, proof: &NpuProof, slot: u16) -> Result<AneTensorAbi, AneEmitError> {
     require_matching_graph(graph, proof)?;
     let node = graph
         .outputs()
@@ -572,14 +525,8 @@ fn emit_mil_node<W: Write>(
             let lhs_v = MilVar { graph, id: lhs };
             let rhs_v = MilVar { graph, id: rhs };
             let ty_val = if transpose_rhs { "true" } else { "false" };
-            writeln!(
-                out,
-                "        bool v{v}_tx = const()[name=string(\"v{v}_tx\"), val=bool(false)];"
-            )?;
-            writeln!(
-                out,
-                "        bool v{v}_ty = const()[name=string(\"v{v}_ty\"), val=bool({ty_val})];"
-            )?;
+            writeln!(out, "        bool v{v}_tx = const()[name=string(\"v{v}_tx\"), val=bool(false)];")?;
+            writeln!(out, "        bool v{v}_ty = const()[name=string(\"v{v}_ty\"), val=bool({ty_val})];")?;
             writeln!(
                 out,
                 "        tensor<{ty}, [{o0}, {o1}, {o2}, {o3}]> v{v} = matmul(transpose_x=v{v}_tx, transpose_y=v{v}_ty, x={lhs_v}, y={rhs_v})[name=string(\"v{v}\")];"
@@ -587,16 +534,7 @@ fn emit_mil_node<W: Write>(
             Ok(())
         }
 
-        ComputeOp::FusedFlashAttention {
-            q,
-            k,
-            v: v_node,
-            seq_len,
-            head_dim,
-            causal,
-            tile_k: _,
-            scale_bits,
-        } => {
+        ComputeOp::FusedFlashAttention { q, k, v: v_node, seq_len, head_dim, causal, tile_k: _, scale_bits } => {
             let q_v = MilVar { graph, id: q };
             let k_v = MilVar { graph, id: k };
             let v_v = MilVar { graph, id: v_node };
@@ -609,25 +547,15 @@ fn emit_mil_node<W: Write>(
                 return Ok(());
             }
 
-            let logits_dims @ [l0, l1, l2, l3] =
-                ane_tensor_abi_for(Shape::d2(seq_len, seq_len)).dims();
+            let logits_dims @ [l0, l1, l2, l3] = ane_tensor_abi_for(Shape::d2(seq_len, seq_len)).dims();
             let scale = MilF32(scale_f32);
-            writeln!(
-                out,
-                "        bool v{v}_qk_tx = const()[name=string(\"v{v}_qk_tx\"), val=bool(false)];"
-            )?;
-            writeln!(
-                out,
-                "        bool v{v}_qk_ty = const()[name=string(\"v{v}_qk_ty\"), val=bool(true)];"
-            )?;
+            writeln!(out, "        bool v{v}_qk_tx = const()[name=string(\"v{v}_qk_tx\"), val=bool(false)];")?;
+            writeln!(out, "        bool v{v}_qk_ty = const()[name=string(\"v{v}_qk_ty\"), val=bool(true)];")?;
             writeln!(
                 out,
                 "        tensor<{ty}, [{l0}, {l1}, {l2}, {l3}]> v{v}_qk = matmul(transpose_x=v{v}_qk_tx, transpose_y=v{v}_qk_ty, x={q_v}, y={k_v})[name=string(\"v{v}_qk\")];"
             )?;
-            writeln!(
-                out,
-                "        {ty} v{v}_scale = const()[name=string(\"v{v}_scale\"), val={ty}({scale})];"
-            )?;
+            writeln!(out, "        {ty} v{v}_scale = const()[name=string(\"v{v}_scale\"), val={ty}({scale})];")?;
             writeln!(
                 out,
                 "        tensor<{ty}, [{l0}, {l1}, {l2}, {l3}]> v{v}_scaled = mul(x=v{v}_qk, y=v{v}_scale)[name=string(\"v{v}_scaled\")];"
@@ -641,22 +569,13 @@ fn emit_mil_node<W: Write>(
                 "_scaled"
             };
 
-            writeln!(
-                out,
-                "        int32 v{v}_smax = const()[name=string(\"v{v}_smax\"), val=int32(-1)];"
-            )?;
+            writeln!(out, "        int32 v{v}_smax = const()[name=string(\"v{v}_smax\"), val=int32(-1)];")?;
             writeln!(
                 out,
                 "        tensor<{ty}, [{l0}, {l1}, {l2}, {l3}]> v{v}_probs = softmax(axis=v{v}_smax, x=v{v}{logits_suffix})[name=string(\"v{v}_probs\")];"
             )?;
-            writeln!(
-                out,
-                "        bool v{v}_pv_tx = const()[name=string(\"v{v}_pv_tx\"), val=bool(false)];"
-            )?;
-            writeln!(
-                out,
-                "        bool v{v}_pv_ty = const()[name=string(\"v{v}_pv_ty\"), val=bool(false)];"
-            )?;
+            writeln!(out, "        bool v{v}_pv_tx = const()[name=string(\"v{v}_pv_tx\"), val=bool(false)];")?;
+            writeln!(out, "        bool v{v}_pv_ty = const()[name=string(\"v{v}_pv_ty\"), val=bool(false)];")?;
             writeln!(
                 out,
                 "        tensor<{ty}, [{o0}, {o1}, {o2}, {o3}]> v{v} = matmul(transpose_x=v{v}_pv_tx, transpose_y=v{v}_pv_ty, x=v{v}_probs, y={v_v})[name=string(\"v{v}\")];"
@@ -666,14 +585,11 @@ fn emit_mil_node<W: Write>(
 
         ComputeOp::Softmax { input, axis, .. } => {
             let in_v = MilVar { graph, id: input };
-            let in_shape = graph.node(input)
-                .ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
+            let in_shape =
+                graph.node(input).ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
             let mil_axis = mil_axis_4d(in_shape, axis);
             let [d0, d1, d2, d3] = out_dims;
-            writeln!(
-                out,
-                "        int32 v{v}_ax = const()[name=string(\"v{v}_ax\"), val=int32({mil_axis})];"
-            )?;
+            writeln!(out, "        int32 v{v}_ax = const()[name=string(\"v{v}_ax\"), val=int32({mil_axis})];")?;
             writeln!(
                 out,
                 "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v} = softmax(axis=v{v}_ax, x={in_v})[name=string(\"v{v}\")];"
@@ -683,8 +599,8 @@ fn emit_mil_node<W: Write>(
 
         ComputeOp::Reduce { input, op, axis } => {
             let in_v = MilVar { graph, id: input };
-            let in_shape = graph.node(input)
-                .ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
+            let in_shape =
+                graph.node(input).ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
             emit_mil_reduce(ty, in_shape, out_dims, axis, op, &in_v, v, out)
         }
 
@@ -696,8 +612,8 @@ fn emit_mil_node<W: Write>(
 
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
             let in_v = MilVar { graph, id: input };
-            let in_shape = graph.node(input)
-                .ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
+            let in_shape =
+                graph.node(input).ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
             let in_dims = ane_tensor_abi_for(in_shape).dims();
             emit_mil_elem_op(map_op, ty, in_dims, &in_v, &in_v, v, "_mapped", out)?;
             let mapped_name = SuffixedVar(v, "_mapped");
@@ -708,22 +624,13 @@ fn emit_mil_node<W: Write>(
             Err(AneEmitError::Ineligible(NpuIneligibleReason::ContainsDynamicWorklist { node: id }))
         }
         ComputeOp::Fft2d { .. } => {
-            Err(AneEmitError::Ineligible(NpuIneligibleReason::UnsupportedOp {
-                node: id,
-                op: "Fft2d",
-            }))
+            Err(AneEmitError::Ineligible(NpuIneligibleReason::UnsupportedOp { node: id, op: "Fft2d" }))
         }
         ComputeOp::Stencil2d { .. } => {
-            Err(AneEmitError::Ineligible(NpuIneligibleReason::UnsupportedOp {
-                node: id,
-                op: "Stencil2d",
-            }))
+            Err(AneEmitError::Ineligible(NpuIneligibleReason::UnsupportedOp { node: id, op: "Stencil2d" }))
         }
         ComputeOp::FusedMapStencil { .. } => {
-            Err(AneEmitError::Ineligible(NpuIneligibleReason::UnsupportedOp {
-                node: id,
-                op: "FusedMapStencil",
-            }))
+            Err(AneEmitError::Ineligible(NpuIneligibleReason::UnsupportedOp { node: id, op: "FusedMapStencil" }))
         }
     }
 }
@@ -910,7 +817,8 @@ mod tests {
     use super::*;
     use crate::{NumericPolicy, optimize_graph, tests::Sink};
     use blaze_own::{
-        DropWith, Erased, LinearGuard, cap::String,
+        DropWith, Erased, LinearGuard,
+        cap::String,
         testing::{Counting, TestHeap},
     };
 
@@ -952,12 +860,7 @@ mod tests {
             let policy = NumericPolicy::STRICT;
             let input = graph.input(0, Shape::d1(3), ScalarTy::F16, policy);
             let node = graph.push_node(ComputeNode {
-                op: ComputeOp::FusedMapReduce {
-                    input,
-                    map_op: ElemOp::NegInfMask,
-                    reduce_op: MonoidOp::Max,
-                    axis: 0,
-                },
+                op: ComputeOp::FusedMapReduce { input, map_op: ElemOp::NegInfMask, reduce_op: MonoidOp::Max, axis: 0 },
                 shape: Shape::scalar(),
                 ty: ScalarTy::F16,
                 policy,
@@ -967,10 +870,7 @@ mod tests {
                 graph.verify(),
                 Err(crate::gpu::ComputeGraphError::InvalidRank { node: bad, rank: 1 }) if bad == node
             ));
-            assert_eq!(
-                check_npu_eligible(&graph, u64::MAX),
-                Err(NpuIneligibleReason::UnverifiedGraph)
-            );
+            assert_eq!(check_npu_eligible(&graph, u64::MAX), Err(NpuIneligibleReason::UnverifiedGraph));
             graph.free();
         }
         counting.assert_empty();

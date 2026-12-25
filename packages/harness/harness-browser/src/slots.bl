@@ -58,7 +58,12 @@ impl Show for LatchError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
             Self::OutsideRing { generation, slot } => {
-                out.str("the app latched slot ").int(slot).str(" of ring generation ").int(generation).str("; a ring has ").int(SLOTS);
+                out.str("the app latched slot ")
+                    .int(slot)
+                    .str(" of ring generation ")
+                    .int(generation)
+                    .str("; a ring has ")
+                    .int(SLOTS);
             }
             Self::NotOutstanding { generation, slot } => {
                 out.str("the app latched slot ")

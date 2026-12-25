@@ -14,28 +14,27 @@ use core::cell::Cell;
 use core::fmt;
 use core::panic::Location;
 use core::sync::atomic::Ordering;
-use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
-use std::sync::Once;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt as _;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt as _;
+use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
+use std::sync::Once;
 use std::{env, fs::File, io};
 
 use blaze_own::{DropWith, cap::Vec as CapVec};
 
+use crate::Root;
 use crate::board::{
-    self, BoardError, CaseOrigin, Declared, Ending, Page, PageError, Plan, Seeds, Shape, Tally,
-    TailWord, Writer,
+    self, BoardError, CaseOrigin, Declared, Ending, Page, PageError, Plan, Seeds, Shape, TailWord, Tally, Writer,
 };
+use crate::observe::{self, ObserveMode};
 #[cfg(test)]
 use crate::search::Plant;
 use crate::search::{
-    Broke, Broken, Config, Ended, Failed, Failure, Given, GivenError, Next, Origin, Passed, SEED,
-    SEEDS, Search, TAPE, Verdict,
+    Broke, Broken, Config, Ended, Failed, Failure, Given, GivenError, Next, Origin, Passed, SEED, SEEDS, Search, TAPE,
+    Verdict,
 };
-use crate::Root;
-use crate::observe::{self, ObserveMode};
 use crate::tape::{Record, Tail, Tape};
 use crate::text;
 
@@ -206,14 +205,19 @@ impl Outcome for Result<(), Broke> {
 impl<E: fmt::Display> Outcome for Result<(), Broken<E>> {
     /// The typed oracle's finding as the search records a failure: its origin is the oracle, its
     /// text the error's `Display` (a control judges the typed value itself, control.bl).
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "error Display impls format values without external state or blocking")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "error Display impls format values without external state or blocking"
+    )]
     #[blaze::limit(block, trusted = "error Display impls do not block")]
     fn ended(self) -> Ended {
         match self {
             Ok(()) => Ended::Passed,
-            Err(Broken::Oracle(broken)) => {
-                Ended::Failed(Failure { origin: Origin::Oracle, text: broken.to_string() })
-            }
+            Err(Broken::Oracle(broken)) => Ended::Failed(Failure { origin: Origin::Oracle, text: broken.to_string() }),
             Err(Broken::Harness(text)) => Ended::Failed(Failure { origin: Origin::Harness, text }),
         }
     }
@@ -322,10 +326,7 @@ fn keep(info: &PanicHookInfo<'_>) {
         None => "a place the panic did not give".to_owned(),
     };
     let payload = info.payload();
-    let text = payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    let text = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str));
     let message = match text {
         Some(text) => text.to_owned(),
         None => "a panic whose payload is not text".to_owned(),
@@ -386,12 +387,7 @@ pub(crate) fn search_with_case_observer<O: Outcome>(
 /// What `ObserveMode::Enforce` says of a run that passed: under `mode` Enforce, a passing
 /// `verdict` whose `tally` has "never varied" lines fails, and this is the text it fails with
 /// (D165), naming each label; `None` when the run is not failed by it.
-pub(crate) fn enforced(
-    mode: ObserveMode,
-    verdict: &Verdict,
-    tally: &observe::Tally,
-    place: &str,
-) -> Option<String> {
+pub(crate) fn enforced(mode: ObserveMode, verdict: &Verdict, tally: &observe::Tally, place: &str) -> Option<String> {
     match (mode, verdict) {
         (ObserveMode::Enforce, Verdict::Passed(passed)) => {
             let mut lines = observed_lines();
@@ -418,20 +414,13 @@ pub(crate) fn enforced(
 
 /// `search` with a bug planted in the search, for a control.
 #[cfg(test)]
-pub(crate) fn search_planted<O: Outcome>(
-    config: Config,
-    plant: Plant,
-    body: impl FnMut(&Tape) -> O,
-) -> Verdict {
+pub(crate) fn search_planted<O: Outcome>(config: Config, plant: Plant, body: impl FnMut(&Tape) -> O) -> Verdict {
     drive(Search::planted(config, plant), body)
 }
 
 /// `search`, also giving back the search that ran, which holds what its passing cases drew
 /// (`Search::tally`, observe.bl). Reads nothing from outside.
-pub(crate) fn search_observing<O: Outcome>(
-    config: Config,
-    body: impl FnMut(&Tape) -> O,
-) -> (Verdict, Search) {
+pub(crate) fn search_observing<O: Outcome>(config: Config, body: impl FnMut(&Tape) -> O) -> (Verdict, Search) {
     drive_observing(Search::new(config), body)
 }
 
@@ -441,10 +430,7 @@ fn drive<O: Outcome>(search: Search, body: impl FnMut(&Tape) -> O) -> Verdict {
 }
 
 /// `drive`, giving back the search with its verdict.
-fn drive_observing<O: Outcome>(
-    search: Search,
-    body: impl FnMut(&Tape) -> O,
-) -> (Verdict, Search) {
+fn drive_observing<O: Outcome>(search: Search, body: impl FnMut(&Tape) -> O) -> (Verdict, Search) {
     drive_search(search, body, |_, _| {})
 }
 
@@ -501,11 +487,7 @@ fn drive_search<O: Outcome>(
 }
 
 /// Exhaustion takes precedence even if the body caught the panic and discarded the case.
-fn decide<O: Outcome>(
-    record: &Record,
-    result: std::thread::Result<O>,
-    kept: Option<Kept>,
-) -> Ended {
+fn decide<O: Outcome>(record: &Record, result: std::thread::Result<O>, kept: Option<Kept>) -> Ended {
     if record.overran {
         let text = match kept {
             Some(kept) => kept.message,
@@ -523,12 +505,11 @@ fn decide<O: Outcome>(
                 Some(kept) => (kept.at, kept.message),
                 // Another hook took over after blaze-sim's was installed: the payload is all there is.
                 None => {
-                    let text =
-                        match (payload.downcast_ref::<&str>(), payload.downcast_ref::<String>()) {
-                            (Some(text), Some(_) | None) => (*text).to_owned(),
-                            (None, Some(text)) => text.clone(),
-                            (None, None) => "a panic whose payload is not text".to_owned(),
-                        };
+                    let text = match (payload.downcast_ref::<&str>(), payload.downcast_ref::<String>()) {
+                        (Some(text), Some(_) | None) => (*text).to_owned(),
+                        (None, Some(text)) => text.clone(),
+                        (None, None) => "a panic whose payload is not text".to_owned(),
+                    };
                     ("a place unknown: another panic hook replaced blaze-sim's".to_owned(), text)
                 }
             };
@@ -655,11 +636,7 @@ fn search_on_board_observing<O: Outcome, P: Page>(
         } else if tally.passed == 0 {
             Verdict::AllDiscarded { cases: given_run }
         } else {
-            Verdict::Passed(Passed {
-                cases: given_run,
-                discarded: tally.discarded,
-                choices: tally.choices,
-            })
+            Verdict::Passed(Passed { cases: given_run, discarded: tally.discarded, choices: tally.choices })
         };
         return end_on_board(board, case, tally, verdict);
     }
@@ -750,16 +727,12 @@ fn with_given(verdict: Verdict, given_run: u32, given: Tally) -> Verdict {
             discarded: passed.discarded + given.discarded,
             choices: passed.choices + given.choices,
         }),
-        Verdict::Failed(failed) => Verdict::Failed(Failed {
-            case: failed.case + given_run,
-            cases: failed.cases + given_run,
-            ..failed
-        }),
+        Verdict::Failed(failed) => {
+            Verdict::Failed(Failed { case: failed.case + given_run, cases: failed.cases + given_run, ..failed })
+        }
         Verdict::DrewNothing { cases } => Verdict::DrewNothing { cases: cases + given_run },
         Verdict::AllDiscarded { cases } => Verdict::AllDiscarded { cases: cases + given_run },
-        Verdict::Unreached { cases, missing } => {
-            Verdict::Unreached { cases: cases + given_run, missing }
-        }
+        Verdict::Unreached { cases, missing } => Verdict::Unreached { cases: cases + given_run, missing },
         verdict @ (Verdict::NotAFunction { .. } | Verdict::Misfit { .. }) => verdict,
     }
 }
@@ -781,9 +754,7 @@ fn end_on_board<P: Page>(
         Verdict::DrewNothing { .. } => Ending::DrewNothing,
         Verdict::AllDiscarded { .. } => Ending::AllDiscarded,
         Verdict::Unreached { missing, .. } => Ending::Unreached { missing: missing.as_slice() },
-        Verdict::Misfit { clamped, unused, .. } => {
-            Ending::Misfit { clamped: *clamped, unused: *unused }
-        }
+        Verdict::Misfit { clamped, unused, .. } => Ending::Misfit { clamped: *clamped, unused: *unused },
         Verdict::NotAFunction { .. } => return Err(BoardError::NotAFunction),
     };
     board.end(case, tally, ending)?;
@@ -816,14 +787,12 @@ impl OnBoard {
     fn take() -> Result<(OnBoard, u32), &'static str> {
         if on_board::BUSY.swap(true, Ordering::AcqRel) {
             return Err(
-                "blaze-sim: two checks at once on the case board (descriptor 4): a board tells one check's cases at a time, so under `blaze test` a test runs its checks one after another"
+                "blaze-sim: two checks at once on the case board (descriptor 4): a board tells one check's cases at a time, so under `blaze test` a test runs its checks one after another",
             );
         }
         let turn = OnBoard;
         // BUSY serializes this counter. Dropping the turn on overflow releases BUSY.
-        let check = on_board::CHECKS.load(Ordering::Relaxed)
-            .checked_add(1)
-            .ok_or("case board check number overflow")?;
+        let check = on_board::CHECKS.load(Ordering::Relaxed).checked_add(1).ok_or("case board check number overflow")?;
         on_board::CHECKS.store(check, Ordering::Relaxed);
         Ok((turn, check))
     }
@@ -860,14 +829,11 @@ fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> io::Result<()
     while !bytes.is_empty() {
         let written = file.seek_write(bytes, offset)?;
         if written == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "failed to write whole buffer to case board",
-            ));
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer to case board"));
         }
-        bytes = bytes.get(written..).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "case board write exceeded buffer")
-        })?;
+        bytes = bytes
+            .get(written..)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "case board write exceeded buffer"))?;
         offset = offset
             .checked_add(board::u64_of(written))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "case board offset overflow"))?;
@@ -893,14 +859,11 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
     while !buf.is_empty() {
         let read = file.seek_read(buf, offset)?;
         if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "failed to fill whole buffer from case board",
-            ));
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer from case board"));
         }
-        buf = buf.get_mut(read..).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "case board read exceeded buffer")
-        })?;
+        buf = buf
+            .get_mut(read..)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "case board read exceeded buffer"))?;
         offset = offset
             .checked_add(board::u64_of(read))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "case board offset overflow"))?;
@@ -983,9 +946,7 @@ fn check_on_board<O: Outcome>(
     };
     let mut head = [0u8; board::HEADER];
     let head_len = page_len.min(board::HEADER);
-    let Some(header) = head.get_mut(..head_len) else {
-        board_refused("invalid header length", &head_len)
-    };
+    let Some(header) = head.get_mut(..head_len) else { board_refused("invalid header length", &head_len) };
     if let Err(error) = read_exact_at(&file, header, 0) {
         board_refused("its header did not read", &error);
     }
@@ -1017,11 +978,10 @@ fn check_on_board<O: Outcome>(
     let mut writer = Writer::new(FilePage { file }, shape);
     let mode = config.observe;
     let mut observed = observe::Tally::new();
-    let verdict =
-        match search_on_board_observing(config, check, &plan, &mut writer, body, &mut observed) {
-            Ok(verdict) => verdict,
-            Err(error) => board_refused("a write", &error),
-        };
+    let verdict = match search_on_board_observing(config, check, &plan, &mut writer, body, &mut observed) {
+        Ok(verdict) => verdict,
+        Err(error) => board_refused("a write", &error),
+    };
     finish_check(at, mode, &verdict, &observed)?;
     Ok(declared)
 }
@@ -1079,12 +1039,7 @@ pub fn check_given<O: Outcome>(config: Config, given: Given, body: impl FnMut(&T
     finish_check(at, mode, &verdict, searched.tally())
 }
 
-fn finish_check(
-    at: &Location<'_>,
-    mode: ObserveMode,
-    verdict: &Verdict,
-    tally: &observe::Tally,
-) -> Result<(), String> {
+fn finish_check(at: &Location<'_>, mode: ObserveMode, verdict: &Verdict, tally: &observe::Tally) -> Result<(), String> {
     let here = with_test_name(|test| place(at, test));
     if let Some(refused) = enforced(mode, verdict, tally, &here) {
         return Err(refused);
@@ -1177,10 +1132,7 @@ fn say_passed(place: &str, cases: u32, choices: u64) {
 /// Prints the observe block (observe.bl) of the check at `at`, when `lines` has any: once, after
 /// the search and so after the test's own output, on standard error, where a failing check's
 /// `report` goes. Fails nothing (`ObserveMode::Observe`).
-#[expect(
-    clippy::print_stderr,
-    reason = "the observe block goes to standard error beside a check's report"
-)]
+#[expect(clippy::print_stderr, reason = "the observe block goes to standard error beside a check's report")]
 #[expect(
     blaze::std_use,
     reason = "the observe block goes to the test's own standard error, which the test harness captures through `eprint!` alone"
@@ -1213,7 +1165,14 @@ pub(crate) fn place(at: &Location<'_>, test: Option<&str>) -> String {
 }
 
 /// What a verdict says to a person. `test` is the test's name when known.
-#[blaze::limit(block, io, suspend, positions, state, trusted = "formatting Verdict and Location into String never blocks, suspends, or mutates ambient state")]
+#[blaze::limit(
+    block,
+    io,
+    suspend,
+    positions,
+    state,
+    trusted = "formatting Verdict and Location into String never blocks, suspends, or mutates ambient state"
+)]
 #[blaze::limit(block, trusted = "formatting Verdict and Location into String never blocks")]
 pub fn report(verdict: &Verdict, at: &Location<'_>, test: Option<&str>) -> String {
     let place = place(at, test);
@@ -1238,27 +1197,19 @@ pub fn report(verdict: &Verdict, at: &Location<'_>, test: Option<&str>) -> Strin
             "blaze-sim: `{place}`: all {cases} cases were discarded, so nothing was tested: discard less, or draw what the case assumes"
         ),
         Verdict::Unreached { cases, missing } => report_unreached(&place, *cases, missing),
-        Verdict::Misfit {
-            clamped,
-            unused,
-            ended: how @ (Ended::Passed | Ended::Failed(_) | Ended::Discarded),
-        } => format!(
-            "blaze-sim: `{place}`: the given tape does not fit the case: {clamped} values lowered to fit their draws, {unused} never drawn; the case {}\n\
+        Verdict::Misfit { clamped, unused, ended: how @ (Ended::Passed | Ended::Failed(_) | Ended::Discarded) } => {
+            format!(
+                "blaze-sim: `{place}`: the given tape does not fit the case: {clamped} values lowered to fit their draws, {unused} never drawn; the case {}\n\
              a tape replays only the case it was recorded from: give the one the failure printed",
-            ended(how)
-        ),
+                ended(how)
+            )
+        }
     }
 }
 
 /// The report of a body that is not a function of its tape: its least tape failed with `first`,
 /// and run once more it ended `again`.
-fn report_not_a_function(
-    place: &str,
-    seed: Option<u64>,
-    tape: &[u64],
-    first: &Failure,
-    again: &Ended,
-) -> String {
+fn report_not_a_function(place: &str, seed: Option<u64>, tape: &[u64], first: &Failure, again: &Ended) -> String {
     let alloc = crate::root_alloc();
     let tape_text = with alloc = alloc { text::tape_text(tape) };
     let tape = tape_text.as_str();

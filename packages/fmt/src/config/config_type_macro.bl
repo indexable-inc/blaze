@@ -37,10 +37,15 @@ impl<T: ConfigEnum> ConfigType for T {
         let Some(text) = item.as_str() else {
             return Err(OptionRefusal::expected(item, "a string"));
         };
-        Self::parse(text).ok_or_else(|| OptionRefusal::new(item, Refusal::UnknownVariant {
-            found: text.to_owned(),
-            allowed: Self::INPUTS.iter().copied().map(Self::spelling).collect(),
-        }))
+        Self::parse(text).ok_or_else(|| {
+            OptionRefusal::new(
+                item,
+                Refusal::UnknownVariant {
+                    found: text.to_owned(),
+                    allowed: Self::INPUTS.iter().copied().map(Self::spelling).collect(),
+                },
+            )
+        })
     }
 
     fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {

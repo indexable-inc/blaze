@@ -46,7 +46,11 @@ fn every_line_comes_once_from_a_file_and_from_a_stream() {
         let mut wanted: Vec<Vec<u8>> = case.split_inclusive(|&byte| byte == b'\n').map(<[u8]>::to_vec).collect();
         wanted.sort();
         for threads in [1, 4] {
-            assert!(lines(&Input::open(&path).unwrap(), threads) == wanted, "file of {} bytes, {threads} threads", case.len());
+            assert!(
+                lines(&Input::open(&path).unwrap(), threads) == wanted,
+                "file of {} bytes, {threads} threads",
+                case.len()
+            );
             let stream = Input::stream(io::Cursor::new(case.clone()));
             assert!(lines(&stream, threads) == wanted, "stream of {} bytes, {threads} threads", case.len());
         }
@@ -58,7 +62,12 @@ fn every_line_comes_once_from_a_file_and_from_a_stream() {
 fn a_failure_is_the_result() {
     let input = Input::stream(io::Cursor::new(text(9_000, &[])));
     let threads = NonZeroUsize::new(3).unwrap();
-    let got = for_pieces(&input, threads, || (), |_, piece| if piece.starts_with(b"0000000") { Err("first") } else { Ok(()) });
+    let got = for_pieces(
+        &input,
+        threads,
+        || (),
+        |_, piece| if piece.starts_with(b"0000000") { Err("first") } else { Ok(()) },
+    );
     assert!(matches!(got, Err(Failed::Work("first"))));
     assert!(Input::open(&std::env::temp_dir()).is_err());
 }

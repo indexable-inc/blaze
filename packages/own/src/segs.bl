@@ -52,11 +52,7 @@ pub(crate) const fn locate(i: usize) -> (usize, usize) {
 #[inline]
 pub(crate) fn locate_append<T>(i: usize) -> Result<(usize, usize), AllocFailure> {
     if i > usize::MAX - FIRST {
-        return Err(AllocFailure::CapacityOverflow {
-            what: core::any::type_name::<T>(),
-            len: i,
-            additional: 1,
-        });
+        return Err(AllocFailure::CapacityOverflow { what: core::any::type_name::<T>(), len: i, additional: 1 });
     }
     Ok(locate(i))
 }

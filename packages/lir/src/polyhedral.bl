@@ -48,11 +48,7 @@ impl AffineExpr {
         Ok(expr)
     }
 
-    pub const fn linear(
-        coeffs: [i64; MAX_DIMS],
-        param_coeffs: [i64; MAX_PARAMS],
-        constant: i64,
-    ) -> Self {
+    pub const fn linear(coeffs: [i64; MAX_DIMS], param_coeffs: [i64; MAX_PARAMS], constant: i64) -> Self {
         Self { coeffs, param_coeffs, constant }
     }
 
@@ -70,9 +66,7 @@ impl AffineExpr {
         for (dst, (a, b)) in out.coeffs.iter_mut().zip(self.coeffs.into_iter().zip(rhs.coeffs)) {
             *dst = combine(a, b)?;
         }
-        for (dst, (a, b)) in out.param_coeffs.iter_mut()
-            .zip(self.param_coeffs.into_iter().zip(rhs.param_coeffs))
-        {
+        for (dst, (a, b)) in out.param_coeffs.iter_mut().zip(self.param_coeffs.into_iter().zip(rhs.param_coeffs)) {
             *dst = combine(a, b)?;
         }
         Some(out)
@@ -93,7 +87,8 @@ impl AffineExpr {
     }
 
     fn fits(&self, depth: usize, params: usize) -> bool {
-        depth <= MAX_DIMS && params <= MAX_PARAMS
+        depth <= MAX_DIMS
+            && params <= MAX_PARAMS
             && self.coeffs.iter().skip(depth).all(|&a| a == 0)
             && self.param_coeffs.iter().skip(params).all(|&a| a == 0)
     }
@@ -102,7 +97,10 @@ impl AffineExpr {
         if !self.fits(iters.len(), params.len()) {
             return None;
         }
-        self.coeffs.iter().zip(iters).chain(self.param_coeffs.iter().zip(params))
+        self.coeffs
+            .iter()
+            .zip(iters)
+            .chain(self.param_coeffs.iter().zip(params))
             .try_fold(i128::from(self.constant), |sum, (&a, &x)| {
                 sum.checked_add(i128::from(a).checked_mul(i128::from(x))?)
             })
@@ -129,9 +127,8 @@ impl AffineConstraint {
         let mut rhs_terms = rhs;
         rhs_terms.constant = 0;
         expr = expr.checked_sub(rhs_terms)?;
-        expr.constant = i64::try_from(
-            i128::from(lhs.constant).checked_sub(i128::from(rhs.constant))?.checked_add(1)?,
-        ).ok()?;
+        expr.constant =
+            i64::try_from(i128::from(lhs.constant).checked_sub(i128::from(rhs.constant))?.checked_add(1)?).ok()?;
         Some(Self { expr })
     }
 
@@ -423,12 +420,8 @@ struct SolverPolicy {
 }
 
 impl SolverPolicy {
-    const SOUND: Self = Self {
-        enable_gcd: true,
-        enable_direction_sign: true,
-        enable_reverse_order: true,
-        enable_upper_bound: true,
-    };
+    const SOUND: Self =
+        Self { enable_gcd: true, enable_direction_sign: true, enable_reverse_order: true, enable_upper_bound: true };
 }
 
 #[derive(Clone, Copy)]
@@ -447,8 +440,8 @@ impl Row {
         for (dst, &src) in row.coeffs.get_mut(offset..)?.get_mut(..depth)?.iter_mut().zip(&expr.coeffs) {
             *dst = i128::from(src);
         }
-        for (dst, &src) in row.coeffs.get_mut(params..)?.get_mut(..usize::from(domain.num_params))?
-            .iter_mut().zip(&expr.param_coeffs)
+        for (dst, &src) in
+            row.coeffs.get_mut(params..)?.get_mut(..usize::from(domain.num_params))?.iter_mut().zip(&expr.param_coeffs)
         {
             *dst = i128::from(src);
         }
@@ -624,7 +617,9 @@ impl Solver {
         while index < rows.len() {
             match rows.as_mut_slice().get_mut(index)?.normalize(self.policy)? {
                 RowState::Contradiction => return Some(false),
-                RowState::Tautology => { rows.remove_swap(index); }
+                RowState::Tautology => {
+                    rows.remove_swap(index);
+                }
                 RowState::Keep => index += 1,
             }
         }
@@ -655,9 +650,7 @@ impl Solver {
                 for second in first + 1..rows.len() {
                     let a = rows.as_slice().get(first)?;
                     let b = rows.as_slice().get(second)?;
-                    if b.equality || !a.coeffs.iter().zip(&b.coeffs)
-                        .all(|(&x, &y)| x.checked_neg() == Some(y))
-                    {
+                    if b.equality || !a.coeffs.iter().zip(&b.coeffs).all(|(&x, &y)| x.checked_neg() == Some(y)) {
                         continue;
                     }
                     let width = a.rhs.checked_add(b.rhs)?;
@@ -812,13 +805,8 @@ impl Solver {
         Some(best)
     }
 
-    fn solve_shadow(
-        &mut self,
-        rows: &[Row],
-        column: usize,
-        dark: bool,
-        depth: usize,
-    ) -> Option<Feasibility> using alloc: Alloc<'_> {
+    fn solve_shadow(&mut self, rows: &[Row], column: usize, dark: bool, depth: usize) -> Option<Feasibility>
+    using alloc: Alloc<'_> {
         let mut shadow = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
         for row in rows {
             if *row.coeffs.get(column)? == 0 {
@@ -892,13 +880,11 @@ fn nearest_quotient(value: i128, divisor: i128) -> Option<i128> {
 }
 
 fn opposite_sign_pairs(rows: &[Row], column: usize) -> impl Iterator<Item = (&Row, &Row)> {
-    rows.iter()
-        .filter(move |row| matches!(row.coeffs.get(column), Some(&a) if a < 0))
-        .flat_map(move |lower| {
-            rows.iter()
-                .filter(move |row| matches!(row.coeffs.get(column), Some(&a) if a > 0))
-                .map(move |upper| (lower, upper))
-        })
+    rows.iter().filter(move |row| matches!(row.coeffs.get(column), Some(&a) if a < 0)).flat_map(move |lower| {
+        rows.iter()
+            .filter(move |row| matches!(row.coeffs.get(column), Some(&a) if a > 0))
+            .map(move |upper| (lower, upper))
+    })
 }
 
 fn weighted(a: i128, x: i128, b: i128, y: i128) -> Option<i128> {
@@ -957,9 +943,7 @@ pub struct PermutableBandProof {
 
 impl PermutableBandProof {
     pub fn from_independence(proof: AffineIndependenceProof, outer: u8, inner: u8) -> Option<Self> {
-        if outer < inner && inner < proof.depth
-            && (outer..inner).all(|p| proof.is_level_independent(p))
-        {
+        if outer < inner && inner < proof.depth && (outer..inner).all(|p| proof.is_level_independent(p)) {
             Some(Self { depth: proof.depth, outer, inner })
         } else {
             None
@@ -1185,8 +1169,7 @@ fn build_pair(
         solver.push_row(rows, &row)?;
     }
     for (a, b) in left.subscripts().iter().zip(right.subscripts()) {
-        let mut row = Row::expression(a, domain, 0, params)?
-            .difference(&Row::expression(b, domain, depth, params)?)?;
+        let mut row = Row::expression(a, domain, 0, params)?.difference(&Row::expression(b, domain, depth, params)?)?;
         row.equality = true;
         solver.push_row(rows, &row)?;
     }
@@ -1213,11 +1196,7 @@ pub(crate) struct ByteAccess {
 /// Banerjee extrema occur at the three vertices of that integer triangle.
 /// For unequal strides, intersect the remaining byte band with the integer
 /// lattice using the same bounded solver as multidimensional subscripts.
-pub(crate) fn fusion_independent(
-    first: ByteAccess,
-    second: ByteAccess,
-    last: i64,
-) -> bool using alloc: Alloc<'_> {
+pub(crate) fn fusion_independent(first: ByteAccess, second: ByteAccess, last: i64) -> bool using alloc: Alloc<'_> {
     if last < 0 || first.width <= 0 || second.width <= 0 {
         return false;
     }
@@ -1291,8 +1270,10 @@ fn prove_bounds(
         PolyhedralError::BoundsViolation { is_lower: true },
     )?;
     if policy.enable_upper_bound {
-        let upper = Row::expression(len, domain, 0, params).ok_or(PolyhedralError::DimensionMismatch)?
-            .difference(&index).ok_or(PolyhedralError::Overflow)?;
+        let upper = Row::expression(len, domain, 0, params)
+            .ok_or(PolyhedralError::DimensionMismatch)?
+            .difference(&index)
+            .ok_or(PolyhedralError::Overflow)?;
         require_unsat(
             bounds_violation(&mut rows, domain, &upper, policy),
             PolyhedralError::BoundsViolation { is_lower: false },
@@ -1301,12 +1282,8 @@ fn prove_bounds(
     Ok(AffineBoundsProof { depth: domain.depth })
 }
 
-fn bounds_violation(
-    rows: &mut Vec<Row>,
-    domain: &LoopDomain,
-    violation: &Row,
-    policy: SolverPolicy,
-) -> Feasibility using alloc: Alloc<'_> {
+fn bounds_violation(rows: &mut Vec<Row>, domain: &LoopDomain, violation: &Row, policy: SolverPolicy) -> Feasibility
+using alloc: Alloc<'_> {
     rows.clear();
     let mut solver = Solver::new(SolverBudget::DEFAULT, policy);
     if append_domain(rows, domain, 0, usize::from(domain.depth), &mut solver).is_none()
@@ -1320,11 +1297,10 @@ fn bounds_violation(
 #[cfg(test)]
 mod tests {
     use super::{
-        AccessKind, AffineAccess, AffineConstraint, AffineExpr, Alloc, ByteAccess, DropWith,
-        Feasibility, LinearGuard, LoopDomain, MAX_DIMS, MAX_PARAMS, PermutableBandProof,
-        PolyhedralError, Row, Solver, SolverBudget, SolverPolicy, Vec, affine_in_bounds, fmt,
-        fusion_independent, prove_band, prove_bounds, prove_bounds_in_range, prove_level_independence,
-        prove_levels, prove_loop_independence, prove_permutable_band,
+        AccessKind, AffineAccess, AffineConstraint, AffineExpr, Alloc, ByteAccess, DropWith, Feasibility, LinearGuard,
+        LoopDomain, MAX_DIMS, MAX_PARAMS, PermutableBandProof, PolyhedralError, Row, Solver, SolverBudget,
+        SolverPolicy, Vec, affine_in_bounds, fmt, fusion_independent, prove_band, prove_bounds, prove_bounds_in_range,
+        prove_level_independence, prove_levels, prove_loop_independence, prove_permutable_band,
     };
     use crate::tests::{must_ok, must_some};
     use blaze_own::testing::{TestHeap, heap};
@@ -1372,15 +1348,10 @@ mod tests {
                 );
             }
             let waw = AffineAccess::write_1d(0, AffineExpr::constant(0));
-            assert_eq!(
-                prove_loop_independence(&domain, &[waw]),
-                Err(PolyhedralError::DependenceFound { level: 0 }),
-            );
+            assert_eq!(prove_loop_independence(&domain, &[waw]), Err(PolyhedralError::DependenceFound { level: 0 }),);
             let even = must_some(i.scale(2));
-            let disjoint = [
-                AffineAccess::write_1d(0, even),
-                AffineAccess::read_1d(0, must_some(even.checked_add(one))),
-            ];
+            let disjoint =
+                [AffineAccess::write_1d(0, even), AffineAccess::read_1d(0, must_some(even.checked_add(one)))];
             assert!(must_ok(prove_loop_independence(&domain, &disjoint)).is_fully_independent());
         }
     }
@@ -1395,13 +1366,18 @@ mod tests {
                         for (wa, wb) in [(1, 1), (2, 1), (1, 4), (4, 2)] {
                             let first = ByteAccess { stride: a, offset: 0, width: wa };
                             let second = ByteAccess { stride: b, offset, width: wb };
-                            let conflict = (1..=5).any(|i| (0..i).any(|j| {
-                                let x = a * i;
-                                let y = b * j + offset;
-                                x < y + wb && y < x + wa
-                            }));
-                            assert_eq!(fusion_independent(first, second, 5), !conflict,
-                                "strides {a}, {b}, widths {wa}, {wb}, offset {offset}");
+                            let conflict = (1..=5).any(|i| {
+                                (0..i).any(|j| {
+                                    let x = a * i;
+                                    let y = b * j + offset;
+                                    x < y + wb && y < x + wa
+                                })
+                            });
+                            assert_eq!(
+                                fusion_independent(first, second, 5),
+                                !conflict,
+                                "strides {a}, {b}, widths {wa}, {wb}, offset {offset}"
+                            );
                         }
                     }
                 }
@@ -1447,19 +1423,13 @@ mod tests {
         let alloc = heap().alloc();
         with alloc = alloc {
             let [m, n, k] = [0, 1, 2].map(AffineExpr::var);
-            let gemm = [
-                AffineAccess::read_2d(0, m, k),
-                AffineAccess::read_2d(1, k, n),
-                AffineAccess::write_2d(2, m, n),
-            ];
+            let gemm =
+                [AffineAccess::read_2d(0, m, k), AffineAccess::read_2d(1, k, n), AffineAccess::write_2d(2, m, n)];
             let domain = rect(&[4, 5, 6]);
             let independent = must_ok(prove_level_independence(&domain, &gemm, 0b011));
             assert_eq!(independent.independent_mask(), 0b011);
             assert!(!independent.is_level_independent(2));
-            assert_eq!(
-                prove_loop_independence(&domain, &gemm),
-                Err(PolyhedralError::DependenceFound { level: 2 }),
-            );
+            assert_eq!(prove_loop_independence(&domain, &gemm), Err(PolyhedralError::DependenceFound { level: 2 }),);
             let band = must_some(PermutableBandProof::from_independence(independent, 0, 1));
             assert!(band.covers(0, 1));
 
@@ -1537,11 +1507,7 @@ mod tests {
         row
     }
 
-    fn solve_rows(
-        input: &[Row],
-        budget: SolverBudget,
-        policy: SolverPolicy,
-    ) -> Feasibility using alloc: Alloc<'_> {
+    fn solve_rows(input: &[Row], budget: SolverBudget, policy: SolverPolicy) -> Feasibility using alloc: Alloc<'_> {
         let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
         let mut solver = Solver::new(budget, policy);
         for row in input {
@@ -1564,10 +1530,7 @@ mod tests {
             let x_le_one = row(1, 0, 1, false);
             assert_eq!(solve_rows(&[equation, x_ge_zero, x_le_two], budget, policy), Feasibility::Feasible);
             assert_eq!(solve_rows(&[equation, x_ge_zero, x_le_one], budget, policy), Feasibility::Unsat);
-            assert_eq!(
-                solve_rows(&[row(i128::MIN, 1, 0, false)], budget, policy),
-                Feasibility::Unknown,
-            );
+            assert_eq!(solve_rows(&[row(i128::MIN, 1, 0, false)], budget, policy), Feasibility::Unknown,);
         }
     }
 
@@ -1601,32 +1564,19 @@ mod tests {
 
     #[test]
     fn gray_shadow_proves_integer_emptiness() {
-        let rows = [
-            row(-2, 3, -1, false),
-            row(2, 3, 1, false),
-            row(-2, -5, -1, false),
-            row(2, -5, 1, false),
-        ];
+        let rows = [row(-2, 3, -1, false), row(2, 3, 1, false), row(-2, -5, -1, false), row(2, -5, 1, false)];
         // The real system has the point (1/2, 0), but no integer point.
         let no_splits = SolverBudget { max_splinters: 0, ..SolverBudget::DEFAULT };
         let alloc = heap().alloc();
         with alloc = alloc {
             assert_eq!(solve_rows(&rows, no_splits, SolverPolicy::SOUND), Feasibility::Unknown);
-            assert_eq!(
-                solve_rows(&rows, SolverBudget::DEFAULT, SolverPolicy::SOUND),
-                Feasibility::Unsat,
-            );
+            assert_eq!(solve_rows(&rows, SolverBudget::DEFAULT, SolverPolicy::SOUND), Feasibility::Unsat,);
         }
     }
 
     #[test]
     fn gray_shadow_recovers_a_lattice_point_after_a_gcd_reduced_dark_cut() {
-        let rows = [
-            row(-2, 3, 1, false),
-            row(2, 3, 0, false),
-            row(-2, -5, 0, false),
-            row(2, -5, 1, false),
-        ];
+        let rows = [row(-2, 3, 1, false), row(2, 3, 0, false), row(-2, -5, 0, false), row(2, -5, 1, false)];
         // The (-5, 3) pair of y coefficients forces y >= 1 in the dark
         // shadow, while the (3, 3) pair forces y <= 0. The lower row of
         // the (-5, 3) pair has zero slack at (0, 0).
@@ -1634,10 +1584,7 @@ mod tests {
         let alloc = heap().alloc();
         with alloc = alloc {
             assert_eq!(solve_rows(&rows, no_splits, SolverPolicy::SOUND), Feasibility::Unknown);
-            assert_eq!(
-                solve_rows(&rows, SolverBudget::DEFAULT, SolverPolicy::SOUND),
-                Feasibility::Feasible,
-            );
+            assert_eq!(solve_rows(&rows, SolverBudget::DEFAULT, SolverPolicy::SOUND), Feasibility::Feasible,);
         }
     }
 
@@ -1756,9 +1703,7 @@ mod tests {
                 return Err(Broken::Oracle(OracleFailure::FalseIndependence(outer)));
             }
             for inner in outer + 1..domain.depth() {
-                if prove_band(domain, accesses, outer, inner, policy).is_ok()
-                    && !facts.permutable(outer, inner)
-                {
+                if prove_band(domain, accesses, outer, inner, policy).is_ok() && !facts.permutable(outer, inner) {
                     return Err(Broken::Oracle(OracleFailure::FalsePermutability { outer, inner }));
                 }
             }
@@ -1777,10 +1722,8 @@ mod tests {
         AffineExpr::linear(coeffs, [0; MAX_PARAMS], tape.int_in(-4_i64..=4, "affine constant"))
     }
 
-    fn random_lattice_case(
-        tape: &Tape,
-        policy: SolverPolicy,
-    ) -> Result<(), Broken<OracleFailure>> using alloc: Alloc<'_> {
+    fn random_lattice_case(tape: &Tape, policy: SolverPolicy) -> Result<(), Broken<OracleFailure>>
+    using alloc: Alloc<'_> {
         let depth = tape.int_in(1_u8..=3, "depth");
         let mut extents = [1; 3];
         for extent in &mut extents[..usize::from(depth)] {
@@ -1822,21 +1765,14 @@ mod tests {
         Ok(())
     }
 
-    fn check_controls(
-        tape: &Tape,
-        plant: PolyhedralPlant,
-    ) -> Result<(), Broken<OracleFailure>> using alloc: Alloc<'_> {
+    fn check_controls(tape: &Tape, plant: PolyhedralPlant) -> Result<(), Broken<OracleFailure>> using alloc: Alloc<'_> {
         let policy = SolverPolicy {
             enable_gcd: plant != PolyhedralPlant::SkipGcd,
             enable_direction_sign: plant != PolyhedralPlant::FlipDirectionSign,
             enable_reverse_order: plant != PolyhedralPlant::DropReverseOrder,
             enable_upper_bound: plant != PolyhedralPlant::DropUpperBound,
         };
-        let finite_budget = SolverBudget {
-            max_eq_steps: 0,
-            max_splinters: 0,
-            ..SolverBudget::DEFAULT
-        };
+        let finite_budget = SolverBudget { max_eq_steps: 0, max_splinters: 0, ..SolverBudget::DEFAULT };
         if solve_rows(&[row(3, -3, 1, true)], finite_budget, policy) != Feasibility::Unsat {
             return Err(Broken::Oracle(OracleFailure::GcdDisjoint));
         }
@@ -1845,10 +1781,7 @@ mod tests {
         let one = AffineExpr::constant(1);
         let four = AffineExpr::constant(4);
         let domain = rect(&[4]);
-        let reverse_raw = [
-            AffineAccess::read_1d(0, must_some(i.checked_sub(one))),
-            AffineAccess::write_1d(0, i),
-        ];
+        let reverse_raw = [AffineAccess::read_1d(0, must_some(i.checked_sub(one))), AffineAccess::write_1d(0, i)];
         compare_with_lattice(&domain, [4, 1, 1], &reverse_raw, i, four, policy)?;
         compare_with_lattice(&domain, [4, 1, 1], &[], i, one, policy)?;
         compare_with_lattice(&rect(&[4, 4]), [4, 4, 1], &anti_diagonal(), i, four, policy)?;
@@ -1858,8 +1791,8 @@ mod tests {
     #[test]
     fn lattice_oracle_and_planted_solver_failures() {
         let alloc = heap().alloc();
-        blaze_sim::controls(Config::cases(300), |tape: &Tape, plant: PolyhedralPlant| {
-            with alloc = alloc { check_controls(tape, plant) }
+        blaze_sim::controls(Config::cases(300), |tape: &Tape, plant: PolyhedralPlant| with alloc = alloc {
+            check_controls(tape, plant)
         });
     }
 }

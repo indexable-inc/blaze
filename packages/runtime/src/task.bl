@@ -84,28 +84,28 @@
 #![blaze::bound_root = "the scheduler: each spawned task's frame is a root the scope reserves at the size its spawn names (Scope::prepare), the bound every allocation inside the task is a share of"]
 
 mod help;
+#[cfg(all(test, not(blaze_check)))]
+mod isolate_tests;
 #[expect(unsafe_code, reason = "per-worker slots handed to the worker that owns them: each `unsafe` states why")]
 mod per_worker;
 mod ring;
 #[expect(unsafe_code, reason = "a running task's name read back from its pointer and length: the `unsafe` states why")]
 mod seat;
+#[cfg(all(test, not(blaze_check)))]
+mod structured_tests;
+#[cfg(all(test, not(blaze_check)))]
+pub(crate) mod tests;
 /// The worker pool used to run a program on its chosen topology.
 #[expect(unsafe_code, reason = "type-erased tasks shared with the pool's workers: each `unsafe` states its invariant")]
 pub mod threads;
-#[cfg(all(test, not(blaze_check)))]
-pub(crate) mod tests;
 /// Which worker a task runs on, and its thread's name.
 mod worker;
-#[cfg(all(test, not(blaze_check)))]
-mod isolate_tests;
-#[cfg(all(test, not(blaze_check)))]
-mod structured_tests;
 
 pub use crate::cx::{CancelSource, CancelToken, TimeoutError, with_timeout, with_timeout_or_none};
-pub use worker::{PoolWorker, THREAD_PREFIX, ThreadName};
 pub use help::{Batch, BatchError, JoinCounts, Joined};
 pub use per_worker::{Exclusive, FoldError, NotAWorker, PerWorker, Racy, Shared};
 pub use threads::{Class, Hung, Stuck};
+pub use worker::{PoolWorker, THREAD_PREFIX, ThreadName};
 
 use alloc::{
     alloc::Global,
@@ -128,14 +128,14 @@ use blaze_int::Int as _;
 use blaze_mem::Frame;
 use blaze_own::{Alloc, Arc, DropWith, Erased, LinearGuard, cap};
 
-use blaze_stop::Stopped;
-use blaze_stop::Unfinished;
 use crate::{
     Plant,
     cx::{Canceller, Cx, Here},
     io::Exit,
     rt::{catch_unwind, resume_unwind},
 };
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 use blaze_work_queue::claim::Start;
 use threads::{Full, Pool, Queued, Ran, Tally};
 
@@ -223,7 +223,10 @@ impl fmt::Display for TaskError {
         match &self.why {
             TaskWhy::Failed(said) => write!(f, "blaze_runtime::task {task} of a scope in {scope} failed: {said}"),
             TaskWhy::Panicked(said) => {
-                write!(f, "blaze_runtime::task {task} of a scope in {scope} panicked: {said} (rule panics-fail-one-job)")
+                write!(
+                    f,
+                    "blaze_runtime::task {task} of a scope in {scope} panicked: {said} (rule panics-fail-one-job)"
+                )
             }
             TaskWhy::OutOfMemory(stopped) => {
                 write!(f, "blaze_runtime::task {task} of a scope in {scope} got no frame: {stopped}")
@@ -368,7 +371,13 @@ impl Live {
         self.placed.set(index);
         match Frame::with_reserve(scratch, blaze_mem::Tag::Frames) {
             Ok(frame) => Ok((index, frame)),
-            Err(blaze_mem::MemError::Reserve { .. } | blaze_mem::MemError::Commit { .. } | blaze_mem::MemError::Exhausted { .. } | blaze_mem::MemError::TooLarge { .. } | blaze_mem::MemError::Evict { .. }) => {
+            Err(
+                blaze_mem::MemError::Reserve { .. }
+                | blaze_mem::MemError::Commit { .. }
+                | blaze_mem::MemError::Exhausted { .. }
+                | blaze_mem::MemError::TooLarge { .. }
+                | blaze_mem::MemError::Evict { .. },
+            ) => {
                 let stopped = Stopped::OutOfMemory { arena: name, asked: scratch };
                 let error = self.fail(index, name, TaskWhy::OutOfMemory(stopped));
                 Err(Scope::handle(name, Held::Ended(Err(error))))
@@ -377,7 +386,10 @@ impl Live {
     }
 
     /// A job for `task` on the pool, its context grown from a seed on the thread that runs it.
-    #[expect(unsafe_code, reason = "erasing the task's borrows to the scope's lifetime, as std::thread::scope does: the SAFETY below")]
+    #[expect(
+        unsafe_code,
+        reason = "erasing the task's borrows to the scope's lifetime, as std::thread::scope does: the SAFETY below"
+    )]
     fn pool_job<T: Send, E: fmt::Display>(
         &self,
         tally: &Arc<Tally, Global>,
@@ -564,7 +576,14 @@ fn outlast(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, until: Deadl
     cx.charged(cx.io(), task, None, || outlast_now(cx, pool, tally, task, until, ready));
 }
 
-fn outlast_now(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, until: Deadline, mut ready: impl FnMut() -> bool) {
+fn outlast_now(
+    cx: &Cx,
+    pool: &Pool,
+    tally: &Tally,
+    task: &'static str,
+    until: Deadline,
+    mut ready: impl FnMut() -> bool,
+) {
     let io = cx.io();
     let waited = pool.wait(cx.here(), tally, "runtime.task.join", &mut ready, || until.left(io.now()));
     match waited {
@@ -572,11 +591,10 @@ fn outlast_now(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, until: D
         Ok(false) => {}
         // Unwinding could release a frame still borrowed by a worker. Record the failure
         // and drain through the same cancellation and grace period as a deadline.
-        Err(why) => tally.record_failure(u32::MAX, TaskError {
-            scope: cx.name(),
-            task,
-            why: TaskWhy::Failed(alloc::format!("the join's park failed: {why}")),
-        }),
+        Err(why) => tally.record_failure(
+            u32::MAX,
+            TaskError { scope: cx.name(), task, why: TaskWhy::Failed(alloc::format!("the join's park failed: {why}")) },
+        ),
     }
     tally.cancel();
     let clock = *pool.clock();
@@ -729,7 +747,13 @@ impl<'p> Scope<'p> {
     /// line that spawned it (`blaze_stop::Unfinished`).
     #[track_caller]
     fn handle<T>(name: &'static str, held: Held<T>) -> Task<'_, T> {
-        Task { name, held, scope: PhantomData, thread: PhantomData, unfinished: Unfinished::new("task::Task", "join(cx)") }
+        Task {
+            name,
+            held,
+            scope: PhantomData,
+            thread: PhantomData,
+            unfinished: Unfinished::new("task::Task", "join(cx)"),
+        }
     }
 
     /// A pool task's outcome, as its handle gives it.
@@ -866,8 +890,21 @@ impl<'p> Scope<'p> {
                 why: TaskWhy::Unended { running, stopped },
             }),
             Settled::All => match (failed, cx.plant()) {
-                (Some(_), Plant::JoinDropsFailure) | (None, Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates) => Ok(()),
-                (Some(failed), Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates) => Err(failed),
+                (Some(_), Plant::JoinDropsFailure)
+                | (
+                    None,
+                    Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel
+                    | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored
+                    | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity
+                    | Plant::OrderTokenTwice | Plant::TaskMigrates,
+                ) => Ok(()),
+                (
+                    Some(failed),
+                    Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel
+                    | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::OffersIgnored | Plant::SwapFreesAtOnce
+                    | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice
+                    | Plant::TaskMigrates,
+                ) => Err(failed),
             },
         }
     }
@@ -878,11 +915,7 @@ impl<'p> SupervisorScope<'p> {
     #[track_caller]
     pub(crate) fn new(cx: Cx) -> SupervisorScope<'p> {
         let live = Live::new(cx, FailurePolicy::IsolateChildren);
-        SupervisorScope {
-            live,
-            parent: PhantomData,
-            unfinished: Unfinished::new("task::SupervisorScope", "join(cx)"),
-        }
+        SupervisorScope { live, parent: PhantomData, unfinished: Unfinished::new("task::SupervisorScope", "join(cx)") }
     }
 
     /// Spawns `task` inside this supervisor scope. An error or panic in `task` is captured on its
@@ -1012,11 +1045,7 @@ struct RaceFinishGuard<'a> {
 
 impl Drop for RaceFinishGuard<'_> {
     fn drop(&mut self) {
-        if self
-            .winner
-            .compare_exchange(u32::MAX, self.index, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if self.winner.compare_exchange(u32::MAX, self.index, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             self.canceller.cancel();
         }
     }
@@ -1030,11 +1059,7 @@ impl Drop for RaceFinishGuard<'_> {
 /// cancels all siblings, waits for every spawned task to finish cleanup, and returns the failure
 /// of the lowest input index (`TaskError`).
 #[track_caller]
-pub fn join_all<T, E, F, I>(
-    cx: &Cx,
-    scratch: usize,
-    tasks: I,
-) -> Result<cap::Vec<T>, TaskError>
+pub fn join_all<T, E, F, I>(cx: &Cx, scratch: usize, tasks: I) -> Result<cap::Vec<T>, TaskError>
 using alloc: Alloc<'_>
 where
     T: Send,
@@ -1071,11 +1096,7 @@ where
         Ok(batch) => batch,
         Err(err) => {
             scope.join(cx)?;
-            return Err(TaskError {
-                scope: cx.name(),
-                task: "join_all",
-                why: TaskWhy::Failed(err.to_string()),
-            });
+            return Err(TaskError { scope: cx.name(), task: "join_all", why: TaskWhy::Failed(err.to_string()) });
         }
     };
 
@@ -1084,11 +1105,7 @@ where
             scope.cancel();
             batch.join_each(cx, |_| {});
             scope.join(cx)?;
-            return Err(TaskError {
-                scope: cx.name(),
-                task: name,
-                why: TaskWhy::Failed(err.to_string()),
-            });
+            return Err(TaskError { scope: cx.name(), task: name, why: TaskWhy::Failed(err.to_string()) });
         }
     }
 
@@ -1144,12 +1161,7 @@ where
 ///
 /// Refuses fewer than 2 tasks loudly with a typed [`TaskError`] (rule 3 `no-fallback`).
 #[track_caller]
-pub fn race<T, E, F, I, A>(
-    cx: &Cx,
-    scratch: usize,
-    alloc: A,
-    tasks: I,
-) -> Result<RaceWinner<T>, TaskError>
+pub fn race<T, E, F, I, A>(cx: &Cx, scratch: usize, alloc: A, tasks: I) -> Result<RaceWinner<T>, TaskError>
 where
     T: Send,
     E: fmt::Display,
@@ -1175,10 +1187,9 @@ where
 
     let storage = Erased::new(alloc.clone());
     let scratch_alloc = storage.handle();
-    let mut outcomes = LinearGuard::new(
-        cap::Vec::<Option<(&'static str, Result<T, TaskError>)>>::new(),
-        move |v| v.drop_with(scratch_alloc),
-    );
+    let mut outcomes = LinearGuard::new(cap::Vec::<Option<(&'static str, Result<T, TaskError>)>>::new(), move |v| {
+        v.drop_with(scratch_alloc)
+    });
     let reserved = with alloc = scratch_alloc { outcomes.try_reserve(count) };
     if let Err(error) = reserved {
         return Err(TaskError {
@@ -1188,7 +1199,9 @@ where
         });
     }
     for _ in 0..count {
-        with alloc = scratch_alloc { outcomes.push(None); }
+        with alloc = scratch_alloc {
+            outcomes.push(None);
+        }
     }
 
     let winner = AtomicU32::new(u32::MAX);
@@ -1199,11 +1212,7 @@ where
         Ok(batch) => batch,
         Err(err) => {
             scope.join(cx)?;
-            return Err(TaskError {
-                scope: cx.name(),
-                task: "race",
-                why: TaskWhy::Failed(err.to_string()),
-            });
+            return Err(TaskError { scope: cx.name(), task: "race", why: TaskWhy::Failed(err.to_string()) });
         }
     };
 
@@ -1214,41 +1223,26 @@ where
                 scope.cancel();
                 batch.join_each(cx, |_| {});
                 scope.join(cx)?;
-                return Err(TaskError {
-                    scope: cx.name(),
-                    task: name,
-                    why: TaskWhy::Failed(err.to_string()),
-                });
+                return Err(TaskError { scope: cx.name(), task: name, why: TaskWhy::Failed(err.to_string()) });
             }
         };
         let winner_ref = &winner;
         let cancel_ref = blaze_own::Share::share(&canceller);
         if let Err(err) = batch.may_overlap(name, scratch, move |task_cx| {
-            let _finish_guard = RaceFinishGuard {
-                index: idx,
-                winner: winner_ref,
-                canceller: &cancel_ref,
-            };
+            let _finish_guard = RaceFinishGuard { index: idx, winner: winner_ref, canceller: &cancel_ref };
             task_fn(task_cx)
         }) {
             scope.cancel();
             batch.join_each(cx, |_| {});
             scope.join(cx)?;
-            return Err(TaskError {
-                scope: cx.name(),
-                task: name,
-                why: TaskWhy::Failed(err.to_string()),
-            });
+            return Err(TaskError { scope: cx.name(), task: name, why: TaskWhy::Failed(err.to_string()) });
         }
     }
 
     // Drain EVERY spawned task before leaving the lexical scope so every loser's cooperative
     // cancellation cleanup completes before `race` returns.
     batch.join_each(cx, |joined| {
-        if winner
-            .compare_exchange(u32::MAX, joined.index, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if winner.compare_exchange(u32::MAX, joined.index, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             scope.cancel();
         }
         if let Some(slot) = outcomes.as_mut_slice().get_mut(joined.index.widen_to::<usize>()) {
@@ -1259,10 +1253,7 @@ where
     scope.join(cx)?;
 
     let win_idx = winner.load(Ordering::Acquire);
-    let win_slot = outcomes
-        .as_mut_slice()
-        .get_mut(win_idx.widen_to::<usize>())
-        .and_then(Option::take);
+    let win_slot = outcomes.as_mut_slice().get_mut(win_idx.widen_to::<usize>()).and_then(Option::take);
     match win_slot {
         Some((name, Ok(value))) => Ok(RaceWinner { index: win_idx, name, value }),
         Some((_, Err(err))) => Err(err),
@@ -1305,9 +1296,7 @@ where
         task_1(task_cx)
     });
     if matches!(t1.held, Held::Ended(_))
-        && winner
-            .compare_exchange(u32::MAX, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        && winner.compare_exchange(u32::MAX, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
     {
         scope.cancel();
     }
@@ -1316,9 +1305,7 @@ where
         task_2(task_cx)
     });
     if matches!(t2.held, Held::Ended(_))
-        && winner
-            .compare_exchange(u32::MAX, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        && winner.compare_exchange(u32::MAX, 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
     {
         scope.cancel();
     }
@@ -1409,7 +1396,11 @@ impl Panicked {
 impl blaze_text::Show for Panicked {
     fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
         use blaze_text::Writes as _;
-        out.str("blaze_runtime::task ").str(self.task).str(" panicked: ").str(self.said()).str(" (rule panics-fail-one-job)");
+        out.str("blaze_runtime::task ")
+            .str(self.task)
+            .str(" panicked: ")
+            .str(self.said())
+            .str(" (rule panics-fail-one-job)");
     }
 }
 
@@ -1483,12 +1474,7 @@ impl fmt::Debug for Scope<'_> {
 
 impl fmt::Debug for SupervisorScope<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "SupervisorScope(in {}, running {})",
-            self.live.cx.name(),
-            self.live.running()
-        )
+        write!(f, "SupervisorScope(in {}, running {})", self.live.cx.name(), self.live.running())
     }
 }
 
