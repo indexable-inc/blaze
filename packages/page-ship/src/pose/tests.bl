@@ -322,16 +322,17 @@ fn reversals_keep_one_grip_and_do_not_teleport_the_released_hand() {
             for i in 0..2 {
                 let at = rig.origin+rig.direction(pose.frame.hands[i])*rig.size;
                 let tangent = pose.frame.tangent[i];
-                let open = pose.frame.open_axis[i];
+                let loaded = pose.frame.holds(i,pose.frame.hands[i]);
                 if (at.x+13.13).abs()<0.00001 {
                     holding += 1;
                     assert!((tangent.length()-1.0).abs()<1e-8);
-                    assert_eq!(open,Vec3::ZERO);
+                    assert!(loaded);
                 } else {
                     released[i] = true;
                     assert!(at.x< -13.13 && at.x>= -13.23501);
-                    assert_eq!(tangent,Vec3::ZERO);
-                    let fingers = rig.direction(open);
+                    assert!(!loaded);
+                    assert_eq!(pose.frame.grip_radius[i],figure::Pose::OPEN_HAND);
+                    let fingers = rig.direction(tangent);
                     assert!(fingers.x<0.0 && fingers.y*at.y+fingers.z*(at.z-5.390)< -0.57);
                 }
                 if frame>0 { assert!((at-previous[i]).length()<0.105); }

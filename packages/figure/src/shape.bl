@@ -139,7 +139,9 @@ impl Pose {
     /// actual contact to close the fingers. A broad grip specifies
     /// only the orientation of the hand.
     pub fn holds(self, index:usize, palm:Vec3) -> bool {
-        if index>=2 || self.tangent[index]==Vec3::ZERO { return false; }
+        if index>=2 || self.tangent[index]==Vec3::ZERO || self.grip_radius[index]==Self::OPEN_HAND {
+            return false;
+        }
         self.grip_radius[index]==0.0 || (palm-self.hands[index]).length()<1e-6
     }
 
@@ -383,7 +385,8 @@ impl<F:FnMut(Part)> Model<F> {
             let (knee,ankle) = leg(hip,foot,p.legs,sign);
             let (elbow,palm) = crate::arm::solve(p,sh,front,sign,head,z.hands[i]);
             let tangent = if z.holds(i,palm) { z.tangent[i] } else { Vec3::ZERO };
-            let hand = Hand::new(palm,elbow,tangent,sign,z.grip_radius[i]).guide(z.open_axis[i],sign);
+            let hand = Hand::new(palm,elbow,tangent,sign,z.grip_radius[i]);
+            let hand = if z.grip_radius[i]==Pose::OPEN_HAND { hand.guide(z.tangent[i],sign) } else { hand };
             let wrist = palm-hand.arm*0.043;
             let leg = seam(hip,knee,ankle,self.close,KNEE,0.066,0.93);
             self.limb(hip,leg.a,0.103,leg.r,o.legs,leg.side,leg.flat,Material::Trousers);
@@ -582,6 +585,10 @@ test a_taut_cross_step_uses_the_outermost_possible_knee {
 
 #[test]
 fn open_fingers_can_follow_a_surface_without_turning_the_wrist() {
+    let mut pose = Pose::default();
+    pose.tangent[0] = UP;
+    pose.grip_radius[0] = Pose::OPEN_HAND;
+    assert!(!pose.holds(0,pose.hands[0]));
     for side in [-1.0,1.0] {
         let rest = Hand::new(AHEAD,Vec3::ZERO,Vec3::ZERO,side,0.0);
         let guided = rest.guide(UP*2.0,side);
@@ -591,7 +598,7 @@ fn open_fingers_can_follow_a_surface_without_turning_the_wrist() {
         assert_eq!(guided.fingers,UP);
         assert!(guided.normal.dot(AHEAD)>0.999);
         let held = Hand::new(AHEAD,Vec3::ZERO,LEFT,side,0.0);
-        assert_eq!(held.guide(UP,side).fingers,held.fingers);
+        assert_eq!(held.guide(-UP,side).fingers,held.fingers);
     }
 }
 

@@ -48,7 +48,8 @@ impl Pose {
             } else {
                 // Uncurl toward the centre of the wheel, with the tips
                 // drawn aft so they pass over the rim and the next spoke.
-                self.frame.open_axis[i] = rig.local_axis(Vec3::new(-0.55,-c,-s));
+                self.frame.tangent[i] = rig.local_axis(Vec3::new(-0.55,-c,-s));
+                self.frame.grip_radius[i] = figure::Pose::OPEN_HAND;
             }
         }
     }

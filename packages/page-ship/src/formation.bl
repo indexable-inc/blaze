@@ -243,7 +243,9 @@ impl Formation {
             let mut loaded = [false;2];
             for j in 0..2 {
                 loaded[j] = pose.holds(j,rig.local_offset(solved[j]-rig.origin));
-                if !loaded[j] {
+                // A released hand still has an orientation. Only drop
+                // the grip axis when a requested grasp was out of reach.
+                if !loaded[j] && pose.grip_radius[j]!=figure::Pose::OPEN_HAND {
                     self.poses[i].frame.tangent[j] = math::Vec3::ZERO;
                     self.poses[i].frame.grip_radius[j] = 0.0;
                 }
