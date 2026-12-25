@@ -1,0 +1,93 @@
+//! Blood 0.0.20 bench/zoekt/blood/generate.blood. Scale counts documents.
+//! See /compiler/tools/dev/bench/zoekt-job/LICENSE for the original generator's license.
+//! One document at startup keeps all twelve queries and both parsers active.
+const WORDS: [&str; 28] = [
+    "route", "user", "block", "merge", "cache", "link", "index", "parse", "open", "node",
+    "stream", "data", "record", "batch", "fetch", "decode", "resolve", "task", "packet",
+    "path", "load", "store", "reader", "writer", "shard", "handler", "insert", "update",
+];
+
+type Draw(u32)
+
+impl Draw {
+    fn below(mut self, limit: u32) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 % limit) as usize
+    }
+
+    fn pick(mut self, choices: &[&'static str]) -> &'static str {
+        *choices.get(self.below(choices.len() as u32)).expect("nonempty vocabulary")
+    }
+
+    fn line(mut self, lang: &str) -> String {
+        let a = self.pick(&WORDS);
+        let b = self.pick(&WORDS);
+        let suffix = self.below(65536);
+        let k = self.below(5000);
+        match lang {
+            "go" => format!("func {a}_{b}_{suffix:x}(v int) int {{ return {b}(v) + {k} }}\n"),
+            "ts" => format!("export const {a}_{b}_{suffix:x} = (v: number) => {b}(v) + {k};\n"),
+            _ => format!("def {a}_{b}_{suffix:x}(v):\n    return {b}(v) + {k}\n"),
+        }
+    }
+
+    fn document(mut self, i: u64) -> (String, String) {
+        let lang = self.pick(&["go", "ts", "py"]);
+        let dir = self.pick(&WORDS);
+        let path = format!("src/{dir}/module_{i:06}.{lang}");
+        let mark = if lang == "py" { "#" } else { "//" };
+        let mut text = format!("{mark} ModuleKey{i:06} BuildContext\n");
+        if i % 31 == 0 { text.push_str(&format!("{mark} ValidateRoute\n")); }
+        if i % 127 == 0 { text.push_str(&format!("{mark} 東京の記録 café 😀\n")); }
+        if i % 1024 == 0 { text.push_str(&format!("{mark} KeyLookup ſum Σςσ\n")); }
+        if i % 17 == 0 { text.push_str(&format!("{mark} checksum {} @@\n", self.below(0x7fff_ffff))); }
+        if i % 64 == 0 { text.push_str(&format!("{mark} {}\n", "abc".repeat(32))); }
+        let size = 512 + 1024 * (i % 4) as usize;
+        loop {
+            let line = self.line(lang);
+            if text.len() + line.len() > size { break; }
+            text.push_str(&line);
+        }
+        while text.len() < size { text.push(' '); }
+        (path, text)
+    }
+}
+
+fn corpus(scale: u64) -> Vec<u8> {
+    let mut draw = Draw(0x274ac630);
+    let mut docs = Vec::new();
+    for i in 0..scale.max(1) { docs.push(draw.document(i)); }
+    docs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (path, text) in docs {
+        out.extend_from_slice(path.as_bytes());
+        out.push(0);
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+    }
+    out
+}
+
+fn queries(scale: u64) -> Vec<u8> {
+    let late = scale.max(1) * 7 / 8;
+    format!(
+        "content\0exact\0zYxNeverPresent\0content\0exact\0ModuleKey{late:06}\0\
+         content\0exact\0ModuleKey0000000\0content\0exact\0ValidateRoute\0\
+         content\0fold\0VaLiDaTeRoUtE\0content\0fold\0keylookup\0\
+         content\0exact\0東京の記録\0file\0exact\0module_{late:06}.\0\
+         content\0exact\0@@\0content\0exact\0BuildContext\0\
+         content\0exact\0abcabc\0content\0exact\0return \0"
+    ).into_bytes()
+}
+
+#[test]
+fn stock_zoekt_small_fixture_is_byte_identical() {
+    // From the unmodified pinned program: zoekt corpus queries generate 512.
+    let mut digest = [0u8; 64];
+    assert_eq!(hex::encode_array_str(&sha256::digest(&corpus(512)), mut digest),
+        "2ecc3a1c33ef991b30459711bb9ba06ce5b3e8448310c2eca002addc2bc07260");
+    assert_eq!(hex::encode_array_str(&sha256::digest(&queries(512)), mut digest),
+        "5c781a6054f23f297a03dd98856d6b95e85e379edf7aecd1994ef71aeb2987cc");
+}
