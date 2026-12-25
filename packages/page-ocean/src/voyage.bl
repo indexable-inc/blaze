@@ -19,10 +19,16 @@ type Voyage(
     east: f64, north: f64, origin: [f64; 2], speed: f64, sea: [f32; 11], sampled: bool,
     pan: f64, tilt: f64, board: f64, aim: [f64; 3],
     subject: usize, mark: [f64; 3], exposure: f64,
-    spray: [[f32; 4]; 24], next: usize, last_impact: f64,
+    spray: [[f32; 4]; 24], next: usize, last_impact: f64, splash: Option<f64>,
 )
 
 impl Voyage {
+    pub fn gale(self) -> f64 { crate::storm::ramp(6.0,27.0,self.wind) }
+
+    pub fn next_effect(mut self) -> Option<(u32,f64,f64,f64,f64)> {
+        self.splash.take().map(|level| (8,level,-0.2,0.0,0.0))
+    }
+
     /// Heights in metres. Two fore, two aft, three each to port and starboard,
     /// and one at the bow. Ignore invalid samples during graphics context loss.
     fn soundings(mut self, samples: [f32; 11]) {
@@ -65,12 +71,16 @@ impl Voyage {
 
     /// One burst per impact, with sixteen potential drops to either side of
     /// the stem. Store only the launch conditions. The GPU integrates gravity.
-    fn spray(mut self, out: &mut impl core::fmt::Write, gale: f64) -> core::fmt::Result {
+    fn spray(mut self, out: &mut impl core::fmt::Write, gale: f64, moved: bool) -> core::fmt::Result {
         let bow = self.lift.x+17.5*sin(self.pitch.x);
         let water = self.sea[10] as f64;
         let impact = -(self.lift.v+17.0*self.pitch.v)+gale*0.8;
-        if self.sampled && impact > 1.1 && bow-1.5 < water+1.0
-            && self.seconds-self.last_impact >= 1.0/15.0 {
+        let hit = self.sampled && impact > 1.1 && bow-1.5 < water+1.0;
+        // More than five rounded drops. The second lens and paused frames do not advance the bow.
+        if moved && hit && (impact-0.8)*5.0 >= 5.5 {
+            self.splash = Some((impact*0.14).min(0.7));
+        }
+        if hit && self.seconds-self.last_impact >= 1.0/15.0 {
             self.last_impact = self.seconds;
             self.spray[self.next%24] = [(self.heading-2.62) as f32,self.seconds as f32,
                 (water+0.6) as f32,impact as f32];
@@ -163,17 +173,40 @@ fn steering_wind_and_boarding_follow_the_clock() {
 }
 
 #[test]
+fn splash_follows_the_bow_not_the_spray_pool_or_camera() {
+    let mut ship = Voyage::default();
+    let mut out = crate::std::string::String::new();
+    ship.wind = 16.5;
+    assert_eq!(ship.gale(),0.5);
+    ship.soundings([0.0;11]);
+    ship.lift.v = -1.89;
+    ship.spray(mut out,0.0,true).unwrap();
+    assert_eq!(ship.next_effect(),None);
+    ship.lift.v = -2.0;
+    ship.spray(mut out,0.0,true).unwrap();
+    assert_eq!(ship.next_effect(),Some((8,0.28,-0.2,0.0,0.0)));
+    ship.spray(mut out,0.0,false).unwrap();
+    assert_eq!(ship.next_effect(),None);
+    ship.lift.v = -8.0;
+    ship.spray(mut out,0.0,true).unwrap();
+    assert_eq!(ship.next_effect(),Some((8,0.7,-0.2,0.0,0.0)));
+    ship.lift.x = 2.5;
+    ship.spray(mut out,0.0,true).unwrap();
+    assert_eq!(ship.next_effect(),None);
+}
+
+#[test]
 fn bow_breaks_the_surface_and_the_spray_falls_back() {
     let mut ship = Voyage::default();
     let mut out = crate::std::string::String::new();
     ship.soundings([0.0;11]);
     ship.seconds = 1.0;
     ship.lift.v = -2.0;
-    ship.spray(mut out,0.0).unwrap();
+    ship.spray(mut out,0.0,true).unwrap();
     assert!(out.contains(r#""points":16,"#));
     out.clear();
     ship.lift.v = 1.0;
     ship.seconds = 3.0;
-    ship.spray(mut out,0.0).unwrap();
+    ship.spray(mut out,0.0,true).unwrap();
     assert!(out.contains(r#""points":0,"#));
 }

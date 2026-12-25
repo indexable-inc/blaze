@@ -29,8 +29,9 @@ pub extern "C" fn animated(view: u32, reduced: u32, hovered: u32, t: f64) -> u32
     // The hill handles reduced motion by stopping its camera. Its grains
     // still need frames to respond to pouring and changes to the formula.
     // A pointer can play a single preview even with automatic motion off.
-    (reduced == 0 || view == 8 || view == 22 || view == 47 || (40..47).contains(&view) && hovered != 0 ||
+    (reduced == 0 || view == 8 || view == 22 || view == 47 || view == 399 || (40..47).contains(&view) && hovered != 0 ||
         view == 1 && browser(|s| t-s.flash < 1.5) ||
+        (30..=35).contains(&view) && browser(|s| page_diagrams::active(s.diagrams, view, t)) ||
         view == 6 && browser(|s| s.over || s.motion.active())) as u32
 }
 
@@ -46,6 +47,11 @@ pub extern "C" fn hold_surface(id: u32, x: f64, y: f64, width: f64, height: f64,
 
 #[unsafe(no_mangle)]
 pub extern "C" fn leave_surface(id: u32) {
+    browser(|s| {
+        s.fx.leave(id as usize);
+        if (30..=35).contains(&id) { page_diagrams::leave(mut s.diagrams, id); }
+    });
+    if id == 8 { browser(|s| s.rotor.leave()); return; }
     if id != 6 { return; }
     browser(|s| {
         if s.sheet == 0 { return; }
@@ -84,6 +90,7 @@ impl Frame {
 }
 
 type Browser(
+    fx: page_mixer::stage::Stage,
     voyage: page_ocean::Voyage,
     frame: Frame, wind: u32, crew: u32, flash: f64, mask: u32,
     query: u32, mobile: page_relations::Mobile, width: f64, height: f64,
@@ -127,13 +134,164 @@ pub extern "C" fn navigate(id: u32, clicked: u32, marked: u32, still: u32, touch
     let event = page::play::Navigation { id, clicked: clicked != 0, marked: marked != 0, still: still != 0, touch: touch != 0 };
     browser(|s| {
         s.frame.len = 0;
+        let entering = !s.play.active;
         let result = s.play.navigate(&mut s.frame, mut s.games, event, t);
+        if entering && s.play.active { s.fx.hush(); }
         s.frame.finish(result)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn playing() -> u32 { browser(|s| s.play.active as u32) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_event(id: u32) -> u32 { (200..=399).contains(&id) as u32 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_blocked(hidden: u32) -> u32 {
+    browser(|s| (s.mixer.active() && (hidden != 0 || s.play.active)) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_graph() -> usize {
+    browser(|s| {
+        s.frame.len = 0;
+        let result = s.frame.write_str(page_mixer::GRAPH);
+        s.frame.finish(result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_plan(now: f64, ready: u32) -> usize {
+    browser(|s| {
+        s.frame.len = 0;
+        let result = s.mixer.plan(mut s.frame, now, ready != 0);
+        s.frame.finish(result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_drive(i: u32) -> f32 { page_mixer::drive(i) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_samples(plane: usize, offset: usize, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32) {
+    browser(|s| s.mixer.scope.observe(plane, offset, [a,b,c,d,e,f,g,h]))
+}
+
+// A worklet has its own instance of this module. Only reserve the processor
+// and two output planes there, never the graphics or page state.
+type Channel(processor: page_mixer::processor::Processor, left: [f32; 2048], right: [f32; 2048])
+static CHANNEL: core::sync::atomic::AtomicPtr<Channel> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+fn channel<R>(move run: impl FnOnce(&mut Channel) -> R) -> R {
+    let mut p = CHANNEL.load(RELAXED);
+    if p.is_null() {
+        let pages = core::arch::wasm32::memory_grow::<0>(core::mem::size_of::<Channel>().div_ceil(PAGE_BYTES));
+        if pages == usize::MAX { core::arch::wasm32::unreachable(); }
+        p = (pages * PAGE_BYTES) as *mut Channel;
+        CHANNEL.store(p, RELAXED);
+    }
+    // SAFETY: the zeroed, aligned pages hold one Channel. Zero represents
+    // Processor::ZERO and two silent planes. The instance has no imports or
+    // shared memory, and the host reads the planes only between calls.
+    run(unsafe(ptr) { &mut *p })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn channel_setup(rate: f64) -> u32 {
+    channel(|c| c.processor.setup(rate) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn channel_trigger(now: f64, kind: u32, when: f64, level: f64, hz: f64) -> u32 {
+    channel(|c| c.processor.drum(kind, when - now, level, hz) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn channel_effect(kind: u32, a: f64, b: f64, c: f64, d: f64) -> u32 {
+    channel(|slot| slot.processor.effect(kind,a,b,c,d) as u32)
+}
+
+/// The worklet receives batches only when the controls or the scene changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn effects() -> usize { browser(|s| s.fx.words()) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn effect_words() -> usize { browser(|s| s.fx.take()) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn effect_input(kind: u32, id: usize, t: f64, reduced: u32) {
+    browser(|s| {
+        s.fx.reduced = reduced != 0;
+        match kind {
+            1 => s.fx.press(id,t),
+            2 => s.fx.release(t),
+            3 => s.fx.touch(id,t),
+            4 => s.fx.hush(),
+            5 => if id == 22 { s.fx.send((5,0.4,1.2,0.0,0.0)); },
+            _ => {}
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn slider_tick(min: f64, max: f64, prior: f64, value: f64) {
+    browser(|s| s.fx.slider(min,max,prior,value))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pouring(on: u32) { browser(|s| s.fx.pouring = on != 0) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn listening(id: usize, t: f64) -> u32 {
+    browser(|s| (matches!(id,6|8) && s.fx.gate(id,t) > 0.0 && !s.play.active) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ambience(id: usize, t: f64, top: f64, h: f64, window: f64) {
+    browser(|s| {
+        let gate = if s.play.active { 0.0 } else { s.fx.gate(id,t) };
+        let d = (top+0.5*(h-window)).abs()/window.max(1.0);
+        let near = (1.5-2.0*d).clamp(0.0,1.0);
+        match id {
+            1 => {
+                let gale = s.voyage.gale();
+                s.fx.bed(16,gate*(0.35+gale*0.65),0.0);
+                s.fx.bed(17,gate*(0.4+gale*0.6),0.0);
+            }
+            6 => if s.sheet != 0 {
+                let dt = (t-s.fx.time).clamp(0.0,0.034);
+                s.fx.time = t;
+                s.fx.tear = (s.fx.tear+super::take_rip(s.sheet)).min(1.2)*math::exp(-dt*16.0);
+                s.fx.bed(12,gate*super::rush(s.sheet)*(0.35+0.65*near),0.0);
+                s.fx.bed(15,gate*s.fx.tear,0.0);
+            },
+            8 => s.fx.bed(14,gate*s.rotor.speed().abs()*near,2.0*s.blades as f64),
+            22 => s.fx.bed(13,if s.fx.pouring { gate*0.5 } else { 0.0 },0.0),
+            _ => {}
+        }
+    })
+}
+
+fn diagram_events(s: &mut Browser, heard: bool) {
+    while let Some(event) = page_diagrams::next_effect(mut s.diagrams) {
+        if heard { s.fx.send(event); }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn channel_plane(side: u32) -> usize {
+    channel(|c| if side == 0 { c.left.as_ptr() as usize } else { c.right.as_ptr() as usize })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn channel_render(n: usize) -> u32 {
+    channel(|c| {
+        if n > c.left.len() || n > c.right.len() { return 0; }
+        c.processor.render(&mut c.left[..n], &mut c.right[..n]);
+        1
+    })
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn control(id: u32, value: f32, t: f64) -> usize {
@@ -156,6 +314,16 @@ pub extern "C" fn control(id: u32, value: f32, t: f64) -> usize {
             6..=8 => { s.city.control(id, n, t); Ok(()) },
             _ => action(mut *s, id, n),
         };
+        match id {
+            3 => s.fx.send((5,0.35,1.1,0.0,0.0)),
+            6..=8 => if let Some(event) = s.city.next_effect() { s.fx.send(event); },
+            12 => s.fx.send((3,0.4,0.7,0.0,0.0)),
+            100..=149 => while let Some(event) = page_lessons::next_effect(mut s.lessons) {
+                if !(s.fx.reduced && id == 116 && event.0 == 6) { s.fx.send(event); }
+            },
+            150..=161 => diagram_events(&mut *s, true),
+            _ => {}
+        }
         s.frame.finish(result)
     })
 }
@@ -182,7 +350,11 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
                 s.motion.wake();
             }
         },
-        15 => s.blades = n.clamp(3, 13),
+        15 => {
+            let blades = n.clamp(3, 13);
+            if s.blades != blades { s.fx.send((4,0.16,0.55+blades as f64*0.05,0.0,0.0)); }
+            s.blades = blades;
+        }
         16 => s.twist = n.min(90),
         18..=20 => {
             let bit = 1 << (id - 18);
@@ -226,14 +398,25 @@ pub extern "C" fn pointer(view: u32, event: u32, x: f64, y: f64, left: f64, top:
             let pose = s.voyage.pose as f32;
             if s.voyage.deck.pointer(kind,(2.0*u-1.0)*aspect,1.0-2.0*v,pose,s.crew,touch!=0) {
                 s.flash = t;
+                s.fx.send((9,0.9,(u-0.5)*aspect,0.0,0.0));
             }
         }
-        if view == 2 { s.mobile.pointer(event, u * s.width, v * s.height); }
-        if view == 4 { s.city.pointer(event, u * 960.0, v * 500.0, pin, t); }
-        if view == 8 { s.rotor.pointer(event, u, v, aspect); }
+        if view == 2 {
+            s.mobile.pointer(event, u * s.width, v * s.height);
+            if let Some(hit) = s.mobile.next_effect() { s.fx.send(hit); }
+        }
+        if view == 4 {
+            s.city.pointer(event, u * 960.0, v * 500.0, pin, t);
+            if let Some(hit) = s.city.next_effect() { s.fx.send(hit); }
+        }
+        if view == 8 {
+            if event == 1 { s.fx.send((4,0.22+(s.rotor.speed().abs()*0.05).min(0.4),1.0,0.0,0.0)); }
+            s.rotor.pointer(event, u, v, aspect);
+        }
         if view == 47 { page_games::pointer(mut s.games, s.play.game, event, u, v); }
         if (30..=35).contains(&view) {
             page_diagrams::pointer(mut s.diagrams, view, event, u, v, aspect, t);
+            diagram_events(&mut *s, true);
         }
         if view != 6 || s.sheet == 0 { return; }
         if event == 3 {
@@ -244,8 +427,13 @@ pub extern "C" fn pointer(view: u32, event: u32, x: f64, y: f64, left: f64, top:
         let x = (2.0 * u - 1.0) * aspect / SCALE;
         let y = (1.0 - 2.0 * v) / SCALE;
         if event == 1 {
-            s.held = super::grab(s.sheet, x, y) != 0;
+            let held = super::grab(s.sheet, x, y);
+            s.held = held != 0;
+            s.fx.pin = held == 2;
+            if s.fx.pin { s.fx.send((3,0.3,0.9,0.0,0.0)); }
         } else if event == 2 {
+            if s.fx.pin { s.fx.send((3,0.4,0.7,0.0,0.0)); }
+            s.fx.pin = false;
             super::release(s.sheet);
             s.held = false;
         } else if s.held {
@@ -316,6 +504,16 @@ pub extern "C" fn cad_wheel(ms: f64, dx: f64, dy: f64, mode: u32, ctrl: u32, y: 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn cad_picture(t: f64, still: u32) -> usize {
+    browser(|s| {
+        let out = &mut s.frame;
+        out.len = 0;
+        let result = s.rotor.flat(mut *out, s.blades, s.twist, t, still != 0);
+        out.finish(result)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn cad_frame(t: f64, width: u32, height: u32, density: f64, dark: u32, still: u32, fresh: u32) -> usize {
     let surface = page_cad::Surface { width, height, density, dark: dark != 0, still: still != 0, fresh: fresh != 0 };
     browser(|s| {
@@ -352,8 +550,9 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
                 out.write_str("</template>")
             }),
             800 => out.write_str(page_cad::VERTEX),
-            801 => out.write_str(page_cad::LOOK),
+            801 => page_cad::look(mut *out),
             802 => out.write_str(page_cad::PASTE),
+            803 => page_cad::wgsl(mut *out),
             30..=35 | 850..=857 => page_diagrams::draw(mut *out, mut s.diagrams, id, t),
             40..=47 => {
                 let game = if id == 47 { s.play.game } else { id - 40 };
@@ -365,7 +564,14 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
             399 => s.mixer.update(mut *out, id, 0.0, t),
             _ => Err(core::fmt::Error),
         };
-        out.finish(result)
+        let ptr = out.finish(result);
+        if id == 47 {
+            while let Some(event) = page_games::next_effect(mut s.games) { s.fx.send(event); }
+        } else if (30..=35).contains(&id) {
+            let heard = s.fx.gate(id as usize,t) > 0.05;
+            diagram_events(&mut *s, heard);
+        }
+        ptr
     })
 }
 
@@ -387,6 +593,9 @@ pub extern "C" fn sea(t: f32, width: u32, height: u32, dark: u32, still: u32, po
             viewport, pointer, dark: dark != 0, still: still != 0 };
         let result = surface.draw(mut *out, mut s.voyage, t as f64, s.wind, s.crew,
             steer, flash, aboard, s.mask, print);
+        if let Some(hit) = s.voyage.next_effect() {
+            if s.fx.gate(1,t as f64) > 0.05 { s.fx.send(hit); }
+        }
         out.finish(result)
     })
 }

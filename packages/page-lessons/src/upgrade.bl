@@ -29,6 +29,45 @@ fn escaped(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
     Ok(())
 }
 
+fn span(text: &str, ch: char) -> usize {
+    if ch.is_ascii_alphanumeric() || ch == '_' {
+        text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count()
+    } else if text.starts_with("->") || text.starts_with("::") || text.starts_with("&&") {
+        2
+    } else { ch.len_utf8() }
+}
+
+// The longest version is the initial one. Only its non-space tokens count.
+const FIRST: usize = 58;
+
+/// Keep the longest common subsequence, just as the moving token example
+/// does. Only its length is needed, so one row of scores is enough.
+fn removed(from: usize, to: usize) -> Result<usize, core::fmt::Error> {
+    let mut old = AGES.get(from).ok_or(core::fmt::Error)?.1.trim_start();
+    let new = AGES.get(to).ok_or(core::fmt::Error)?.1.trim_start();
+    let mut scores = [0usize; FIRST];
+    let mut count = 0;
+    let mut kept = 0;
+    while let Some(ch) = old.chars().next() {
+        let (word, rest) = old.split_at(span(old, ch));
+        count += 1;
+        let mut tail = new;
+        let mut diagonal = 0;
+        kept = 0;
+        for score in &mut scores {
+            let Some(c) = tail.chars().next() else { break; };
+            let (candidate, more) = tail.split_at(span(tail, c));
+            kept = if word == candidate { diagonal + 1 } else { kept.max(*score) };
+            diagonal = *score;
+            *score = kept;
+            tail = more.trim_start();
+        }
+        if !tail.is_empty() { return Err(core::fmt::Error); }
+        old = rest.trim_start();
+    }
+    Ok(count - kept)
+}
+
 fn tokens(out: &mut impl core::fmt::Write, source: &str, wrap: bool) -> Result<usize, core::fmt::Error> {
     let mut text = source;
     let mut count = 0;
@@ -39,11 +78,7 @@ fn tokens(out: &mut impl core::fmt::Write, source: &str, wrap: bool) -> Result<u
             continue;
         }
         let word = ch.is_ascii_alphanumeric() || ch == '_';
-        let end = if word {
-            text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count()
-        } else if text.starts_with("->") || text.starts_with("::") || text.starts_with("&&") {
-            2
-        } else { ch.len_utf8() };
+        let end = span(text, ch);
         let token = &text[..end];
         let quiet = !word || matches!(token, "pub" | "fn" | "struct" | "type" | "let");
         if wrap { out.write_str("<span style=\"display:inline-block\">")?; }
@@ -62,7 +97,7 @@ fn show(out: &mut impl core::fmt::Write, age: usize) -> core::fmt::Result {
     out.write_str("<template data-target=\"#change pre\">")?;
     let n = tokens(mut *out, text, true)?;
     write!(out, "</template><template data-target=\"#change output\">{name} · {n} tokens")?;
-    if age != 0 { write!(out, " ({} fewer than Rust)", 58 - n)?; }
+    if age != 0 { write!(out, " ({} fewer than Rust)", FIRST - n)?; }
     let button = if age == 2 { "Start over" } else { "project.upgrade()" };
     write!(out, ".</template><template data-target=\"#change button\">{button}</template>")
 }
