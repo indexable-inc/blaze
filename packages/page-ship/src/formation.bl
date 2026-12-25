@@ -33,7 +33,19 @@ impl Station {
             let step = pose.frame.hands[j]-from;
             let distance = step.length();
             if distance>travel {
-                pose.frame.hands[j] = from+step*(travel/distance);
+                // The turn onto a shroud carries the ribs sideways.
+                // Recover the open hand's lateral clearance before
+                // spending the rest of this step on its forward swing.
+                let side = crate::pose::contact::sign(j);
+                let goal = pose.frame.hands[j];
+                let away = side*step.y;
+                pose.frame.hands[j] = if away>0.0 && pose.frame.tangent[j]==math::Vec3::ZERO &&
+                    q.path.transfer().is_some() {
+                    let recovery = from+math::Vec3::new(0.0,side*away.min(travel),0.0);
+                    crate::pose::gait::limited_swing(from,recovery,goal,travel)
+                } else {
+                    from+step*(travel/distance)
+                };
                 pose.frame.tangent[j] = math::Vec3::ZERO;
                 pose.frame.grip_radius[j] = 0.0;
                 pose.frame.opening[j] = 0.0;
@@ -286,6 +298,41 @@ fn turning_into_and_out_of_deck_work_starts_at_the_last_solved_palm() {
         for j in 0..2 {
             let step = (after[j]-before[j]).length();
             assert!(step<0.40,"tick {tick}, hand {j}, step {step}");
+        }
+    }
+}
+
+// Stepping sideways toward the rail consumes most of the swing speed
+// before a hand can even start moving fore and aft.
+test a_boarding_turn_keeps_the_open_hand_beside_the_ribs {
+    use math::Vec3;
+    let dt = 1.0/24.0;
+    for (inside,foot) in [(202,285),(210,253)] {
+        let mut q = crate::watch::Sailor::default();
+        q.path.n = inside;
+        q.path.left = 1;
+        q.path.legs[0] = crate::deck::Leg(n:foot,mode:2,spot:None);
+        q.path.at = crate::deck::node(inside);
+        q.path.facing = -q.path.at[1].signum()*core::f64::consts::FRAC_PI_2;
+        let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+        let mut pose = Pose::default();
+        pose.frame.hip = 0.86;
+        let mut old = Station { at:rig.origin.to_array().map(|v|v as f32),
+            palms:[[0.0;3];2], loaded:[false;2], first:0, end:0 };
+        for i in 0..2 {
+            let side = if i==0 {1.0} else {-1.0};
+            pose.frame.hands[i] = Vec3::new(0.25,side*0.27,0.82);
+            let start = Vec3::new(-0.16,side*0.27,0.95);
+            let last = rig.origin+rig.direction(start)*rig.size-Vec3::new(0.19,0.0,0.0);
+            old.palms[i] = last.to_array().map(|v|v as f32);
+        }
+        old.reach(mut pose,rig,q,dt);
+        let solved = figure::parts(q.body,q.clothing,pose.frame,false,|_|{});
+        for i in 0..2 {
+            let side = if i==0 {1.0} else {-1.0};
+            let step = rig.origin+rig.direction(pose.frame.hands[i])*rig.size-old.anchors()[i];
+            assert!(step.length()<=5.0*dt+1e-7);
+            assert!(solved.hands[i].y*side>=0.26*rig.size);
         }
     }
 }
