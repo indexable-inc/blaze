@@ -177,8 +177,10 @@ impl Rig {
         let model = Body { height:figure::HEIGHT, ..q.body };
         let joints = hair.parts(model,q.clothing,pose,self.close,|part| self.part(mut buf,part));
         if q.path.left==0 {
-            let grip = pose.tangent.iter().position(|v| *v!=Vec3::ZERO)
-                .map(|i| self.origin+self.direction(pose.hands[i])*self.size);
+            let hand = if pose.tangent[0]!=Vec3::ZERO { Some(pose.hands[0]) }
+                else if pose.tangent[1]!=Vec3::ZERO { Some(pose.hands[1]) }
+                else { None };
+            let grip = hand.map(|p| self.origin+self.direction(p)*self.size);
             self.tools(mut buf,q,joints.hands[0],joints.hands[1],grip);
         }
         joints.hands.map(|p| self.origin+self.direction(p)*self.size)
