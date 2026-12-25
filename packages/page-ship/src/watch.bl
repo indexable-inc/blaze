@@ -1,7 +1,8 @@
 //! The ship's watch. Only the opening state is settled instantly. New
 //! assignments reserve a place right away, then work waits for the walk.
 use crate::deck;
-use math::Vec2;
+use math::{Vec2,Vec3};
+use crate::pose::equipment::{Line,line};
 
 const FREE: usize = 23;
 const LEAD: usize = 22;
@@ -552,6 +553,28 @@ impl Footing {
         let Some(at) = self.old else { return self; };
         Self { at,offset:[0.0;2],moving:false,..self }
     }
+
+    // Use the same tangent slide and speed bound as a stationary body.
+    // A newly loaded line can already be inside a stride. Allow retreat.
+    fn obstruction(self, lines:&[Line], radius:f64) -> Option<Self> {
+        if !self.moving || self.aloft || lines.is_empty() { return None; }
+        let p = self.at;
+        let to = Vec3::new(p[0]+self.offset[0],p[1]+self.offset[1],p[2]);
+        let from = self.old.map(Vec3::from_array).unwrap_or(to);
+        for rope in lines {
+            if let Some(hit) = rope.crossing(from,to,radius) {
+                let at = hit.to_array();
+                let post = Self { at,old:Some(at),..Self::default() };
+                if self.sweep(post,radius).is_some() { return Some(post); }
+            }
+        }
+        None
+    }
+
+    fn blocked(self,lines:&[Line]) -> bool {
+        let radius = 0.31;
+        self.obstruction(lines,radius).is_some_and(|post| self.held().sweep(post,radius).is_none())
+    }
 }
 
 impl Watch {
@@ -574,8 +597,27 @@ impl Watch {
             }
             *p = Some(foot);
         }
+        // The lead is fixed in ship space. Resolve the standing parts
+        // once per step, outside the iterative crowd solver.
+        let mut lines = [Line::default();40];
+        let mut n = 0;
+        for q in &self.hands {
+            if q.slot==13 && q.path.left==0 && !q.away && !q.hidden {
+                if let Some(place) = lines.get_mut(n) {
+                    *place = line(*q);
+                    n += 1;
+                }
+            }
+        }
+        let lines = lines.get(..n).unwrap();
         for _ in 0..8 {
             let mut changed = false;
+            for foot in visible.iter_mut().flatten() {
+                if let Some(post) = foot.obstruction(lines,0.38) {
+                    let push = foot.correction(post,0.38);
+                    changed |= foot.shift(push);
+                }
+            }
             for i in 1..40 {
                 let (before,after) = visible.split_at_mut(i);
                 let Some(Some(q)) = after.first_mut() else { continue; };
@@ -589,6 +631,12 @@ impl Watch {
         // when the sweep clears both torsos. A new hold can block the
         // walker behind it. Each pass stops at least one more walker.
         let mut waiting = 0u64;
+        for (i,p) in visible.iter_mut().enumerate() {
+            if let Some(foot) = p && foot.blocked(lines) {
+                *foot = foot.held();
+                waiting |= 1<<i;
+            }
+        }
         for _ in 0..40 {
             let before = waiting;
             for i in 1..40 {
@@ -628,7 +676,7 @@ impl Watch {
                 for side in [0.0,-limit,limit] {
                     foot.offset = [old.offset[0]-side*s,old.offset[1]+side*c];
                     foot.bound();
-                    if foot.distance()>limit+1e-6 { continue; }
+                    if foot.distance()>limit+1e-6 || foot.blocked(lines) { continue; }
                     if visible.iter().enumerate().all(|(j,o)| j==i || o.is_none_or(|p|foot.sweep(p,CORE).is_none())) {
                         if let Some(slot) = visible.get_mut(i) { *slot = Some(foot); }
                         waiting &= !(1<<i);
