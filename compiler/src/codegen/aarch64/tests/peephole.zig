@@ -44,6 +44,7 @@ pub fn harmless(word: u32, bit: u5) bool {
 
 const Rewrite = struct { name: []const u8, old: []const u32, live: u64 = returned, same: u32 = 0 };
 const rewrites = [_]Rewrite{
+    .{ .name = "vector reload", .old = &.{ enc.ldrQ(0, SP, 5), enc.eor16B(16, 16, 0), enc.ldrQ(0, SP, 5), enc.orr16B(17, 17, 0), enc.RET }, .live = returned | 0x3_0001 << 32 },
     .{ .name = "double load", .old = &.{ enc.ldr64Imm(9, 1, 4), enc.fmovGprToD(3, 9), enc.RET }, .live = returned | 1 << 35 },
     .{ .name = "double store", .old = &.{ enc.fmovDToGpr(9, 3), enc.str64Imm(9, 1, 4), enc.RET } },
     .{ .name = "madd", .old = &.{ enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9), enc.RET } },
@@ -155,6 +156,8 @@ test "peephole check refuses each unproved side condition" {
         .{ .name = "a word as two halves", .old = &.{ enc.str64Imm(0, 2, 0), enc.str64Imm(3, 2, 1), enc.RET }, .new = &.{ enc.stp32(0, 3, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
         .{ .name = "base lost to the upper load", .old = &.{ enc.ldr32Imm(2, 2, 1), enc.ldr32Imm(0, 2, 0), enc.RET }, .new = &.{ enc.ldp32(0, 2, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
         .{ .name = "load dropped", .old = &.{ enc.ldr64Imm(9, 2, 0), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 } },
+        .{ .name = "changed vector slot", .old = &.{ enc.ldrQ(0, SP, 1), enc.strQ(3, SP, 1), enc.ldrQ(0, SP, 1), enc.RET }, .new = &.{ enc.ldrQ(0, SP, 1), enc.strQ(3, SP, 1), enc.RET }, .cuts = &.{ 0, 1, 2, 2 } },
+        .{ .name = "non-stack vector reload", .old = &.{ enc.ldrQ(0, 3, 1), enc.ldrQ(0, 3, 1), enc.RET }, .new = &.{ enc.ldrQ(0, 3, 1), enc.RET }, .cuts = &.{ 0, 1, 1 } },
         .{ .name = "store dropped", .old = &.{ enc.str64Imm(9, 2, 0), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 } },
         .{ .name = "call dropped", .old = &.{ enc.blr(16), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 }, .calls = &.{.{ .pos = 0, .reads = 0, .lost = 0 }} },
         .{ .name = "loop left", .old = &.{enc.b(0)}, .new = &.{enc.RET}, .cuts = &.{0} },
@@ -439,6 +442,22 @@ test "peephole integer, shift and explicitly contracted FP words" {
         try expectStream(&words, &words);
         const n = try ph.optimize(std.testing.allocator, &words, .contract, .{});
         try std.testing.expectEqualSlices(u32, &.{ fused, enc.RET }, words[0..n]);
+    }
+}
+
+test "peephole shares a vector reload until another entry or a clobber" {
+    const load = enc.ldrQ(0, SP, 6);
+    const a = enc.eor16B(19, 19, 0);
+    const b = enc.orr16B(17, 17, 0);
+    const c = enc.eor16B(18, 18, 0);
+    try expectStream(&.{ load, a, load, b, load, c, enc.RET }, &.{ load, a, b, c, enc.RET });
+    for ([_]u32{ enc.eor16B(0, 2, 3), enc.fmovGprToD(0, 9), enc.strQ(7, SP, 6), enc.addImm(SP, SP, 16, false) }) |change| {
+        const keep = [_]u32{ load, change, load, a, enc.RET };
+        try expectStream(&keep, &keep);
+    }
+    for ([_]i19{ 2, 3 }) |target| {
+        const keep = [_]u32{ enc.cbz(2, target), load, a, load, b, enc.RET };
+        try expectStream(&keep, &keep);
     }
 }
 
@@ -738,14 +757,15 @@ test "peephole selects shifted arms only with dead flags and a single entry" {
     try expectStream(&alias, &alias);
 }
 
-test "native SSA signed overflow uses the V flag of the sum or difference only for a private test" {
+test "native SSA signed overflow returns the V flag or uses it directly with private intermediates" {
     const t = std.testing;
     const a = t.allocator;
-    const Check = enum { branch, select, shared };
-    for ([_]bool{ false, true }) |sub| for ([_]Check{ .branch, .select, .shared }) |check| {
+    const Check = enum { branch, select, shared, value, inverse, twice };
+    for ([_]bool{ false, true }) |sub| for (std.enums.values(Check)) |check| {
+        const boolean = check == .value or check == .inverse;
         var module: Module = .{};
         defer module.deinit(a);
-        var b = try ssa.SsaBuilder.init(a, "checked", &.{ .u64, .u64 }, .u64);
+        var b = try ssa.SsaBuilder.init(a, "checked", &.{ .u64, .u64 }, if (boolean) .i1 else .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
         const x = try b.param(0);
@@ -755,7 +775,13 @@ test "native SSA signed overflow uses the V flag of the sum or difference only f
         const value = if (sub) try b.sub(x, y) else try b.add(x, y);
         const changed = try b.bitXor(x, value);
         const bits = try b.bitAnd(changed, try b.bitXor(y, if (sub) x else value));
-        if (check == .select) {
+        if (boolean) {
+            try b.ret(if (check == .value) try b.cmp(.cmp_ule, sign, bits) else try b.cmp(.cmp_ult, bits, sign));
+        } else if (check == .twice) {
+            const over = try b.cmp(.cmp_ule, sign, bits);
+            const first = try b.select(.u64, over, fallback, x);
+            try b.ret(try b.select(.u64, over, first, value));
+        } else if (check == .select) {
             try b.ret(try b.select(.u64, try b.cmp(.cmp_ult, bits, sign), value, fallback));
         } else {
             const ov = try b.createBlock();
@@ -774,6 +800,7 @@ test "native SSA signed overflow uses the V flag of the sum or difference only f
         const arithmetic = if (sub) enc.subsReg(0, 0, 0) else enc.addsReg(0, 0, 0);
         const fused = for (words[1..], 0..) |w, i| {
             if (words[i] & 0xffe0_fc00 != arithmetic) continue;
+            if (boolean or check == .twice) break w & 0xffff_ffe0 == enc.cset(0, if (check == .inverse) .vc else .vs);
             if (check == .select or w & 0xff00_001e == 0x5400_0006) break true;
         } else false;
         try t.expectEqual(check != .shared, fused);
@@ -782,7 +809,7 @@ test "native SSA signed overflow uses the V flag of the sum or difference only f
             for (cases) |left| for (cases) |right| {
                 const answer = if (sub) @subWithOverflow(left, right) else @addWithOverflow(left, right);
                 const on_overflow = if (check == .shared) left ^ answer[0] else 42;
-                const expected: i64 = if (answer[1] != 0) on_overflow else answer[0];
+                const expected: i64 = if (boolean) @intFromBool((answer[1] != 0) == (check == .value)) else if (answer[1] != 0) on_overflow else answer[0];
                 try t.expectEqual(@as(u64, @bitCast(expected)), try jit.runJitRaw(image.words.items, @bitCast(left), @bitCast(right), 0));
             };
         }

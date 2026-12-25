@@ -117,7 +117,7 @@ impl Pit {
         want
     }
 
-    fn step(mut self, mut s: Turn, f: Frame, i: usize) {
+    fn step(mut self, mut s: Turn, f: Frame, i: usize, mut effects: Effects) {
         let player = i == 0 && !f.demo;
         if player {
             if s.horizontal() != 0.0 { self.worms[i%7].want = self.worms[i%7].angle + s.horizontal()*0.9; }
@@ -168,6 +168,7 @@ impl Pit {
             if d < r+1.3 { p.x += (h.x-p.x)*f.dt*14.0; p.y += (h.y-p.y)*f.dt*14.0; }
             if d < r+0.2 {
                 w.len += p.value*0.7;
+                if player { effects.beep(500.0+w.len.min(200.0)*3.0,0.06,0.05); }
                 self.food.count -= 1;
                 let last = self.food.count;
                 self.food.items[j/20%24][j%20] = self.food.items[last/20%24][last%20];
@@ -186,11 +187,11 @@ impl Pit {
                 p.y += s.random()-0.5;
                 self.food.add(mut s,p,2.0);
             }
-            if i == 0 { s.over = 0.001; }
+            if i == 0 { s.over = 0.001; effects.beep(70.0,0.3,0.6); }
         }
     }
 
-    fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    fn run(mut self, mut s: Turn, f: Frame, mut effects: Effects, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         if f.first {
             self = Self::default();
             self.food.refill(mut s);
@@ -202,7 +203,7 @@ impl Pit {
         }
         // Opponents and food stay live under the player's loss message.
         for i in 0..7 {
-            if i > 0 || s.over == 0.0 { self.step(mut s,f,i); }
+            if i > 0 || s.over == 0.0 { self.step(mut s,f,i,mut effects); }
         }
         for i in 1..7 {
             if self.worms[i].dead { self.hatch(mut s,i,14); }

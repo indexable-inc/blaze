@@ -18,6 +18,7 @@ mod tests;
 #[derive(Default)]
 type Arcade(
     visit: u64,
+    effects: Effects,
     games: [[Turn; 7]; 2],
     balls: [drop::Balls; 2],
     piles: [drop::Pile; 2],
@@ -28,8 +29,43 @@ type Arcade(
     snakes: [long::Pit; 2],
 )
 
+// One active frame can defeat 520 foes, fire once, take damage, lose,
+// and level up (two notifications). Other games produce fewer events.
+const CAPACITY: usize = 520+1+1+1+2;
+type Effects(active: bool, read: usize, count: usize, items: [(f64,f64,f64); CAPACITY])
+
+impl Default for Effects {
+    fn default() -> Self {
+        Effects(active:false, read:0, count:0, items:[(0.0,0.0,0.0);CAPACITY])
+    }
+}
+
+impl Effects {
+    fn begin(mut self, active: bool) {
+        self.active=active;
+        self.read=0;
+        self.count=0;
+    }
+
+    fn beep(mut self, hz: f64, level: f64, duration: f64) {
+        if !self.active || self.count>=CAPACITY {return;}
+        self.items[self.count]=(hz,level,duration);
+        self.count+=1;
+    }
+}
+
+/// Drain after each playable draw, in simulation order. Previews emit nothing.
+pub fn next_effect(mut games: Arcade) -> Option<(u32,f64,f64,f64,f64)> {
+    let effects=&mut games.effects;
+    if effects.read>=effects.count {return None;}
+    let &(hz,level,duration)=effects.items.get(effects.read)?;
+    effects.read+=1;
+    Some((19,hz,level,duration,0.0))
+}
+
 #[derive(Default, Clone, Copy)]
 type Turn(
+    effect_seed: u64,
     prepared: usize, aspect: f64, ready: bool, last: f64, t: f64, over: f64, points: u32, best: u32, record: bool, seed: u64,
     u: f64, v: f64, moved: bool, hit: bool, space: bool, held: bool, up: bool, keys: u32, brush: u8,
 )
@@ -42,6 +78,12 @@ impl Turn {
     fn random(mut self) -> f64 {
         self.seed = self.seed.wrapping_add(1);
         random(self.seed)
+    }
+
+    // Effects must never change the replay, including the next simulated spawn.
+    fn effect_random(mut self) -> f64 {
+        self.effect_seed = self.effect_seed.wrapping_add(1);
+        random(self.effect_seed)
     }
 }
 
@@ -74,6 +116,7 @@ fn lap_complete(g: Arcade) -> bool { g.tracks[0].best > 0.0 }
 fn lost(g: Arcade, id: u32) -> bool { id < 7 && g.games[0][id as usize].over > 0.5 }
 fn clear_input(mut g: Arcade, id: u32) {
     if id >= 7 { return; }
+    g.effects.begin(false);
     let s = &mut g.games[0][id as usize];
     s.brush = 0;
     s.keys = 0;
@@ -143,6 +186,7 @@ fn prepare(mut g: Arcade, id: u32, aspect: f64) -> bool {
 }
 
 fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspect: f64, demo: bool, painting: bool) -> Result<bool, core::fmt::Error> {
+    g.effects.begin(!demo);
     if id >= 7 || !aspect.is_finite() || !t.is_finite() { return Err(core::fmt::Error); }
     let side = demo as usize;
     let s = &mut g.games[side][id as usize];
@@ -177,6 +221,7 @@ fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspec
             // restarts, even if a round ends before its first paint.
             if !demo || s.over == 0.0 {
                 s.seed = rng::mix(g.visit.wrapping_add(s.seed) ^ (2 * id as u64 + side as u64));
+                s.effect_seed = rng::mix(s.seed);
             }
             s.points = 0;
             s.record = false;
@@ -190,13 +235,13 @@ fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspec
         let f = Frame(dt: dt, first: first, demo: demo, skip: !painting || step+1 < steps,
             w: wide, h: high, x: (s.u - 0.5)*wide, y: (s.v - 0.5)*high);
         match id {
-            0 => g.balls[side].run(mut s, f, &mut sink)?,
-            1 => g.crowds[side].run(mut s, f, &mut sink)?,
-            2 => g.ropes[side].run(mut s, f, &mut sink)?,
-            3 => g.piles[side].run(mut s, f, &mut sink)?,
-            4 => g.boxes[side].run(mut s, f, &mut sink)?,
-            5 => g.tracks[side].run(mut s, f, &mut sink)?,
-            _ => g.snakes[side].run(mut s, f, &mut sink)?,
+            0 => g.balls[side].run(mut s, f, mut g.effects, &mut sink)?,
+            1 => g.crowds[side].run(mut s, f, mut g.effects, &mut sink)?,
+            2 => g.ropes[side].run(mut s, f, mut g.effects, &mut sink)?,
+            3 => g.piles[side].run(mut s, f, mut g.effects, &mut sink)?,
+            4 => g.boxes[side].run(mut s, f, mut g.effects, &mut sink)?,
+            5 => g.tracks[side].run(mut s, f, mut g.effects, &mut sink)?,
+            _ => g.snakes[side].run(mut s, f, mut g.effects, &mut sink)?,
         }
         s.up = false;
         s.hit = false;

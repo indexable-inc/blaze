@@ -243,6 +243,25 @@ const Registers = struct {
 /// How many words may stand between two accesses that become one. A turn of a hash is a product, a sum, a rotation, a
 /// product and a mask.
 const reach = 6;
+
+/// A spilled vector can stay in the scratch register across arithmetic that leaves it and SP alone.
+fn lastReload(w: []const u32, entries: anytype) usize {
+    if (rn(w[0]) != 31) return 0;
+    const x = Access.decode(w[0]) orelse return 0;
+    if (!x.load or x.width != 16) return 0;
+    const keep = Registers.integer(31) | Registers.moved(w[0], x);
+    var last: usize = 0;
+    for (1..@min(w.len, reach + 2)) |k| {
+        if (entries[k].incoming != 0) break;
+        if (w[k] == w[0]) {
+            last = k;
+            continue;
+        }
+        const r = Registers.of(w[k]) orelse break;
+        if (r.writes & keep != 0) break;
+    }
+    return last;
+}
 /// The place of a neighbour in memory that can come next to the access `w[0]`: a load goes up to the first one, over
 /// arithmetic and other loads, and for a store the first one goes down to it, over arithmetic. Null too if it is next to
 /// it already.
@@ -528,6 +547,18 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
     var i: usize = 0;
     while (i < words.len) {
         const w = words[i..];
+        const last = lastReload(w, entries[i..]);
+        if (last != 0) {
+            const load = w[0];
+            for (w[0 .. last + 1], 0..) |word, k| {
+                map[i + k] = out;
+                if (k != 0 and word == load) continue;
+                words[out] = word;
+                out += 1;
+            }
+            i += last + 1;
+            continue;
+        }
         if (neighbour(w, entries[i..])) |k| {
             const moved, const by: usize = if (w[0] & 0x400000 != 0) .{ .{ i + 1, i + k + 1 }, k - 1 } else .{ .{ i, i + k }, 1 };
             std.mem.rotate(u32, words[moved[0]..moved[1]], by);

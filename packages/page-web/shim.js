@@ -15,9 +15,29 @@ import {cadGraphics} from './cad.js';
 import {blockGraphics} from './blocks.js';
 import {cityGraphics} from './city.js';
 import {mountHill} from './hill.js';
+import {audio} from './audio.js';
 
 const pick = s => document.querySelector(s);
 const templates = document.createElement('template');
+
+function layout(node, fragment) {
+  const {layout,moveMs,enterMs,scale,easing,threshold} = fragment.dataset;
+  const labels = () => node.querySelectorAll(layout);
+  const old = new Map(Array.from(labels(), label => [label.dataset.id, label.getBoundingClientRect()]));
+  node.innerHTML = fragment.innerHTML;
+  for (const label of labels()) {
+    const a = old.get(label.dataset.id);
+    if (!a) {
+      label.animate([{transform:'scale('+scale+')'}, {transform:'none'}], {duration:+enterMs});
+      continue;
+    }
+    const b = label.getBoundingClientRect();
+    const x = a.left-b.left, y = a.top-b.top;
+    if (Math.abs(x)+Math.abs(y) > +threshold) {
+      label.animate([{transform:'translate('+x+'px,'+y+'px)'}, {transform:'none'}], {duration:+moveMs,easing});
+    }
+  }
+}
 
 // Parse the drawing and the surrounding controls in their respective namespaces.
 function patch(source, surface) {
@@ -35,7 +55,17 @@ function patch(source, surface) {
   if (offset < 0) return;
   templates.innerHTML = source.slice(offset);
   for (const fragment of templates.content.children) {
-    const {target,attr,remove,history:action,zoom,from} = fragment.dataset;
+    const {target,attr,attrs,remove,history:action,zoom,from} = fragment.dataset;
+    if (attrs) {
+      for (const row of fragment.content.textContent.split('\n')) {
+        const end = row.indexOf(' ');
+        if (end < 1) continue;
+        const node = document.getElementById(row.slice(0,end));
+        const value = row.slice(end+1);
+        if (node.getAttribute(attrs) !== value) node.setAttribute(attrs,value);
+      }
+      continue;
+    }
     for (const node of document.querySelectorAll(target)) {
       if (action === 'push') history.pushState({fromGallery:true},'',node.hash);
       else if (action === 'replace') history.replaceState(history.state,'',node.hash);
@@ -45,17 +75,19 @@ function patch(source, surface) {
         const {left,top,width,height} = pick(from).getBoundingClientRect();
         const {radius,zoomMs,easing} = node.closest('[data-zoom-ms]').dataset;
         node.getAnimations().forEach(a => a.cancel());
-        node.animate([
+        const frames = [
           {left:left+'px',top:top+'px',width:width+'px',height:height+'px',borderRadius:radius},
           {left:'0',top:'0',width:'100%',height:'100%',borderRadius:'0'}
-        ], {duration:+zoomMs,easing,direction:zoom});
+        ];
+        node.animate(zoom === 'reverse' ? frames.reverse() : frames, {duration:+zoomMs,easing});
       } else if (fragment.hasAttribute('data-focus')) node.focus({preventScroll:true});
       else if (remove) node.removeAttribute(remove);
       else if (attr) {
         const value = fragment.content.textContent;
         if (node.getAttribute(attr) !== value) node.setAttribute(attr,value);
         if (attr === 'value') node.value = value;
-      } else if (node.innerHTML !== fragment.innerHTML) node.innerHTML = fragment.innerHTML;
+      } else if (fragment.dataset.layout && !still.matches) layout(node,fragment);
+      else if (node.innerHTML !== fragment.innerHTML) node.innerHTML = fragment.innerHTML;
     }
   }
 }
@@ -63,7 +95,7 @@ function patch(source, surface) {
 async function start() {
   const response = await fetch('page.wasm');
   if (!response.ok) throw Error('Cannot load Blaze (' + response.status + ').');
-  const {instance: {exports: w}} = await WebAssembly.instantiate(await response.arrayBuffer());
+  const {module,instance: {exports: w}} = await WebAssembly.instantiate(await response.arrayBuffer());
   w.visit(performance.timeOrigin);
   function text(ptr, len = w.length()) {
     if (!ptr) throw Error('A Blaze view could not write its frame.');
@@ -82,8 +114,20 @@ async function start() {
   }
   function send(id, value = 0, query) {
     if (id) patch(control(id,value,query));
+    if (w.mixer_event(id)) mixer.sync();
     refresh();
   }
+  const mixer = audio(w,module,text,send,control,patch);
+  function gesture(kind,target) {
+    const scene = target?.closest?.('section')?.querySelector('[data-surface]');
+    w.effect_input(kind,+(scene?.dataset.surface ?? 0),clock(),+still.matches);
+  }
+  for (const name of ['pointerdown','keydown']) addEventListener(name,e => {
+    mixer.wake();
+    gesture(name === 'pointerdown' ? 1 : 3,e.target);
+  },{capture:true,passive:true});
+  for (const name of ['pointerup','pointercancel','blur'])
+    addEventListener(name,() => gesture(2),{capture:name !== 'blur',passive:true});
   // Blaze positions a hint from the DOM bounds of its owner and the rendered card.
   const card = document.getElementById('card');
   let owner, dismiss, touch, pageX, pageY;
@@ -138,14 +182,18 @@ async function start() {
   const watch = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const view = views.get(entry.target);
+      if (view.visible && !entry.isIntersecting) {
+        w.leave_surface(view.id);
+        if (w.mixer_event(view.id)) mixer.visibility(true);
+      }
       view.visible = entry.isIntersecting;
       view.entered = entry.isIntersecting;
       view.dirty = true;
     }
-  });
+  }, {rootMargin:document.body.dataset.margin});
   function hill(el,w,text,patch,invalidate) {
     let draw, last;
-    mountHill(el.closest('section'),'hill.wasm').then(render => {
+    mountHill(el.closest('section'),'hill.wasm',w.pouring).then(render => {
       draw = render;
       invalidate();
     }).catch(report);
@@ -154,28 +202,42 @@ async function start() {
       last = t;
     };
   }
-  const adapters = {ocean,city:cityGraphics,cloth:graphics,cad:cadGraphics,blocks:blockGraphics,hill};
+  const adapters = {ocean,city:cityGraphics,cloth:graphics,cad:cadGraphics,blocks:blockGraphics,hill,mixer:mixer.view};
   for (const el of document.querySelectorAll('[data-surface]')) {
     const id = +el.dataset.surface;
     const {render,pointer} = el.dataset;
     const camera = el.parentElement.querySelector('canvas[data-camera]');
-    let last, film;
+    let last, film, lastFilm = -Infinity;
     const view = {dirty:true,last:0,visible:false,id,fps:+el.dataset.fps,link:el.closest('a'),paint(t) {
       const source = text(w.view(id,still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight));
       if (source !== last) patch(last = source,el);
-      if (camera) {
+      if (camera && camera.checkVisibility({visibilityProperty:true}) &&
+          (still.matches || t-lastFilm >= 1/+camera.dataset.fps - .0005)) {
         film ??= ocean(camera,w,text,patch,() => { view.dirty = true; });
         film(t);
+        lastFilm = t;
       }
     }};
-    if (render) view.paint = t => {
-      view.paint = adapters[render](el,w,text,patch,() => { view.dirty = true; });
-      view.paint(t,view.entered);
-    };
+    if (render) {
+      view.mount = () => {
+        view.paint = adapters[render](el,w,text,patch,() => { view.dirty = true; });
+        view.mount = null;
+      };
+      view.paint = t => {
+        view.mount();
+        view.paint(t,view.entered);
+      };
+    }
     views.set(el,view);
     watch.observe(el);
     if (pointer === 'none') continue;
     const box = pointer === 'parent' ? el.parentElement : el;
+    if (el.hasAttribute('data-hold')) box.addEventListener('touchstart',e => {
+      if (e.touches.length !== 1) return;
+      const p = e.touches[0], r = box.getBoundingClientRect();
+      if (w.hold_surface(id,p.clientX-r.left,p.clientY-r.top,r.width,r.height,
+          +!!e.target.closest('[data-pin]'))) e.preventDefault();
+    },{passive:false});
     for (const [name,kind] of [['pointermove',0],['pointerdown',1],['pointerup',2],['pointercancel',2],['pointerleave',3]]) {
       box.addEventListener(name,e => {
         if (!e.isPrimary || kind === 3 && !el.hasAttribute('data-leave')) return;
@@ -191,12 +253,18 @@ async function start() {
   function tick(ms) {
     for (const [el,v] of views) {
       if (!v.visible || el.closest('[inert]')) continue;
-      if (!v.dirty && (!v.fps || ms-v.last < 1000/v.fps || !w.animated(v.id,+still.matches,v.link?.matches(':hover')))) continue;
+      const r = w.listening(v.id,ms/1000) ? el.getBoundingClientRect() : null;
+      w.ambience(v.id,ms/1000,r?.top ?? 0,r?.height ?? 0,innerHeight);
+      const period = 1000/v.fps;
+      // RAF timestamps are rounded. Keep the cadence across refresh rates,
+      // but never replay missed frames after a pause or force a dirty frame to wait.
+      if (!v.dirty && (!v.fps || ms+.5 < v.last+period || !w.animated(v.id,+still.matches,v.link?.matches(':hover'),ms/1000))) continue;
       try { v.paint(ms/1000,v.entered); v.entered = false; }
       catch (e) { report(e); v.visible = false; }
-      v.last = ms;
+      v.last = v.dirty || ms-v.last >= 2*period ? ms : v.last+period;
       v.dirty = false;
     }
+    mixer.flush();
     requestAnimationFrame(tick);
   }
   addEventListener('resize',refresh);
@@ -213,7 +281,11 @@ async function start() {
       const job = pending.shift(), [el,view] = job;
       const small = w.coarse(innerWidth,screen.width);
       if (!w.prepare(view.id,el.clientWidth,el.clientHeight,+still.matches,+small)) pending.push(job);
-      else view.dirty = true;
+      else {
+        // Start asynchronous pipeline creation during idle time. Only tick draws.
+        view.mount?.();
+        view.dirty = true;
+      }
     }
     if (pending.length) idle();
   }
@@ -229,6 +301,8 @@ async function start() {
     const {min,max,step,control,of} = node.dataset;
     const value = w.adjust(+min,+max,+step,+node.matches('.dial'),start,dx,dy,key);
     const label = value.toFixed(w.digits(+step));
+    if (of && !node.hasAttribute('data-silent'))
+      w.slider_tick(+min,+max,+node.getAttribute('aria-valuenow'),value);
     node.setAttribute('aria-valuenow', label);
     if (of) node.textContent = label;
     send(control,value);
@@ -262,6 +336,7 @@ async function start() {
   const coarse = matchMedia('(pointer: coarse)');
   function navigate(control,clicked) {
     patch(text(w.navigate(control,+clicked,+(history.state?.fromGallery === true),+still.matches,+coarse.matches,clock())));
+    mixer.visibility();
     refresh();
   }
   function syncLocation() {
@@ -273,7 +348,7 @@ async function start() {
   addEventListener('blur',() => { if (w.playing()) send(dialog.dataset.blur); });
   syncLocation();
   document.addEventListener('click',async e => {
-    const node = e.target.closest('[data-control],[data-set],[data-copy],.load,[data-id],[data-of]');
+    const node = e.target.closest('[data-control],[data-set],[data-copy],[data-id],[data-of]');
     if (!node || node.matches('input,form,[data-min]')) return;
     if (node.dataset.copy) {
       const pre = node.parentElement.querySelector(node.dataset.copy);
@@ -284,7 +359,6 @@ async function start() {
       setTimeout(()=>node.textContent=label,+feedbackMs);
       return;
     }
-    if (node.matches('.load')) return node.closest('.deck').querySelector('.pick').click();
     if (node.dataset.id) return send(node.closest('[data-select]')?.dataset.select,+node.dataset.id);
     if (node.closest('[data-route]')) {
       if (node.href && (e.metaKey || e.ctrlKey || e.shiftKey)) return;
@@ -294,6 +368,7 @@ async function start() {
     if (node.matches('a[data-control]')) e.preventDefault();
     let value = node.dataset.value ?? 0;
     if (node.dataset.set) {
+      gesture(5,node);
       const options = node.dataset.set.split(' ');
       value = w.choice(choices.indexOf(node),options.length);
       node.dataset.choice = value;
@@ -308,11 +383,6 @@ async function start() {
   document.addEventListener('input',e => {
     const node=e.target;
     if (!node.dataset.control) return;
-    if (node.type === 'file') {
-      if (!node.files.length) return;
-      node.closest('.deck').querySelector('.title').textContent=node.files[0].name;
-      return send(node.dataset.control,1);
-    }
     if (node.type === 'search') return send(node.dataset.control,0,node.value);
     send(node.dataset.control,+node.value);
   });

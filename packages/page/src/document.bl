@@ -209,7 +209,8 @@ html:has(#play.open){overflow:hidden}#score{color:#151515}#play.night #score{col
 #audio .notice:empty,#audio .deck:not(.loaded) :is(.cue,.loop,.timeline,.eject){display:none}
 #audio .file-A .track:nth-child(n+2):nth-child(-n+5),#audio .file-B .track:nth-child(n+6),
 #audio .songs :is(.matrix,.strip,.minus,.plus,.readout){display:none}
-#audio .songs .display canvas{grid-area:1/1/2/3}
+#audio .songs .display .scope{grid-area:1/1/2/3!important}
+@media(prefers-reduced-motion:reduce){#audio .deck .record i{transform:none!important}}
 #audio .songs .transport .run{height:2.2em}
 #audio .centre{min-width:0}
 #audio .dial{cursor:ns-resize;position:relative;touch-action:none;display:grid;justify-items:center;gap:.6em;color:#d6d7da;letter-spacing:.12em}
@@ -351,7 +352,7 @@ html:has(#play.open){overflow:hidden}#score{color:#151515}#play.night #score{col
 #play .drawing{inset:0;width:100%;height:100%;touch-action:none}#problem{position:fixed;bottom:0;background:var(--page);z-index:20}#relations .drawing{overflow:visible}
 </style>
 </head>
-<body data-init="100 181" data-escape="22" data-copied="Copied" data-denied="Copy unavailable" data-feedback-ms="1300">
+<body data-margin="40px" data-init="100 181" data-escape="22" data-copied="Copied" data-denied="Copy unavailable" data-feedback-ms="1300">
 <div id="page">
 <header>
 <h1 aria-label="Blaze, alpha"><svg viewBox="95 219 2023 593" aria-hidden="true" fill-rule="evenodd">
@@ -386,8 +387,8 @@ world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy
 </section>
 
 <section class="pack wide" id="relations">
-<div class="stage"><svg preserveAspectRatio="none" aria-label="A hanging diagram connects the frigate to each job and each job to the sailors doing it" data-surface="2" data-leave data-fps="30" class="drawing"></svg>
-<div id="watch-film" aria-hidden="true" style="position:absolute;visibility:hidden"><canvas data-camera="1" style="position:absolute;left:-7%;top:-22.785%;width:114.025%;height:126.582%"></canvas></div></div>
+<div class="stage"><svg preserveAspectRatio="none" aria-label="A hanging diagram connects the frigate to each job and each job to the sailors doing it" data-surface="2" data-leave data-fps="60" class="drawing"></svg>
+<div id="watch-film" aria-hidden="true" style="position:absolute;visibility:hidden"><canvas data-camera="1" data-fps="30" style="position:absolute;left:-7%;top:-22.785%;width:114.025%;height:126.582%"></canvas></div></div>
 <div class="say"><h2>Who’s working together?</h2><p>Each thread links a sailor to a job. Blaze calls that link a relation. In a query, <code>?job</code> stands for any matching job. A name like <code>Risky</code> has to exist already.</p><p class="hint">Select the third query. Repeating <code>?job</code> finds sailors who share a task.</p><svg class="shape" viewBox="0 0 250 92" aria-hidden="true"><path d="M40 27Q40 48 40 66"></path><g class="hole"><rect x="13.2" y="1" width="53.6" height="26" rx="3"></rect><text x="40" y="15">?job</text></g><g><rect x="4.799999999999997" y="65" width="70.4" height="26" rx="3"></rect><text x="40" y="79">Sailor</text></g></svg><p class="says" aria-live="polite"></p></div>
 <div class="code"><pre><span class="q">type</span> Does<span class="q">(</span>job<span class="q">:</span> Entity<span class="q">)</span>
 
@@ -470,7 +471,7 @@ world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy
 </section>
 
 <section class="pack wide low" id="grants">
-<div class="stage"><canvas aria-label="Four permission switches for a simulated thumbnail generator" data-surface="30" data-render="blocks" data-fps="24" class="drawing"></canvas></div>
+<div class="stage"><canvas aria-label="Four permission switches for a simulated thumbnail generator" data-surface="30" data-render="blocks" data-fps="60" class="drawing"></canvas></div>
 <div class="tags"><button aria-pressed="true" data-control="150">Photos</button><button aria-pressed="false" data-control="151">Home folder</button><button aria-pressed="false" data-control="152">Network</button><button aria-pressed="false" data-control="153">Microphone</button></div>
 <div class="say"><h2>What can a package access?</h2><p>A thumbnail generator needs to read photos. That’s the only permission its caller has granted here.</p><p class="hint">Try switching on the microphone and the network. Watch what changes in <code>using</code>.</p><ul><li class="">Read your photos<span>allowed</span></li><li class="cut">Read your home folder<span>blocked</span></li><li class="cut">Record audio<span>blocked</span></li><li class="cut">Send data online<span>blocked</span></li></ul></div>
 <div class="code"><pre><span class="q">fn</span> main<span class="q">()</span>
@@ -483,7 +484,7 @@ world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy
 <section class="words chapter"><h2>The tenth bounce</h2><p>Some bugs only show up when the program runs. Suppose a ball falls through the floor on its tenth bounce. How soon can an agent try a fix?</p></section>
 
 <section class="pack wide low" id="speed">
-<div class="stage"><canvas aria-label="Illustration of build time and run time" data-surface="31" data-render="blocks" data-fps="30" class="drawing"></canvas><p class="lane">Incremental build<span></span></p><p class="lane">Full build<span></span></p></div>
+<div class="stage"><canvas aria-label="Illustration of build time and run time" data-surface="31" data-render="blocks" data-fps="60" class="drawing"></canvas><p class="lane">Incremental build<span></span></p><p class="lane">Full build<span></span></p></div>
 <div class="say"><h2>A faster rebuild</h2><p>After an edit, Blaze reuses work from the previous build. Even if the new build were instant, you’d still have to wait through nine good bounces.</p></div>
 <div class="code"><p><i>Each ball waits while the program builds and rolls while it runs. These times are illustrative.</i></p><button data-do="speed.again" data-control="154">Race again</button></div>
 </section>
@@ -515,7 +516,7 @@ run<span class="q">.</span>at<span class="q">(</span><b data-of="replay.t" data-
 </section>
 
 <section class="pack wide low" id="proof">
-<div class="stage"><canvas aria-label="A ball lands on the key selected by the bitmask" data-surface="32" data-render="blocks" data-fps="24" class="drawing"></canvas></div>
+<div class="stage"><canvas aria-label="A ball lands on the key selected by the bitmask" data-surface="32" data-leave data-render="blocks" data-fps="60" class="drawing"></canvas></div>
 <div class="say"><h2>Skip a bounds check</h2><p>There are 16 keys, numbered 0 to 15. The expression <code>x &amp; 15</code> keeps only the four lowest bits. The compiler can prove the ball will always land on a key.</p><p class="hint">Drag 15 up to 16 to break the proof.</p></div>
 <div class="code"><pre><span class="q">fn</span> hex<span class="q">(</span>digits<span class="q">:</span> <span class="q">[</span>u8<span class="q">;</span> 16<span class="q">],</span> x<span class="q">:</span> usize<span class="q">)</span> <span class="q">-&gt;</span> u8 <span class="q">{</span>
     digits<span class="q">[</span>x <span class="q">&amp;</span> <b data-of="proof.mask" data-min="1" data-max="23" data-step="1" tabindex="0" role="slider" aria-label="mask" aria-valuemin="1" aria-valuemax="23" aria-valuenow="15" data-control="155">15</b><span class="q">]</span>
@@ -523,7 +524,7 @@ run<span class="q">.</span>at<span class="q">(</span><b data-of="replay.t" data-
 </section>
 
 <section class="pack side" id="columns">
-<div class="stage"><canvas aria-label="The walking loop scans the crew’s positions and velocities in memory" data-surface="33" data-render="blocks" data-fps="24" class="drawing"></canvas></div>
+<div class="stage"><canvas aria-label="The walking loop scans the crew’s positions and velocities in memory" data-surface="33" data-render="blocks" data-fps="60" class="drawing"></canvas></div>
 <div class="say"><h2>Back on deck</h2><p>To move a sailor, the simulation needs a position and a velocity. With the names in a separate column, the loop never has to read them.</p><p class="hint">Switch between rows and columns to see how much data the same loop reads.</p></div>
 <div class="code"><pre><span class="q">type</span> Name<span class="q">(</span>Text<span class="q">)</span>
 <span class="q">type</span> At<span class="q">(</span>Vec2<span class="q">)</span>
@@ -549,14 +550,14 @@ grains<span class="q">.</span>map<span class="q">(</span>p <span class="q">=&gt;
 <section class="words chapter"><h2>What belongs in a package?</h2><p>The same equations describe a sail billowing in a storm and a curtain moving in a breeze. Solve them once in a cloth package and the next agent only has to say where the pins go and how hard the wind blows.</p></section>
 
 <section class="pack side" id="cloth">
-<div class="stage"><canvas aria-label="Linen hanging from a row of pins" data-surface="6" data-render="cloth" data-pointer="parent" data-leave data-prepare data-fps="60"></canvas></div>
+<div class="stage"><canvas aria-label="Linen hanging from a row of pins" data-surface="6" data-render="cloth" data-hold data-pointer="parent" data-leave data-prepare data-fps="60"></canvas></div>
 <div class="say"><h2><i>packages/</i>cloth</h2><p>Drag a pin to change where the linen hangs. Pull the fabric hard enough and it tears.</p></div>
 <div class="code"><pre><span class="q">let</span> sheet <span class="q">=</span> <a class="p more" data-more="cloth" href="https://github.com/indexable-inc/blaze/tree/main/packages/cloth">cloth</a><span class="q">::</span>hang<span class="q">(</span>linen<span class="q">,</span> pins<span class="q">:</span> <b data-of="cloth.pins" data-min="1" data-max="8" data-step="1" tabindex="0" role="slider" aria-label="pins" aria-valuemin="1" aria-valuemax="8" aria-valuenow="4" data-control="12">4</b><span class="q">)</span>
 sheet<span class="q">.</span>wind<span class="q">(</span><b data-of="cloth.wind" data-min="0" data-max="10" data-step="1" tabindex="0" role="slider" aria-label="wind" aria-valuemin="0" aria-valuemax="10" aria-valuenow="3" data-control="11">3</b> m<span class="q">/</span>s<span class="q">)</span></pre><button data-copy="pre">Copy</button><button data-do="cloth.again" style="margin-left: 1.8em;" data-control="10">Hang it again</button></div>
 </section>
 
 <section class="pack side turned" id="cad">
-<div class="stage"><canvas aria-label="A machined impeller" data-surface="8" data-render="cad" data-fps="60"></canvas></div>
+<div class="stage"><canvas aria-label="A machined impeller" data-surface="8" data-render="cad" data-prepare data-fps="60"></canvas></div>
 <div class="say"><h2><i>packages/</i>cad</h2><p>Set the number of blades and the twist of each one. Drag the impeller to spin it.</p></div>
 <div class="code"><pre><span class="q">let</span> part <span class="q">=</span> <a class="p more" data-more="cad" href="https://github.com/indexable-inc/blaze/tree/main/packages/cad">cad</a><span class="q">::</span>impeller<span class="q">(</span>
     blades<span class="q">:</span> <b data-of="cad.blades" data-min="3" data-max="13" data-step="1" tabindex="0" role="slider" aria-label="blades" aria-valuemin="3" aria-valuemax="13" aria-valuenow="7" data-control="15">7</b><span class="q">,</span>
@@ -566,7 +567,7 @@ part<span class="q">.</span>save<span class="q">(</span>"impeller.step"<span cla
 </section>
 
 <section class="pack wide" id="audio">
-<div class="stage" role="group" aria-label="Blaze DJ mixer and step sequencer" data-track-a="" data-track-b="" data-surface="399" data-pointer="none" data-fps="24">
+<div class="stage" role="group" aria-label="Blaze DJ mixer and step sequencer" data-render="mixer" data-surface="399" data-pointer="none" data-fps="60">
 <div class="console">
   <div class="rail"><strong>Blaze <span>MX-16</span></strong><div class="stripes"></div><span>Dual deck mixer</span></div>
   <div class="decks">
@@ -575,12 +576,12 @@ part<span class="q">.</span>save<span class="q">(</span>"impeller.step"<span cla
     <div class="deck-label"><span>A</span><b class="title">Drums</b>
       <button class="eject" aria-label="Return deck A to Drums" title="Return to Drums" data-control="216">⏏</button>
     </div>
-    <button class="record" aria-label="Play A" data-control="210"><i style="transform: rotate(0turn);"><b>A</b></i></button>
+    <button class="record" aria-label="Play A" data-control="210" data-turn="336" data-scrub="338"><i style="transform: rotate(0turn);"><b>A</b></i></button>
     <div class="eq"><div class="dial" data-reset-key="3" role="slider" tabindex="0" aria-label="Deck A Filter" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Open" title="Filter · Open · Double-click to centre" style="--turn: 0deg;" data-control="212" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>Filter</span></div><div class="dial" data-reset-key="3" role="slider" tabindex="0" aria-label="Deck A High" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0.0 dB" title="High · 0.0 dB · Double-click to centre" style="--turn: 0deg;" data-control="213" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>High</span></div><div class="dial" data-reset-key="3" role="slider" tabindex="0" aria-label="Deck A Low" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0.0 dB" title="Low · 0.0 dB · Double-click to centre" style="--turn: 0deg;" data-control="214" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>Low</span></div></div>
     <label class="channel">Level<input data-reset="" type="range" value="85" aria-label="Deck A level" style="" data-control="211"></label>
     <div class="deck-actions">
       <button class="start" aria-pressed="false" data-control="210">Play A</button>
-      <button class="load" title="Use a local file name as the deck label">Label</button><input hidden="" class="pick" type="file" accept="audio/*" style="" data-control="215">
+      <button class="load" aria-label="Load a local audio file on deck A">Load</button><input hidden class="pick" type="file" accept="audio/*" data-load="215" data-clock="238">
       <button class="cue" title="Set a cue while paused. Return to it while playing." data-control="217">Set cue</button>
       <button class="loop" aria-pressed="false" data-control="218">Loop</button>
     </div>
@@ -611,12 +612,12 @@ part<span class="q">.</span>save<span class="q">(</span>"impeller.step"<span cla
     <div class="deck-label"><span>B</span><b class="title">Bass</b>
       <button class="eject" aria-label="Return deck B to Bass" title="Return to Bass" data-control="226">⏏</button>
     </div>
-    <button class="record" aria-label="Play B" data-control="220"><i style="transform: rotate(0turn);"><b>B</b></i></button>
+    <button class="record" aria-label="Play B" data-control="220" data-turn="337" data-scrub="339"><i style="transform: rotate(0turn);"><b>B</b></i></button>
     <div class="eq"><div class="dial" data-reset-key="3" role="slider" tabindex="0" aria-label="Deck B Filter" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Open" title="Filter · Open · Double-click to centre" style="--turn: 0deg;" data-control="222" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>Filter</span></div><div class="dial" data-reset-key="3" role="slider" tabindex="0" aria-label="Deck B High" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0.0 dB" title="High · 0.0 dB · Double-click to centre" style="--turn: 0deg;" data-control="223" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>High</span></div><div class="dial" data-reset-key="3" role="slider" tabindex="0" aria-label="Deck B Low" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0.0 dB" title="Low · 0.0 dB · Double-click to centre" style="--turn: 0deg;" data-control="224" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>Low</span></div></div>
     <label class="channel">Level<input data-reset="" type="range" value="85" aria-label="Deck B level" style="" data-control="221"></label>
     <div class="deck-actions">
       <button class="start" aria-pressed="false" data-control="220">Play B</button>
-      <button class="load" title="Use a local file name as the deck label">Label</button><input hidden="" class="pick" type="file" accept="audio/*" style="" data-control="225">
+      <button class="load" aria-label="Load a local audio file on deck B">Load</button><input hidden class="pick" type="file" accept="audio/*" data-load="225" data-clock="239">
       <button class="cue" title="Set a cue while paused. Return to it while playing." data-control="227">Set cue</button>
       <button class="loop" aria-pressed="false" data-control="228">Loop</button>
     </div>
@@ -655,7 +656,7 @@ part<span class="q">.</span>save<span class="q">(</span>"impeller.step"<span cla
     </div>
   </div>
 </div></div>
-<div class="say"><h2><i>packages/</i>audio</h2><p>Press Play to spin both decks in this silent preview. Move the crossfader and watch the meters change.</p><p class="hint">Tap a pad to change its light. Drag a dial to adjust it or double-click to centre it. Label a deck with a file name from your device. The file stays on your device.</p></div>
+<div class="say"><h2><i>packages/</i>audio</h2><p>Press Play, then slide the crossfader between drums and bass. Tap a pad to change the beat or drag across a row to fill it.</p><p class="hint">Drag a dial to adjust it or double-click to centre it. Load a track on either deck and turn the record to seek. Your files stay on your device.</p></div>
 <div class="code"><pre><span class="q">let</span> beat <span class="q">=</span> <a class="p more" data-more="audio" href="https://github.com/indexable-inc/blaze/tree/main/packages/audio">audio</a><span class="q">::</span>beat<span class="q">(</span>
     keys<span class="q">,</span> tempo<span class="q">:</span> <b data-of="audio.tempo" data-silent="" data-min="60" data-max="200" data-step="1" tabindex="0" role="slider" aria-label="tempo" aria-valuemin="60" aria-valuemax="200" aria-valuenow="128" data-control="205">128</b> bpm
 <span class="q">)</span>
@@ -663,7 +664,7 @@ beat<span class="q">.</span>play<span class="q">(</span>speaker<span class="q">)
 </section>
 
 <section class="pack wide" id="route">
-<div class="stage"><canvas aria-hidden="true" style="position:absolute;inset:0;pointer-events:none"></canvas><svg viewBox="0 0 960 500" preserveAspectRatio="none" aria-label="City map showing the fastest route between two pins" data-surface="4" data-render="city" data-pointer="pins" data-fps="0" class="drawing" style="position:relative"></svg></div>
+<div class="stage"><canvas aria-hidden="true" style="position:absolute;inset:0;pointer-events:none"></canvas><svg viewBox="0 0 960 500" preserveAspectRatio="none" aria-label="City map showing the fastest route between two pins" data-surface="4" data-render="city" data-hold data-pointer="pins" data-fps="0" class="drawing" style="position:relative"></svg></div>
 <div class="say"><h2><i>packages/</i>route</h2><p>Close a street on the way to work and watch the route change. Drag either pin to try a different commute. <output></output></p></div>
 <div class="code"><pre><span class="q">let</span> way <span class="q">=</span> <a class="p more" data-more="route" href="https://github.com/indexable-inc/blaze/tree/main/packages/route">route</a><span class="q">::</span>fastest<span class="q">(</span>city<span class="q">,</span> from<span class="q">:</span> home<span class="q">,</span> to<span class="q">:</span> work<span class="q">)?;</span>
 <span class="q">for</span> stop <span class="q">in</span> way<span class="q">.</span>stops<span class="q">()</span> <span class="q">{</span> say<span class="q">(*</span>stop<span class="q">)</span> <span class="q">}</span></pre><button data-copy="pre">Copy</button><button data-do="route.again" style="margin-left: 1.8em;" data-control="8">Open every street</button></div>
@@ -672,7 +673,7 @@ beat<span class="q">.</span>play<span class="q">(</span>speaker<span class="q">)
 <section id="made">
 <h2>Games</h2>
 <p>Open a game to play. The labels suggest packages you could use to build it in Blaze.</p>
-<div id="cards" data-route><a class="card" id="plop" href="#plop" data-control="400"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="40" data-pointer="none" data-prepare data-fps="15" class="drawing"></svg></div><div class="tell"><b>Plop</b><i>physics, audio</i><span>Drop matching balls together to make a bigger one. Mind the rim.</span></div></a><a class="card" id="swarm" href="#swarm" data-control="401"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="41" data-pointer="none" data-prepare data-fps="15" class="drawing"></svg></div><div class="tell"><b>Swarm</b><i>ecs, gpu, audio</i><span>Dodge the swarm and collect gems. Your gun fires on its own.</span></div></a><a class="card" id="swing" href="#swing" data-control="402"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="42" data-pointer="none" data-prepare data-fps="15" class="drawing"></svg></div><div class="tell"><b>Swing</b><i>physics, random</i><span>Catch the next hook before you fall.</span></div></a><a class="card" id="overhang" href="#overhang" data-control="403"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="43" data-pointer="none" data-prepare data-fps="15" class="drawing"></svg></div><div class="tell"><b>Overhang</b><i>physics, audio</i><span>Stack the slabs. Each overhang breaks off, leaving a smaller target.</span></div></a><a class="card" id="sand" href="#sand" data-control="404"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="44" data-pointer="none" data-prepare data-fps="15" class="drawing"></svg></div><div class="tell"><b>Sandbox</b><i>grain, random</i><span>Build a dam, plant a seed or set the oil on fire.</span></div></a><a class="card" id="drift" href="#drift" data-control="405"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="45" data-pointer="none" data-prepare data-fps="15" class="drawing"></svg></div><div class="tell"><b>Drift</b><i>physics, replay</i><span>Finish a lap, then race your ghost.</span></div></a><a class="card" id="long" href="#long" data-control="406"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="46" data-pointer="none" data-prepare data-fps="15" class="drawing"></svg></div><div class="tell"><b>Long</b><i>ecs, net, gpu</i><span>Grow long enough to cut off another snake. Watch your head.</span></div></a></div>
+<div id="cards" data-route><a class="card" id="plop" href="#plop" data-control="400"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="40" data-pointer="none" data-prepare data-fps="60" class="drawing"></svg></div><div class="tell"><b>Plop</b><i>physics, audio</i><span>Drop matching balls together to make a bigger one. Mind the rim.</span></div></a><a class="card" id="swarm" href="#swarm" data-control="401"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="41" data-pointer="none" data-prepare data-fps="60" class="drawing"></svg></div><div class="tell"><b>Swarm</b><i>ecs, gpu, audio</i><span>Dodge the swarm and collect gems. Your gun fires on its own.</span></div></a><a class="card" id="swing" href="#swing" data-control="402"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="42" data-pointer="none" data-prepare data-fps="60" class="drawing"></svg></div><div class="tell"><b>Swing</b><i>physics, random</i><span>Catch the next hook before you fall.</span></div></a><a class="card" id="overhang" href="#overhang" data-control="403"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="43" data-pointer="none" data-prepare data-fps="60" class="drawing"></svg></div><div class="tell"><b>Overhang</b><i>physics, audio</i><span>Stack the slabs. Each overhang breaks off, leaving a smaller target.</span></div></a><a class="card" id="sand" href="#sand" data-control="404"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="44" data-pointer="none" data-prepare data-fps="60" class="drawing"></svg></div><div class="tell"><b>Sandbox</b><i>grain, random</i><span>Build a dam, plant a seed or set the oil on fire.</span></div></a><a class="card" id="drift" href="#drift" data-control="405"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="45" data-pointer="none" data-prepare data-fps="60" class="drawing"></svg></div><div class="tell"><b>Drift</b><i>physics, replay</i><span>Finish a lap, then race your ghost.</span></div></a><a class="card" id="long" href="#long" data-control="406"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="46" data-pointer="none" data-prepare data-fps="60" class="drawing"></svg></div><div class="tell"><b>Long</b><i>ecs, net, gpu</i><span>Grow long enough to cut off another snake. Watch your head.</span></div></a></div>
 </section>
 
 <section id="rest">
