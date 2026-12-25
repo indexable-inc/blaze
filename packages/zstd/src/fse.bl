@@ -403,12 +403,12 @@ impl FseDecEntry {
 /// Pre-resolved sequence FSE decoding entry packed into a single `u64` (`#[repr(transparent)]`)
 /// so each table lookup is one 64-bit load and all three active entries occupy just 3 GPRs:
 /// - bits `0..32`: `base: u32` (`LL_BASE`, `ML_BASE`, or `1 << of_code`)
-/// - bits `32..48`: `baseline: u16` (FSE next-state baseline, pre-biased by `0` / `512` / `1024`)
-/// - bits `48..56`: `extra_bits: u8`
-/// - bits `56..64`: `num_bits: u8` (FSE state transition bits)
+/// - bits `32..40`: `extra_bits: u8`
+/// - bits `40..48`: `num_bits: u8` (FSE state transition bits)
+/// - bits `48..64`: `baseline: u16` (FSE next-state baseline, pre-biased by `0` / `512` / `1024`)
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct SeqDecEntry(pub(crate) u64);
+pub(crate) struct SeqDecEntry(u64);
 
 impl SeqDecEntry {
     pub(crate) const ZERO: Self = Self(0);
@@ -417,9 +417,9 @@ impl SeqDecEntry {
     pub(crate) const fn new(base: u32, extra_bits: u8, num_bits: u8, baseline: u16) -> Self {
         Self(
             Cast::<u32, u64>::widen(base)
-                | (Cast::<u16, u64>::widen(baseline) << 32)
-                | (Cast::<u8, u64>::widen(extra_bits) << 48)
-                | (Cast::<u8, u64>::widen(num_bits) << 56),
+                | (Cast::<u8, u64>::widen(extra_bits) << 32)
+                | (Cast::<u8, u64>::widen(num_bits) << 40)
+                | (Cast::<u16, u64>::widen(baseline) << 48),
         )
     }
 
@@ -430,22 +430,24 @@ impl SeqDecEntry {
 
     #[inline(always)]
     pub(crate) fn baseline(self) -> usize {
-        ((self.0 >> 32) & 0xFFFF).truncate_to::<usize>()
+        (self.0 >> 48).truncate_to::<usize>()
+    }
+
+    /// Extra bits in the low byte and state bits in the next. Adding three
+    /// widths cannot carry from one field into the other.
+    #[inline(always)]
+    pub(crate) fn widths(self) -> u64 {
+        (self.0 >> 32) & 0xFFFF
     }
 
     #[inline(always)]
     pub(crate) fn extra_bits(self) -> u32 {
-        ((self.0 >> 48) & 0xFF).truncate_to::<u32>()
+        (self.widths() & 0xFF).truncate_to::<u32>()
     }
 
     #[inline(always)]
     pub(crate) fn num_bits(self) -> u32 {
-        (self.0 >> 56).truncate_to::<u32>()
-    }
-
-    #[inline(always)]
-    pub(crate) fn num_bits_u64(self) -> u64 {
-        self.0 >> 56
+        (self.widths() >> 8).truncate_to::<u32>()
     }
 
     /// Unpack `(base, extra_bits, num_bits, baseline)` using pure bit shifts.

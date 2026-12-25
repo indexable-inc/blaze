@@ -701,6 +701,11 @@ impl BlockBudget {
 }
 
 #[inline(always)]
+fn sequence_width(sum: u64) -> u64 {
+    (sum & 0xFF) + (sum >> 8)
+}
+
+#[inline(always)]
 fn extract_top_u64(w: u64, nbits_in_low6: u64) -> u64 {
     // XOR with 63 subtracts the low six bits from 63. The first one-bit
     // shift makes a zero-width field yield zero without shifting by 64.
@@ -807,12 +812,12 @@ fn decode_exec_leaf<const WINDOW_FULL: bool, const WIDE: bool, A: Allocator>(
 
         // Sum the extra and state widths in separate bytes. At most
         // 31 + 16 + 16 extra bits ensures no carry into the state widths.
-        let b_of = e_of.0 >> 48;
-        let b_ml = e_ml.0 >> 48;
-        let b_ll = e_ll.0 >> 48;
+        let b_of = e_of.widths();
+        let b_ml = e_ml.widths();
+        let b_ll = e_ll.widths();
         let b_of_ml = b_of + b_ml;
         let b_sum = b_of_ml + b_ll;
-        let total = (b_sum & 0xFF) + (b_sum >> 8);
+        let total = sequence_width(b_sum);
         if WIDE && total > 56 {
             break LeafStop::Wide;
         }
@@ -834,17 +839,17 @@ fn decode_exec_leaf<const WINDOW_FULL: bool, const WIDE: bool, A: Allocator>(
         let [actual_offset, _, _] = rep;
 
         // The literal and match transitions each use at most nine bits.
-        let ll_nb = e_ll.num_bits_u64();
+        let ll_nb = b_ll >> 8;
         ll_state =
             e_ll.baseline().wrapping_add(extract_top_u64(win_fse, ll_nb).truncate_to::<usize>());
-        let ml_nb = e_ml.num_bits_u64();
+        let ml_nb = b_ml >> 8;
         let ll_ml_nb = ll_nb + ml_nb;
         let win_fse_ml = win_fse.wrapping_shl(ll_nb.truncate_to::<u32>());
         let win_fse_of = win_fse.wrapping_shl(ll_ml_nb.truncate_to::<u32>());
         ml_state = e_ml
             .baseline()
             .wrapping_add(extract_top_u64(win_fse_ml, ml_nb).truncate_to::<usize>());
-        let of_nb = e_of.num_bits_u64();
+        let of_nb = b_of >> 8;
         of_state = e_of
             .baseline()
             .wrapping_add(extract_top_u64(win_fse_of, of_nb).truncate_to::<usize>());
@@ -1315,6 +1320,19 @@ fn repeat_offsets_shift_when_the_literal_run_is_empty() {
     let mut initial = [1, 4, 8];
     assert_eq!(resolve_offset(&mut initial, 3, 0, 12), Err(ZstdError::BadOffset { offset: 0, available: 12 }));
     assert_eq!(initial, [1, 4, 8]);
+}
+
+#[test]
+fn state_baselines_do_not_change_sequence_widths() {
+    use crate::fse::SeqDecEntry;
+    for baseline in [0, 511, 512, 1024, 1535] {
+        for width in 0..=31 {
+            let entry = SeqDecEntry::new(0x8765_4321, width, 9, baseline);
+            assert_eq!(entry.unpack(), (0x8765_4321, u32::from(width), 9, usize::from(baseline)));
+            let count = entry.widths() + SeqDecEntry::new(0, 16, 9, 1024).widths();
+            assert_eq!(sequence_width(count), u64::from(width) + 16 + 18);
+        }
+    }
 }
 
 #[test]
