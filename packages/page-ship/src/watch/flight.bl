@@ -102,16 +102,21 @@ impl Watch {
         if p.granted && (inside || !self.hands.iter().enumerate().any(|(i,o)| {
             i!=index && !o.away && !o.hidden && deck::distance(position(*o),exit)<apron
         })) { return pace; }
-        // Queue outside the throat. Shift towards the centreline so a
-        // sailor coming off the steps has a clear route past this one.
+        // The exit doglegs around a newel. Keep the whole path around
+        // that post open, including a shoulder width beyond it. A short
+        // return link and a lateral shove can each put the actual body
+        // much closer to the landing than the route distance suggests.
         let entry = deck::node(p.from);
         let stairs = crate::walk::stairs(entry[0]);
         let room = stairs.outer(CORE*0.5);
-        if d<room+CORE {
-            let y = entry[1]-entry[1].signum()*room;
-            by[1] = y-q.path.at[1];
-            by[0] = 0.0;
+        let radius = room+CORE;
+        let at = position(q);
+        let gap = d.min(deck::distance(at,entry))-radius;
+        if gap<CORE {
+            let side = (at[0]-entry[0]).signum();
+            by[0] = entry[0]+side*radius-q.path.at[0];
+            by[1] = entry[1]-entry[1].signum()*room-q.path.at[1];
         }
-        if d<=room { 0.0 } else { pace.min((d-room)/step.max(1e-9)) }
+        if gap<=1e-6 { 0.0 } else { pace.min(gap/step.max(1e-9)) }
     }
 }
