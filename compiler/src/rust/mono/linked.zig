@@ -155,12 +155,10 @@ fn read(a: Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Link)) !vo
     for (q.attrs(block)) |place| {
         const home = q.fact(block, .shell);
         const tree = &q.src(block, place).tree;
-        if (tree.tag(place.node) != .attr) continue;
-        const attr = tree.as(.attr, place.node);
-        const segments = tree.list(tree.as(.path, attr.path).segments);
-        if (segments.len != 1) continue;
         const v = home.view(place.buffer);
-        if (!mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link")) continue;
+        const attribute = @import("../names/attrs.zig").wordOf(tree, &v.tokens, place.node) orelse continue;
+        if (!mem.eql(u8, v.symbols.get(attribute), "link")) continue;
+        const attr = tree.as(.attr, place.node);
         var i = @backingInt(attr.args.start);
         const end = @backingInt(attr.args.end);
         if (end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate(i) + 1 != end) return error.GapLinkedLibrary;

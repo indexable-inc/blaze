@@ -7,6 +7,7 @@ const Crate = @import("../crate.zig").Crate;
 const Place = @import("../defs.zig").Place;
 const collect = @import("../collect.zig");
 const proc = @import("../proc.zig");
+const wordAt = @import("../attrs.zig").wordAt;
 const derive = @import("derive.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
@@ -147,10 +148,7 @@ pub fn noteCrate(c: *Crate, name: ids.Symbol) !void {
 fn awaited(c: *const Crate, scope: ids.Def, at: Place) bool {
     const state = &c.builtins.attributes;
     if (state.imported.count() == 0 and state.globs.count() == 0 and state.everywhere.count() == 0) return false;
-    const t = c.ast(at.buffer);
-    const q = t.as(.path, t.as(.attr, at.node).path);
-    if (q.segments.len != 1 or q.global == .yes) return false;
-    const name = c.symbol(at, t.token(t.list(q.segments)[0]));
+    const name = wordAt(c, at) orelse return false;
     if (state.everywhere.contains(name)) return true;
     const renamed = state.renamed.contains(name);
     const module = c.table.enclosingModule(scope);
@@ -201,9 +199,7 @@ pub fn settleDerive(c: *Crate, scope: ids.Def, item: Place, at: Place) !?bool {
             return r.kind == .derive_const;
         }
     }
-    const t = c.ast(at.buffer);
-    const q = t.as(.path, t.as(.attr, at.node).path);
-    if (c.unkeyed.expander != null and q.segments.len == 1 and q.global == .no) {
+    if (c.unkeyed.expander != null and wordAt(c, at) != null) {
         try proc.candidate(c, item, at, entry.value);
     } else try c.fault(at, .gap, entry.value);
     return null;
@@ -218,14 +214,8 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
     if (c.proc(at) != null) return .ordinary;
     const t = c.ast(at.buffer);
     const attr = t.as(.attr, at.node);
-    const q = t.as(.path, attr.path);
     if (try @import("extra.zig").helper(c, scope, place, at)) return .keep;
-    if (q.segments.len == 1 and
-        q.global == .no and
-        t.tag(place.node) == .variant and
-        c.view(at.buffer).tokens.text.at(@backingInt(t.token(t.list(q.segments)[0]))) ==
-            @import("../../symbols.zig").known("default"))
-    {
+    if (t.tag(place.node) == .variant and wordAt(c, at) == @import("../../symbols.zig").known("default")) {
         try c.builtins.attributes.defaults.put(c.a, at, place);
         return .keep;
     }
@@ -379,7 +369,7 @@ pub const Gate = struct {
     derive: ?Derive = null,
 
     pub fn ready(g: Gate, c: *Crate) !bool {
-        if (g.derive) |by| return try derive.claims(c, by.scope, by.at, sole(c, g.attr).?) != null;
+        if (g.derive) |by| return try derive.claims(c, by.scope, by.at, wordAt(c, g.attr).?) != null;
         const path = g.path orelse {
             const r = try named(c, g.scope, g.attr) orelse return false;
             return builtin(c, g.attr, r) == null or !awaited(c, g.scope, g.attr);
@@ -423,14 +413,6 @@ pub const Verdict = union(enum) {
     },
 };
 
-/// The one word that the attribute `at` is.
-fn sole(c: *const Crate, at: Place) ?ids.Symbol {
-    const t = c.ast(at.buffer);
-    const path = t.as(.path, t.as(.attr, at.node).path);
-    if (path.segments.len != 1 or path.global == .yes) return null;
-    return c.symbol(at, t.token(t.list(path.segments)[0]));
-}
-
 /// Whether `at` is a derive that no other macro stands for. Without a prelude nothing resolves one.
 fn derives(c: *Crate, scope: ids.Def, at: Place) !bool {
     if (c.ast(at.buffer).tag(at.node) != .attr) return false;
@@ -438,7 +420,7 @@ fn derives(c: *Crate, scope: ids.Def, at: Place) !bool {
         const x = builtin(c, at, r) orelse return false;
         return x.kind == .derive or x.kind == .derive_const;
     }
-    return derive.deferred(c.text(sole(c, at) orelse return false));
+    return derive.deferred(c.text(wordAt(c, at) orelse return false));
 }
 
 const Helper = union(enum) { yes, no, unknown: Derive };
@@ -515,7 +497,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             const declarative = c.home(d).table.sorts.get(d) == .both;
             if (!declarative and (!resolve_macros or !proc.of(c, d, .attribute))) continue;
             // A derive before it that claims the name has it as its helper.
-            if (sole(c, at)) |name| switch (try helper(c, scope, item, places[0..n], name)) {
+            if (wordAt(c, at)) |name| switch (try helper(c, scope, item, places[0..n], name)) {
                 .yes => continue,
                 .no => {},
                 .unknown => |by| if (!last)
@@ -616,11 +598,9 @@ fn opaqueDefs(c: *Crate, x: Pending) ![]const ids.Def {
 
 fn feature(h: *const Crate, d: ids.Def, attr: Str, key: Str) bool {
     for (h.attrs(d)) |at| {
-        const t = h.ast(at.buffer);
-        if (t.tag(at.node) != .attr) continue;
-        const a = t.as(.attr, at.node);
+        if (!eq(h.text(wordAt(h, at) orelse continue), attr)) continue;
+        const a = h.ast(at.buffer).as(.attr, at.node);
         const v = h.view(at.buffer);
-        if (!eq(v.word(@backingInt(t.token(a.path))), attr)) continue;
         const start = @backingInt(a.args.start);
         const end = @backingInt(a.args.end);
         if (end > start and end - start >= 5 and eq(v.word(start + 1), "feature") and eq(v.word(start + 3), key)) {

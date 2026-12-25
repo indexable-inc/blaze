@@ -17,7 +17,7 @@ const source = @import("../syntax/source.zig");
 const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const known = @import("../symbols.zig").known;
-const Attrs = @import("attrs.zig").Attrs;
+const Attrs = attrs.Attrs;
 const gates = @import("gates.zig");
 const Crate = @import("crate.zig").Crate;
 const Text = @import("text.zig").Text;
@@ -26,6 +26,7 @@ const Def = ids.Def;
 const Place = defs.Place;
 const A = std.mem.Allocator;
 const Str = []const u8;
+const attrs = @import("attrs.zig");
 const ArrayList = std.ArrayList;
 const mem = std.mem;
 
@@ -100,10 +101,7 @@ pub const Splice = struct {
 fn plain(c: *const Crate, at: Place) bool {
     const t = c.ast(at.buffer);
     if (t.tag(at.node) == .doc) return true;
-    if (t.tag(at.node) != .attr) return false;
-    const path = t.as(.path, t.as(.attr, at.node).path);
-    if (path.segments.len != 1 or path.global != .no) return false;
-    const word = c.view(at.buffer).tokens.text.at(@backingInt(t.token(t.list(path.segments)[0])));
+    const word = attrs.wordAt(c, at) orelse return false;
     inline for (.{
         "allow", "warn",   "deny", "forbid",   "expect", "cfg",
         "doc",   "inline", "cold", "must_use", "repr",   "non_exhaustive",
@@ -801,15 +799,8 @@ fn parse(
     buffer.tree = state.tree;
     for (first..buffer.tree.len()) |i| {
         const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
-        if (buffer.tree.tag(n) != .attr) continue;
         // It would add nodes while somebody holds the tree.
-        const path = buffer.tree.as(.path, buffer.tree.as(.attr, n).path);
-        if (path.segments.len == 1 and
-            buffer.tokens.text.at(@backingInt(buffer.tree.token(buffer.tree.list(path.segments)[0]))) ==
-                known("cfg_attr"))
-        {
-            return error.NotSpliced;
-        }
+        if (attrs.wordOf(&buffer.tree, &buffer.tokens, n) == known("cfg_attr")) return error.NotSpliced;
     }
     try @import("files.zig").spell(a, &buffer.tree, &buffer.tokens, c.symbols, file.src, start, first);
     return node;

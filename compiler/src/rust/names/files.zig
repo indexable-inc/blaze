@@ -230,14 +230,11 @@ pub const Files = struct {
             if (x.inline_ == .inline_ and x.items.len == 0) continue;
             var path: ?Str = null;
             for (tr.list(x.attrs)) |at| {
-                if (tr.tag(at) != .attr) continue;
+                const word = @import("attrs.zig").wordOf(tr, &p.view.tokens, at) orelse continue;
                 const attr = tr.as(.attr, at);
-                const name = tr.as(.path, attr.path);
-                if (name.segments.len != 1) continue;
-                const start = @backingInt(tr.token(tr.list(name.segments)[0]));
+                const start = @backingInt(tr.token(attr.path));
                 const args = @backingInt(attr.args.start);
                 const end = @backingInt(attr.args.end);
-                const word = p.view.tokens.text.at(start);
                 if (word == known("cfg")) {
                     var active: ArrayList(cfg.Range) = .empty;
                     // Judged when the item is collected.

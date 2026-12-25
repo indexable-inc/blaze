@@ -5,6 +5,8 @@ const tt = @import("../tt.zig");
 const Tokens = @import("../../syntax/tokens.zig").Tokens;
 const Crate = @import("../crate.zig").Crate;
 const Place = @import("../defs.zig").Place;
+const wordAt = @import("../attrs.zig").wordAt;
+const known = @import("../../symbols.zig").known;
 const generics = @import("generics.zig");
 const construct = @import("construct.zig");
 const lang = @import("input.zig").lang;
@@ -101,8 +103,7 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
                 continue;
             }
         }
-        if (path.segments.len != 1 or path.global == .yes) continue;
-        const name = c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0])));
+        const name = c.text(wordAt(c, at) orelse continue);
         if (!deferred(name)) continue;
         try list(c, walk, d, at, attr.args, eq(name, "derive_const"), &copy);
     }
@@ -286,11 +287,9 @@ fn required(h: *const Crate, d: Def) !Def {
 
 fn packedRepr(c: *const Crate, d: Def) bool {
     for (c.attrs(d)) |at| {
-        const t = c.ast(at.buffer);
-        if (t.tag(at.node) != .attr) continue;
-        const a = t.as(.attr, at.node);
+        if (wordAt(c, at) != known("repr")) continue;
+        const a = c.ast(at.buffer).as(.attr, at.node);
         const v = c.view(at.buffer);
-        if (!eq(v.word(@backingInt(t.token(a.path))), "repr")) continue;
         var i = @backingInt(a.args.start);
         while (i < @backingInt(a.args.end)) : (i += 1) if (eq(v.word(i), "packed")) return true;
     }
@@ -541,10 +540,7 @@ fn discriminant(c: *Crate, h: *const Crate) !Def {
         const d = try Def.init(h.options.id, @intCast(i));
         if (h.column(d, .kind) != .fn_) continue;
         for (h.attrs(d)) |at| {
-            const t = h.ast(at.buffer);
-            if (t.tag(at.node) != .attr) continue;
-            const path = t.as(.attr, at.node).path;
-            if (!eq(h.view(at.buffer).word(@backingInt(t.token(path))), "rustc_intrinsic")) continue;
+            if (wordAt(h, at) != known("rustc_intrinsic")) continue;
             try c.builtins.discriminants.put(c.a, h.options.id, d);
             return d;
         }

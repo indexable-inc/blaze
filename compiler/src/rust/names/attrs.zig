@@ -82,16 +82,26 @@ pub const Asked = enum {
 };
 pub const AskedSet = std.EnumSet(Asked);
 
+/// The word that is the whole path of the attribute at `at`. Null for another path, and for what is no attribute.
+pub fn wordAt(c: *const @import("crate.zig").Crate, at: Place) ?ids.Symbol {
+    const tokens = c.view(at.buffer).tokens;
+    return wordOf(c.ast(at.buffer), &tokens, at.node);
+}
+
+/// The same without a crate.
+pub fn wordOf(t: *const tree.Tree, tokens: *const @import("../syntax/tokens.zig").Tokens, n: tree.Index) ?ids.Symbol {
+    if (t.tag(n) != .attr) return null;
+    const path = t.as(.path, t.as(.attr, n).path);
+    if (path.segments.len != 1 or path.global != .no) return null;
+    return tokens.text.at(@backingInt(t.token(t.list(path.segments)[0])));
+}
+
 /// The asked ones among attributes with one name and no path before it. `buffers` are those of the item's crate.
 pub fn asked(buffers: []const defs.Source, places: []const Place) AskedSet {
     var out: AskedSet = .empty;
     for (places) |p| {
         const src = &buffers[@backingInt(p.buffer)];
-        const t = &src.tree;
-        if (t.tag(p.node) != .attr) continue;
-        const path = t.as(.path, t.as(.attr, p.node).path);
-        if (path.segments.len != 1 or path.global != .no) continue;
-        const word = @backingInt(src.tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))));
+        const word = @backingInt(wordOf(&src.tree, &src.tokens, p.node) orelse continue);
         if (word < Asked.of.len) if (Asked.of[word]) |m| out.insert(m);
     }
     return out;
@@ -236,10 +246,8 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
             continue;
         }
         const attr = t.as(.attr, n);
-        const path = t.as(.path, attr.path);
-        if (path.global == .no and path.segments.len == 1) {
-            const start = @backingInt(t.token(t.list(path.segments)[0]));
-            const word = v.tokens.text.at(start);
+        if (wordOf(t, &v.tokens, n)) |word| {
+            const start = @backingInt(t.token(attr.path));
             if (word == known("cfg") or word == known(cfg_attr)) {
                 const name = v.word(start);
                 ranges.clearRetainingCapacity();
@@ -356,15 +364,7 @@ pub fn readIn(
                 if (given.derive_helpers) |names| for (names) |name| try helpers.put(temp, name, {});
                 continue;
             }
-            if (helpers.count() != 0) {
-                const path = t.as(.path, t.as(.attr, at.node).path);
-                if (path.global == .no and
-                    path.segments.len == 1 and
-                    helpers.contains(c.symbol(at, t.token(t.list(path.segments)[0]))))
-                {
-                    continue;
-                }
-            }
+            if (helpers.count() != 0) if (wordAt(c, at)) |word| if (helpers.contains(word)) continue;
         }
         if (c.macros.refused_attrs.contains(at)) continue;
         if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at, resolved[i])) {
@@ -417,13 +417,9 @@ pub fn conditional(t: *const tree.Tree, v: tt.View) usize {
     var at: usize = 0;
     while (mem.findScalarPos(tree.Tag, tags, at, .attr)) |i| {
         at = i + 1;
-        const x = t.as(.attr, @fromBackingInt(@as(u32, @intCast(i))));
-        const path = t.as(.path, x.path);
-        if (path.segments.len != 1 or
-            v.tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))) != known(cfg_attr))
-        {
-            continue;
-        }
+        const node: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
+        if (wordOf(t, &v.tokens, node) != known(cfg_attr)) continue;
+        const x = t.as(.attr, node);
         n += mem.countScalar(
             @import("../syntax/tokens.zig").Tag,
             v.tokens.tags[@backingInt(x.args.start)..@backingInt(x.args.end)],
@@ -1122,12 +1118,9 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
     var seen: std.EnumSet(Name) = .empty;
     for (m.places) |at| {
         const t = c.ast(at.buffer);
-        if (t.tag(at.node) != .attr) continue;
-        const attr = t.as(.attr, at.node);
-        const path = t.as(.path, attr.path);
-        if (path.global != .no or path.segments.len != 1) continue;
         const v = c.view(at.buffer);
-        const name = v.word(@backingInt(t.token(t.list(path.segments)[0])));
+        const name = c.text(wordOf(t, &v.tokens, at.node) orelse continue);
+        const attr = t.as(.attr, at.node);
         const lang = eq(name, lang_word);
         const names = meta.stringToEnum(Name, name);
         if (!lang and names == null and !eq(name, "rustc_diagnostic_item")) continue;
