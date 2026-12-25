@@ -43,7 +43,7 @@ pub(super) struct RawWorkspace<'a> {
     prefixes: BTreeMap<Text<'a>, bool, Alloc<'a>>,
     /// Glob suffixes indexed by their literal directory. Each ends with an additional
     /// `/**` so a match on a directory can cover its subtree without rescanning every parent.
-    globs: BTreeMap<Text<'a>, CapVec<(Text<'a>, Span)>, Alloc<'a>>,
+    globs: BTreeMap<Text<'a>, Vec<(Text<'a>, Span), Alloc<'a>>, Alloc<'a>>,
     /// `workspace.package.edition`, read.
     pub edition: Option<PackageEdition>,
     /// Sorted by key once for every inherited edge.
@@ -62,11 +62,6 @@ impl Drop for RawWorkspace<'_> {
     fn drop(&mut self) {
         let alloc = *self.globs.allocator();
         take_option(&mut self.members).drop_with(alloc);
-        with alloc = alloc {
-            for patterns in self.globs.values_mut() {
-                replace_linear(patterns, CapVec::new()).drop_with(alloc);
-            }
-        }
         replace_linear(&mut self.dependencies, CapVec::new()).drop_with(alloc);
     }
 }
@@ -582,9 +577,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                     exclusion_pattern(pattern, at)?;
                     let mut subtree = String::from_str_in(pattern, self.alloc);
                     subtree.push_str("/**");
-                    with alloc = self.alloc {
-                        workspace.globs.entry(base).or_insert_with(CapVec::new).push((subtree, at));
-                    }
+                    workspace.globs.entry(base).or_insert_with(|| Vec::new_in(self.alloc)).push((subtree, at));
                 } else {
                     workspace.prefixes.insert(path, false);
                 }
