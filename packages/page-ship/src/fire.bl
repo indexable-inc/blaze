@@ -244,7 +244,11 @@ fn the_crew_walk_to_the_pump_and_the_strike_before_they_can_help() {
             watch.step(dt,size,18.0,0.6,0.0,0.0);
             let burning = fire.site(0)[3]>0.0;
             fire.advance(mut watch,0.0,dt);
-            if burning && fire.site(0)[3]==0.0 { assert!(fire.site(0)[6]>0.0,"idle frame at extinguishment"); }
+            if burning && fire.site(0)[3]==0.0 {
+                assert!(fire.site(0)[6]>0.0,
+                    "idle frame at extinguishment, {size} hands, site {:?}, team {:?}, threw water {water}, pumped {pumping}",
+                    fire.site(0),fire.responders(0));
+            }
             assert!(!watch.hands[0].responding && !watch.hands[1].responding);
             if watch.hands.iter().any(|q|q.responding && q.slot==PUMP && q.path.left==0) {
                 assert_eq!(watch.pumps(),watch.workers(PUMP)+1.0);
@@ -300,7 +304,10 @@ fn a_second_strike_neither_moves_nor_douses_the_first() {
         }
         if fire.summary()==[0.0;5] { break; }
     }
-    assert_eq!(fire.summary(),[0.0;5]);
+    assert_eq!(fire.summary(),[0.0;5],
+        "stern {:?} team {:?}, bow {:?} team {:?}, short watch {:?}",
+        fire.site(0),fire.responders(0),fire.site(1),fire.responders(1),
+        [watch.hands[2],watch.hands[3]].map(|q|(q.slot,q.spot,q.path.left,q.path.at,q.queued)));
     assert!(watch.hands.iter().all(|q|!q.responding));
     let again = fire.strike(bow,0.0).unwrap();
     assert_eq!(old.slot(),again.slot());

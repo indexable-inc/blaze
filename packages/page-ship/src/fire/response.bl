@@ -7,7 +7,8 @@ const JOBS:[usize;2] = [MEND,PUMP];
 const REACH:f64 = 7.0;
 
 #[derive(Clone,Copy,Default)]
-type Team(id:Option<ecs::Entity>, hands:[Option<usize>;2], waiting:f64)
+type Team(id:Option<ecs::Entity>, hands:[Option<usize>;2], waiting:f64,
+    blocked:[Option<usize>;2])
 
 #[derive(Clone,Copy,Default)]
 type Response(teams:[Team;SITES])
@@ -31,8 +32,14 @@ impl Fire {
     }
 }
 
+// An ordinary queue is transient. After several seconds with no forward
+// progress, let a different hand try an approach from another station.
+fn blocked(q:Sailor) -> bool {
+    q.path.left>0 && q.queued>=3.0
+}
+
 fn available(q:Sailor) -> bool {
-    !q.away && !q.hidden && q.slot!=LEAD && q.slot!=HELM
+    !q.away && !q.hidden && q.slot!=LEAD && q.slot!=HELM && !blocked(q)
 }
 
 impl Watch {
@@ -53,7 +60,9 @@ impl Watch {
                 let Some(j) = team.hands[k].take() else { continue; };
                 if k==1 && (heat<=0.0 || team.hands[0].is_none()) { continue; }
                 let Some(q) = self.hands[..self.n].get(j) else { continue; };
-                if !q.responding || q.slot!=JOBS[k] || !available(*q) { continue; }
+                if !q.responding || q.slot!=JOBS[k] { continue; }
+                if blocked(*q) { team.blocked[k] = Some(q.spot); }
+                if !available(*q) { continue; }
                 let p = deck::station(q.spot);
                 if !fire.safe(p) || (k==0 && deck::distance(p,[x,y,z])>REACH) { continue; }
                 if let Some(used) = kept.get_mut(j) && !*used {
@@ -127,7 +136,7 @@ impl Watch {
                     continue;
                 }
                 if (need[i][k] || spare>0) && team.hands[k].is_none() {
-                    team.hands[k] = self.reserve(fire,JOBS[k],at);
+                    team.hands[k] = self.reserve(fire,JOBS[k],at,team.blocked[k]);
                     if need[i][k] && team.hands[k].is_none() { spare+=1; }
                     if !need[i][k] && team.hands[k].is_some() { spare-=1; }
                 }
@@ -149,7 +158,7 @@ impl Watch {
         effort
     }
 
-    fn reserve(mut self, fire:Fire, job:usize, at:deck::Point) -> Option<usize> {
+    fn reserve(mut self, fire:Fire, job:usize, at:deck::Point, avoid:Option<usize>) -> Option<usize> {
         let pumps = deck::spots(PUMP);
         let spots = if job==PUMP { pumps.start..pumps.end }
             else { deck::spots(YARDS.start).start..deck::spots(MEND).end };
@@ -162,7 +171,10 @@ impl Watch {
             if gap>=cost || gap>REACH || !fire.safe(p) { continue; }
             for (i,q) in self.hands[..self.n].iter().enumerate() {
                 if i==0 || q.responding || q.slot==PUMP || !available(*q) { continue; }
-                let effort = gap+0.18*deck::distance(q.path.at,p);
+                // Keep the last obstructed station as a fallback when
+                // there is no other place within reach.
+                let delay = if avoid==Some(spot) { REACH } else { 0.0 };
+                let effort = gap+0.18*deck::distance(q.path.at,p)+delay;
                 if effort>=cost || !self.vacant(i,job,spot) { continue; }
                 if self.hands.iter().any(|o|o.responding && deck::distance(p,deck::station(o.spot))<0.63) { continue; }
                 cost = effort;
@@ -179,6 +191,32 @@ impl Watch {
         q.since = 0.0;
         Some(i)
     }
+}
+
+#[test]
+fn a_blocked_party_yields_its_bucket_without_work_from_a_distance() {
+    let mut watch = Watch::default();
+    watch.step(0.0,24,18.0,0.6,0.0,0.0);
+    let mut fire = Fire::default();
+    fire.ignite([11.6,-1.4,3.9],0.0);
+    watch.dispatch(mut fire,0.1);
+    let first = fire.responders(0)[0].unwrap();
+    let q = watch.hands.get_mut(first).unwrap();
+    assert!(q.path.left>0);
+    let blocked_spot = q.spot;
+    q.queued = 0.5;
+    watch.dispatch(mut fire,0.1);
+    assert_eq!(fire.responders(0)[0],Some(first));
+    watch.hands.get_mut(first).unwrap().queued = 4.0;
+    let effort = watch.dispatch(mut fire,0.1);
+    let relief = fire.responders(0)[0].unwrap();
+    assert_ne!(first,relief);
+    assert_ne!(watch.hands.get(relief).unwrap().spot,blocked_spot);
+    assert!(!watch.hands.get(first).unwrap().responding);
+    assert_eq!(effort[0].0,0.0);
+    watch.hands.get_mut(relief).unwrap().path.walk(180.0,relief,true,1.0);
+    let arrived = watch.dispatch(mut fire,0.1);
+    assert!(arrived[0].0>0.0);
 }
 
 #[test]
