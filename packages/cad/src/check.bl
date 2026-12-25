@@ -236,7 +236,7 @@ pub struct DraftFace {
 // from the nanometres / micro-arcseconds: never rounded through a float to be shown.
 
 /// Write `q / scale` with up to `places` decimals, dropping trailing zeros and omitting `-` on zero.
-fn put_fixed<P: Put + ?Sized>(out: &mut P, negative: bool, q: u128, scale: u128, places: u8) {
+pub(crate) fn put_fixed<P: Put + ?Sized>(out: &mut P, negative: bool, q: u128, scale: u128, places: u8) {
     let (whole, mut frac) = (q / scale, q % scale);
     if negative && q != 0 {
         out.put_byte(b'-');

@@ -26,7 +26,7 @@ fn approx(a: f64, b: f64, tol: f64) -> bool {
 }
 
 fn checked<T>(move r: Result<T, PolyError>, msg: &str) -> T {
-    match r {
+    match move r {
         Ok(value) => value,
         Err(_) => panic!("{msg}: PolyError"),
     }
@@ -37,7 +37,7 @@ fn owned<'a, T: DropWith<Alloc<'a>> + 'a>(
     move result: Result<T, PolyError>,
     label: &'static str,
 ) -> LinearGuard<T, impl FnOnce(T) + 'a> {
-    LinearGuard::new(checked(result, label), move |value| value.drop_with(alloc))
+    LinearGuard::new(checked(move result, label), move |value| value.drop_with(alloc))
 }
 
 fn cube_fixture<'a>(move alloc: Alloc<'a>, label: &'static str) -> LinearGuard<PolyMesh, impl FnOnce(PolyMesh) + 'a> {
@@ -111,7 +111,7 @@ fn primitives_exact_invariants_and_verified_bridge() {
     assert!(approx(inv.signed_volume, 24.0, 1e-12));
     assert!(approx(inv.surface_area, 52.0, 1e-12));
     assert_watertight_manifold(&b, 0, "box_poly");
-    drop(b);
+    drop(move b);
 
     // 2. Cylinder (32-gon) -> exact polygonal area * height.
     let segs = 32u32;
@@ -123,7 +123,7 @@ fn primitives_exact_invariants_and_verified_bridge() {
     assert!(approx(cyl_inv.signed_volume, expected_cyl_vol, 1e-11));
     assert!(cyl_inv.face_count == segs + 2);
     assert_watertight_manifold(&cyl, 0, "cylinder_poly");
-    drop(cyl);
+    drop(move cyl);
 
     // 3. Pointed cone (top_radius == 0) & frustum (top_radius > 0).
     let cone = owned(alloc, cone_poly(Length::m(1.0), Length::ZERO, Length::m(3.0), 24, alloc), "cone");
@@ -131,7 +131,7 @@ fn primitives_exact_invariants_and_verified_bridge() {
     let cone_inv = checked(cone.invariants(alloc), "cone inv");
     assert!(approx(cone_inv.signed_volume, base_area * 3.0 / 3.0, 1e-11));
     assert_watertight_manifold(&cone, 0, "cone_poly_pointed");
-    drop(cone);
+    drop(move cone);
 
     let frust = owned(alloc, cone_poly(Length::m(2.0), Length::m(1.0), Length::m(3.0), 24, alloc), "frust");
     let a0 = 0.5 * 24.0 * 4.0 * sin(2.0 * core::f64::consts::PI / 24.0);
@@ -140,12 +140,12 @@ fn primitives_exact_invariants_and_verified_bridge() {
     let frust_inv = checked(frust.invariants(alloc), "frust inv");
     assert!(approx(frust_inv.signed_volume, expected_frust, 1e-10));
     assert_watertight_manifold(&frust, 0, "cone_poly_frustum");
-    drop(frust);
+    drop(move frust);
 
     // 4. Prism (hexagonal)
     let hex = owned(alloc, prism_poly(Length::m(1.0), Length::m(2.0), 6, alloc), "hex");
     assert_watertight_manifold(&hex, 0, "prism_poly");
-    drop(hex);
+    drop(move hex);
 
     // 5. extrude_polygon_2d with a square hole -> genus == 1, exact hollow volume!
     let outer = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
@@ -165,7 +165,7 @@ fn box_inset_extrude_bevel_pipeline_exact_volume_and_watertight() {
     let top_faces = owned(alloc, select_faces(&m0, &FaceSelector::Top, alloc), "top_faces");
     assert!(top_faces.len() == 1);
     let top_lineage = m0.face_meta(top_faces[0]).lineage;
-    drop(top_faces);
+    drop(move top_faces);
 
     // Step 1: inset Top by 0.25m, depth 0.0m -> inner face 1.5m x 1.5m, preserves `top_lineage`, tag `INSET`.
     let m1 = owned(
@@ -180,7 +180,7 @@ fn box_inset_extrude_bevel_pipeline_exact_volume_and_watertight() {
     let by_lineage = owned(alloc, select_faces(&m1, &FaceSelector::Lineage(top_lineage), alloc), "lin1");
     assert!(by_lineage.len() == 1);
     assert!(m1.face_meta(by_lineage[0]).tag == FaceTag::INSET);
-    drop(by_lineage);
+    drop(move by_lineage);
 
     // Step 2: extrude the inset face upward by 1.0m -> V = 8.0 + 1.5*1.5*1.0 = 10.25 m^3.
     let m2 = owned(
@@ -195,7 +195,7 @@ fn box_inset_extrude_bevel_pipeline_exact_volume_and_watertight() {
     let by_lineage2 = owned(alloc, select_faces(&m2, &FaceSelector::Lineage(top_lineage), alloc), "lin2");
     assert!(by_lineage2.len() == 1);
     assert!(approx(m2.face_centroid(by_lineage2[0])[2], 2.0, 1e-12));
-    drop(by_lineage2);
+    drop(move by_lineage2);
 
     // Step 3a: bevel TopRim with sharp chamfer (`segments = 1`, `width = 0.2m`).
     let w = 0.2;
@@ -238,8 +238,8 @@ fn bevel_rejects_a_corner_without_an_edge() {
     let meta = cube.face_meta(0);
     checked(cube.add_face(&[0, 0, 0], meta, alloc), "collapsed face");
     let result = bevel_edges(&cube, &EdgeSelector::Vertical, Length::m(0.1), 1, alloc, alloc);
-    drop(cube);
-    match result {
+    drop(move cube);
+    match move result {
         Err(PolyError::DegenerateFace) => {}
         Err(_) => panic!("expected a degenerate face"),
         Ok(mesh) => {
@@ -434,10 +434,10 @@ fn boolean_csg_exact_volumes_and_watertight_manifold() {
     assert!(approx(vd, 7.0, 1e-9), "diff vol expected 7.0, got {vd}");
     assert!(approx(vi, 1.0, 1e-9), "inter vol expected 1.0, got {vi}");
 
-    drop(i);
-    drop(d);
-    drop(u);
-    drop(b);
+    drop(move i);
+    drop(move d);
+    drop(move u);
+    drop(move b);
 
     // Case 2: Coplanar overlapping boxes: V_A = 8, V_B = 8, overlap = 4.
     let b_cop = owned(alloc, a.translated([1.0, 0.0, 0.0], alloc), "b_cop");
@@ -453,10 +453,10 @@ fn boolean_csg_exact_volumes_and_watertight_manifold() {
     assert!(approx(checked(d_cop.invariants(alloc), "dc").signed_volume, 4.0, 1e-9));
     assert!(approx(checked(i_cop.invariants(alloc), "ic").signed_volume, 4.0, 1e-9));
 
-    drop(i_cop);
-    drop(d_cop);
-    drop(u_cop);
-    drop(b_cop);
+    drop(move i_cop);
+    drop(move d_cop);
+    drop(move u_cop);
+    drop(move b_cop);
 
     // Case 3: Through-hole difference -> genus == 1 solid, exact volume 60.0!
     let block = owned(alloc, box_poly(Length::m(4.0), Length::m(4.0), Length::m(4.0), alloc), "block");
@@ -508,8 +508,8 @@ fn single_edge_bevel_and_pocket_extrusion() {
     let adj = owned(alloc, cube.build_adjacency(alloc), "adj");
     let matched = owned(alloc, select_edges(&cube, &adj, &single_edge, alloc), "matched");
     assert!(matched.len() == 1);
-    drop(matched);
-    drop(adj);
+    drop(move matched);
+    drop(move adj);
 
     // Chamfer single edge by 0.25m: removes exact triangular prism of area (0.25*0.25/2) * length 2.0 = 0.0625!
     let cham = owned(alloc, bevel_edges(&cube, &single_edge, Length::m(0.25), 1, alloc, alloc), "cham1");
@@ -554,10 +554,10 @@ fn boolean_disjoint_and_nested_cases() {
     assert!(approx(checked(d_disj.invariants(alloc), "id").signed_volume, 8.0, 1e-9));
     assert!(i_disj.face_count() == 0);
 
-    drop(i_disj);
-    drop(d_disj);
-    drop(u_disj);
-    drop(far);
+    drop(move i_disj);
+    drop(move d_disj);
+    drop(move u_disj);
+    drop(move far);
 
     // Nested box B strictly inside A (V_A = 8.0, V_B = 1.0):
     let inner = owned(alloc, box_poly(Length::m(1.0), Length::m(1.0), Length::m(1.0), alloc), "inner");
@@ -584,13 +584,13 @@ fn exhausted_ids_do_not_alias_or_leak_partial_operations() {
             assert!(cube.alloc_lineage() == Err(PolyError::LineageExhausted));
         }
         let extrusion = extrude_faces(&cube, &FaceSelector::Top, Length::m(1.0), alloc, alloc);
-        let extrusion = LinearGuard::new(extrusion, |result| result.drop_with(alloc));
+        let extrusion = LinearGuard::new(move extrusion, |result| result.drop_with(alloc));
         assert!(matches!(&*extrusion, Err(PolyError::OperationExhausted)));
 
         // Allow the first side quad, then exhaust lineage during face emission.
         cube.set_counters(u64::MAX - 1, 2);
         let inset = inset_faces(&cube, &FaceSelector::Top, Length::m(0.25), Length::ZERO, alloc, alloc);
-        let inset = LinearGuard::new(inset, |result| result.drop_with(alloc));
+        let inset = LinearGuard::new(move inset, |result| result.drop_with(alloc));
         assert!(matches!(&*inset, Err(PolyError::LineageExhausted)));
     }
     assert!(counting.check().is_ok());
@@ -619,18 +619,18 @@ fn zero_leaks_under_counting_allocator() {
     assert!(soup.len() > 0);
     let _inv = checked(csg.invariants(alloc), "inv");
 
-    drop(soup);
-    drop(csg);
-    drop(shifted);
-    drop(ffd);
-    drop(bis);
-    drop(sub);
-    drop(creases);
-    drop(adj);
-    drop(b3);
-    drop(b2);
-    drop(b1);
-    drop(b0);
+    drop(move soup);
+    drop(move csg);
+    drop(move shifted);
+    drop(move ffd);
+    drop(move bis);
+    drop(move sub);
+    drop(move creases);
+    drop(move adj);
+    drop(move b3);
+    drop(move b2);
+    drop(move b1);
+    drop(move b0);
 
     assert!(counting.check().is_ok(), "counting allocator detected memory leak or misuse");
 }

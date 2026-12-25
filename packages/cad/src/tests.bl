@@ -562,7 +562,8 @@ fn interference_case(tape: &Tape, plant: impl Planted<InterferencePlant> + Copy)
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
     let r1 = tape.int_in(5..=30i64, "radius a mm");
     let r2 = tape.int_in(5..=30i64, "radius b mm");
-    let d = tape.int_in(0..=100i64, "centres apart mm");
+    // Drawn as a gap, not as a distance: a gap near the clearance is where a verdict can be wrong.
+    let d = (r1 + r2 + tape.int_in(-20..=30i64, "gap mm")).max(0);
     let c = i64_f64(tape.int_in(1..=20i64, "clearance mm"));
     let axis = tape.index(3, "axis");
     let starved = tape.coin("starved budget");
