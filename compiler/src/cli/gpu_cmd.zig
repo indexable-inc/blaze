@@ -1,4 +1,6 @@
-//! Integer GPU maps use fn kernel(tid: u32) -> u32. Core ML lifts f32
+//! Integer GPU maps use fn kernel(tid: u32) -> u32. WGSL also maps
+//! fn kernel(x: f32, ...) -> f32 over equal-length buffers in argument order.
+//! The last binding receives the result at the same index. Core ML lifts f32
 //! parameters to matrices in declaration order. Example after FILE:
 //! --shapes=2x3,3x2 --bind=matmul:dot --fp16 OUT.mlpackage
 //! A binding explicitly substitutes a tensor intrinsic for a direct call.
@@ -36,7 +38,11 @@ pub fn execute(a: Allocator, io: Io, path: Bytes, target: ?gpu.GpuTarget, out: *
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const source = try readSource(Io.Dir.cwd(), io, scratch.allocator(), path);
-    var kernel = compileKernel(a, source, false, &.{}) catch |err| return common.diagnose("{s}: {s} (expected straight-line fn kernel(tid: u32) -> u32)", .{ path, @errorName(err) });
+    const web = target == .wgsl;
+    const compiled = if (web) compileKernel(a, source, .web, &.{}) else compileKernel(a, source, .integer, &.{});
+    var kernel = compiled catch |err| return common.diagnose("{s}: {s} (expected straight-line fn kernel(tid: u32) -> u32{s})", .{
+        path, @errorName(err), if (web) " or fn kernel(x: f32, ...) -> f32" else "",
+    });
     defer kernel.deinit(a);
     if (target) |kind| {
         const bytes = try gpu.archive_cache.cachedEmit(a, io, &kernel, kind);
@@ -53,12 +59,21 @@ pub fn execute(a: Allocator, io: Io, path: Bytes, target: ?gpu.GpuTarget, out: *
     return 0;
 }
 
-fn compileKernel(a: Allocator, source: Bytes, comptime tensor: bool, flags: []const Bytes) !(if (tensor) []ane.mil.Node else ssa.Function) {
+const Kernel = enum { integer, web, tensor };
+
+fn compileKernel(a: Allocator, source: Bytes, comptime kind: Kernel, flags: []const Bytes) !(if (kind == .tensor) []ane.mil.Node else ssa.Function) {
+    const tensor = kind == .tensor;
+    const web = kind == .web;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     var requests: std.ArrayList(mono.Root) = .empty;
-    try requests.append(scratch, .{ .name = "kernel", .signature = .{ .uniform = .{ .scalar = if (tensor) .f32 else .u32, .arity = if (tensor) null else 1 } } });
+    const Prim = @import("../rust/types/ty.zig").Prim;
+    var signature: []const Prim = &.{};
+    try requests.append(scratch, .{ .name = "kernel", .signature = if (web)
+        .{ .fixed = &signature }
+    else
+        .{ .uniform = .{ .scalar = if (tensor) .f32 else .u32, .arity = if (tensor) null else 1 } } });
     var bindings: std.ArrayList(ane.mil.Binding) = .empty;
     var roots: std.ArrayList(ssa.FnId) = .empty;
     for (flags) |flag| {
@@ -95,17 +110,33 @@ fn compileKernel(a: Allocator, source: Bytes, comptime tensor: bool, flags: []co
         for (bindings.items) |*b| b.callee = folded.aliases[b.callee];
         return ane.mil.lowerRust(a, &mod.module.functions.items[folded.aliases[0]], inputs, bindings.items);
     }
-    if (f.param_count != 1) return error.UnsupportedGpuControlFlow;
+    // The checked types include the result, before the native ABI replaces
+    // single-precision arguments with words. Mixed widths cannot be projected.
+    const floats = web and signature.len > 0 and signature[0] == .f32;
+    if (web) {
+        if (signature.len < 2 or signature.len != @as(usize, f.param_count) + 1) return error.InvalidRootArity;
+        const scalar: Prim = if (floats) .f32 else .u32;
+        for (signature) |ty| if (ty != scalar) return error.InvalidRootType;
+    }
+    return lowerMap(a, f, floats);
+}
+
+fn lowerMap(a: Allocator, f: *const ssa.Function, floats: bool) !ssa.Function {
+    if (!floats and f.param_count != 1) return error.InvalidRootArity;
+    const inputs: u8 = if (floats) f.param_count else 0;
+    if (inputs > ssa.MAX_PARAMS - 2) return error.InvalidRootArity;
+    var params: [ssa.MAX_PARAMS]ssa.IrType = @splat(.ptr);
+    params[inputs + 1] = .u32;
 
     // Native lowering widens integers to machine words. Restrict the map
     // to operations commuting with projection to the low 32 bits.
-    var b = try ssa.SsaBuilder.init(a, "blaze_map", &.{ .ptr, .u32 }, .void);
+    var b = try ssa.SsaBuilder.init(a, "blaze_map", params[0 .. inputs + 2], .void);
     defer b.deinit();
     const entry = try b.createBlock();
     b.switchToBlock(entry);
     try b.sealBlock(entry);
-    const tid = try b.param(1);
-    const dest = try b.gep(try b.param(0), tid, 4);
+    const tid = try b.param(inputs + 1);
+    const dest = try b.gep(try b.param(inputs), tid, 4);
     const ids = try a.alloc(ssa.ValueId, f.insts.len);
     defer a.free(ids);
     @memset(ids, ssa.NONE);
@@ -117,10 +148,25 @@ fn compileKernel(a: Allocator, source: Bytes, comptime tensor: bool, flags: []co
                 if (inst.aux >= f.blocks.items.len or f.blocks.items[inst.aux].inst_start != i + 1) return error.UnsupportedGpuControlFlow;
                 continue;
             },
-            .param => tid,
-            .const_u64 => try b.constTyped(.u32, @as(u32, @truncate(inst.constVal()))),
+            .param => blk: {
+                if (!floats) break :blk tid;
+                if (inst.aux >= inputs) return error.InvalidRootArity;
+                const ptr = try b.gep(try b.param(@intCast(inst.aux)), tid, 4);
+                break :blk try b.reinterpret(try b.load32(ptr, 0), .f32);
+            },
+            .const_u64 => try b.constTyped(if (floats) .f32 else .u32, @as(u32, @truncate(inst.constVal()))),
             .copy => try value(ids[0..i], inst.lhs),
-            .add, .sub, .mul, .bit_and, .bit_or, .bit_xor => try b.binop(inst.op, .u32, try value(ids[0..i], inst.lhs), try value(ids[0..i], inst.rhs)),
+            .reinterpret => blk: {
+                const v = try value(ids[0..i], inst.lhs);
+                const from = f.insts.items(.ty)[inst.lhs];
+                if (!floats or !((from == .u64 and inst.ty == .f32) or (from == .f32 and inst.ty == .u64))) return error.UnsupportedGpuOp;
+                break :blk v;
+            },
+            .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul, .fdiv => blk: {
+                if (floats != (inst.ty == .f32) or inst.ty == .f64) return error.UnsupportedGpuOp;
+                break :blk try b.binop(inst.op, if (floats) .f32 else .u32, try value(ids[0..i], inst.lhs), try value(ids[0..i], inst.rhs));
+            },
+            .fneg => if (floats and inst.ty == .f32) try b.fneg(try value(ids[0..i], inst.lhs)) else return error.UnsupportedGpuOp,
             .ret => {
                 try b.store32(dest, try value(ids[0..i], inst.lhs), 0);
                 try b.ret(null);
@@ -141,7 +187,7 @@ const count = 1 << 20;
 
 pub fn liveTest() !void {
     const a = std.testing.allocator;
-    var kernel = try compileKernel(a, "pub fn kernel(tid: u32) -> u32 { (tid * 3 + 7) ^ 2147483648u32 }", false, &.{});
+    var kernel = try compileKernel(a, "pub fn kernel(tid: u32) -> u32 { (tid * 3 + 7) ^ 2147483648u32 }", .integer, &.{});
     defer kernel.deinit(a);
     for (std.meta.tags(gpu.GpuTarget)) |target| {
         const bytes = try gpu.emitKernel(a, &kernel, target);
@@ -179,7 +225,7 @@ fn neural(a: Allocator, io: Io, args: []const Bytes, out: *Io.Writer) !u8 {
     const rest = args[pos..];
     if ((run and rest.len < 2) or (!run and rest.len > 1)) return error.InvalidArguments;
     const source = try readSource(Io.Dir.cwd(), io, a, args[2]);
-    const nodes = try compileKernel(a, source, true, args[3..pos]);
+    const nodes = try compileKernel(a, source, .tensor, args[3..pos]);
     const text = try ane.mil.emit(a, nodes);
     if (rest.len != 0) {
         if (!std.mem.endsWith(u8, rest[0], ".mlpackage")) return error.ExpectedMLPackage;
