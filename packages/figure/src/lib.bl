@@ -4,6 +4,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod arm;
 mod shape;
 mod hair;
 pub use shape::parts;

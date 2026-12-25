@@ -260,8 +260,7 @@ impl<F:FnMut(Part)> Model<F> {
             let hip = Vec3::new(0.0,sign*0.085*p.hips,z.hip-0.02);
             let foot = z.feet[i]+UP*0.08;
             let (knee,ankle) = bend(hip,foot,0.425*p.legs,0.42*p.legs,Vec3::new(1.0,sign*0.12,0.15));
-            let shoulder = sh+LEFT*(sign*p.shoulder());
-            let (elbow,palm) = bend(shoulder,z.hands[i],0.305*p.arms,0.333*p.arms,Vec3::new(-0.70,sign*0.55,-0.55));
+            let (elbow,palm) = crate::arm::solve(p,sh,front,sign,head,z.hands[i]);
             let hand = Hand::new(palm,elbow,z.tangent[i],sign);
             let wrist = palm-hand.arm*0.043;
             let leg = seam(hip,knee,ankle,self.close,0.073,0.066,0.93);
