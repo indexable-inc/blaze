@@ -111,3 +111,52 @@ fn commands_cover_zero_extra_bits_and_the_largest_length_fields() {
     let last = COMMANDS[703];
     assert_eq!((last.insert, last.copy, last.insert_bits, last.copy_bits), (22594, 2118, 24, 24));
 }
+
+#[test]
+fn an_unaligned_distance_can_use_the_longest_prefix_and_all_extra_bits() {
+    // Three postfix bits and 120 direct distances allow codes through 519.
+    let mut lengths = [0u8; 520];
+    for i in 0..15 { lengths[i] = i as u8 + 1; }
+    lengths[519] = 15;
+    let tree = Code::build_with(&lengths, |code| distance_bits(code, 120, 3)).unwrap();
+    let recent = [4, 11, 15, 16];
+    let bits = ((32767u64 | 0xabcdef << 15) << 7).to_le_bytes();
+    let mut b = Bits::new(&bits[..6]).unwrap();
+    b.advance(7).unwrap();
+    let expected = ((3 << 24) - 4 + 0xabcdef) * 8 + 7 + 120 + 1;
+    assert_eq!(distance(mut b, tree, recent, 120, 3), Ok((519, expected)));
+    assert_eq!(b.at, 46);
+    let mut short = Bits::new(&bits[..5]).unwrap();
+    short.advance(7).unwrap();
+    assert_eq!(distance(mut short, tree, recent, 120, 3), Err(Error::Truncated));
+}
+
+#[test]
+fn a_single_symbol_distance_still_consumes_its_extra_bits() {
+    let recent = [4, 11, 15, 16];
+    for postfix in 0..=3 {
+        let direct = 15 << postfix;
+        let start = 16 + direct;
+        let mut lengths = [0u8; 520];
+        // The last direct distance has no suffix. Each following pair of
+        // ranges doubles the number of distinct distances before the postfix.
+        for symbol in start - 1..start + (48 << postfix) {
+            lengths[symbol] = 1;
+            let tree = Code::build_with(&lengths, |code| distance_bits(code, direct, postfix)).unwrap();
+            lengths[symbol] = 0;
+            let mut b = Bits::new(&[255; 3]).unwrap();
+            let (code, back) = distance(mut b, tree, recent, direct, postfix).unwrap();
+            assert_eq!(code, symbol);
+            if symbol < start {
+                assert_eq!((back, b.at), (direct, 0));
+            } else {
+                let high = (symbol - start) >> postfix;
+                let low = (symbol - start) % (1 << postfix);
+                let width = 1 + high / 2;
+                let last = ((3 + high % 2) << width) - 5;
+                assert_eq!(b.at, width);
+                assert_eq!(back, (last << postfix) + low + direct + 1);
+            }
+        }
+    }
+}
