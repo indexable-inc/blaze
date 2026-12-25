@@ -1,6 +1,7 @@
-# Wasm text comparisons
+# Wasm comparisons
 
-Run `dev versus wasm/csv_parse wasm/csv_count wasm/json_ndjson wasm/regex_teddy` on the Mac.
+Run `dev versus wasm` on the Mac for all six workloads, or select individual rows
+such as `dev versus wasm/blake3_4mb wasm/sha256_4mb`.
 Install Node on PATH. Building Blood for this target also requires LLVM's `wasm-ld` on PATH
 or `BLOOD_WASM_LD` set to its absolute path. For `--artifacts`, install `wasm-tools`.
 The artifact directory includes the modules and their `.wasm.wat` listings.
@@ -11,7 +12,8 @@ Both modules have no host imports. The only unsafe Blaze operation forms a slice
 single input allocation after checking both its address and length. The instance has no
 shared memory, callbacks or allocator that can recycle the input.
 
-The fixture generator in `bench-inputs/src/wasm.bl` reproduces the three pinned text corpora.
+The fixture generator in `bench-inputs/src/wasm.bl` reproduces the three pinned text corpora
+and the shared 4 MiB binary file `rand_4mb.bin`.
 `dev versus` checks the original byte checksums before measuring. The host checks each
 module's output against the expected answer from Blood's `bench/wasm/expected.tsv`, folded
 once for every requested turn with the same seed on both sides.
@@ -27,6 +29,9 @@ same host. They do not measure native instructions emitted by either compiler di
   uses 8 KiB of scratch space per record, reused across lines.
 - Literal search uses leftmost-longest non-overlapping matches. Blood uses Teddy and Blaze
   uses Aho-Corasick, so the row stays separate from the win count.
+- BLAKE3 and SHA-256 each process the whole binary file through the public one-shot
+  function on every turn. Both modules fold all 32 output bytes using the pinned benchmark's
+  position-dependent multiplier. The host verifies the result for the requested turn count.
 
 Run `blaze test compiler/tools/dev/bench/wasm-job` for small non-corpus cases and
 `blaze test packages/csv` for the shared scan and table parser.

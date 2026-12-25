@@ -1,4 +1,4 @@
-// Identical host for both import-free text modules. Payloads and byte counts
+// Identical host for both import-free modules. Payloads and byte counts
 // come from the pinned Blood release's bench/wasm/expected.tsv.
 import {readFileSync} from "node:fs";
 
@@ -14,6 +14,8 @@ const expected = new Map([
   ["csv_count",   [881124, 17577162451458092539n]],
   ["regex_teddy", [4670098, 16875476589529824599n]],
   ["json_ndjson", [6143230, 1914450096090144537n]],
+  ["blake3_4mb",  [4194304, 10519852384278614064n]],
+  ["sha256_4mb",  [4194304, 4850105615561900680n]],
 ]);
 
 const [moduleFile, name, turns, input] = process.argv.slice(2);

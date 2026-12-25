@@ -74,6 +74,7 @@ fn main() -> Result<(), Failure> {
         "csv_18k.csv" => wasm::csv(),
         "regex_corpus.txt" => wasm::regex(),
         "ndjson_64k.ndjson" => wasm::ndjson(),
+        "rand_4mb.bin" => wasm::random(),
         "words-build" => words::build(scale),
         "words-scan" => words::scan(scale),
         "zstd" => zstd::make(scale),
