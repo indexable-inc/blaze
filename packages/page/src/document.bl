@@ -386,7 +386,7 @@ world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy
 </section>
 
 <section class="pack wide" id="relations">
-<div class="stage"><svg preserveAspectRatio="none" aria-label="A hanging diagram connects the frigate to each job and each job to the sailors doing it" data-surface="2" data-leave data-fps="30" class="drawing"></svg>
+<div class="stage"><svg preserveAspectRatio="none" aria-label="A hanging diagram connects the frigate to each job and each job to the sailors doing it" data-surface="2" data-leave data-fps="60" class="drawing"></svg>
 <div id="watch-film" aria-hidden="true" style="position:absolute;visibility:hidden"><canvas data-camera="1" style="position:absolute;left:-7%;top:-22.785%;width:114.025%;height:126.582%"></canvas></div></div>
 <div class="say"><h2>Who’s working together?</h2><p>Each thread links a sailor to a job. Blaze calls that link a relation. In a query, <code>?job</code> stands for any matching job. A name like <code>Risky</code> has to exist already.</p><p class="hint">Select the third query. Repeating <code>?job</code> finds sailors who share a task.</p><svg class="shape" viewBox="0 0 250 92" aria-hidden="true"><path d="M40 27Q40 48 40 66"></path><g class="hole"><rect x="13.2" y="1" width="53.6" height="26" rx="3"></rect><text x="40" y="15">?job</text></g><g><rect x="4.799999999999997" y="65" width="70.4" height="26" rx="3"></rect><text x="40" y="79">Sailor</text></g></svg><p class="says" aria-live="polite"></p></div>
 <div class="code"><pre><span class="q">type</span> Does<span class="q">(</span>job<span class="q">:</span> Entity<span class="q">)</span>

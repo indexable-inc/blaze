@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn motion_updates_paths_and_transforms_without_replacing_the_paper() {
+    let mut mobile = Mobile::new();
+    let mut svg = std::string::String::new();
+    for n in [24, 40] {
+        for query in [0, 2] {
+            svg.clear();
+            mobile.draw(&mut svg, 1.0, n, query, 1175.0, 435.0).unwrap();
+            let full = svg.len();
+            assert_eq!(svg.matches("data-sailor=").count(), n as usize);
+            svg.clear();
+            mobile.draw(&mut svg, 1.016, n, query, 1175.0, 435.0).unwrap();
+            std::println!("{n} sailors, query {query}, full {full}, motion {} bytes", svg.len());
+            assert!(svg.starts_with("<template "));
+            assert!(!svg.contains("<filter") && !svg.contains("<rect") && !svg.contains("<text"));
+            assert!(svg.contains("watch-tag") && svg.contains("watch-line"));
+            assert!(svg.len() * 4 < full);
+        }
+    }
+}
+
+#[test]
 fn each_query_answers_even_without_a_drawing_frame() {
     let scene = Mobile::new();
     for (query, count) in [(0,24), (1,4), (2,21), (3,18)] {

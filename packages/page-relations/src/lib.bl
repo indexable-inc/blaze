@@ -100,10 +100,17 @@ type Tag(x: f64, y: f64, vx: f64, vy: f64, width: f64)
 
 /// Zero is no tag. One is the ship, then the jobs, then each sailor.
 const FIRST: usize = 2 + JOBS;
+// Positions and angles move independently of the printed label faces.
+#[derive(Clone, Copy, PartialEq)]
+type Paper(
+    w: f64, h: f64, n: usize, query: u32, slots: [usize;40], want: [f64;11],
+    held: usize, seen: usize, words: print::Caption,
+)
 type Mobile(
     tags: [Tag; FIRST+40], held: usize, over: usize, seen: usize, pressed: usize,
     until: f64, turn: usize, last: f64, font: f64,
     log: watch::Report, order: [usize;JOBS], px: f64, py: f64, dx: f64, dy: f64,
+    paper: Option<Paper>,
 )
 
 #[derive(Clone, Copy)]
@@ -113,7 +120,7 @@ impl Mobile {
     fn new() -> Mobile {
         Mobile { tags: [Tag::default(); FIRST+40], held: 0, over: 0, seen: 0, pressed: 0, until: 0.0, turn: 0,
             last: 0.0, font: 0.0, log: watch::report(page_ship::Watch::default()),
-            order: [FREE;JOBS], px: 0.0, py: 0.0, dx: 0.0, dy: 0.0 }
+            order: [FREE;JOBS], px: 0.0, py: 0.0, dx: 0.0, dy: 0.0, paper: None }
     }
 
     fn sync(mut self, crew: page_ship::Watch) { self.log = watch::report(crew); }
@@ -296,43 +303,68 @@ impl Mobile {
                 row += 1.0;
             }
         }
-        paper::begin(&mut *out, font)?;
+        let words = print::words(self.seen, &all)?;
+        let paper = Paper { w, h, n: all.n, query, slots: all.slots, want: all.log.want,
+            held: self.held, seen: self.seen, words };
+        let motion = self.paper == Some(paper);
+        if motion { out.write_str(r#"<template data-attrs="d">"#)?; }
+        else { paper::begin(&mut *out, font)?; }
         let near = self.tags.get(self.seen).copied().unwrap_or(ship);
         let a = if phone { near.x } else { near.x + near.width * 0.5 };
         let b = near.y + font * if phone { 1.75 } else { 0.875 };
-        paper::line(&mut *out, a, b, px + pw * 0.5, py + 4.0, true, false)?;
+        paper::line(&mut *out, motion, 0, a, b, px + pw * 0.5, py + 4.0, true, false)?;
         let jobs = all.order[..columns].iter().copied().filter(|slot| *slot != FREE);
+        let mut matches = [false; JOBS];
+        if !motion && query > 0 {
+            for slot in all.order[..columns].iter().copied() {
+                *matches.get_mut(slot).ok_or(core::fmt::Error)? = selected(job(slot), crew, query);
+            }
+        }
         for slot in jobs.clone() {
             let tag = *self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
-            paper::thread(&mut *out, ship, tag, font, false, query > 0 && !selected(job(slot), crew, query))?;
+            let dim = query > 0 && !*matches.get(slot).ok_or(core::fmt::Error)?;
+            paper::thread(&mut *out, motion, slot + 2, ship, tag, font, false, dim)?;
         }
         for slot in jobs.clone() {
             let mut up = *self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
-            let hot = query > 0 && selected(job(slot), crew, query);
-            for (&task, &here) in all.slots[..all.n].iter().zip(&self.tags[FIRST..]) {
+            let hot = *matches.get(slot).ok_or(core::fmt::Error)?;
+            for (i, (&task, &here)) in all.slots[..all.n].iter().zip(&self.tags[FIRST..]).enumerate() {
                 if task != slot { continue; }
-                paper::thread(&mut *out, up, here, font, hot, query > 0 && !hot)?;
+                paper::thread(&mut *out, motion, FIRST + i, up, here, font, hot, query > 0 && !hot)?;
                 up = here;
             }
         }
-        paper::tag(&mut *out, ship, "ship", font, 0, false, false, self.seen == 1)?;
+        if motion {
+            out.write_str(r#"</template><template data-attrs="transform">"#)?;
+            for (id, tag) in self.tags.iter().enumerate() {
+                if tag.width == 0.0 { continue; }
+                write!(out, "watch-tag{id} ")?;
+                paper::transform(mut *out, *tag)?;
+                out.write_str("\n")?;
+            }
+            return out.write_str("</template>");
+        }
+        paper::tag(&mut *out, 1, ship, "ship", font, 0, false, false, self.seen == 1)?;
         for slot in 0..FREE {
             let tag = *self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
             if tag.width == 0.0 { continue; }
-            let dim = query > 0 && !selected(job(slot), crew, query);
-            paper::tag(&mut *out, tag, all.log.label(slot), font, 1, false, dim, false)?;
+            let dim = query > 0 && !*matches.get(slot).ok_or(core::fmt::Error)?;
+            paper::tag(&mut *out, slot + 2, tag, all.log.label(slot), font, 1, false, dim, false)?;
         }
         // The held sailor passes in front of the other labels.
         let held = self.held.checked_sub(FIRST).filter(|i| *i < all.n);
         for i in (0..all.n).filter(|i| Some(*i) != held).chain(held) {
             let name = *NAMES.get(i).ok_or(core::fmt::Error)?;
-            let hot = query > 0 && selected(*crew.get(i).ok_or(core::fmt::Error)?, crew, query);
+            let slot = *all.slots.get(i).ok_or(core::fmt::Error)?;
+            let hot = *matches.get(slot).ok_or(core::fmt::Error)?;
             write!(out, r#"<g data-sailor="{i}"{}>"#, if hot { " data-match=\"1\"" } else { "" })?;
-            paper::tag(&mut *out, *self.tags.get(FIRST + i).ok_or(core::fmt::Error)?, name, font, 2, hot, query > 0 && !hot, self.seen == FIRST + i)?;
+            paper::tag(&mut *out, FIRST + i, *self.tags.get(FIRST + i).ok_or(core::fmt::Error)?, name, font, 2, hot, query > 0 && !hot, self.seen == FIRST + i)?;
             out.write_str("</g>")?;
         }
         out.write_str("</g>")?;
-        print::show(&mut *out, px, py, pw, caption, self.seen, &all)
+        print::show(&mut *out, px, py, pw, caption, &words)?;
+        self.paper = Some(paper);
+        Ok(())
     }
 }
 
