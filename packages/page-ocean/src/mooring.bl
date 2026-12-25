@@ -49,7 +49,7 @@ impl crate::Voyage<'_> {
     fn cable(self, out:&mut impl core::fmt::Write, still:bool) -> core::fmt::Result {
         let a = &self.mooring;
         let axes = self.axes();
-        let mut eye = Vec3::from_array(STOW);
+        let mut eye = Vec3::from_array(crate::anchor::HUNG);
         let top = Vec3::from_array(CATHEAD);
         let mut sag = 0.0;
         let mut release = 0.0;
@@ -58,10 +58,15 @@ impl crate::Voyage<'_> {
             eye = top-axes.transpose().apply(Vec3::new(0.0,0.0,span));
             release = 1.0;
         } else if !still && a.length>0.0 {
-            release = crate::storm::ramp(1.5,3.1,a.length);
+            let (swing,payout) = crate::anchor::handling(a.length);
+            release = swing;
             let world = axes.transpose().apply(a.eye-self.origin3());
-            eye += (world-eye)*release;
-            sag = a.sag*release;
+            // Guide the stock straight down past the rail before it
+            // follows the horizontal drift of the falling tether.
+            let drift = crate::storm::ramp(5.2,8.0,a.length);
+            let delta = world-eye;
+            eye += Vec3::new(delta.x*drift,delta.y*drift,delta.z*payout);
+            sag = a.sag*payout;
         }
         let links = (math::ceil(((eye-top).length()+sag)* (1.0/LINK)) as u32).clamp(1,144);
         let count = crate::anchor::BODY + links*crate::anchor::LINK;
