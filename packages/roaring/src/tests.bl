@@ -178,3 +178,48 @@ fn refuses_what_is_no_set() {
         }
     }
 }
+
+#[test]
+fn changing_a_run_with_a_short_list_keeps_the_answer_compressed() {
+    let runs = Bitmap::from(2..=65534);
+    let few: Bitmap = [0, 1, 2, 63, 64, 65, 65534, 65535].into_iter().collect();
+    for (set, expected) in [
+        (&runs | &few, vec![0..=65535]),
+        (&few | &runs, vec![0..=65535]),
+        (&runs - &few, vec![3..=62, 66..=65533]),
+        (&runs ^ &few, vec![0..=1, 3..=62, 66..=65533, 65535..=65535]),
+        (&few ^ &runs, vec![0..=1, 3..=62, 66..=65533, 65535..=65535]),
+    ] {
+        let bytes = written(&set);
+        assert_eq!(bytes.len(), 9 + 2 + 4 * expected.len());
+        assert!(Bitmap::read(&bytes).unwrap() == set);
+        assert!(set.iter().eq(expected.into_iter().flatten()));
+    }
+}
+
+#[test]
+fn points_split_remove_and_bridge_runs_on_both_sides_of_the_storage_limit() {
+    let mut runs = Bitmap::from(0..=1023);
+    for range in [1025..=5000, 6000..=7000, 65535..=65535] {
+        runs = &runs | &Bitmap::from(move range);
+    }
+    let ends: Bitmap = [0, 1023, 1024, 1025, 5000, 5001, 65535].into_iter().collect();
+    assert_eq!(numbers(&(&runs & &ends)), [0, 1023, 1025, 5000, 65535]);
+    assert_eq!(numbers(&(&ends - &runs)), [1024, 5001]);
+    let single = Bitmap::from(65535..=65535);
+    let tail: Bitmap = [65535].into_iter().collect();
+    assert!((&single ^ &tail).is_empty() && (&single - &tail).is_empty());
+    let a: BTreeSet<u32> = runs.iter().collect();
+    for count in [2043, 2044, 4096] {
+        let points: Bitmap = (0..count).map(|n| n * 3).collect();
+        let b: BTreeSet<u32> = points.iter().collect();
+        for (result, expected) in [
+            (&runs | &points, a.union(&b).copied().collect::<Vec<_>>()),
+            (&runs ^ &points, a.symmetric_difference(&b).copied().collect()),
+            (&runs - &points, a.difference(&b).copied().collect()),
+        ] {
+            assert!(numbers(&result) == expected);
+            assert!(Bitmap::read(&written(&result)).unwrap() == result);
+        }
+    }
+}
