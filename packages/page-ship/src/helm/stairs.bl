@@ -1,11 +1,15 @@
 //! Four companionways. Each original tread is housed into both oak
 //! stringers, which run from the cambered waist to the upper sill.
 use super::{Mesh,BRASS,BRONZE,OAK,WALNUT,Z};
-use crate::{planks,walk};
+use crate::{planks,standing,walk};
 use math::Vec3;
 
 const SIDE:usize = 10*36;
-const COUNT:usize = planks::ROWS*6+4*2*SIDE;
+const LINER:usize = standing::RAIL+3*standing::BAYS*6;
+const AFT:core::ops::Range<usize> = 44..48;
+const FORE:core::ops::Range<usize> = 110..112;
+const CHEEKS:usize = 2*6*((AFT.end-AFT.start)+(FORE.end-FORE.start));
+const COUNT:usize = planks::ROWS*6+4*2*SIDE+CHEEKS;
 
 impl Mesh<'_> {
     fn stairs(mut self) {
@@ -26,6 +30,7 @@ impl Mesh<'_> {
             }
         }
         self.material = 7.0;
+        self.cheeks();
         for end in [-1.0,1.0] {
             let s = walk::stairs(end);
             for lane in [-1.0,1.0] {
@@ -56,6 +61,48 @@ impl Mesh<'_> {
             }
         }
     }
+
+    // The liner hangs a fixed distance below the rail. As the rail
+    // rises beside each flight it leaves a wedge above the lower deck.
+    // Extend its existing seams to the waist, just behind the bulkheads.
+    fn cheeks(mut self) {
+        let bottom = planks::corner(planks::WAIST).z-0.01;
+        for side in [-1.0,1.0] {
+            for bay in AFT.chain(FORE) {
+                let [a,b] = [2,4].map(|i| {
+                    let p = planks::corner(LINER+6*bay+i);
+                    Vec3::new(p.x,side*p.y,p.z)
+                });
+                let c = Vec3::new(a.x,a.y,bottom.min(a.z-0.01));
+                let d = Vec3::new(b.x,b.y,bottom.min(b.z-0.01));
+                let n = (b-a).cross(c-a).normalized().unwrap();
+                for p in [a,b,c,b,d,c] { self.emit(p,n,[0.30,0.20,0.11]); }
+            }
+        }
+    }
+}
+
+#[test]
+fn both_rail_linings_reach_the_waist_outside_the_walking_lane() {
+    let mut vertices = [[0.0;14];CHEEKS];
+    let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
+    mesh.cheeks();
+    assert_eq!(mesh.cursor,CHEEKS);
+    for face in mesh.vertices.chunks_exact(6) {
+        let [a,b,c,_,d,_] = face else { unreachable!() };
+        for (top,foot) in [(a,c),(b,d)] {
+            assert_eq!(&top[..2],&foot[..2]);
+            let (x,y,z) = (foot[0] as f64,foot[1] as f64,foot[2] as f64);
+            assert!(y.abs()>crate::deck::rail(x));
+            assert!(z<planks::corner(planks::WAIST).z);
+            let height = top[2] as f64;
+            assert!(height>z);
+            assert!((0..standing::BAYS).any(|j| {
+                let p = planks::corner(LINER+6*j+2);
+                p.x==x && p.y==y.abs() && p.z==height
+            }));
+        }
+    }
 }
 
 #[test]
@@ -71,7 +118,7 @@ fn each_plank_tenons_into_both_stringers_from_deck_to_sill() {
         let normal = Vec3::new(a[3] as f64,a[4] as f64,a[5] as f64);
         (p-point).dot(normal)<1e-5
     });
-    for (i,side) in mesh.vertices[planks::ROWS*6..].chunks_exact(SIDE).enumerate() {
+    for (i,side) in mesh.vertices[planks::ROWS*6+CHEEKS..].chunks_exact(SIDE).enumerate() {
         let end = if i<4 { -1.0 } else { 1.0 };
         let lane = if i%4<2 { -1.0 } else { 1.0 };
         let edge = if i%2==0 { -1.0 } else { 1.0 };
