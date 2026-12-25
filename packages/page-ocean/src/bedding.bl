@@ -33,13 +33,6 @@ fn settleLayer(p: vec3f, give: f32, kind: f32, n: ptr<function,vec3f>) -> f32 {
     return travel*load*response;
 }
 
-// Fuzz catches light at grazing angles. Anchor the weave in the cut and
-// filter the threads in the same units as the sail panels.
-fn fabric(uv: vec2f, px: vec2f, facing: f32, roughness: f32) -> f32 {
-    let rim = 1.-saturate(facing);
-    return (1.+woven(uv,px))*(1.+.32*roughness*rim*rim*rim);
-}
-
 fn bedLight(i: Model, n: vec3f, view: vec3f, glow: vec3f) -> vec3f {
     let kind = round(i.x.x);
     let wool = kind==blanket;

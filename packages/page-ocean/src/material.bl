@@ -341,6 +341,13 @@ fn woven(uv: vec2f, px: vec2f) -> f32 {
     return (.095 * warp - .08 * weft + .18 * warp * weft + .13 * fleck) * (1. - smoothstep(.006, .011, min(px.x, px.y)));
 }
 
+// Fuzz catches light at grazing angles. Anchor the weave in the cut and
+// filter the threads in the same units as the sail panels.
+fn fabric(uv: vec2f, px: vec2f, facing: f32, roughness: f32) -> f32 {
+    let rim = 1.-saturate(facing);
+    return (1.+woven(uv,px))*(1.+.32*roughness*rim*rim*rim);
+}
+
 fn sailcloth(i: Model, pixel: Footprint, n: ptr<function, vec3f>) -> Finish {
     let size = i.tint.xy;
     let pressure = saturate(i.tint.z);

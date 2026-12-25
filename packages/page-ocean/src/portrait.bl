@@ -195,7 +195,7 @@ fn dressed(i: Model, pixel: Footprint, view: vec3f, n:ptr<function,vec3f>) -> Fi
         let seam = front*stripe(abs(angle)-.117,.018,pixel.uv.x);
         f.albedo *= .84+.15*smoothstep(.02,.68,t)+slack*pleat*(1.-t);
         let metres = vec2f(.16,.52);
-        f.albedo *= 1.+woven(vec2f(angle,t)*metres,pixel.uv*metres);
+        f.albedo *= fabric(vec2f(angle,t)*metres,pixel.uv*metres,abs(dot(*n,view)),.74);
         if pattern > .5 {
             let weave = abs(fract(t*pattern)-.5)*2.;
             f.albedo *= mix(1.,.16,smoothstep(.37,.64,weave));
