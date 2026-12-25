@@ -458,7 +458,7 @@ impl Footing {
         let aloft = mode>=2 && landing.is_none_or(|s| s.progress>=0.5);
         let reach = landing.map_or(0.72,|s| {
             let across = (s.foot[1]-q.path.at[1]).abs()+0.08;
-            math::sqrt((0.79*0.79-across*across).max(0.0)).min(0.72)
+            math::sqrt((0.79*0.79-across*across).max(0.0)).min(s.lane())
         });
         let mut foot = Footing(at:q.path.at,offset:q.offset,moving:q.path.left>0,
             stair:mode==1,aloft:aloft,old:old,reach:reach,limit:limit);
