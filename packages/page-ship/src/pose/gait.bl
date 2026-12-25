@@ -30,6 +30,8 @@ fn stride(speed:f64) -> f64 {
 const TREAD_ROOM:f64 = 0.27;
 // Half a stance at its narrowest, including clearance for the boot shaft.
 const BOOT_ROOM:f64 = 0.075;
+// A planted leg may roll a little beyond the normal landing width.
+const OUTER:f64 = 0.245;
 
 // A shoulder can lean over the stringer. The boots need a common
 // centre inside it, otherwise both heels clamp to the same edge.
@@ -251,29 +253,32 @@ test trailing_boot_leaves_the_sill_before_the_ankle_reaches_the_hip {
 
 impl Gait {
     // At a sill the stance centres on deck and between the stringers
-    // can differ. Stop the closing part of the swing at the other boot.
-    // Share the correction in proportion to each heel's inward motion,
+    // can differ. The pair still shares a single stance, both when a
+    // swing closes across the other boot and when it spreads away.
+    // Share the correction in proportion to each heel's excess motion,
     // so neither has to move farther than its original travel budget.
     fn separate(mut self, feet:[Vec3;2], left:Vec3, size:f64,
         supports:[Option<Vec3>;2], soles:[[f32;3];2]) -> [Vec3;2] {
-        let missing = 2.0*BOOT_ROOM*size-(feet[0]-feet[1]).dot(left);
+        let width = (feet[0]-feet[1]).dot(left);
+        let adjust = width.clamp(2.0*BOOT_ROOM*size,2.0*OUTER*size)-width;
+        let missing = adjust.abs();
         // The previous sole positions are stored as f32. A rounding
         // difference at the limit must not cancel a landing.
         if missing<=f32::EPSILON as f64*size { return feet; }
-        let mut closing = [0.0;2];
+        let axis = left*adjust.signum();
+        let mut excess = [0.0;2];
         for i in 0..2 {
             if supports[i].is_some() && supports[i]==self.planted[i] { continue; }
             let from = Vec3::from_array(soles[i].map(|v|v as f64));
-            closing[i] = ((from-feet[i]).dot(left)*sign(i)).max(0.0);
+            excess[i] = ((from-feet[i]).dot(axis)*sign(i)).max(0.0);
         }
-        let total = closing[0]+closing[1];
+        let total = excess[0]+excess[1];
         if total<=0.0 { return feet; }
         let mut result = feet;
         for i in 0..2 {
-            if closing[i]<=0.0 { continue; }
-            let held = closing[i]*(missing/total).min(1.0);
-            // The positive side of each ankle points away from the other.
-            result[i] += left*(sign(i)*held);
+            if excess[i]<=0.0 { continue; }
+            let held = excess[i]*(missing/total).min(1.0);
+            result[i] += axis*(sign(i)*held);
             if let Some(goal) = self.planted[i].take() {
                 // Delay touchdown until there is room. Use only travel
                 // saved by the shorter swing to keep the sole in the air.
@@ -354,7 +359,7 @@ impl Gait {
             let x = d.dot(forward);
             let reach = 0.45*rig.size*q.body.proportions.legs.min(1.0);
             let inner = if center!=rig.origin { 0.09 } else if x.abs()>0.22*rig.size { 0.03 } else { 0.065 };
-            y>=inner*rig.size && y<=0.245*rig.size && x*x+y*y<=reach*reach
+            y>=inner*rig.size && y<=OUTER*rig.size && x*x+y*y<=reach*reach
         };
         // On a pivot the root may be stationary. Start a recovery swing
         // when the supporting ankle runs out of room, even at zero speed.
@@ -724,6 +729,23 @@ mod tests {
                 assert!((foot-anchor).length()<1e-7,"{start} step {tick} at {foot:?} expected {anchor:?}");
             }
         }
+    }
+
+    #[test]
+    fn two_different_stance_centres_share_one_reachable_width() {
+        let mut gait = crate::pose::gait::Gait::default();
+        let left = Vec3::new(0.0,1.0,0.0);
+        let fixed = left*0.23;
+        let start = left*(-0.24);
+        let goal = left*(-0.31);
+        let before = [Some(fixed),None];
+        gait.planted = [Some(fixed),Some(goal)];
+        let saved = [fixed,start].map(|v|v.to_array().map(|x|x as f32));
+        let [a,b] = gait.separate([fixed,goal],left,1.0,before,saved);
+        assert_eq!(a,fixed);
+        assert_eq!(gait.planted,before);
+        assert!((a-b).dot(left)<=2.0*crate::pose::gait::OUTER+1e-7);
+        assert!((b-start).length()<=(goal-start).length()+1e-7);
     }
 
     #[test]
