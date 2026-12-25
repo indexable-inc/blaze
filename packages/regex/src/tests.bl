@@ -1217,6 +1217,38 @@ fn capture_steps_resume_after_wide_characters() {
 }
 
 #[test]
+fn literal_prefixes_keep_overlapping_starts_and_group_boundaries() {
+    let a = heap().alloc();
+    for (pattern, text) in [
+        ("aba([cd]+)", "ababacdc"),
+        ("a(b)a([cd]+)", "ababacdc"),
+        ("aba(b+)", "abaababbb"),
+        ("白猫([xy]+)", "白猫白猫xy"),
+        ("^aba([cd]+)", "ababacdc"),
+        ("^aba([cd]+)", "abacd"),
+        ("aaa([ab]+)?", "aaaaaa"),
+        ("aba([xy]+)?", "aba"),
+    ] {
+        for longest in [false, true] {
+            let options = ParseOptions { longest, ..ParseOptions::DEFAULT };
+            let re = must_ok(Regex::compile_with_options(pattern, RegexLimits::SHIPPED, options, a), pattern);
+            let mut scanner = must_ok(re.scanner(true, a), "scanner");
+            // The short text uses the threads as an independent oracle.
+            let expected = must_ok(re.captures(text, usize::MAX, a), text);
+            for _ in 0..3 {
+                scanner.begin(text);
+                let found = must_ok(scanner.find_from(text, 0), text);
+                assert_eq!(span(found), span(expected.as_ref().and_then(|groups| groups.get(0))), "{pattern} in {text}");
+                for group in 0..re.capture_count() {
+                    let want = expected.as_ref().and_then(|groups| groups.get(group));
+                    assert_eq!(span(scanner.group(group)), span(want), "group {group} of {pattern} in {text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn the_longest_match_wins_in_posix() {
     let a = heap().alloc();
     let options = ParseOptions { longest: true, ..ParseOptions::DEFAULT };
