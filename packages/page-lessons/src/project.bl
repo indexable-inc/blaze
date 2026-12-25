@@ -66,11 +66,35 @@ type Change(before: Rows, count: usize, undo: usize, undone: bool, action: Optio
 #[derive(Default)]
 type Project(main: Rows, draft: Rows, changes: [Change; 16], len: usize, mode: usize, pick: u8, selected: bool, operation: Option<&'static str>)
 
+/// Quotes and their contents stay in the text colour, including an unfinished
+/// argument while editing. Use the upgrade lesson's highlighter everywhere else.
+fn code(out: &mut impl core::fmt::Write, source: &str) -> core::fmt::Result {
+    for (i, part) in source.split('"').enumerate() {
+        if i != 0 { out.write_char('"')?; }
+        if i % 2 == 0 { super::upgrade::tokens(mut *out, part, false)?; }
+        else { super::upgrade::escaped(mut *out, part)?; }
+    }
+    Ok(())
+}
+
+/// Underline the changed tokens, leaving whitespace outside the marks.
+fn edited(out: &mut impl core::fmt::Write, source: &str, changed: bool) -> core::fmt::Result {
+    if !changed { return code(mut *out, source); }
+    for (i, word) in source.split(' ').enumerate() {
+        if i != 0 { out.write_char(' ')?; }
+        if word.is_empty() { continue; }
+        out.write_str("<u>")?;
+        code(mut *out, word)?;
+        out.write_str("</u>")?;
+    }
+    Ok(())
+}
+
 fn input(out: &mut impl core::fmt::Write, query: &str) -> core::fmt::Result {
     out.write_str("<template data-target=\"#ask input\" data-attr=\"value\">")?;
     super::upgrade::escaped(mut *out, query)?;
     out.write_str("</template><template data-target=\"#ask .behind\">")?;
-    super::upgrade::tokens(mut *out, query, false)?;
+    code(mut *out, query)?;
     out.write_str("</template>")
 }
 
@@ -281,7 +305,7 @@ impl Project {
     }
 
     fn rate(self, out: &mut impl core::fmt::Write, value: &str) -> core::fmt::Result {
-        if self.draft.rate != self.main.rate { write!(out, "<u>{value}</u>") } else { out.write_str(value) }
+        edited(mut *out, value, self.draft.rate != self.main.rate)
     }
 
     fn text(self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
@@ -291,16 +315,15 @@ impl Project {
             if !s.live(i) { continue; }
             write!(out, "<span class=\"def{}\"><span class=\"q\">fn</span> ", self.dim(i))?;
             self.label(mut *out, i)?;
-            let code = match i {
+            let prefix = match i {
                 0 => "(item: Item) -> Money {\n    item.cost * item.count",
                 1 => "(sum: Money",
                 2 => "(cart: Cart) -> Money {\n    let goods = cart.items.sum(",
-                3 => "(cart: Cart) -> Text {\n    \"To pay: {",
-                4 => "(cart: Cart, card: Card) ! Declined\n    using bank: Bank\n{\n    bank.charge(card, ",
-                5 => "(cart: Cart, card: Card) ! Declined\n    using bank: Bank\n{\n    bank.give_back(card, ",
+                3 => "(cart: Cart) -> Text {\n    ",
+                4 | 5 => "(cart: Cart, card: Card) ! Declined\n    ",
                 _ => "(cart: Cart) -> bool {\n    ",
             };
-            super::upgrade::tokens(mut *out, code, false)?;
+            code(mut *out, prefix)?;
             match i {
                 0 => {}
                 1 => {
@@ -309,25 +332,37 @@ impl Project {
                         self.rate(mut *out, s.rate.text())?;
                         self.rate(mut *out, ": Percent")?;
                     }
-                    super::upgrade::tokens(mut *out, ") -> Money {\n    sum * ", false)?;
+                    code(mut *out, ") -> Money {\n    sum * ")?;
                     self.rate(mut *out, if s.rate.len == 0 { "19%" } else { s.rate.text() })?;
                 }
                 2 => {
                     self.reference(mut *out, 0)?;
-                    super::upgrade::tokens(mut *out, "(_))\n    goods + ", false)?;
+                    code(mut *out, "(_))\n    goods + ")?;
                     if s.inline_tax {
-                        out.write_str(if self.main.inline_tax { "goods * 19%" } else { "<u>goods * 19%</u>" })?;
+                        out.write_str("goods ")?;
+                        edited(mut *out, "* 19%", !self.main.inline_tax)?;
                     } else {
                         self.reference(mut *out, 1)?;
-                        out.write_str("(goods")?;
+                        code(mut *out, "(goods")?;
                         if s.rate.len != 0 { self.rate(mut *out, ", 19%")?; }
-                        out.write_char(')')?;
+                        code(mut *out, ")")?;
                     }
+                }
+                3 => {
+                    out.write_str("\"To pay: {")?;
+                    self.reference(mut *out, 2)?;
+                    out.write_str("(cart)}\"")?;
+                }
+                4 | 5 => {
+                    out.write_str(r#"<a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a>"#)?;
+                    code(mut *out, " bank: Bank\n{\n    bank.")?;
+                    code(mut *out, if i == 4 { "charge(card, " } else { "give_back(card, " })?;
+                    self.reference(mut *out, 2)?;
+                    code(mut *out, "(cart))?")?;
                 }
                 _ => {
                     self.reference(mut *out, 2)?;
-                    let end = match i { 3 => "(cart)}\"", 6 => "(cart) > 100 EUR", _ => "(cart))?" };
-                    super::upgrade::tokens(mut *out, end, false)?;
+                    code(mut *out, "(cart) > 100 EUR")?;
                 }
             }
             out.write_str("\n<span class=\"q\">}</span></span>")?;
