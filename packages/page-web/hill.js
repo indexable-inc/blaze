@@ -1,5 +1,5 @@
 // Browser adapter for page-hill. The caller updates the controls and supplies frame times in seconds.
-import {device} from './device.js';
+import {device, unavailable} from './device.js';
 
 export async function mountHill(root, url, report) {
   const find = selector => root.querySelector(selector);
@@ -27,27 +27,17 @@ export async function mountHill(root, url, report) {
     if (el.textContent !== value) el.textContent = value;
   }
 
-  function part(id) {
-    const ptr = w.shader(id);
-    if (!ptr) throw Error('The hillside shader did not fit.');
-    return text(ptr,w.bytes(id));
-  }
   let paint;
   async function bind() {
     try {
       const gpu = await device();
-      paint = await webgpu(canvas,gpu,w,part(11));
+      const ptr = w.shader();
+      if (!ptr) throw Error('The hillside shader did not fit.');
+      paint = await webgpu(canvas,gpu,w,text(ptr,w.length()));
       gpu.lost.then(() => { paint = null; return bind(); });
     } catch (error) {
-      if (error.name === 'GPUPipelineError') console.warn('Hillside pipeline unavailable.',error);
-      const gl = canvas.getContext('webgl2', {alpha: true, premultipliedAlpha: true, antialias: true, powerPreference: 'high-performance'});
-      if (!gl || !gl.getExtension('EXT_color_buffer_float')) {
-        label(says, 2);
-        return;
-      }
-      paint = webgl(gl,w,part);
-      canvas.addEventListener('webglcontextlost', event => { event.preventDefault(); paint = null; });
-      canvas.addEventListener('webglcontextrestored', () => { paint = webgl(gl,w,part); });
+      unavailable(canvas,error);
+      says.hidden = true;
     }
   }
   await bind();
@@ -58,89 +48,16 @@ export async function mountHill(root, url, report) {
     label(slope, 0);
     if (!paint) return;
     label(says, 1);
-    const data = new Float32Array(w.memory.buffer,p,25);
+    const data = new Float32Array(w.memory.buffer,p,23);
     if (canvas.width !== data[16]) canvas.width = data[16];
     if (canvas.height !== data[17]) canvas.height = data[17];
     const start = performance.now(), cpu = w.simulate();
     if (cpu) w.budget(performance.now()-start);
-    paint(data,cpu ? new Float32Array(w.memory.buffer,cpu,data[22]*4) : null);
+    paint(data,cpu ? new Float32Array(w.memory.buffer,cpu,data[21]*4) : null);
   };
 }
 
-function webgl(gl,w,part) {
-  const common = part(0);
-  function program(id) {
-    const p = gl.createProgram();
-    for (const [type, source] of [[gl.VERTEX_SHADER, part(id)], [gl.FRAGMENT_SHADER, part(id + 1)]]) {
-      const shader = gl.createShader(type);
-      gl.shaderSource(shader, common + source);
-      gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
-      gl.attachShader(p, shader);
-      gl.deleteShader(shader);
-    }
-    gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
-    const uniforms = ['wave', 'camera', 'clockData', 'pour'].map(name => gl.getUniformLocation(p, name));
-    const start = gl.getUniformLocation(p, 'start');
-    return (data, initial = false) => {
-      gl.useProgram(p);
-      uniforms.forEach((loc, i) => { if (loc) gl.uniform4fv(loc, data, i * 4, 4); });
-      if (start) gl.uniform1i(start, +initial);
-    };
-  }
-  const advance = program(1), shadow = program(3), surface = program(5), sides = program(7), points = program(9);
-  const width = w.begin_textures();
-  function target() {
-    const texture = gl.createTexture(), buffer = gl.createFramebuffer();
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, width, width);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, buffer);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw Error('Cannot allocate the grain texture.');
-    return {texture, buffer};
-  }
-  let current = target(), next = target();
-  return (uniforms,data) => {
-    const [x,y,step,plane,top,walls,count,rows,initial] = uniforms.subarray(16);
-    gl.disable(gl.BLEND);
-    gl.disable(gl.DEPTH_TEST);
-    gl.bindTexture(gl.TEXTURE_2D, current.texture);
-    if (data) {
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, rows, gl.RGBA, gl.FLOAT,data);
-    } else {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, next.buffer);
-      gl.viewport(0, 0, width, width);
-      advance(uniforms, initial);
-      gl.drawArrays(gl.TRIANGLES, 0, step);
-      [current, next] = [next, current];
-      gl.bindTexture(gl.TEXTURE_2D, current.texture);
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, x, y);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    shadow(uniforms);
-    gl.drawArrays(gl.TRIANGLES, 0, plane);
-    gl.disable(gl.BLEND);
-    gl.enable(gl.DEPTH_TEST);
-    surface(uniforms);
-    gl.drawArrays(gl.TRIANGLES, 0, top);
-    sides(uniforms);
-    gl.drawArrays(gl.TRIANGLES, 0, walls);
-    gl.enable(gl.BLEND);
-    gl.depthMask(false);
-    points(uniforms);
-    gl.drawArrays(gl.POINTS, 0, count);
-    gl.depthMask(true);
-  };
-}
-
-// Compile before claiming the canvas, leaving WebGL available on a missing
-// capability. Compute and render use the same buffer in separate passes.
+// Compute and render use the same grain buffer in separate passes.
 async function webgpu(canvas,gpu,w,code) {
   const module = gpu.createShaderModule({code});
   const format = navigator.gpu.getPreferredCanvasFormat(), depth = 'depth24plus', samples = 4;
@@ -160,9 +77,9 @@ async function webgpu(canvas,gpu,w,code) {
     render('plane','shadow',true,'triangle-list','always'), render('grid','ground'), render('edge','wall'),
     render('point','orange',true,'point-list'), render('square','orange',true)
   ]);
-  const frame = gpu.createBuffer({size:112,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
-  const width = w.begin_textures(), groups = w.workgroups();
-  const grains = gpu.createBuffer({size:width*width*16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
+  const frame = gpu.createBuffer({size:96,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+  const count = w.begin_grains(), groups = w.workgroups();
+  const grains = gpu.createBuffer({size:count*16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
   function bind(pipeline,binding) {
     const entries = [{binding:0,resource:{buffer:frame}}];
     if (binding) entries.push({binding,resource:{buffer:grains}});
@@ -202,11 +119,11 @@ async function webgpu(canvas,gpu,w,code) {
         clearValue:[0,0,0,0],loadOp:'clear',storeOp:'discard'}],
       depthStencilAttachment:{view:z.createView(),depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'discard'}
     });
-    shadow(pass,data[19]);
-    surface(pass,data[20]);
-    sides(pass,data[21]);
+    shadow(pass,data[18]);
+    surface(pass,data[19]);
+    sides(pass,data[20]);
     const vertices = w.grain_vertices();
-    (vertices===1 ? points : squares)(pass,data[22]*vertices);
+    (vertices===1 ? points : squares)(pass,data[21]*vertices);
     pass.end();
     gpu.queue.submit([encoder.finish()]);
   };

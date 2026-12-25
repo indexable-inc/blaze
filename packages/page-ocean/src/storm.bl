@@ -11,8 +11,12 @@ type Surface(
 
 impl Surface {
     fn resolution(self) -> [u32; 2] {
+        self.scaled(self.density.min(1.6))
+    }
+
+    fn scaled(self, density: f64) -> [u32; 2] {
         let limit = self.limit.max(1) as f64 / self.width.max(self.height).max(1) as f64;
-        let scale = self.density.min(1.6).min(limit);
+        let scale = density.min(limit);
         let pixels = |n: u32| math::round(n as f64 * scale).max(1.0) as u32;
         [pixels(self.width), pixels(self.height)]
     }
@@ -29,7 +33,8 @@ impl Surface {
 
     fn draw(self, out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind: u32, crew: u32,
         steer: f64, flash: f64, aboard: bool, mask: u32, print: Option<usize>) -> core::fmt::Result {
-        let [w,h] = self.resolution();
+        // The small live portrait is downsampled to keep fine lines visible.
+        let [w,h] = if print.is_some() { self.scaled(2.0) } else { self.resolution() };
         let display = self.dark as u32 | (self.still as u32) << 1;
         frame(mut *out, mut *ship, t, wind, crew, steer, flash, w as f64, h as f64, display,
             self.parallax(), self.mouse(), aboard, mask, print)
@@ -74,7 +79,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let pose = ship.pose;
     let gale = ship.gale();
     let seconds = if mask & 4 == 0 { dt } else { 0.0 };
-    let mut turn = ((steer-ship.heading).abs()+ship.rate.abs()*0.6)
+    let mut turn = ship.turn_demand(steer)
         .max(ship.watch.turn*math::exp(-seconds/5.0));
     if turn < 0.05 { turn = 0.0; }
     if !repeated || ship.watch.n != crew as usize || ship.watch.wind != wind {
@@ -84,9 +89,10 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let roll = ship.roll.x;
     let (sp,cp) = math::sin_cos(pitch);
     let (sr,cr) = math::sin_cos(roll);
-    let wheel = (steer-ship.heading)*2.6+ship.rate*2.0-sin((ship.seconds+46.3)*0.7)*0.12*(1.0+gale);
-    ship.wheel += (wheel-ship.wheel)*physics::response(5.0,seconds);
-    ship.deck.actors.update(ship.watch,seconds,ship.wheel,[sp,cp*sr,cp*cr],1.32-0.32*saved.2);
+    let scale = if print.is_some_and(|i| i>0) { 1.0 } else { 1.32-0.32*ship.board };
+    let selected = print.unwrap_or(ship.deck.selected);
+    ship.deck.actors.focus = if selected==0 { 1 } else { selected-1 };
+    ship.deck.actors.update(ship.watch,seconds,ship.wheel,[sp,cp*sr,cp*cr],scale);
     if let Some(index) = print {
         (ship.pan,ship.tilt,ship.board) = saved;
         if index > 0 {
@@ -113,12 +119,11 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let ox = ship.east;
     let oy = ship.north;
     let speed = ship.speed;
-    let heading = crate::voyage::COURSE + ship.heading;
-    let ca = cos(heading);
-    let sa = sin(heading);
-    let body = [ca*cp,sa*cp,sp,-sa*cr-sp*ca*sr,ca*cr-sp*sa*sr,cp*sr,
-        -sp*ca*cr+sa*sr,-sp*sa*cr-ca*sr,cp*cr];
-    let hull = [body[0],body[3],body[6],body[1],body[4],body[7],body[2],body[5],body[8]];
+    let axes = ship.axes();
+    let hull = axes.rows.as_flattened();
+    let columns = axes.transpose();
+    let [a,b,c] = columns.rows;
+    let body = [a[0],a[1],a[2],b[0],b[1],b[2],c[0],c[1],c[2]];
     let sun = unit(0.36,0.92,0.15);
     let a = unit(-sun[1],sun[0],0.0);
     let b = cross(sun,a);
@@ -138,17 +143,25 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let over = if close > 0.0 { 0.42*(1.0-close*5.0).max(0.0) } else { 9.0 };
     let aim = if photo { ship.mark } else { ship.aim };
     let up = ramp(6.0,11.0,aim[2]);
-    let angle = -0.95 + up*0.42 + pan*2.2;
-    let distance = if photo { 10.5 } else { 10.5 - up*0.3 };
+    // Frame the subject in hull space so that a change of course cannot
+    // put the camera behind the helm. Keep the horizon level in world space.
+    let angle = -0.91 + up*0.42 + pan*1.1;
+    let distance = if photo { 5.75 } else { 6.4 };
     let blend = |a: f64,b: f64| if print == Some(0) { a } else { a+(b-a)*close };
-    let x = aim[0]*body[0]+aim[1]*body[3]+aim[2]*body[6];
-    let y = aim[0]*body[1]+aim[1]*body[4]+aim[2]*body[7];
-    let z = aim[0]*body[2]+aim[1]*body[5]+aim[2]*body[8]+lift;
-    let eye = [blend(side-88.0*sin(az),x+cos(angle)*distance),
-        blend(-88.0*cos(az),y+sin(angle)*distance),
-        blend((high*0.62+5.4).max(7.5)-tilt*3.0,(z+3.7-up*1.9).max(high+2.5))];
+    let tall = blend(tall,if photo { 0.155 } else { 0.19*(1.1/aspect).max(1.0) });
+    let local = |x: f64,y: f64,z: f64| {
+        let (a,b,c) = (aim[0]+x,aim[1]+y,aim[2]+z);
+        [a*body[0]+b*body[3]+c*body[6],a*body[1]+b*body[4]+c*body[7],
+            a*body[2]+b*body[5]+c*body[8]+lift]
+    };
+    let [x,y,z] = local(cos(angle)*distance,sin(angle)*distance,2.18-up*1.25);
+    // Orbit on approach, clearing the intervening mast before descending.
+    let arc = if photo { 0.0 } else { 19.0*close*(1.0-close) };
+    let eye = [blend(side-88.0*sin(az),x)+arc,blend(-88.0*cos(az),y),
+        blend((high*0.62+5.4).max(7.5)-tilt*3.0,z)];
+    let [x,y,z] = local(0.0,0.0,if photo { 1.43 } else { 1.24 });
     let to = [blend(side+sin(az)*10.0,x),blend(0.0,y),
-        if photo { blend(16.0+lift*0.45,z+1.25) } else { blend(15.2+lift*0.45,z+0.9) }];
+        blend((if photo { 16.0 } else { 15.2 })+lift*0.45,z)];
     let f = unit(to[0]-eye[0],to[1]-eye[1],to[2]-eye[2]);
     let q = unit(f[1],-f[0],0.0);
     let up = cross(q,f);
@@ -159,10 +172,12 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
             hot = [p.first,p.end];
         }
     }
-    let set = ship.watch.set;
+    let still = display & 2 != 0;
+    let trim = ship.trim(dt,still);
+    let set = if still { page_ship::sails(0.0,wind as f32).map(|x| x as f64) } else { ship.watch.set };
     let grid = if w < 800.0 { [300,186] } else { [620,384] };
     let strip = (2*grid[0]+4)*grid[1];
-    let by = [ca*speed*dt,sa*speed*dt];
+    let by = ship.displacement(dt);
     let [x,y] = ship.origin;
     let off = [x/397.0,y/397.0,x/61.0,y/61.0,x/9.7,y/9.7];
     write!(out, r#"{{"eye":{:?},"F":{:?},"Q":{:?},"U":{:?},"S":{:?},"#,eye,f,q,up,sun)?;
@@ -174,6 +189,11 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     write!(out, r#""gale":{},"blow":{},"bolt":[{},0.3,47,{}],"#,gale,gale,ship.deck.bolt,flash)?;
     write!(out, r#""highlight":{:?},"panel":{},"#,hot,(!photo && ship.deck.pending(t)) as u32)?;
     write!(out, r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,speed,(speed/7.0).min(1.0),ox,oy,by,off)?;
+    write!(out, r#""trim":{:?},"#,trim.as_flattened())?;
+    ship.cable(mut *out,still)?;
+    write!(out,r#""flow":{:?},"strain":[{},{},{},{}],"#,ship.rig.air.as_flattened(),
+        ship.flex.x,ship.flex.v,ship.side_load,ship.mooring.pull)?;
+    write!(out,r#""footprints":{},"#,if close>0.25 { 6 } else { 0 })?;
     ship.spray(mut out,gale,dt > 0.0)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
 }

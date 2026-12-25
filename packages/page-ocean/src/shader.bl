@@ -1,0 +1,76 @@
+//! The GPU package compiles the two full-screen vertices. All fragments read
+//! the same frame layout, including the two views of the crew and their shadows.
+pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    gpu::fullscreen::emit_views(mut *out)?;
+    gpu::coverage::emit_wgsl(mut *out)?;
+    crate::portrait::emit(mut *out)?;
+    crate::rope::wgsl(mut *out)?;
+    crate::anchor::wgsl(mut *out)?;
+    writeln!(out,"const SOLID: u32 = {}u;",page_ship::SOLID)?;
+    out.write_str("const soundings = array<vec2f,11>(")?;
+    for [x,y] in crate::voyage::SITES { write!(out,"vec2f({x},{y}),")?; }
+    out.write_str("vec2f(17,0));\n")?;
+    for source in [COMMON,crate::sky::SOURCE,crate::rig::SOURCE,crate::portrait::SOURCE,crate::material::SOURCE,
+        crate::spectrum::SOURCE,crate::water::SOURCE,crate::spray::SOURCE] {
+        out.write_str(source)?;
+    }
+    Ok(())
+}
+
+const COMMON: &str = r#"
+struct Frame {
+  eye: vec3f, A: f32,
+  F: vec3f, T: f32,
+  Q: vec3f, flash: f32,
+  U: vec3f, gale: f32,
+  S: vec3f, time: f32,
+  view: vec2f, grid: vec2f,
+  body: mat3x3f, hull: mat3x3f, light: mat3x3f,
+  lift: f32, over: f32, night: f32, wind: f32,
+  lean: vec2f, highlight: vec2f,
+  dt: f32, high: f32, speed: f32, went: f32,
+  blow: f32, helm: f32, close: f32, dir: f32,
+  bolt: vec4f, run: vec2f, by: vec2f,
+  size: vec3f, chop: f32, cut: vec4f,
+  stage: f32, flat_: f32, layer: f32, part: f32,
+  off: array<vec4f,3>, spray: array<vec4f,24>,
+  sails: array<vec4f,3>, trim: array<vec4f,11>,
+  scope: vec4f, cable: vec4f,
+  strain: vec4f, flow: array<vec4f,11>,
+}
+@group(0) @binding(0) var<uniform> u: Frame;
+struct Quad {
+  @builtin(position) pos: vec4f,
+  @location(0) v: vec2f,
+}
+struct Model {
+  @builtin(position) pos: vec4f,
+  @location(0) w: vec3f,
+  @location(1) n: vec3f,
+  @location(2) l: vec3f,
+  @location(3) tint: vec3f,
+  @location(4) x: vec2f,
+  @location(5) m: f32,
+  @location(6) furl: f32,
+}
+fn far(f: f32) -> f32 { return 3000.0 / 2996.0 * (1.0 - 4.0 / f); }
+fn ship(p: vec3f) -> vec3f { return u.hull * (p - vec3f(0,0,u.lift)); }
+fn bed(q: vec2f) -> f32 { return u.lift - (u.hull[0].z*q.x + u.hull[1].z*q.y)/u.hull[2].z; }
+fn wide(x: f32) -> f32 {
+  if x > 2.0 { return 4.4 * (1.0 - pow(saturate((x-2.0)/17.5), 2.2)); }
+  return 4.4 * (1.0 - 0.18 * pow(saturate((2.0-x)/21.0), 2.0));
+}
+fn inside(l: vec2f) -> f32 {
+  return 1.0 - smoothstep(0.85,1.25,max(abs(l.y)/max(wide(l.x),0.05),abs(l.x+0.2)/19.4));
+}
+
+const quadCorners = array<vec2f, 6>(
+    vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1),
+    vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1)
+);
+@fragment fn veil() -> @location(0) vec4f { return vec4f(1,0,0,1); }
+@group(0) @binding(18) var mipImage: texture_2d<f32>;
+@fragment fn mip(q: Quad) -> @location(0) vec4f {
+  return textureSampleLevel(mipImage, smoothSampler, q.v, 0.0);
+}
+"#;

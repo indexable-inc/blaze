@@ -1,0 +1,83 @@
+//! Filter procedural detail in material coordinates on the CPU and GPU.
+//! Pass the width of one pixel before folding or wrapping the coordinate.
+
+/// Box-filter a stripe centred at zero. The distance may be signed.
+#[gpu::helper]
+pub fn stripe(d: f32, radius: f32, pixel: f32) -> f32 {
+    let half_pixel: f32 = (0.5 * pixel).max(0.00001);
+    let overlap: f32 = half_pixel.min(d + radius) - (-half_pixel).max(d - radius);
+    return (overlap / (2.0 * half_pixel)).clamp(0.0, 1.0);
+}
+
+#[gpu::helper]
+fn stripe_area(x: f32, width: f32) -> f32 {
+    let count: f32 = x.floor();
+    return count * width + (x - count).min(width);
+}
+
+/// Stripes centred at every integer. Subtract two integrals so that a
+/// pixel spanning many stripes converges to the fraction they cover.
+#[gpu::helper]
+pub fn repeating_stripe(x: f32, radius: f32, pixel: f32) -> f32 {
+    let width: f32 = (2.0 * radius).clamp(0.0, 1.0);
+    let size: f32 = pixel.max(0.0001);
+    let lo: f32 = x - x.floor() + 0.5 * (width - size);
+    let area: f32 = stripe_area(lo + size, width) - stripe_area(lo, width);
+    return (area / size).clamp(0.0, 1.0);
+}
+
+/// Approximate the pixel coverage of a disc from its radial distance.
+/// Limit unresolved dots by their area to avoid sparkling as they recede.
+#[gpu::helper]
+pub fn disc_coverage(distance: f32, radius: f32, pixel: f32) -> f32 {
+    let size: f32 = pixel.max(0.00001);
+    let r: f32 = radius.max(0.0) / size;
+    let edge: f32 = (0.5 + r - distance / size).clamp(0.0, 1.0);
+    return edge.min(3.14159265 * r * r);
+}
+
+/// Unit-height radial bump with zero slope at the rim. Pass coordinates
+/// scaled by the two radii to shape an elliptical patch.
+#[gpu::helper]
+pub fn mound(x:f32, y:f32) -> f32 {
+    let k:f32 = (1.0-x*x-y*y).max(0.0);
+    return k*k;
+}
+
+/// Append the coverage functions without introducing resource bindings.
+pub fn emit_wgsl(out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+    let module = gpu::emit::ShaderModule {
+        structs: &[],
+        helpers: &[stripe::IR, stripe_area::IR, repeating_stripe::IR, disc_coverage::IR, mound::IR],
+        entries: &[],
+    };
+    gpu::emit::emit_wgsl_pipeline(&module, out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn coverage_survives_changes_of_scale() {
+        assert_eq!(super::stripe(0.0, 0.25, 1.0), 0.5);
+        assert_eq!(super::stripe(-0.25, 0.25, 0.25), 0.5);
+        assert_eq!(super::repeating_stripe(-1.0, 0.125, 0.125), 1.0);
+        assert_eq!(super::repeating_stripe(0.5, 0.125, 0.125), 0.0);
+        for x in [-12.75, -0.5, 0.0, 0.125, 14.875] {
+            for size in [1.0, 2.0, 8.0, 64.0] {
+                assert_eq!(super::repeating_stripe(x, 0.125, size), 0.25);
+            }
+        }
+        assert_eq!(super::disc_coverage(0.5, 0.5, 0.125), 0.5);
+        assert!(super::disc_coverage(0.0, 0.05, 1.0) < 0.008);
+    }
+
+    #[test]
+    fn coverage_needs_no_textures() {
+        let mut out = gpu::emit::StackWriter::<4096>::new();
+        super::emit_wgsl(&mut out).unwrap();
+        let code = out.as_str();
+        assert!(code.contains("fn repeating_stripe("));
+        assert!(code.contains("fn disc_coverage("));
+        assert!(!code.contains("@binding"));
+    }
+}
