@@ -19,14 +19,16 @@ const NONE = ssa.NONE;
 const ArrayList = std.ArrayList;
 const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
 const mem = std.mem;
+const heap = std.heap;
 
 const Loop = struct {
     header: Block,
     /// The one edge into the loop starts here, and the one back.
     pre: Block,
     latch: Block,
-    /// In an order in which each comes after the blocks that dominate it. The pads of its calls come last: the unwinder
-    /// goes to a pad from one call only, so each copy of a call has a copy of its pad.
+    /// In reverse postorder, so each comes after all blocks of the loop that lead to it. Only the edges back to the
+    /// header, and to a latch from the one body of an inner loop, go the other way. The pads of its calls come last:
+    /// the unwinder goes to a pad from one call only, so each copy of a call has a copy of its pad.
     blocks: []const Block,
     turns: []const Turn,
 };
@@ -44,7 +46,7 @@ pub fn run(a: A, f: *F, module: ?*const ssa.Module, scratch: A) !bool {
     if (f.blocks.items.len < 2 or f.insts.len > cost.flow_insts) return false;
     // A function without a phi of two ways has no counter.
     if (mem.findScalar(ssa.Op, f.insts.items(.op), .phi) == null) return false;
-    var arena = std.heap.ArenaAllocator.init(scratch);
+    var arena = heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const s = arena.allocator();
     const tree = try ssa.computeDominators(s, f);
@@ -99,8 +101,10 @@ fn match(s: A, f: *const F, module: ?*const ssa.Module, tree: *const ssa.DomInfo
     while (next < blocks.items.len) : (next += 1) {
         for (f.predsOf(blocks.items[next])) |b| {
             if (tree.rpo_num[b] == NONE or !tree.dominates(h, b)) return null;
-            // An edge back to a block other than the header is a loop inside of this one.
-            if (tree.dominates(blocks.items[next], b)) {
+            // An edge back to a block other than the header closes a ring inside of this loop. The rehearsal goes over
+            // the blocks once, in reverse postorder, so it finds such an edge closed, whether control takes it or not.
+            // A ring with two entries has no block that dominates the others, so dominance does not tell.
+            if (tree.rpo_num[b] >= tree.rpo_num[blocks.items[next]]) {
                 // A final inner test can go round its one body or start the next outer turn.
                 // Keep both edges. A value carried by the inner loop is never a constant of this turn.
                 if (blocks.items[next] != latch or nested or b == latch or f.predsOf(latch).len != 2 or
@@ -518,7 +522,7 @@ fn relocated(a: A, f: *F, i: usize, x: *ssa.Inst, map: []const Id, to: []const B
 test "extra turns need an indexed local that becomes a known field" {
     const t = std.testing;
     for ([_]bool{ true, false }) |fixed| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "local", &.{ .u64, .u64 }, .u64);
@@ -558,7 +562,7 @@ test "extra turns need an indexed local that becomes a known field" {
 
 test "the outer counter fixes the start of each inner loop" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "pairs", &.{.u64}, .u64);
@@ -604,6 +608,52 @@ test "the outer counter fixes the start of each inner loop" {
     try ssa.validateFunc(a, &f, null);
     try t.expectEqual(want, try (try interp.run(&f, &args)).bits());
     try t.expectEqual(null, mem.findScalar(ssa.Op, f.insts.items(.op), .phi));
+}
+
+test "a ring with two entries inside of a loop still takes all of its rounds" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "ring", &.{.u64}, .u64);
+    const entry = try b.createBlock();
+    const outer = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const latch = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const which = try b.param(0);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(2, entry, zero);
+    try b.jump(outer);
+    b.switchToBlock(outer);
+    try b.writeVar(1, outer, zero);
+    try b.branch(which, left, right);
+    b.switchToBlock(left);
+    try b.writeVar(2, left, try b.add(try b.readVar(2, left), try b.constU64(10)));
+    try b.jump(right);
+    b.switchToBlock(right);
+    const round = try b.add(try b.readVar(1, right), one);
+    try b.writeVar(1, right, round);
+    try b.writeVar(2, right, try b.add(try b.readVar(2, right), round));
+    try b.branch(try b.cmp(.cmp_ult, round, try b.constU64(3)), left, latch);
+    b.switchToBlock(latch);
+    const turn = try b.add(try b.readVar(0, latch), one);
+    try b.writeVar(0, latch, turn);
+    try b.branch(try b.cmp(.cmp_ult, turn, try b.constU64(2)), outer, exit);
+    b.switchToBlock(exit);
+    try b.ret(try b.readVar(2, exit));
+    var f = try b.finish();
+    _ = try run(a, &f, null, a);
+    try ssa.validateFunc(a, &f, null);
+    const m: ssa.Module = .{};
+    var interp = ssa.Interp.init(a, &m, .{});
+    // Each turn adds 1, 2 and 3, and 10 for each time on the left.
+    try t.expectEqual(2 * (6 + 20), try (try interp.run(&f, &.{.{ .word = 0 }})).bits());
+    try t.expectEqual(2 * (6 + 30), try (try interp.run(&f, &.{.{ .word = 1 }})).bits());
 }
 
 test "digits that a loop writes from the last to the first need no loop" {
