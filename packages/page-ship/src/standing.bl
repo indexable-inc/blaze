@@ -1,0 +1,49 @@
+//! Shroud anchors on the cap rail. Locate the actual swept edge of the
+//! hull rather than projecting the bows and taffrail onto a straight line.
+use math::Vec3;
+use crate::gunnery::point;
+
+const FANS: [usize;3] = [0,260,560];
+const RAIL: usize = 11700;
+const BAYS: usize = 150;
+
+fn gunwale(x:f64, port:bool) -> Vec3 {
+    let mut start = 0;
+    let mut end = BAYS;
+    while end-start>1 {
+        let mid = (start+end)/2;
+        if point(RAIL+6*mid).x<=x { start=mid; } else { end=mid; }
+    }
+    let a = point(RAIL+6*start+2);
+    let b = point(RAIL+6*start+4);
+    let p = a+(b-a)*((x-a.x)/(b.x-a.x));
+    if port { p } else { Vec3::new(x,-p.y,p.z) }
+}
+
+/// Bottom deadeye centre in metres. Masts 0 to 2 run from fore to mizzen.
+/// Each fan has six lines in order from the bow. Port is positive y.
+pub fn foot(mast:usize,port:bool,line:usize) -> Option<Vec3> {
+    if line>=6 { return None; }
+    let i = crate::SOLID as usize+*FANS.get(mast)?+line*2;
+    let p = point(i);
+    let tip = point(i+1);
+    let x = if port { tip.x+0.50*(p.x-tip.x)-0.47*(p.y-tip.y) } else { p.x };
+    Some(gunwale(x,port)+Vec3::new(0.0,if port { 0.125 } else { -0.125 },0.03))
+}
+
+#[test]
+fn each_shroud_meets_the_rail_on_its_own_side() {
+    assert!(foot(3,true,0).is_none() && foot(0,false,6).is_none());
+    for mast in 0..3 {
+        for port in [false,true] {
+            let mut previous = 20.0;
+            for line in 0..6 {
+                let p = foot(mast,port,line).unwrap();
+                assert!(p.x<previous-0.36 && p.y.is_sign_positive()==port);
+                assert!(p.y.abs()>2.8 && p.y.abs()<4.7);
+                assert!(p.z>3.2 && p.z<6.0);
+                previous=p.x;
+            }
+        }
+    }
+}
