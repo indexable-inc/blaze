@@ -510,17 +510,18 @@ test both_shoe_layers_follow_the_solved_ankle_at_every_scale {
                     n += 1;
                 }
             });
-            assert_eq!(n,if detail { 4 } else { 2 });
+            assert_eq!(n,if detail { 2*crate::SHOE.len() } else { 2 });
             assert!(solved.feet[1].x<pose.feet[1].x*scale);
-            for (i,p) in actual[..n].iter().enumerate() {
-                let layer = crate::SHOE[i/2];
-                let ankle = solved.feet[i%2]+UP*(crate::ANKLE*scale);
-                assert!((p.a-ankle-layer.a*scale).length()<1e-12);
-                assert!((p.b-ankle-layer.b*scale).length()<1e-12);
-                assert!((p.r-layer.r*scale).abs()+(p.s-layer.s*scale).abs()<1e-12);
-                assert_eq!(p.side,layer.side);
-                assert_eq!(p.flat,layer.flat);
-                assert_eq!(p.color,layer.color);
+            for (pair,layer) in actual[..n].chunks_exact(2).zip(crate::SHOE) {
+                for (p,foot) in pair.iter().zip(solved.feet) {
+                    let ankle = foot+UP*(crate::ANKLE*scale);
+                    assert!((p.a-ankle-layer.a*scale).length()<1e-12);
+                    assert!((p.b-ankle-layer.b*scale).length()<1e-12);
+                    assert!((p.r-layer.r*scale).abs()+(p.s-layer.s*scale).abs()<1e-12);
+                    assert_eq!(p.side,layer.side);
+                    assert_eq!(p.flat,layer.flat);
+                    assert_eq!(p.color,layer.color);
+                }
             }
         }
     }
