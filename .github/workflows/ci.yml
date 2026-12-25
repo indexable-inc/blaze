@@ -145,7 +145,7 @@ jobs:
             compiler/.zig-cache/h
             compiler/.zig-cache/o/*/*
             !compiler/.zig-cache/o/*/*_zcu.o
-          key: mac-suite-v1-${{ matrix.runner }}-${{ hashFiles('.github/actions/zig/action.yml', 'compiler/src/**', 'compiler/*.zig', 'compiler/*.zon', 'compiler/library.patch', 'project.bl', 'packages/*/package.bl', 'packages/session/src/**', 'packages/rows/src/**', 'packages/channel/src/**', 'packages/view/src/**') }}
+          key: mac-suite-stripped-v2-${{ matrix.runner }}-${{ hashFiles('.github/actions/zig/action.yml', 'compiler/src/**', 'compiler/*.zig', 'compiler/*.zon', 'compiler/library.patch', 'project.bl', 'packages/*/package.bl', 'packages/session/src/**', 'packages/rows/src/**', 'packages/channel/src/**', 'packages/view/src/**') }}
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64' && matrix.part == 'tools'
       # LLVM takes 13 GB there for the tests alone, and what does not fit stops the whole machine.
@@ -153,6 +153,7 @@ jobs:
         if: matrix.system == 'linux-arm64'
       # Each Linux integration test builds std with two compiler threads on a four-core runner.
       - env:
+          PART: ${{ matrix.part }}
           SHARD: ${{ matrix.shard }}
           BLAZE_TEST_TIMES: '1'
         run: |
@@ -164,7 +165,20 @@ jobs:
           fi
           # Zig expects its scratch directory to exist when restoring a local cache.
           if [[ -d .zig-cache ]]; then mkdir -p .zig-cache/tmp; fi
-          zig build test-${{ matrix.part }} --summary all ${SHARD:+"-Dshard=$SHARD"}
+          args=("test-$PART" --summary all)
+          if [[ -n "$SHARD" ]]; then args+=("-Dshard=$SHARD"); fi
+          # Linking the Mac debug info almost doubles a cold build. Keep Debug
+          # checks and replay failures with symbols and the original seed.
+          if [[ "$RUNNER_OS" == macOS && "$PART" == suite && -n "$SHARD" ]]; then
+            zig build "${args[@]}" -Dstrip=true || {
+              first_status=$?
+              echo "Repeating shard $SHARD with debug information for diagnostics."
+              zig build "${args[@]}" || true
+              exit "$first_status"
+            }
+          else
+            zig build "${args[@]}"
+          fi
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: startsWith(matrix.shard, '1/') && steps.suite-cache.outputs.cache-primary-key != '' && steps.suite-cache.outputs.cache-hit != 'true'
         with:

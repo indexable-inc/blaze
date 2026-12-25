@@ -3347,6 +3347,7 @@ test "rust.check a program that uses std runs" {
         \\        }
         \\        println!("vpaddlq_u8 {}", sums[0]);
         \\    }
+        \\    utf8_boundaries();
         \\    std::process::exit(37);
         \\}
         \\#[cfg(panic = "unwind")] fn panics() {
@@ -3356,6 +3357,29 @@ test "rust.check a program that uses std runs" {
         \\    println!("{:?}", e.downcast_ref::<String>());
         \\    let again = std::panic::catch_unwind(|| { let _l = Loud("outer"); let e = std::panic::catch_unwind(|| panic!("in")).unwrap_err(); std::panic::resume_unwind(e) });
         \\    println!("{:?}", again.unwrap_err().downcast_ref::<&str>());
+        \\}
+        \\fn utf8_boundaries() {
+        \\    let mut bytes = "𐍈".repeat(1024).into_bytes();
+        \\    assert!(std::str::from_utf8(&bytes).is_ok());
+        \\    // The first malformed character wins even if a later group is also bad.
+        \\    bytes[4095] = b'x';
+        \\    for index in [15, 63, 511, 512, 575, 576, 1023, 2559, 2560, 4094] {
+        \\        let save = bytes[index];
+        \\        bytes[index] = 0xff;
+        \\        let error = std::str::from_utf8(&bytes).unwrap_err();
+        \\        assert_eq!(error.valid_up_to(), index & !3);
+        \\        assert_eq!(error.error_len(), Some((index % 4).max(1)));
+        \\        bytes[index] = save;
+        \\    }
+        \\    assert_eq!(std::str::from_utf8(&bytes[..4095]).unwrap_err().error_len(), None);
+        \\    bytes.fill(b'a');
+        \\    for len in 1..=3 {
+        \\        bytes[64 - len..64].copy_from_slice(&"𐍈".as_bytes()[..len]);
+        \\        let error = std::str::from_utf8(&bytes).unwrap_err();
+        \\        assert_eq!(error.valid_up_to(), 64 - len);
+        \\        assert_eq!(error.error_len(), Some(len));
+        \\        bytes[..64].fill(b'a');
+        \\    }
         \\}
         \\fn shortest_decimals() {
         \\    // Only the middle value can stop at the first scaled integral digit.
@@ -3386,8 +3410,8 @@ test "rust.check a program that uses std runs" {
     try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n" ++
         // A Windows target has no unwinding yet.
         (if (builtin.os.tag == .windows) "" else "panic at line 6\ndrop deep\ndrop deep\ndrop deep\ntrue\n" ++
-            "panic at line 38\ndrop thread\nSome(\"told 3\")\n" ++
-            "panic at line 40\ndrop outer\nSome(\"in\")\n") ++ neon, got.stdout);
+            "panic at line 39\ndrop thread\nSome(\"told 3\")\n" ++
+            "panic at line 41\ndrop outer\nSome(\"in\")\n") ++ neon, got.stdout);
     try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
     // Scripts ask about this machine, by its name or without one. What they ask is like the question of anyhow.
     var live: @import("scripts.zig").Live = undefined;
