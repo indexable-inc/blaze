@@ -1,0 +1,68 @@
+use crate::*;
+
+fn fixture<'a>() -> Result<ecs::guarded::GuardedIn<'a, ecs::World<'a>>, ecs::EcsError> using alloc: own::Alloc<'a> {
+    let mut scene = ecs::guarded::guard_in(ecs::World::new()?, alloc);
+    let world = &mut scene.0;
+    let root = world.spawn()?;
+    for i in 0..32 {
+        let center = math::Vec3::new(i as f64, 0.0, 0.0);
+        let part = world.spawn_bundle((Body { center }, Collider { half: math::Vec3::new(0.5, 1.0, 1.0) }))?;
+        world.set_parent(part, root)?;
+        assert_eq!(world.parent_component_of(part)?, Some(root));
+    }
+    for slot in [2, 0, 1] {
+        let pivot = math::Vec3::new(slot as f64, 0.0, 3.0);
+        let lamp = world.spawn_bundle(hanging(pivot, 0.7, 0.9, slot))?;
+        world.set_parent(lamp, root)?;
+    }
+    assert_eq!(world.parent_children_slice(root).len(), 35);
+    Ok(move scene)
+}
+
+fn drawing(world: &mut ecs::World<'_>) -> [Transform; 3] {
+    let mut slots = [Transform::default(); 3];
+    transforms(mut world, |_, slot, t| *slots.get_mut(slot).unwrap() = t).unwrap();
+    slots
+}
+
+#[test]
+fn a_short_grant_reports_allocation_failure() {
+    let pool = own::Inline::<1024>::new();
+    let store = own::Erased::new(&pool);
+    let result = with alloc = store.handle() { fixture() };
+    assert!(matches!(result, Err(ecs::EcsError::Alloc(_))));
+}
+
+#[test]
+fn the_scene_grows_only_during_setup() {
+    let pool = own::Inline::<81920>::new();
+    let store = own::Erased::new(&pool);
+    let mut scene = with alloc = store.handle() { fixture().unwrap() };
+    let world = &mut scene.0;
+    let used = pool.used();
+    let mut hits = 0;
+    containing(mut world, math::Vec3::new(0.5, 0.0, 0.0), |_| hits += 1).unwrap();
+    assert_eq!(hits, 2);
+    let f = physics::platform::Frame {
+        up: math::Vec3::new(2.0, 0.0, 9.81),
+        spin: math::Vec3::ZERO,
+        angular: math::Vec3::new(0.0, 0.0, 0.4),
+    };
+    for _ in 0..120 {
+        advance(mut world, f, 1.0/120.0).unwrap();
+    }
+    let first = drawing(mut world);
+    advance(mut world, f, 0.0).unwrap();
+    assert_eq!(first, drawing(mut world));
+    for (slot, t) in first.iter().enumerate() {
+        assert_eq!(t.pivot.x, slot as f64);
+        assert!(t.center.x < t.pivot.x);
+        if slot != 0 { assert!(t.center.y < 0.0); }
+        assert!(((t.center - t.pivot).length() - 0.7).abs() < 1e-9);
+    }
+    reset(mut world).unwrap();
+    transforms(mut world, |_, _, t| {
+        assert_eq!(t.center, t.pivot - math::Vec3::new(0.0, 0.0, 0.7));
+    }).unwrap();
+    assert_eq!(pool.used(), used);
+}
