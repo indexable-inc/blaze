@@ -1,0 +1,52 @@
+//! Stations along a tapered strand under uniform transverse load.
+//! The small-sag approximation to a hanging cable, in any dimension.
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// For endpoints A, B and uniform transverse force per unit length F, set
+/// D = F * length_squared(B - A) / tension. The centre is
+/// A + t (B - A) + bend D and its tangent is B - A + slope D.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub type Station(t: f64, bend: f64, slope: f64, radius: f64)
+
+/// Divide the chord into equal intervals, with a linear taper from
+/// start to end. Either radius may vanish at a pointed tip.
+pub fn station(index: u32, intervals: u32, start: f64, end: f64) -> Option<Station> {
+    if intervals == 0 || index > intervals || !start.is_finite() || !end.is_finite()
+        || start < 0.0 || end < 0.0 {
+        return None;
+    }
+    let t = index as f64 / intervals as f64;
+    Some(Station(t: t, bend: 0.5*t*(1.0-t), slope: 0.5-t, radius: start*(1.0-t)+end*t))
+}
+
+#[test]
+fn hung_line_meets_anchors_and_bends_at_the_crown() {
+    let start = station(0,4,0.5,0.25).unwrap();
+    let middle = station(2,4,0.5,0.25).unwrap();
+    let end = station(4,4,0.5,0.25).unwrap();
+    assert_eq!([start.t,start.bend,start.slope,start.radius],[0.0,0.0,0.5,0.5]);
+    assert_eq!([middle.t,middle.bend,middle.slope,middle.radius],[0.5,0.125,0.0,0.375]);
+    assert_eq!([end.t,end.bend,end.slope,end.radius],[1.0,0.0,-0.5,0.25]);
+    assert_eq!(station(1,4,1.0,1.0).unwrap().bend,0.09375);
+    assert_eq!(station(3,4,1.0,1.0).unwrap().slope,-0.25);
+}
+
+#[test]
+fn tangent_matches_the_central_difference() {
+    for i in 1..16 {
+        let left = station(i-1,16,1.0,0.0).unwrap();
+        let right = station(i+1,16,1.0,0.0).unwrap();
+        let here = station(i,16,1.0,0.0).unwrap();
+        assert_eq!(here.slope,(right.bend-left.bend)/(right.t-left.t));
+        assert_eq!(here.radius,1.0-here.t);
+    }
+}
+
+#[test]
+fn invalid_strands_do_not_generate_nonfinite_vertices() {
+    assert!(station(0,0,1.0,1.0).is_none());
+    assert!(station(3,2,1.0,1.0).is_none());
+    assert!(station(0,1,-1.0,1.0).is_none());
+    assert!(station(0,1,0.0,f64::NAN).is_none());
+}

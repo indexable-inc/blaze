@@ -71,6 +71,12 @@ cad	Graphics & maths	Model solid parts in 3D
 cad-cloth	Graphics & maths	Draft sewing patterns and simulate fabric
 cad-print	Graphics & maths	Check parts for 3D printing
 cad-mesh	Graphics & maths	Turn solids into triangle meshes
+figure	Graphics & maths	Pose and dress people with articulated hands and feet
+figure-cad	Graphics & maths	Fit solid parts to a moving character in an ECS world
+physics	Graphics & maths	Move springs, wind-loaded panels and weighted lines
+strand	Graphics & maths	Trace tapered cables between two attachments
+ocean	Graphics & maths	Estimate the water surface beneath a moving hull
+npc	Graphics & maths	Rank available tasks for each character
 pbr	Graphics & maths	Render materials with physically based lighting
 gpu	Graphics & maths	Write GPU shaders in Blaze
 image	Graphics & maths	Read and write PNG images

@@ -76,6 +76,23 @@ impl fmt::Display for MathBroken {
 }
 
 #[test]
+fn box_faces_wind_outward_and_cover_the_surface_once() {
+    use crate::{Aabb3, Vec3};
+    let b = Aabb3::new(Vec3::new(-2.0,3.0,0.0),Vec3::new(1.0,5.0,4.0));
+    let mut total = 0.0;
+    let mut normals = Vec3::ZERO;
+    for [p,q,r,s] in b.faces() {
+        let area = (q-p).cross(s-p);
+        assert!(area.dot(p-b.center()) > 0.0);
+        assert_eq!((s-r).cross(q-r),area);
+        normals = normals+area;
+        total += area.length();
+    }
+    assert_eq!(normals,Vec3::ZERO);
+    assert_eq!(total,52.0);
+}
+
+#[test]
 fn the_exact_functions_equal_cores_intrinsics() {
     check(Config::cases(4000), |tape| {
         let x = draw(tape);

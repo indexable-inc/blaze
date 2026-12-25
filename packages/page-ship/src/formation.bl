@@ -1,36 +1,104 @@
-//! Draw a frame directly into the reusable WebGL instance buffer. A sailor
-//! has 19 body parts, up to two pieces of uniform and up to two tools.
+//! Draw directly into the reusable WebGPU instance buffer. All cameras share
+//! a skeleton. Only the aboard view needs the separate joints and trim.
 use crate::{Watch,pose::Pose,body::{Rig,Limb}};
 
 #[derive(Clone,Copy)]
 type Station(at:[f32;3], first:usize, end:usize)
-const MAX: usize = 40*23;
-type Formation(stations:[Option<Station>;40], poses:[Pose;40], instances:[Limb;MAX], count:usize)
+// A distant figure needs a body, up to two coat parts and two tools.
+// Keep enough room for fingers and individual locks on the nearest group.
+const NEAR:usize = 8;
+const SHORT:usize = figure::BASE+2+2;
+const MAX:usize = NEAR*crate::body::LIMIT + (40-NEAR)*SHORT;
+type Formation(stations:[Option<Station>;40], poses:[Pose;40], instances:[Limb;MAX], count:usize, focus:usize)
 
 impl Default for Formation {
     fn default() -> Self {
-        Self { stations:[None;40], poses:[Pose::default();40], instances:[[0.0;16];MAX], count:0 }
+        Self { stations:[None;40], poses:[Pose::default();40], instances:[[0.0;16];MAX], count:0, focus:1 }
     }
 }
 
 impl Formation {
+    /// Current body-space targets of a visible sailor.
+    pub fn pose(self, index:usize) -> Option<figure::Pose> {
+        self.station(index)?;
+        Some(self.poses.get(index)?.frame)
+    }
+
     fn station(self, index: usize) -> Option<Station> { *self.stations.get(index)? }
+
+    fn nearest(self, crew:Watch) -> u64 {
+        let Some(subject) = crew.hands.get(self.focus) else { return 0; };
+        let mut order = [(f64::INFINITY,0u64);40];
+        for (i,(entry,q)) in order.iter_mut().zip(crew.hands.iter()).enumerate() {
+            if !q.away && !q.hidden {
+                let range = if i==self.focus { -1.0 } else { crate::deck::distance(subject.path.at,q.path.at) };
+                *entry = (range,1u64<<i);
+            }
+        }
+        order.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut bits = 0;
+        for (_,bit) in order.iter().take(NEAR) { bits |= *bit; }
+        bits
+    }
 
     fn update(mut self, crew: Watch, dt:f64, helm:f64, up:[f64;3], scale:f64) {
         self.count = 0;
+        let detail = if scale<1.29 { self.nearest(crew) } else { 0 };
         for i in 0..40 {
             self.stations[i] = None;
             let hand = crew.hands[i];
             if crew.n == 0 || hand.away || hand.hidden { continue; }
-            self.poses[i].advance(hand,i,helm,dt);
             let first = self.count;
             let mut rig = Rig::new(hand,math::Vec3::from_array(up),scale);
-            rig.draw(mut self.instances[first..],hand,self.poses[i],i==0);
+            rig.close = detail & (1u64<<i) != 0;
+            self.poses[i].advance(hand,i,helm,dt,rig);
+            rig.draw(mut self.instances[first..],hand,self.poses[i].frame);
             self.count += rig.count;
-            let at = hand.path.at.map(|v| v as f32);
+            let at = rig.origin.to_array().map(|v| v as f32);
             self.stations[i] = Some(Station { at, first, end:self.count });
         }
     }
+}
+
+#[test]
+fn close_view_keeps_its_subject_and_bounds_the_instance_buffer() {
+    let mut crew = Watch::default();
+    crew.step(0.0,40,18.0,0.6,0.0,0.0);
+    let mut frame = Formation::default();
+    for id in 0..40 {
+        frame.focus = id;
+        frame.update(crew,0.0,0.0,[0.0,0.0,1.0],1.0);
+        let Some(subject) = frame.station(id) else { continue; };
+        assert!(subject.end-subject.first>SHORT);
+        assert!(frame.stations.iter().flatten().filter(|p|p.end-p.first>SHORT).count() <= NEAR);
+        assert!(frame.count<=MAX);
+    }
+    assert!(core::mem::size_of::<Formation>()<128*1024);
+}
+
+#[test]
+fn dressing_a_sailor_preserves_assignment_and_pose() {
+    let mut crew = Watch::default();
+    let mut frame = Formation::default();
+    let up = [0.0,0.0,1.0];
+    assert!(crew.appearance(1).is_none() && frame.pose(1).is_none());
+    crew.step(0.0,24,18.0,0.606414,0.0,0.0);
+    frame.update(crew,0.0,0.0,up,1.0);
+    let pose = frame.pose(1).unwrap();
+    let slot = crew.hands[1].slot;
+    let (body,mut clothes) = crew.appearance(1).unwrap();
+    clothes.shirt = [0.02,0.10,0.33];
+    clothes.coat = true;
+    clothes.hat = figure::Hat::Tricorn;
+    assert!(!crew.dress(40,body,clothes));
+    assert!(crew.dress(1,body,clothes));
+    assert_eq!(crew.appearance(1),Some((body,clothes)));
+    frame.update(crew,0.0,0.0,up,1.0);
+    assert_eq!(crew.hands[1].slot,slot);
+    assert_eq!(frame.pose(1).unwrap(),pose);
+    let sailor = frame.station(1).unwrap();
+    let parts = frame.instances.get(sailor.first..sailor.end).unwrap();
+    assert!(parts.iter().any(|v|v[15]==-9.0));
 }
 
 #[test]
@@ -49,7 +117,8 @@ fn every_drawn_limb_belongs_to_one_member_of_the_watch() {
                 if id >= n as usize || q.hidden { assert!(actor.is_none()); continue; }
                 let p = actor.unwrap();
                 assert_eq!(cursor,p.first);
-                assert_eq!(p.at,q.path.at.map(|v| v as f32));
+                let [x,y,z] = q.path.at;
+                assert_eq!(p.at,[(x+q.offset[0]) as f32,(y+q.offset[1]) as f32,z as f32]);
                 assert!((19..=23).contains(&(p.end-p.first)));
                 cursor = p.end;
             }
@@ -81,7 +150,9 @@ fn dismissed_sailors_release_their_jobs_and_walk_to_the_hatch() {
     assert!(walked > 0.0 && walked < 0.12);
     for _ in 31..=150 { crew.step(dt,4,18.0,gale,0.0,0.0); }
     frame.update(crew,dt,0.0,up,1.32);
-    assert_eq!(frame.count,306);
+    // Waiting for space at the ratlines leaves thirteen sailors in transit.
+    assert_eq!(crew.hands[4..].iter().filter(|q| !q.away).count(),13);
+    assert_eq!(frame.count,325);
     for _ in 151..600 { crew.step(dt,4,18.0,gale,0.0,0.0); }
     frame.update(crew,dt,0.0,up,1.32);
     assert_eq!(frame.count,78);
@@ -111,21 +182,88 @@ fn a_recall_while_climbing_keeps_the_current_leg() {
 #[test]
 fn hands_follow_the_helm_and_the_lookout() {
     let mut crew = Watch::default();
-    let mut frame = Formation::default();
-    let up = [0.0,0.0,1.0];
-    // Right fingertips measured on the prototype with a level deck.
-    let check = |frame: &Formation, id: usize, expected: [f32;3]| {
-        let actor = frame.station(id).unwrap();
-        let hand = frame.instances.get(actor.first+18).unwrap();
-        for i in 0..3 { assert!((hand[4+i]-expected[i]).abs()<0.00001); }
-    };
     crew.step(0.0,24,18.0,0.606414,0.0,0.0);
-    frame.update(crew,0.0,0.0,up,1.32);
-    check(&frame,1,[-13.286115,-0.563697,6.128284]);
-    check(&frame,2,[-1.137296,-1.536015,21.121222]);
-    crew.step(0.05,24,18.0,0.606414,0.0,0.0);
-    frame.update(crew,0.05,0.84,up,1.32);
-    check(&frame,1,[-13.318703,-0.526178,6.030093]);
+    let up = [0.0,0.0,1.0];
+    for scale in [1.0,1.32] {
+        let mut frame = Formation::default();
+        for i in 0..120 {
+            let dt = 1.0/60.0;
+            let helm = 1.65*math::sin(i as f64*0.08);
+            frame.update(crew,dt,helm,up,scale);
+            // Measure the centres of the drawn palms, after both IK and scaling.
+            let sailor = frame.station(1).unwrap();
+            let mut touch = false;
+            for n in [12,18] {
+                let p = frame.instances.get(sailor.first+n).unwrap();
+                let y = p[1] as f64;
+                let z = p[2] as f64-5.390;
+                assert!((math::sqrt(y*y+z*z)-0.575).abs()<0.00001);
+                if (p[0]+13.13).abs()<0.00001 { touch = true; }
+                if scale==1.0 {
+                    // Four fingers curl past the inside bevel. The opposing
+                    // thumb rests beyond the outside edge of the rim.
+                    let half = if n==12 {sailor.end-10} else {sailor.end};
+                    let thumb = half-5;
+                    let radial = |v:Limb| {
+                        let y = v[5] as f64;
+                        let z = v[6] as f64-5.390;
+                        math::sqrt(y*y+z*z)
+                    };
+                    assert!(radial(*frame.instances.get(thumb).unwrap()) > 0.612);
+                    for digit in frame.instances.get(thumb+1..thumb+5).unwrap() {
+                        assert!(radial(*digit) < 0.538);
+                        assert!(digit[4] > p[0]+0.055);
+                        let sideways = (digit[5] as f64*z-(digit[6] as f64-5.390)*y)/0.575;
+                        assert!(sideways.abs() > 0.037+digit[7] as f64);
+                    }
+                }
+            }
+            assert!(touch);
+            let lookout = frame.station(2).unwrap();
+            let palm = frame.instances.get(lookout.first+18).unwrap();
+            let rig = Rig::new(crew.hands[2],math::Vec3::from_array(up),scale);
+            let expected = rig.origin+rig.direction(frame.poses[2].frame.hands[1])*rig.size;
+            for axis in 0..3 {
+                assert!((palm[axis] as f64-expected.to_array()[axis]).abs()<0.00001);
+            }
+        }
+    }
+}
+
+#[test]
+fn head_and_hands_overlap_the_neck_and_wrists_on_both_cameras() {
+    let mut crew = Watch::default();
+    let mut frame = Formation::default();
+    let dt = 1.0/30.0;
+    for tick in 0..72 {
+        let scale = if tick%2==0 { 1.0 } else { 1.32 };
+        crew.step(dt,40,29.0,1.0,0.0,0.0);
+        frame.update(crew,dt,0.4,[0.12,0.15,0.981],scale);
+        let mut end = 0;
+        for (id,station) in frame.stations.iter().enumerate() {
+            let Some(p) = station else { continue; };
+            assert_eq!(p.first,end);
+            end = p.end;
+            let q = crew.hands.get(id).unwrap();
+            let mut size = 0;
+            let detailed = scale<1.29 && frame.nearest(crew)&(1u64<<id)!=0;
+            figure::parts(q.body,q.clothing,frame.pose(id).unwrap(),detailed,|_|size+=1);
+            let extra = if id==0 {2} else {0};
+            assert!((size..=size+2).contains(&(p.end-p.first)));
+            for (a,b) in [(2,3),(11+extra,12+extra),(17+extra,18+extra)] {
+                let first = frame.instances.get(p.first+a).unwrap();
+                let next = frame.instances.get(p.first+b).unwrap();
+                let delta = math::Vec3::new((first[4]-next[0]) as f64,
+                    (first[5]-next[1]) as f64,(first[6]-next[2]) as f64);
+                let reach = first[7]*first[11].min(1.0)+next[3]*next[11].min(1.0);
+                // Two centimetres of overlap still hides the joint when the
+                // faceted cap is viewed edge-on.
+                assert!(delta.length() + 0.020 < reach as f64);
+            }
+        }
+        assert_eq!(frame.count,end);
+        assert!(frame.instances[..end].iter().flatten().all(|v|v.is_finite()));
+    }
 }
 
 #[test]

@@ -1,0 +1,166 @@
+//! Deck carriages replace the old run of 12 guns before the wheel.
+//! The lower guns retain their barrels, with new lips and inset bores.
+use crate::helm::{Mesh,Section,Color,turn_count,X,Y,Z};
+use math::Vec3;
+
+const DECK: usize = 12;
+const OLD_GUN: usize = 552;
+const LOWER: [usize;2] = [15300,31224];
+const PORTS: usize = 13;
+pub const FIRST: usize = crate::helm::FIRST-DECK*OLD_GUN;
+
+const IRON: Color = [0.020,0.024,0.027];
+const BAND: Color = [0.054,0.051,0.046];
+const STEEL: Color = [0.095,0.096,0.092];
+const BORE: Color = [0.002,0.001,0.001];
+const PAINT: Color = [0.23,0.035,0.022];
+const CHEEK: Color = [0.32,0.062,0.031];
+const ELM: Color = [0.32,0.141,0.048];
+
+// The profile turns back inside the muzzle. The last strip closes
+// the bore well behind its bright edge, even when viewed straight on.
+const BARREL: &[Section] = &[
+    (-0.084,0.0,BAND),(-0.084,0.048,IRON),(-0.013,0.056,IRON),
+    (0.046,0.205,BAND),(0.083,0.205,IRON),(0.86,0.188,BAND),
+    (0.90,0.188,IRON),(1.98,0.126,BAND),(2.035,0.157,IRON),
+    (2.176,0.151,STEEL),(2.201,0.139,BAND),(2.201,0.086,BORE),
+    (1.955,0.081,BORE),(1.955,0.0,BORE),
+];
+const LIP: &[Section] = &[
+    (-0.077,0.131,BAND),(-0.038,0.148,IRON),(0.038,0.144,STEEL),
+    (0.048,0.079,BORE),(-0.211,0.075,BORE),(-0.211,0.0,BORE),
+];
+const WHEEL: &[Section] = &[
+    (0.0,0.0,ELM),(0.0,0.171,IRON),(0.107,0.171,ELM),
+    (0.107,0.054,BAND),(0.142,0.046,STEEL),(0.142,0.0,STEEL),
+];
+const TRUNNION: &[Section] = &[
+    (0.147,0.066,IRON),(0.313,0.066,BAND),(0.313,0.0,BAND),
+];
+const GUN: usize = 5*36+turn_count(12,BARREL)+4*turn_count(8,WHEEL)+2*turn_count(6,TRUNNION);
+const INSERT: usize = turn_count(12,LIP);
+pub const VERTICES: usize = DECK*GUN+2*PORTS*INSERT;
+pub type Gunnery(vertices: [[f32;14];VERTICES])
+
+impl Gunnery {
+    pub fn furnish(mut self) {
+        let mut mesh = Mesh { vertices: &mut self.vertices, cursor:0, material:7.0 };
+        for i in 0..DECK { carriage(mut mesh,i); }
+        for base in LOWER {
+            for i in 0..PORTS { insert(mut mesh,base+48*i); }
+        }
+        debug_assert_eq!(mesh.cursor,VERTICES);
+    }
+}
+
+// Read the original axis so each gun keeps its own beam and elevation.
+fn point(i: usize) -> Vec3 {
+    let at = i*14*4;
+    let component = |k: usize| {
+        let mut bytes = [0;4];
+        bytes.copy_from_slice(&crate::hull()[at+k..at+k+4]);
+        f32::from_le_bytes(bytes) as f64
+    };
+    Vec3::new(component(0),component(4),component(8))
+}
+
+fn carriage(mut mesh: Mesh<'_>, i: usize) {
+    let first = FIRST+i*OLD_GUN+36;
+    let breech = point(first);
+    let direction = point(first+323)-breech;
+    let out = Y*direction.y.signum();
+    let center = breech+out*0.72;
+    mesh.turn(breech,direction,X,12,BARREL);
+    mesh.board(center-Z*0.408,Vec3::new(0.289,0.566,0.084),PAINT);
+    for s in [-1.0,1.0] {
+        let side = X*s;
+        let axle = center+side*0.286-Z*0.495;
+        let cheek = center+side*0.235;
+        mesh.board(cheek-Z*0.244,Vec3::new(0.059,0.565,0.113),PAINT);
+        mesh.board(cheek+out*0.163-Z*0.091,Vec3::new(0.055,0.363,0.072),CHEEK);
+        mesh.turn(center+out*0.106+Z*0.026,side,Z,6,TRUNNION);
+        for y in [-0.38,0.38] { mesh.turn(axle+Y*y,side,Z,8,WHEEL); }
+    }
+}
+
+fn insert(mut mesh: Mesh<'_>, base: usize) {
+    // Opposite vertices on each of the two octagonal rims.
+    let root = (point(base)+point(base+24))*0.5;
+    let mouth = (point(base+2)+point(base+26))*0.5;
+    mesh.turn(mouth,mouth-root,X,12,LIP);
+}
+
+#[test]
+fn all_guns_have_lips_bores_and_closed_wheels() {
+    assert!(VERTICES<=32000);
+    let mut vertices = [[0.0;14];GUN];
+    for i in 0..DECK {
+        let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
+        carriage(mut mesh,i);
+        assert_eq!(mesh.cursor,GUN);
+        let first = FIRST+i*OLD_GUN+36;
+        let mouth = point(first+323);
+        let breech = point(first);
+        assert!(((mouth-breech).length()-2.19146).abs()<0.0001);
+        let barrel = turn_count(12,BARREL);
+        bore(&vertices[..barrel],breech,mouth);
+        // Eight triangles close each outer axle and eight close each
+        // inner wheel face. Check both axles on each side of the truck.
+        for sign in [-1.0,1.0] {
+            for offset in [-0.38,0.38] {
+                let y = breech.y+0.72*mouth.y.signum()+offset;
+                for x in [0.286,0.428] {
+                    let hub = Vec3::new(breech.x+x*sign,y,2.305);
+                    let hits = vertices.iter().filter(|v| (position(v)-hub).length()<0.00001).count();
+                    assert_eq!(hits,8);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn position(v: &[f32;14]) -> Vec3 {
+    Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64)
+}
+
+#[cfg(test)]
+fn bore(vertices: [[f32;14]], breech: Vec3, mouth: Vec3) {
+    let axis = (mouth-breech).normalized().unwrap();
+    let mut floor = 0;
+    for face in vertices.chunks_exact(3) {
+        let [a,b,c] = face else { unreachable!() };
+        let normal = (position(b)-position(a)).cross(position(c)-position(a));
+        for v in face {
+            let n = Vec3::new(v[3] as f64,v[4] as f64,v[5] as f64);
+            assert!(normal.dot(n)>0.0 && (n.length()-1.0).abs()<1e-5);
+            let tip = position(v)-mouth;
+            let depth = -axis.dot(tip);
+            let radius = axis.cross(tip).length();
+            if depth<0.18 { assert!(radius>=0.07); }
+            if radius<0.001 && depth<0.3 {
+                assert_eq!(&v[10..13],&BORE);
+                assert!(axis.dot(n)>0.99);
+                floor += 1;
+            }
+        }
+    }
+    assert_eq!(floor,12);
+}
+
+#[test]
+fn lower_guns_keep_the_original_axis_and_gain_a_recessed_bore() {
+    for base in LOWER {
+        for i in 0..PORTS {
+            let at = base+i*48;
+            let mut vertices = [[0.0;14];INSERT];
+            let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
+            insert(mut mesh,at);
+            assert_eq!(mesh.cursor,INSERT);
+            let breech = (point(at+6)+point(at+30))*0.5;
+            let mouth = (point(at+8)+point(at+32))*0.5;
+            assert!((mouth.z-1.33).abs()<0.00001);
+            bore(&vertices,breech,mouth);
+        }
+    }
+}

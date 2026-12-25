@@ -184,7 +184,7 @@ fn shortest_of<F: Float>(x: F) -> Shortest {
     if exponent == 0 && mantissa == 0 {
         return Shortest::Zero { negative };
     }
-    let (value, e10) = ryu::shortest(mantissa, exponent, F::MANTISSA_BITS, F::BIAS);
+    let (value, e10) = ryu::shortest::<F>(mantissa, exponent);
     let mut digits = Decimal::at_end();
     u64_into(value, &mut digits);
     Shortest::Digits { negative, digits, e10 }
