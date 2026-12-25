@@ -19,6 +19,20 @@ pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
         write!(out,"vec3f({},{},{}),",p.x as f32,p.y as f32,p.z as f32)?;
     }
     out.write_str(");\n")?;
+    for (name,bounds) in [
+        ("desk",page_ship::cabin::navigation::TOP),("sheet",page_ship::cabin::navigation::CHART),
+        ("ledger",page_ship::cabin::navigation::LEDGER),("journal",page_ship::cabin::navigation::LOG),
+        ("inkwell",page_ship::cabin::navigation::INKSTAND),("lid",page_ship::cabin::navigation::LID),
+    ] {
+        for (end,[x,y,z]) in [("Lo",bounds.lo.to_array()),("Hi",bounds.hi.to_array())] {
+            writeln!(out,"const {name}{end} = vec3f({x},{y},{z});")?;
+        }
+    }
+    let [left,right] = page_ship::cabin::navigation::ARMS;
+    for (name,pos) in [("hinge",page_ship::cabin::navigation::HINGE),("armA",left),("armB",right)] {
+        let [x,y,z] = pos.to_array();
+        writeln!(out,"const {name} = vec3f({x},{y},{z});")?;
+    }
     crate::bedding::emit(mut *out)
 }
 
@@ -203,10 +217,71 @@ fn panes(i: Model, px: vec2f, view: vec3f) -> vec4f {
     return vec4f(mix(skyLight*reflectance,brass,frame),mix(reflectance,1.,frame));
 }
 
+// Project the near and far faces of each solid along the ray to a lamp.
+// The penumbra widens with distance from the occluder. The luminous
+// glass is about 12 cm in radius, with a narrow contact at its foot.
+fn lampCover(p: vec3f, ray: vec3f, lo: vec3f, hi: vec3f) -> f32 {
+    if p.z>=hi.z-.0005 { return 0.; }
+    let a = p.xy + ray.xy*max(0.,lo.z-p.z);
+    let b = p.xy + ray.xy*(hi.z-p.z);
+    let gap = max(lo.xy-max(a,b),min(a,b)-hi.xy);
+    let width = .004+.12*ray.z*(hi.z-p.z);
+    return 1.-smoothstep(-width,width,max(gap.x,gap.y));
+}
+
+// Each divider arm slopes from the raised hinge to a point resting on
+// the chart. Its cast line shortens and swings around that fixed point.
+fn armCover(p: vec2f, ray: vec2f, arm: vec3f) -> f32 {
+    let start = hinge.xy+ray*arm.z;
+    let span = hinge.xy+arm.xy-start;
+    let t = saturate(dot(p-start,span)/dot(span,span));
+    let d = length(p-start-t*span);
+    let width = .004+.006*(1.-t);
+    let radius = .016*(1.-t*t*t);
+    return 1.-smoothstep(radius-width,radius+width,d);
+}
+
+fn lampVisibility(p: vec3f, n: vec3f, delta: vec3f) -> f32 {
+    if delta.z<=.001 || p.z>=max(lidHi.z,journalHi.z) { return 1.; }
+    let ray = vec3f(delta.xy,1.)/delta.z;
+    if p.z<=deskLo.z {
+        return 1.-lampCover(p,ray,deskLo,deskHi);
+    }
+    if n.z<.6 || p.z<deskHi.z-.001 || any(p.xy<deskLo.xy) || any(p.xy>deskHi.xy) { return 1.; }
+    var shade = 0.;
+    if p.y>sheetHi.y-.35 {
+        shade = max(lampCover(p,ray,ledgerLo,ledgerHi),lampCover(p,ray,journalLo,journalHi));
+    } else if p.y<sheetLo.y+.35 {
+        shade = max(lampCover(p,ray,inkwellLo,inkwellHi),lampCover(p,ray,lidLo,lidHi));
+    }
+    if p.z>=sheetHi.z-.0005 && p.z<=sheetHi.z+.004 && p.y>0. && p.x>hinge.x-.43 {
+        let pin = 1.-smoothstep(.022,.043,length(p.xy-hinge.xy+ray.xy*.02));
+        let arms = max(armCover(p.xy,ray.xy,armA),armCover(p.xy,ray.xy,armB));
+        shade = max(shade,max(pin,arms));
+    }
+    return 1.-shade;
+}
+
 fn lantern(p: vec3f, n: vec3f, light: vec3f) -> f32 {
     let toLight = light-p;
     let r2 = dot(toLight,toLight);
-    return (.22+.78*max(dot(n,normalize(toLight)),0.))/(.18+r2);
+    let incidence = max(dot(n,normalize(toLight)),0.);
+    return (.075+.925*incidence*lampVisibility(p,n,toLight))/(.18+r2);
+}
+
+// Broad cool sources through the stern lights, both quarter galleries
+// and the skylight. Roll moves the lamps independently of these.
+fn windowFill(n: vec3f, delta: vec3f, area: f32) -> f32 {
+    return max(0.,dot(n,delta))/(area+dot(delta,delta));
+}
+
+fn cabinDaylight(p: vec3f, n: vec3f) -> vec3f {
+    let stern = vec3f(-19.5,clamp(p.y,-2.45,2.45),3.42)-p;
+    let gallery = windowFill(n,vec3f(-18.95,-3.48,3.12)-p,.71)
+                + windowFill(n,vec3f(-18.95, 3.48,3.12)-p,.71);
+    let top = windowFill(n,vec3f(-15.90,0.,4.54)-p,.53);
+    let sky = 1.18*windowFill(n,stern,.84)+.55*gallery+1.86*top;
+    return sky*vec3f(.53,.77,1.1)*mix(1.,.39,u.gale);
 }
 
 // Use the side of the surface facing the ray, even through the opposite
@@ -226,12 +301,11 @@ fn lining(i: Model, view: vec3f) -> bool {
 fn cabinLight(i: Model, view: vec3f) -> vec3f {
     if i.tint.r>2. { return i.tint; }
     let p = i.l;
-    let n = u.hull*(i.n*sign(dot(view,i.n)));
-    let warmth = lantern(p,n,u.lamps[1].xyz)*2.7
-        + lantern(p,n,u.lamps[3].xyz)*1.8
-        + lantern(p,n,u.lamps[5].xyz)*1.8;
-    let sky = saturate(n.z)*exp(-.8*dot(p.xy+vec2f(15.9,0),p.xy+vec2f(15.9,0)));
-    let glow = vec3f(2.65,1.32,.47)*warmth+sky*vec3f(.4,.57,.8);
+    let n = normalize(u.hull*select(-i.n,i.n,dot(view,i.n)>=0.));
+    let warmth = lantern(p,n,u.lamps[1].xyz)*2.15
+        + lantern(p,n,u.lamps[3].xyz)*1.55
+        + lantern(p,n,u.lamps[5].xyz)*1.55;
+    let glow = vec3f(1.65,.83,.32)*warmth+cabinDaylight(p,n);
     if i.m>10.5 && round(i.x.x)>=ticking {
         return bedLight(i,n,view,glow);
     }
@@ -248,7 +322,7 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
         return oak*(.18+.82*boards)*(vec3f(.19,.19,.20)+glow*vec3f(.65,.71,.76));
     }
     let floor = smoothstep(1.46,1.60,p.z);
-    let under = 1.-smoothstep(.0,.28,length(max(abs(p.xy-vec2f(-18.38,0))-vec2f(.77,1.23),vec2f(0))));
+    let under = 1.-smoothstep(.0,.28,length(max(max(deskLo.xy-p.xy,p.xy-deskHi.xy),vec2f(0))));
     let foot = length(abs(p.xy-vec2f(-18.37,0))-vec2f(.595,1.06));
     let cabinets = length(max(abs(vec2f(p.x+16.15,abs(p.y)-2.60))-vec2f(1.,.50),vec2f(0)));
     let contact = max(.53*under+.35*(1.-smoothstep(.04,.25,foot)),.66*(1.-smoothstep(.0,.28,cabinets)));
