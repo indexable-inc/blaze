@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const host = @import("mod.zig");
 const images = @import("images.zig");
 const macros = @import("macros.zig");
+const os_fast = @import("../../fast/os_fast.zig");
 const cache = @import("cache.zig");
 const batch = @import("batch.zig");
 const expansion = @import("expansion.zig");
@@ -36,6 +37,7 @@ const A = std.mem.Allocator;
 const Dir = std.Io.Dir;
 const ArrayList = std.ArrayList;
 const Io = std.Io;
+const debug = std.debug;
 const fs = std.fs;
 const heap = std.heap;
 const mem = std.mem;
@@ -701,7 +703,7 @@ const Run = struct {
         m.io.random(&name);
         const out = try join(a, &.{ m.home, "running", &std.fmt.bytesToHex(name, .lower) });
         try Dir.cwd().createDirPath(m.io, out);
-        defer Dir.cwd().deleteTree(m.io, out) catch |err| std.debug.print("{s}: {t}\n", .{ out, err });
+        defer Dir.cwd().deleteTree(m.io, out) catch |err| debug.print("{s}: {t}\n", .{ out, err });
         const manifest: []const Env = &.{.{
             .name = "CARGO_MANIFEST_PATH",
             .value = try join(a, &.{ g.source, cargo_toml }),
@@ -757,9 +759,7 @@ const Run = struct {
         switch (answer) {
             .positions => return error.MacroAskedAgain,
             .refused, .panicked => |why| if (!w.wide) {
-                more.wide = true;
-                more.why = why;
-                try r.pending.append(r.a, more);
+                try r.widen(&more, why);
                 return false;
             },
             .expanded => {},
@@ -779,9 +779,7 @@ const Run = struct {
                         mem.find(u8, e.frame, "compile_error") != null or
                         mem.find(u8, e.frame, (try r.grant(false)).source) != null))
                 {
-                    more.wide = true;
-                    more.why = message orelse "";
-                    try r.pending.append(r.a, more);
+                    try r.widen(&more, message orelse "");
                     return false;
                 }
                 if (message) |text| {
@@ -795,6 +793,23 @@ const Run = struct {
             },
         }
         return true;
+    }
+
+    /// Asks again with all files of the package.
+    fn widen(r: *Run, w: *Work, why: S) !void {
+        w.wide = true;
+        w.why = why;
+        if (os_fast.why()) {
+            const macro = r.calls[w.call].macro;
+            const home = r.c.home(macro);
+            debug.print("`{s}` of `{s}` gets every file of {s}: {s}\n", .{
+                home.text(home.row(macro).name),
+                home.options.name,
+                r.caller.units[r.caller.index].package.dir,
+                if (why.len == 0) "its answer can depend on one" else why,
+            });
+        }
+        try r.pending.append(r.a, w.*);
     }
 
     fn tokens(r: *Run, w: *const Work, e: batch.Expansion) !Tokens {
@@ -1058,7 +1073,7 @@ const Fixture = struct {
             .deps = &.{.{ .name = "m", .crate = lib }},
             .expander = asks,
         });
-        errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
+        errdefer for (c.faults()) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
         try t.expectEqual(faults.len, c.faults().len);
         for (faults) |want| {
             for (c.faults()) |got| {
@@ -1067,7 +1082,7 @@ const Fixture = struct {
         }
         for (declares) |name| {
             if (c.lookup(c.table.root, .types, try syms.intern(name)) == null) {
-                std.debug.print("no {s}\n", .{name});
+                debug.print("no {s}\n", .{name});
                 return error.MissingItem;
             }
         }

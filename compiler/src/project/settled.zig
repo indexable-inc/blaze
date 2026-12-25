@@ -21,6 +21,7 @@ const Hash = std.crypto.hash.Blake3;
 const Identity = files.Witness.Identity;
 const ArrayList = std.ArrayList;
 const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const debug = std.debug;
 const fs = std.fs;
 const mem = std.mem;
 const slots = 1 << 12;
@@ -159,10 +160,12 @@ pub const Settled = struct {
     /// Whether the check with this key found nothing, and none of its files changed since, or only sources. `corpus`
     /// has the outputs of the library's scripts, and `reader` reads the sources of the package.
     pub fn holds(s: *Settled, a: A, corpus: S, reader: files.Reader, team: Team) !Held {
-        const bytes = try publication.read(s.io, Io.Dir.cwd(), try s.path(a), a, .@"1") orelse return .no;
-        if (bytes.len < @sizeOf(Head)) return .no;
+        const bytes = try publication.read(s.io, Io.Dir.cwd(), try s.path(a), a, .@"1") orelse
+            return no("there is no record", "");
+        if (bytes.len < @sizeOf(Head)) return no("the record is damaged", "");
         const head = mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
-        if (!mem.eql(u8, &head.key, &s.key) or !mem.eql(u8, &head.sum, &sum(bytes[32..]))) return .no;
+        if (!mem.eql(u8, &head.key, &s.key)) return no("the record is of another compiler, plan or program", "");
+        if (!mem.eql(u8, &head.sum, &sum(bytes[32..]))) return no("the record is damaged", "");
         if (head.unchecked_lints > 1) return error.CorruptCheckRecord;
         s.unchecked_lints = head.unchecked_lints == 1;
         const count = std.math.cast(usize, head.count) orelse return error.CorruptCheckRecord;
@@ -175,7 +178,7 @@ pub const Settled = struct {
         var at: usize = @sizeOf(Head) + @as(usize, @intCast(head.uses));
         const uses = std.json.parseFromSliceLeaky(Uses, a, bytes[@sizeOf(Head)..at], .{}) catch
             return error.CorruptCheckRecord;
-        if (!try uses.current(a, s.io, corpus)) return .no;
+        if (!try uses.current(a, s.io, corpus)) return no("the outputs of the library's scripts changed", "");
         for (0..count) |_| {
             const end = mem.findScalarPos(u8, bytes, at, 0) orelse return error.CorruptCheckRecord;
             if (bytes.len - end - 1 < @sizeOf(Row)) return error.CorruptCheckRecord;
@@ -196,10 +199,12 @@ pub const Settled = struct {
         for (rows, looks) |row, x| {
             if (x.changed) {
                 again = true;
-                if (!row.row.kind.editable()) return .no;
+                if (!row.row.kind.editable()) return no("changed", row.file);
             }
         }
-        for (trees.keys(), trees.values()) |dir, is| if (!try s.same(a, dir, is)) return .no;
+        for (trees.keys(), trees.values()) |dir, is| {
+            if (!try s.same(a, dir, is)) return no("has another file, and a macro could read it", dir);
+        }
         if (!again) {
             var made: ArrayList(S) = .empty;
             var started: ArrayList(S) = .empty;
@@ -239,6 +244,14 @@ pub const Settled = struct {
         bytes[0..32].* = sum(bytes[32..]);
         try publication.write(s.io, Io.Dir.cwd(), try s.path(a), &.{bytes}, .{ .kind = .private, .make_path = true });
         return .yes;
+    }
+
+    /// Says with `BLAZE_WHY` what stands against a record.
+    fn no(why: S, file: S) Held {
+        if (@import("../fast/os_fast.zig").why()) {
+            debug.print("not settled: {s}{s}{s}\n", .{ file, if (file.len == 0) "" else " ", why });
+        }
+        return .no;
     }
 
     fn same(s: *const Settled, a: A, dir: S, is: [32]u8) !bool {
@@ -294,7 +307,10 @@ pub const Settled = struct {
         crates: []const *const Crate,
         built: ?Programs,
     ) !void {
-        if (w.unsure) return;
+        if (w.unsure) {
+            _ = no("a file changed while it was read", "");
+            return;
+        }
         const shapes = if (built == null) try plain(a, crates) else StringHashMapUnmanaged(Source).empty;
         var out: ArrayList(u8) = .empty;
         const library = try std.json.Stringify.valueAlloc(a, uses, .{});
@@ -444,7 +460,7 @@ test "rust.check a package is settled until a file that its check read or missed
         .{ .write = .{ "dep/src/part/mod.rs", "" } },
         .{ .write = .{ "dep/src/part/mod.rs", "/*" } },
     }, 0..) |case, i| {
-        errdefer std.debug.print("case {d}\n", .{i});
+        errdefer debug.print("case {d}\n", .{i});
         var cache = try project.registry(a, t.io, null);
         const dir = try fs.path.join(a, &.{ root, "app" });
         const o: project.Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets };
@@ -517,7 +533,7 @@ test "rust.check a package that a macro could read is settled until any file of 
         .{ .write = .{ "app/notes", "one" }, .held = .yes },
         .{ .write = .{ "app/src/main.rs", "fn main() { dep::f(); }" }, .held = .edited },
     }, 0..) |case, i| {
-        errdefer std.debug.print("case {d}\n", .{i});
+        errdefer debug.print("case {d}\n", .{i});
         var cache = try project.registry(a, t.io, null);
         const dir = try fs.path.join(a, &.{ root, "app" });
         const o: project.Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets };
@@ -566,7 +582,7 @@ test "rust.check a build is settled until a byte of its sources or its program c
         .{ .file = "app", .data = "another" },
         .{ .file = "app", .data = null },
     }, 0..) |case, i| {
-        errdefer std.debug.print("case {d}\n", .{i});
+        errdefer debug.print("case {d}\n", .{i});
         var cache = try project.registry(a, t.io, null);
         const o: project.Options = .{ .dir = root, .backing = t.allocator, .goal = .targets };
         const ready: project.Ready = try .of(a, &cache, null, o);

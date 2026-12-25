@@ -41,6 +41,7 @@ const graph = @import("../rust/package/mod.zig");
 const Target = executable.Target;
 const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
+const explains = os_fast.why;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -2683,6 +2684,10 @@ pub fn make(
         );
         times.write += now() - start;
         try modules.append(a, out);
+    }
+    if (explains()) {
+        if (from != .built) debug.print("no record: the build was not asked to leave one\n", .{});
+        if (loaded_package.report.status() != 0) debug.print("no record: a condition is open\n", .{});
     }
     // An open condition is told at each build, so this one is not remembered as done.
     if (status == 0 and loaded_package.report.status() == 0 and build_options.result == null) {

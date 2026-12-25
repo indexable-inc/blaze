@@ -47,6 +47,11 @@ pub fn envVar(name: [*:0]const u8) ?Bytes {
     return mem.span(getenv(name) orelse return null);
 }
 
+/// `BLAZE_WHY=1` prints why an earlier result is not used.
+pub fn why() bool {
+    return envVar("BLAZE_WHY") != null;
+}
+
 /// The user's folder.
 pub fn home() ?Bytes {
     return envVar("HOME") orelse if (os == .windows) envVar("USERPROFILE") else null;
