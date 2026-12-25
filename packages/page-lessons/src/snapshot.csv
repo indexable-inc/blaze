@@ -42,7 +42,7 @@ cad,18867,521,50,0
 cad-cloth,14587,333,12,0
 cad-field,14431,554,54,0
 cad-impeller,68,5,2,0
-cad-mesh,15900,543,40,0
+cad-mesh,16066,549,42,0
 cad-out,14382,417,31,0
 cad-picture,7286,157,20,0
 cad-poly,6210,167,14,0
@@ -131,7 +131,7 @@ git-view,651,25,2,0
 git-view-store,386,12,1,0
 glob,1811,89,24,0
 glob-dir,206,7,2,0
-gpu,49138,1548,149,28
+gpu,49223,1555,153,28
 gpu-device,4457,233,11,0
 gpu-emit,45314,1072,79,0
 gpu-macros,4356,131,8,0
@@ -252,7 +252,7 @@ otp,1404,45,10,0
 output,1304,85,15,0
 own,50556,3506,327,1290
 ownership,616,48,2,0
-page,1237,30,15,0
+page,1244,31,16,0
 page-cad,687,28,10,0
 page-city,3643,147,22,0
 page-code,158,14,5,0
@@ -262,11 +262,11 @@ page-games,2307,104,28,0
 page-hill,647,35,7,14
 page-lessons,1316,68,17,0
 page-mixer,2199,118,29,0
-page-ocean,4298,99,35,0
+page-ocean,4812,109,40,0
 page-play,151,7,3,0
 page-relations,918,50,16,0
-page-ship,3706,180,47,0
-page-wasm,1334,116,4,106
+page-ship,4084,198,52,0
+page-wasm,1354,119,4,109
 parallel,1642,81,11,2
 parquet,325,19,3,0
 parser,30447,1404,323,24
@@ -322,6 +322,7 @@ rustc_lexer,1752,67,21,0
 safety,2064,165,37,0
 sandbox,6378,255,13,1
 sandbox-plan,1959,98,3,0
+scene-physics,150,9,2,0
 script,8519,471,60,14
 search,4527,150,25,0
 secret,781,59,9,13
