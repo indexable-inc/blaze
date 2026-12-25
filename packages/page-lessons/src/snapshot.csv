@@ -102,7 +102,7 @@ enum_int,154,10,1,0
 env,621,48,8,0
 error,1517,89,19,0
 eval,1863,154,11,0
-figure,1398,72,16,0
+figure,1430,74,17,0
 figure-cad,146,6,2,0
 file-diff,247,9,1,0
 file-effects,486,10,1,0
@@ -262,10 +262,10 @@ page-games,2320,106,28,0
 page-hill,647,35,7,14
 page-lessons,1316,68,17,0
 page-mixer,2199,118,29,0
-page-ocean,7235,181,67,0
+page-ocean,7255,181,67,0
 page-play,151,7,3,0
 page-relations,918,50,16,0
-page-ship,8130,372,114,0
+page-ship,8258,375,116,0
 page-wasm,1370,120,4,109
 parallel,1642,81,11,2
 parquet,325,19,3,0
