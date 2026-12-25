@@ -109,17 +109,17 @@ pub(crate) fn table_index(i: i32) -> usize {
 /// `ieee_mantissa` and `ieee_exponent` (its fields; not zero, not infinite or NaN), the one
 /// nearest the exact value among them, an exact tie to the larger (as `core::fmt` does).
 pub(crate) fn shortest<F: super::Float>(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
-    let (mantissa_bits, bias) = (F::MANTISSA_BITS, F::BIAS);
-    let mbits = i32::from_ne_bytes(mantissa_bits.to_ne_bytes());
-    let (e2, m2) = match ieee_exponent {
-        0 => (1 - bias - mbits - 2, ieee_mantissa),
-        _ => (i32::from_ne_bytes(ieee_exponent.to_ne_bytes()) - bias - mbits - 2, (1u64 << mantissa_bits) | ieee_mantissa),
+    let m2 = match ieee_exponent {
+        0 => ieee_mantissa,
+        _ => (1u64 << F::MANTISSA_BITS) | ieee_mantissa,
     };
+    // Subnormals have the same binary point as the smallest normal.
+    let point = F::BIAS + F::MANTISSA_BITS.cast_signed() - ieee_exponent.max(1).cast_signed();
     // Ryū's small integer case. If every fractional bit is zero, the
     // significand already gives the exact integer. The spacing is at
     // most one, so only decimal trailing zeros can be removed. A negative
     // shift (wider spacing) becomes large and takes the full interval.
-    let shift = (-2 - e2).cast_unsigned();
+    let shift = point.cast_unsigned();
     if shift <= m2.trailing_zeros() {
         let mut digits = m2 >> shift;
         let mut power = 0;
@@ -133,6 +133,7 @@ pub(crate) fn shortest<F: super::Float>(ieee_mantissa: u64, ieee_exponent: u32) 
     let accept_bounds = m2 & 1 == 0;
 
     // The value, its upper and lower halfway points, times 4 (two more bits).
+    let e2 = -2 - point;
     let mv = 4 * m2;
     let mm_shift = u64::from(ieee_mantissa != 0 || ieee_exponent <= 1);
 
