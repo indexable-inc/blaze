@@ -8,6 +8,7 @@ mod houses;
 mod view;
 mod streets;
 mod motion;
+mod trail;
 pub use paint::shader;
 
 // 0..19 scene, 19..34 viewport and blur radii, 34..40 pass controls,
@@ -25,7 +26,7 @@ const WORDS:usize=LAMP_START+4*LAMP_COLUMNS*LAMP_ROWS;
 const PX: f64 = 562.5;
 type Color = [f32; 3];
 type Search(
-    revision: u32, way: [usize; N], len: usize,
+    revision: u32, way: [usize; N], path: [usize; N], len: usize,
     order: [usize; 128], visited: usize, lit: Closures, reached:[bool;N],
 )
 
@@ -35,6 +36,7 @@ impl Search {
         self.len = 0;
         self.visited = 0;
         self.order.fill(N);
+        self.lit.fill(false);
         let Some(&(u,v)) = scene.plan.points.get(scene.to as usize) else { return; };
         let mut bounds = [0u32; N];
         for i in 0..N {
@@ -44,10 +46,12 @@ impl Search {
             bounds[i] = (500.0*math::sqrt(((x-u)*(x-u)+(y-v)*(y-v)) as f64)) as u32;
         }
         let city = scene.network();
+        let mut incoming=[0;N];
         let path = route::astar(city, scene.from as usize, scene.to as usize, bounds, mut |a,b| {
             for id in 1..128 {
                 let s=scene.plan.links[id]; if s.width==0 { continue; }
                 if (s.a,s.b) == (a,b) || (s.a,s.b) == (b,a) {
+                    if b<N {incoming[b]=id;}
                     self.order[id] = self.visited;
                     self.visited += 1;
                     break;
@@ -58,7 +62,13 @@ impl Search {
             self.len = path.stops().len();
             self.way[..self.len].copy_from_slice(path.stops());
         }
-        self.lit = scene.plan.visible(scene.closed,&self.way[..self.len]);
+        for i in 0..N-1 {
+            if i+1>=self.len {break;}
+            if let Some(&id)=incoming.get(self.way[i+1]) {
+                self.path[i]=id;
+                if id<self.lit.len() {self.lit[id]=true;}
+            }
+        }
     }
 }
 
@@ -66,7 +76,7 @@ impl Search {
 /// for streets, route strips, static geometry and moving objects.
 type Town(
     data: [f32; WORDS], used: usize, search: Search, traffic: motion::Traffic,
-    built: u32, started: f64, until: f64, reduced: bool, model: view::Model,
+    built: u32, time: f64, trail: trail::Trail, reduced: bool, model: view::Model,
 )
 
 impl Town {
@@ -141,35 +151,6 @@ impl Town {
         garden.street_side(mut self,scene.plan)
     }
 
-    fn tracks(mut self, scene: Scene, age: f64) -> core::fmt::Result {
-        for id in 1..128 {
-            let s=scene.plan.links[id]; if s.width==0 { continue; }
-            if s.a >= N || s.b >= N { continue; }
-            let p = scene.plan.world[s.a];
-            let q = scene.plan.world[s.b];
-            if scene.closed[id] {
-                let inset=0.016/p.distance(q);
-                self.strip(p.mix(q,inset),q.mix(p,inset),1.0,s.radius()*0.74,[0.0,0.0,1.0,0.0])?;
-            } else if !self.search.lit[id] && self.search.order[id] < N && (self.search.order[id] as f64) < age*110.0 {
-                self.strip(p,q,1.0,0.0011,[0.0,1.0,0.0,0.0])?;
-            }
-        }
-        self.search.reached.fill(false);
-        let mut budget = (age-self.search.visited as f64*0.35/110.0).max(0.0)*2.3;
-        for i in 1..N {
-            if budget <= 0.0 || i >= self.search.len { break; }
-            let p = *scene.plan.world.get(self.search.way[i-1]).ok_or(core::fmt::Error)?;
-            let q = *scene.plan.world.get(self.search.way[i]).ok_or(core::fmt::Error)?;
-            for node in [self.search.way[i-1],self.search.way[i]] {
-                if node<N { self.search.reached[node]=true; }
-            }
-            let length = p.distance(q);
-            self.strip(p,q,(budget/length).min(1.0),0.0074,[1.0,0.0,0.0,0.0])?;
-            budget -= length;
-        }
-        Ok(())
-    }
-
     fn construct(mut self, scene: Scene) -> core::fmt::Result {
         self.used = 0;
         self.data[LAMP_START..].fill(0.0);
@@ -219,15 +200,13 @@ impl Town {
     fn stage(mut self, scene: Scene, t: f64, dark: bool, still: bool) -> usize {
         self.search(scene);
         let changed = self.built != scene.revision;
-        if changed {
-            self.started = t;
-            self.until = t+1.8;
-        }
-        let age = if still { 10.0 } else { (t-self.started).max(0.0) };
         let dirty = changed || self.reduced != still || self.data[5] != 0.0;
-        if dirty && self.update(scene,age).is_err() { return 0; }
+        // Cap long frames so a hidden scene resumes where it paused.
+        let dt=if self.built==0 || self.reduced || still {0.0} else {(t-self.time).clamp(0.0,0.034)};
+        self.time=t;
+        if dirty && self.update(scene,dt,still).is_err() { return 0; }
         let fixed=self.used;
-        if self.moving(scene,t,still).is_err() { return 0; }
+        if self.moving(scene,dt,still).is_err() { return 0; }
         self.data[7]=(self.used-fixed) as f32;
         self.used=fixed;
         self.reduced = still;
@@ -238,7 +217,7 @@ impl Town {
         self.data[35]=(self.data[11]!=0.0 || self.data[4]!=dark as u32 as f32) as u32 as f32;
         self.data[36]=(!still || sample+1.0<SAMPLES) as u32 as f32;
         self.data[4] = dark as u32 as f32;
-        self.data[5] = (!still && t < self.until) as u32 as f32;
+        self.data[5] = self.trail.active as u32 as f32;
         self.data[6] = dirty as u32 as f32;
         let (roads,tracks,objects,leaves)=(self.data[0],self.data[1],self.data[2],self.data[16]);
         let actors=self.data[7]-self.traffic.pins.len() as f32;
@@ -302,10 +281,19 @@ impl Town {
 #[cfg(test)]
 fn empty() -> Town {
     Town {
-        data: [0.0; WORDS], used: 0, built: 0, started: 0.0, until: 0.0,
+        data: [0.0; WORDS], used: 0, built: 0, time: 0.0, trail: trail::NEW,
         model: view::NEW, reduced: false, traffic: motion::NEW,
-        search: Search { revision: 0, way: [0; N], len: 0, order: [0; 128], visited: 0, lit: [false; 128], reached:[false;N] },
+        search: Search { revision: 0, way: [0; N], path: [0; N], len: 0, order: [0; 128], visited: 0, lit: [false; 128], reached:[false;N] },
     }
+}
+
+#[cfg(test)]
+fn settle(mut town:Town,scene:Scene,start:f64) {
+    for i in 1..=60 {
+        assert_ne!(town.stage(scene,start+i as f64/30.0,false,false),0);
+        if town.data[5]==0.0 {return;}
+    }
+    panic!("the route was still changing after two seconds");
 }
 
 #[test]
@@ -373,6 +361,53 @@ fn a_detour_reuses_only_nearby_history_and_draws_the_beads_last() {
 }
 
 #[test]
+fn a_detour_keeps_the_lit_roads_until_their_glow_dies() {
+    let mut scene=Scene::new();
+    let mut town=empty();
+    let lights=|model:&Town| {
+        let first=HEADER+model.data[0] as usize*STRIDE;
+        let end=first+model.data[1] as usize*STRIDE;
+        model.data[first..end].chunks_exact(STRIDE).filter(|s|s.len()>8 && s[8]>0.0).count()
+    };
+    assert_ne!(town.stage(&scene,0.0,false,true),0);
+    assert_eq!(lights(&town),8);
+    scene.control(6,88,0.01);
+    assert_ne!(town.stage(&scene,0.01,false,false),0);
+    assert_eq!(lights(&town),8);
+    assert_ne!(town.stage(&scene,0.026,false,false),0);
+    let old=town.trail.edges[88];
+    assert_eq!(old.fill,1.0);
+    assert!((old.glow-math::exp(-9.0*0.016)).abs()<1e-6);
+    scene.control(6,88,0.042);
+    assert_ne!(town.stage(&scene,0.042,false,false),0);
+    let back=town.trail.edges[88];
+    assert_eq!(back.fill,1.0);
+    assert!((back.glow-(1.0-(1.0-old.glow)*math::exp(-30.0*0.016))).abs()<1e-6);
+    scene.control(6,88,0.058);
+    settle(mut town,&scene,0.058);
+    assert_eq!(town.trail.edges[88].fill,0.0);
+    assert_eq!(town.trail.edges[88].glow,0.0);
+}
+
+#[test]
+fn the_route_waits_for_the_search_and_only_clears_four_roads_ahead() {
+    let scene=Scene::new();
+    let mut town=empty();
+    assert_ne!(town.stage(&scene,0.0,false,false),0);
+    assert_eq!(town.trail.soon.iter().filter(|e|**e).count(),5);
+    assert_ne!(town.stage(&scene,10.0,false,false),0);
+    assert!((town.trail.wave-0.034*110.0).abs()<1e-6);
+    let first=town.search.order.iter().position(|rank|*rank==0).unwrap();
+    let tried=town.trail.edges.get(first).unwrap().tried;
+    assert!((tried-(1.0-math::exp(-0.034*12.0))).abs()<1e-6);
+    assert_eq!(town.search.reached.get(scene.to as usize),Some(&false));
+    assert_ne!(town.stage(&scene,10.0,false,true),0);
+    assert_eq!(town.search.reached.get(scene.to as usize),Some(&true));
+    assert_eq!(town.trail.soon,town.search.lit);
+    assert!(!town.trail.active);
+}
+
+#[test]
 fn settled_links_grow_the_path_and_a_detour_reuses_the_buildings() {
     let mut scene=Scene::new();
     let mut town=empty();
@@ -383,7 +418,7 @@ fn settled_links_grow_the_path_and_a_detour_reuses_the_buildings() {
     assert_ne!(town.stage(&scene,0.0,false,false),0);
     assert_eq!(town.data[1],0.0);
     assert!(!town.search.reached.contains(&true));
-    assert_ne!(town.stage(&scene,2.0,false,false),0);
+    settle(mut town,&scene,0.0);
     assert!(town.search.reached[10] && town.search.reached[48]);
     assert!(town.data[1] >= 8.0);
     assert!(town.data[2] > 2000.0);
@@ -420,15 +455,22 @@ fn settled_links_grow_the_path_and_a_detour_reuses_the_buildings() {
     assert_ne!(town.stage(&scene,7.0,false,false),0);
     assert_eq!(town.data[1],0.0);
     assert_eq!(footprint(&town),original);
-    assert_ne!(town.stage(&scene,9.0,false,false),0);
+    settle(mut town,&scene,7.0);
     assert_eq!(footprint(&town),original);
     assert!(town.model.groups[..town.model.count].iter().all(|g|g.current==g.target));
 }
 
 #[test]
 fn windows_keep_their_floor_when_the_facade_moves() {
-    let scene=Scene::new();
+    let mut scene=Scene::new();
     let mut town=empty();
+    // The first frame starts with the nearby buildings already in place.
+    // Start with an empty route before asking them to move.
+    let end=scene.to;
+    scene.to=scene.from;
+    assert_ne!(town.stage(&scene,0.0,false,false),0);
+    scene.to=end;
+    scene.revision+=1;
     assert_ne!(town.stage(&scene,0.0,false,false),0);
     let wall=|model:&Town,object:usize| {
         let base=(model.data[0]+model.data[1]) as usize;
@@ -445,7 +487,7 @@ fn windows_keep_their_floor_when_the_facade_moves() {
         checked+=1;
     }
     assert!(checked>0);
-    assert_ne!(town.stage(&scene,2.0,false,false),0);
+    settle(mut town,&scene,0.0);
     for g in &town.model.groups[..town.model.houses] {
         let (z,d,_)=wall(&town,g.first);
         assert_eq!(d,g.target);
@@ -492,7 +534,7 @@ fn every_supported_layout_fits_and_traffic_moves_without_rebuilding_the_city() {
         scene.resize(a*2.25);
         assert_ne!(town.stage(&scene,0.0,false,false),0);
         assert!(town.search.len>=2,"no initial route at {}",a);
-        assert_ne!(town.stage(&scene,2.0,false,false),0);
+        settle(mut town,&scene,0.0);
         assert!(town.data[7]>=4.0);
         let car=town.traffic.cars[0];
         for t in 1..=10 {

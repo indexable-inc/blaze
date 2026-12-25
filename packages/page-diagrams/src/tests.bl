@@ -9,6 +9,17 @@ fn frame(state: &mut State, id: u32, t: f64) -> std::string::String {
 }
 
 #[test]
+fn the_permission_clause_keeps_its_guide_link_while_switches_change() {
+    let mut state = new();
+    for grants in 0..16 {
+        state.grants = grants;
+        let html = frame(mut state, 30, 1.0);
+        let guide = r#"<a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a>"#;
+        assert_eq!(html.matches(guide).count(), (grants != 0) as usize);
+    }
+}
+
+#[test]
 fn permission_text_and_switches_change_together() {
     let mut state = new();
     let s = frame(mut state, 30, 0.0);
@@ -103,6 +114,24 @@ fn permission_hit_area_is_in_stage_units() {
     assert_eq!(s.grants, 0);
     pointer(mut s, 30, 1, 0.19, 0.5, 7.0, 2.0);
     assert_eq!(s.grants, 0);
+}
+
+#[test]
+fn both_apis_draw_the_same_instanced_mesh_and_filter_the_shadow_depth() {
+    let mut s = new();
+    let module = frame(mut s, 857, 0.0);
+    for entry in ["fromSun", "paper", "surface"] {
+        assert!(module.contains(&std::format!("@vertex fn {entry}(")));
+    }
+    assert_eq!(module.matches("@fragment fn ").count(), 2);
+    assert!(module.contains("texture_depth_2d") && module.contains("sampler_comparison"));
+    assert!(module.contains("textureSampleCompareLevel"));
+    let gl = frame(mut s, 854, 0.0);
+    for (i, (kind, name)) in light::VERTEX.iter().chain(light::INSTANCE.iter()).enumerate() {
+        let width = kind.width();
+        assert!(gl.contains(&std::format!("layout(location={i}) in vec{width} {name};")));
+        assert!(module.contains(&std::format!("@location({i}) {name}: vec{width}f,")));
+    }
 }
 
 #[test]

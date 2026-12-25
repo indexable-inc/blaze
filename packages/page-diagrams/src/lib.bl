@@ -92,8 +92,9 @@ fn draw(out: &mut impl core::fmt::Write, s: &mut State, id: u32, t: f64) -> core
         33 => blocks::crew(mut *out, mut *s, t),
         34 => balls::live(mut *out, mut s.live, t),
         35 => balls::seek(mut *out, s.recording, s.replay),
-        850..=855 => light::shader(mut *out, id),
+        850..=855 => light::gl(mut *out, id),
         856 => scene::mesh(mut *out),
+        857 => light::gpu(mut *out),
         _ => Err(core::fmt::Error),
     }
 }

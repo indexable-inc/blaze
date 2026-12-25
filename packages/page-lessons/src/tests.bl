@@ -39,6 +39,49 @@ fn branches_and_units() {
 }
 
 #[test]
+fn changes_keep_the_original_calls_through_a_concurrent_edit_and_undo() {
+    let mut s = Lessons::default();
+    step(mut s, 105, 0);
+    step(mut s, 106, 0);
+    step(mut s, 114, 0);
+    step(mut s, 112, 0);
+    let history = step(mut s, 104, 0);
+    let command = r#"code.item("total").rename("amount"), then code.item("tax").lift(19%, "rate")"#;
+    assert!(history.contains(command));
+    assert!(history.contains("someone else added `gift`"));
+    let undo = step(mut s, 115, 0);
+    assert!(undo.contains("undo of change 2"));
+    assert!(undo.contains(command));
+}
+
+#[test]
+fn discarded_and_rejected_edits_do_not_enter_the_next_transaction() {
+    let mut s = Lessons::default();
+    step(mut s, 105, 0);
+    step(mut s, 113, 0);
+    let mut html = String::new();
+    s.ask(mut html, r#"code.item("total").rename("<amount>")"#).unwrap();
+    step(mut s, 106, 0);
+    step(mut s, 112, 0);
+    let history = step(mut s, 104, 0);
+    assert!(!history.contains("rename"));
+    assert!(history.contains(r#"code.item("tax").lift(19%, "rate")"#));
+}
+
+#[test]
+fn the_calls_view_tracks_renamed_endpoints() {
+    let mut s = Lessons::default();
+    step(mut s, 105, 0);
+    let graph = step(mut s, 103, 0);
+    assert!(graph.contains("6ch + 10px"));
+    assert!(graph.contains("3ch + 10px"));
+    let mut renamed = String::new();
+    s.ask(mut renamed, r#"code.item("amount").rename("subtotal")"#).unwrap();
+    assert!(renamed.contains("8ch + 10px"));
+    assert_eq!(renamed.matches("vector-effect").count(), 5);
+}
+
+#[test]
 fn all_views_have_the_same_callers() {
     let mut s = Lessons::default();
     assert!(step(&mut s, 105, 0).contains("4 definitions changed"));
