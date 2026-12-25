@@ -2,7 +2,7 @@
 //! hull rather than projecting the bows and taffrail onto a straight line.
 use math::Vec3;
 use crate::gunnery::point;
-use crate::helm::{Mesh,Color,IRON,OAK,X,Y,Z};
+use crate::helm::{Mesh,Color,IRON,OAK,BRONZE,X,Y,Z,turn_count};
 use blaze_cad_mesh::bolt_circle::{Plate,Surface};
 use blaze_units::Length;
 
@@ -10,7 +10,7 @@ const FANS: [usize;3] = [0,260,560];
 const RAIL: usize = 11700;
 const BAYS: usize = 150;
 
-// Two elm deadeyes tension each shroud. Three lanyard turns run through
+// Two oak deadeyes tension each shroud. Three lanyard turns run through
 // their matching holes. The top strop meets the standing line at 32 cm.
 const EYE: Plate = Plate {
     radius:Length::nm(102_000_000),
@@ -22,8 +22,12 @@ const EYE: Plate = Plate {
 const DROP: f64 = 0.285;
 const HEMP: Color = [0.37,0.248,0.139];
 const TAR: Color = [0.049,0.031,0.018];
-const LANYARD: usize = 4*6;
-const PAIR: usize = 2*EYE.vertices().unwrap()+3*4*LANYARD+2*36;
+// The tapered iron pin seats in the rail, with a bronze end cap.
+const STRAP: &[(f64,f64,Color)] = &[
+    (0.0,0.053,IRON),(0.251,0.039,BRONZE),(0.26,0.0,BRONZE),
+];
+const LANYARD: usize = 4*4*6;
+const PAIR: usize = 2*EYE.vertices().unwrap()+EYE.holes*LANYARD+turn_count(6,STRAP);
 pub const VERTICES: usize = 2*6*FANS.len()*PAIR;
 pub type Standing(vertices:[[f32;14];VERTICES])
 
@@ -51,10 +55,7 @@ impl Mesh<'_> {
         let along = normal.cross(up);
         let top = base+up*DROP;
         let side = base.y.signum();
-        // A stepped iron strap fastened across the rail. Keep the bolt
-        // head and the shelf above the upper battery's line of fire.
-        self.board(base-Y*(side*0.104)-Z*0.137,Vec3::new(0.085,0.169,0.044),IRON);
-        self.board(base-Y*(side*0.035)-Z*0.067,Vec3::new(0.048,0.032,0.077),TAR);
+        self.turn(base-Y*(side*0.205)-Z*0.098,Y*side,Z,6,STRAP);
         for (origin,sign) in [(base,1.0),(top,-1.0)] {
             let frame = |v:Vec3| up*(v.x*sign)+along*v.y+normal*(v.z*sign);
             let made = EYE.triangles(|p,n,surface| {
@@ -71,13 +72,30 @@ impl Mesh<'_> {
             let hole = EYE.center(i).unwrap();
             let a = base+along*hole.y+up*hole.x;
             let b = top+along*hole.y-up*hole.x;
-            let span = (b-a).length();
-            // One pass down either face and one through each bore.
-            for p in [a,b] {
-                self.turn(p-normal*0.063,normal,X,4,&[(0.0,0.010,HEMP),(0.126,0.010,HEMP)]);
-            }
-            for y in [-0.055,0.055] {
-                self.turn(a+normal*y-up*0.007,up,X,4,&[(0.0,0.010,HEMP),(span+0.014,0.010,HEMP)]);
+            self.turn_lanyard(a,b,up,normal,along);
+        }
+    }
+
+    // A continuous turn through both bores. Mitre the four corners
+    // so the returns meet exactly without open or overlapping tubes.
+    fn turn_lanyard(mut self, a:Vec3, b:Vec3, up:Vec3, through:Vec3, along:Vec3) {
+        let reach = through*(EYE.thickness.as_m()*0.5+0.012);
+        let corners = [
+            (a-reach,(through+up)*(-1.0),up*(-1.0)),
+            (a+reach,through-up,through),
+            (b+reach,through+up,up),
+            (b-reach,up-through,through*(-1.0)),
+        ];
+        for (i,&(p,u,n)) in corners.iter().enumerate() {
+            let (q,v,_) = corners[(i+1)%4];
+            let ring = [(u,v,n),(along,along,along),(u*(-1.0),v*(-1.0),n*(-1.0)),
+                (along*(-1.0),along*(-1.0),along*(-1.0))];
+            let r = 0.010;
+            for (j,&(s,t,m)) in ring.iter().enumerate() {
+                let (w,x,k) = ring[(j+1)%4];
+                for (point,axis) in [(p+s*r,m),(q+t*r,m),(q+x*r,k),(p+s*r,m),(q+x*r,k),(p+w*r,k)] {
+                    self.emit(point,axis,HEMP);
+                }
             }
         }
     }
@@ -155,13 +173,28 @@ fn deadeyes_match_each_shroud_and_the_lanyards_pass_through_the_bores() {
                 let mut mesh = Mesh { vertices:&mut data,cursor:0,material:7.0 };
                 mesh.shroud(base,tip);
                 assert_eq!(mesh.cursor,PAIR);
-                for v in mesh.vertices.iter() {
+                let up = (tip-base).normalized().unwrap();
+                let normal = up.cross(X).normalized().unwrap();
+                let along = normal.cross(up);
+                let mut endpoints = [0;6];
+                for (index,v) in mesh.vertices.iter().enumerate() {
                     assert!(v.iter().all(|x|x.is_finite()));
                     let n = Vec3::new(v[3] as f64,v[4] as f64,v[5] as f64);
                     assert!((n.length()-1.0).abs()<1e-5);
                     assert_eq!(v[8],7.0);
                     assert!(v[2]>3.0 && v[2]<6.5);
+                    if index>=PAIR-EYE.holes*LANYARD {
+                        let i = (index-(PAIR-EYE.holes*LANYARD))/LANYARD;
+                        let hole = EYE.center(i).unwrap();
+                        let d = Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64)-base;
+                        let upper = d.dot(up)>0.5*DROP;
+                        let h = if upper { DROP-hole.x } else { hole.x };
+                        let r = (d.dot(along)-hole.y).hypot(d.dot(up)-h);
+                        assert!(r<0.011 && d.dot(normal).abs()>EYE.thickness.as_m()*0.5);
+                        *endpoints.get_mut(i*2+usize::from(upper)).unwrap()+=1;
+                    }
                 }
+                assert_eq!(endpoints,[LANYARD/2;6]);
             }
         }
     }
