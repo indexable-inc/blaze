@@ -144,9 +144,27 @@ fn inboard(mut pose:figure::Pose, rig:Rig, q:Sailor) {
         let side = crate::deck::rail(x).max(0.0)+0.15;
         let y = at.y.clamp(-side,side);
         if mode.is_none() || x!=at.x || y!=at.y {
-            let support = crate::pose::gait::over_coils(Vec3::new(x,y,at.z),rig,0.0);
+            let sole = gait::over_coils(Vec3::new(x,y,at.z),rig,0.0);
+            let support = gait::treads::contact(sole,rig);
             if support!=at { *boot = rig.local_offset(support-rig.origin); }
         }
+    }
+}
+
+test a_working_stance_beside_the_stairs_bears_on_the_first_board {
+    let mut q = Sailor::default();
+    q.path.n = 102;
+    q.path.facing = core::f64::consts::PI;
+    let p = crate::walk::stairs(-1.0).first;
+    let x = p.x+0.25;
+    q.path.at = [x,p.y,crate::planks::height(x,p.y).unwrap()];
+    let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+    let mut frame = figure::Pose::default();
+    frame.feet = [Vec3::ZERO;2];
+    inboard(mut frame,rig,q);
+    for foot in frame.feet {
+        let at = rig.origin+rig.direction(foot)*rig.size;
+        assert!((at.z-p.z).abs()<1e-7);
     }
 }
 

@@ -512,8 +512,13 @@ impl Gait {
         // The speed cap and separation can leave a boot partway through
         // its intended arc. Check the actual step before accepting contact.
         for i in 0..2 {
-            if supports[i].is_some() && supports[i]==self.planted[i] { continue; }
             let p = feet[i];
+            if supports[i].is_some() && supports[i]==self.planted[i] {
+                // A turn beside the flight can swing the toe over the
+                // first board even when the ankle has not moved. Unload
+                // that sole before correcting it, never slide the anchor.
+                if stair || treads::contact(p,rig)==p { continue; }
+            }
             let from = Vec3::from_array(pose.soles[i].map(|v|v as f64));
             let limit = if stair { 5.0*dt } else { 6.8*dt };
             feet[i] = if self.walking && dt>0.0 { treads::passing(from,p,rig,limit) }
@@ -541,6 +546,28 @@ mod tests {
         q.path.at = [-3.5,1.4,2.18];
         q.path.speed = 1.32;
         q
+    }
+
+    test turning_a_loaded_toe_into_a_tread_starts_a_vertical_recovery {
+        let mut q = walking();
+        let step = crate::walk::stairs(1.0).first;
+        let x = step.x-0.25;
+        let at = Vec3::new(x,step.y,crate::planks::height(x,step.y).unwrap());
+        q.path.at = [at.x,at.y-0.13,at.z];
+        q.path.speed = 0.0;
+        q.path.facing = 0.0;
+        let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+        let mut gait = crate::pose::gait::Gait::default();
+        gait.walking = true;
+        gait.previous = rig.origin;
+        gait.planted[0] = Some(at);
+        let mut pose = Pose::default();
+        pose.soles[0] = at.to_array().map(|v|v as f32);
+        gait.walk(mut pose,q,rig,false,1.0/30.0);
+        let p = rig.origin+rig.direction(pose.frame.feet[0])*rig.size;
+        assert!((p.z-step.z).abs()<1e-7);
+        assert!((p.x-at.x).abs()<1e-7 && (p.y-at.y).abs()<1e-7);
+        assert!(gait.planted[0].is_none());
     }
 
     test a_missed_landing_starts_the_next_swing_at_the_rendered_sole {
