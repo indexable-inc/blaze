@@ -202,10 +202,11 @@ impl<F:FnMut(Part)> Model<F> {
         self.limb(spine(0.070),spine(0.393),0.145,0.208*p.shoulders,outer,front,0.66,Material::Shirt(o.pattern));
         self.flesh(spine(0.406),nape,0.062,0.052,body.skin);
         self.limb(head-crown*0.032,head+crown*0.027,HEAD*0.075,HEAD*0.088,body.skin,look,1.14,Material::Face);
-        // Bury the broad root in the brow and taper towards the tip. The
-        // sides of the nose meet the cheeks above the upper lip.
-        self.limb(head+look*0.091+crown*0.024,head+look*0.099-crown*0.011,
-            HEAD*0.014,HEAD*0.012,body.skin,ear,0.79,Material::Skin);
+        // Start beneath the forehead and let the bridge broaden as it
+        // slopes out of the face. Both views share the same rounded tip.
+        let tip = head+look*0.098-crown*0.012;
+        self.limb(head+look*0.084+crown*0.024,tip,
+            HEAD*0.009,HEAD*0.012,body.skin,ear,0.85,Material::Skin);
         if o.coat {
             self.limb(spine(0.12),Vec3::new(sn*0.1-0.05,0.0,z.hip-0.27),
                 0.149,0.198,o.shirt,front,0.80,Material::Fold);
@@ -267,10 +268,11 @@ impl<F:FnMut(Part)> Model<F> {
             // These parts do not affect the silhouette in the distant camera.
             let scarf = o.scarf;
             let dark = [0.027,0.016,0.010];
-            let nose = head+look*0.094-crown*0.015;
+            // Set each wing into the cheek and bury its inner end in the tip.
             for side in [-1.0,1.0] {
-                self.limb(nose+ear*(side*0.012)-look*0.005,nose+ear*(side*0.007)+look*0.004,
-                    HEAD*0.009,HEAD*0.008,body.skin,crown,0.80,Material::Skin);
+                let cheek = head+ear*(side*0.009)+look*0.080-crown*0.016;
+                let wing = tip+ear*(side*0.005)-look*0.008-crown*0.003;
+                self.limb(cheek,wing,HEAD*0.005,HEAD*0.008,body.skin,crown,0.78,Material::Skin);
             }
             self.hair(body,o.hat,head,look,ear,crown,hair);
             if o.hat!=Hat::None {

@@ -154,3 +154,32 @@ fn cloth_follows_the_joint_from_both_sides() {
         }
     }
 }
+
+#[test]
+fn nose_grows_out_of_the_cheeks_and_widens_toward_the_tip() {
+    for scale in [0.8,1.2] {
+        let mut model = [Part::default();MAX_PARTS];
+        let mut count = 0;
+        let body = Body { height:HEIGHT*scale, ..Body::default() };
+        parts(body,Clothing::default(),Pose::default(),true,|p| {
+            *model.get_mut(count).unwrap() = p;
+            count += 1;
+        });
+        let face = model[3];
+        let nose = model[4];
+        // Stay inside the faceted cheek at the roots of the bridge and
+        // both wings. The inner ends of the wings meet under the tip.
+        let cheek = |point:math::Vec3| {
+            let t = (point.z-face.a.z)/(face.b.z-face.a.z);
+            let r = (face.r+(face.s-face.r)*t)*math::cos(core::f64::consts::PI/10.0);
+            face.a.x + math::sqrt(r*r-point.y*point.y)*face.flat
+        };
+        assert!(nose.a.x+nose.r<cheek(nose.a));
+        assert!(nose.b.x>cheek(nose.b) && nose.s>nose.r);
+        for wing in &model[BASE..BASE+2] {
+            assert!(wing.a.x<cheek(wing.a));
+            assert!((wing.b-nose.b).length()<nose.s*nose.flat);
+            assert!(wing.b.x+wing.s<nose.b.x+nose.s);
+        }
+    }
+}

@@ -101,16 +101,16 @@ impl<F:FnMut(Part)> Cut<'_,F> {
         for s in [-1,1] {
             // Brows, temple, hair behind the ear and two overlapping
             // tufts at the nape. Keep the cheek clear above the beard.
-            self.lock([99,16*s,25+s],[79,52*s,20],5.8,3.3,0.84);
+            self.lock([98,16*s,22+s],[81,52*s,23],4.9,1.3,0.84);
             self.lock([37,72*s,39],[27,69*s,-27],29.0,13.0,0.89);
             self.lock([-32,62*s,34],[-56,59*s,-51],46.0,21.0,1.08);
             self.lock([-82,37*s,35],[-85,32*s,-69],47.0,22.0,0.86);
 
             if beard!=Beard::None {
-                self.lock([88,9*s,-33],[72,40*s,-42],9.3,6.0,0.94);
+                self.lock([88,7*s,-33],[74,41*s,-43],8.3,2.8,0.94);
             }
             if beard==Beard::Moustache {
-                self.lock([73,35*s,-43],[76,61*s,-32],7.0,1.7,1.05);
+                self.lock([75,34*s,-40],[76,59*s,-28],4.0,1.2,1.05);
             } else if beard!=Beard::None {
                 // A continuous dark jaw under the brighter cheek tufts.
                 self.lock([9,62*s,-25],[23,49*s,-65],22.0,25.0,0.81);
