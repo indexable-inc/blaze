@@ -226,7 +226,7 @@ async function start() {
     const camera = el.parentElement.querySelector('canvas[data-camera]');
     let last, film, lastFilm = -Infinity;
     const view = {dirty:true,last:0,visible:false,id,fps:+el.dataset.fps,link:el.closest('a'),paint(t) {
-      const source = text(w.view(id,still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight));
+      const source = text(w.view(id,still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight,+still.matches));
       if (source !== last) patch(last = source,el);
       if (camera && camera.checkVisibility({visibilityProperty:true}) &&
           (still.matches || t-lastFilm >= 1/+camera.dataset.fps - .0005)) {

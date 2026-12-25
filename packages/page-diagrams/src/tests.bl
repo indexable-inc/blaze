@@ -2,7 +2,7 @@ use super::*;
 
 fn frame(state: &mut State, id: u32, t: f64) -> std::string::String {
     let mut out = std::string::String::new();
-    draw(mut out, mut *state, id, t).unwrap();
+    draw(mut out, mut *state, id, t, false).unwrap();
     assert!(out.len() < 262144);
     assert!(!out.contains("NaN"));
     out
@@ -66,6 +66,50 @@ fn storage_order_preserves_every_field() {
     let rows = frame(mut state, 33, 0.3);
     assert!(columns.contains("32 bytes") && rows.contains("56 bytes"));
     assert_eq!(state.scene.count, 168);
+}
+
+#[test]
+fn live_counts_the_rule_seen_by_each_frame() {
+    let mut s = new();
+    frame(mut s, 34, 0.0);
+    for g in [960, 940, 920, 900, 880] { control(mut s, 157, g, 0.01); }
+    assert!(active(s, 34, 0.01));
+    assert!(frame(mut s, 34, 0.016).contains("1 edit · 0 restarts"));
+    // Reverse one slider adjustment and toggle a line twice before repainting.
+    for (id, n) in [(158, 100), (158, 95), (159, 0), (159, 0)] {
+        control(mut s, id, n, 0.02);
+    }
+    assert!(frame(mut s, 34, 0.032).contains("1 edit · 0 restarts"));
+    control(mut s, 158, 100, 0.04);
+    assert!(frame(mut s, 34, 0.048).contains("2 edits · 0 restarts"));
+    control(mut s, 159, 0, 0.05);
+    assert!(frame(mut s, 34, 0.064).contains("3 edits · 0 restarts"));
+}
+
+#[test]
+fn reduced_live_ball_sleeps_between_clock_updates_and_wakes_at_the_press() {
+    let mut s = new();
+    let mut out = std::string::String::new();
+    draw(mut out, mut s, 34, 2.0, true).unwrap();
+    assert!(out.contains("class=\"ball\""));
+    let (x, y) = (s.live.x, s.live.y);
+    assert!(!active(s, 34, 2.999));
+    assert!(active(s, 34, 3.0));
+    out.clear();
+    draw(mut out, mut s, 34, 3.0, true).unwrap();
+    assert!(out.contains("Running for 1 s"));
+    assert!(!out.contains("class=\"ball\""));
+    assert_eq!((x, y), (s.live.x, s.live.y));
+    assert!(!active(s, 34, 3.8));
+    pointer(mut s, 34, 1, 0.5, 0.5, 3.0, 3.80);
+    assert!(active(s, 34, 3.81));
+    draw(mut out, mut s, 34, 3.81, true).unwrap();
+    assert!((s.live.x - x - 0.42 * 0.01).abs() < 1e-9);
+    assert!(s.live.y > y);
+    leave(mut s, 34);
+    out.clear();
+    draw(mut out, mut s, 34, 42.0, true).unwrap();
+    assert!(out.contains("Running for 1 s"));
 }
 
 #[test]
