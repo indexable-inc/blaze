@@ -28,7 +28,7 @@ pub struct RustTy<'s> {
 }
 
 impl RustTy<'static> {
-    pub fn of<T: 'static>(name: &'static str) -> RustTy<'static> {
+    pub const fn of<T: 'static>(name: &'static str) -> RustTy<'static> {
         RustTy { name, id: TypeId::of::<T>() }
     }
 }
@@ -66,7 +66,7 @@ impl Storage {
         reason = "names `String` and `Vec<u8>`, the types a text and a blob column are read \
                   into, for their `TypeId`s; no value is made and no allocator is used"
     )]
-    pub fn plain(self) -> RustTy<'static> {
+    pub const fn plain(self) -> RustTy<'static> {
         match self {
             Storage::Boolean => RustTy::of::<bool>("bool"),
             Storage::Integer => RustTy::of::<i64>("i64"),

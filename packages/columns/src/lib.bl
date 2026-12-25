@@ -240,9 +240,7 @@ fn capacity_hint<T>(count: usize) -> usize {
 // Both halves are exact doubles. Scaling by a power of two is exact too,
 // so the addition rounds once, including at the top of the u64 range.
 fn rounded_f64(value: u64) -> f64 {
-    let high = (value >> 32).truncate_to::<u32>();
-    let low = value.truncate_to::<u32>();
-    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+    value.round_to()
 }
 
 fn row_range(offsets: &[u32], row: usize) -> Option<Range<usize>> {

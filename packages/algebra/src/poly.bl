@@ -6,6 +6,7 @@
 //! Zero external dependencies, `#![no_std]`, `#![forbid(unsafe_code)]`, explicit allocator `A`,
 //! and strict degree/term budgets (`bounded-progress`, rule 18).
 
+use blaze_int::Int as _;
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
@@ -80,24 +81,6 @@ const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
         b = r;
     }
     a
-}
-
-/// Round a magnitude once to binary64, keeping all 75 discarded bits for ties.
-fn rounded_magnitude(n: u128) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-    let zeros = n.leading_zeros();
-    let normalized = n << zeros;
-    let [a, b, c, d, e, f, g, h, ..] = normalized.to_be_bytes();
-    let significand = u64::from_be_bytes([a, b, c, d, e, f, g, h]) >> 11;
-    let half = 1_u128 << 74;
-    let tail = normalized & (2 * half - 1);
-    let up = tail > half || (tail == half && significand & 1 != 0);
-    // The implicit leading one adds one to the exponent. A carry from rounding
-    // adds another, including when u128::MAX rounds up to 2^128.
-    let exponent = 1023 + 127 - zeros;
-    f64::from_bits((u64::from(exponent - 1) << 52) + significand + u64::from(up))
 }
 
 /// Recover an integral binary64 value, including the asymmetric i64 minimum.
@@ -225,7 +208,7 @@ impl Rat {
 
     #[inline]
     pub fn to_f64(self) -> f64 {
-        let magnitude = rounded_magnitude(self.num.unsigned_abs()) / rounded_magnitude(self.den);
+        let magnitude = self.num.unsigned_abs().round_to::<f64>() / self.den.round_to::<f64>();
         if self.num < 0 { -magnitude } else { magnitude }
     }
 

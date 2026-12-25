@@ -12,6 +12,7 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::limit(io)]`, zero `unsafe`, explicit allocators.
 
+use blaze_int::Int as _;
 use bfind_expr::GuardedVec;
 use blaze_memchr::{memchr, memrchr};
 use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
@@ -69,9 +70,9 @@ impl TermContentHits {
     /// exact word hits dominate prefix hits, which dominate mid-word substrings.
     #[inline]
     pub fn weighted_tf(self) -> f32 {
-        crate::u32_to_f32(self.exact_word) * 3.0
-            + crate::u32_to_f32(self.prefix_word) * 0.75
-            + crate::u32_to_f32(self.substring) * 0.20
+        self.exact_word.round_to::<f32>() * 3.0
+            + self.prefix_word.round_to::<f32>() * 0.75
+            + self.substring.round_to::<f32>() * 0.20
     }
 }
 

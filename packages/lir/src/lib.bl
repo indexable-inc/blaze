@@ -54,39 +54,18 @@ extern crate alloc;
 
 use blaze_own::{Alloc, cap, replace_linear};
 
-/// Zero-extend a LIR word to a host index.
-#[inline]
-const fn index(word: u32) -> usize {
-    #[cfg(target_pointer_width = "32")]
-    {
-        usize::from_le_bytes(word.to_le_bytes())
-    }
-    #[cfg(target_pointer_width = "64")]
-    {
-        let [a, b, c, d] = word.to_le_bytes();
-        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
-    }
-}
+use blaze_int::idx as index;
 
 /// Keep the low word of a host index, truncating any high bits.
 #[inline]
 const fn low32(value: usize) -> u32 {
-    let [a, b, c, d, ..] = value.to_le_bytes();
-    u32::from_le_bytes([a, b, c, d])
+    blaze_int::Cast::<usize, u32>::truncate(value)
 }
 
 /// Zero-extend a host size to a 64-bit field.
 #[inline]
 const fn size64(value: usize) -> u64 {
-    #[cfg(target_pointer_width = "32")]
-    {
-        let [a, b, c, d] = value.to_le_bytes();
-        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
-    }
-    #[cfg(target_pointer_width = "64")]
-    {
-        u64::from_le_bytes(value.to_le_bytes())
-    }
+    blaze_int::Cast::<usize, u64>::widen(value)
 }
 
 /// Release scratch columns on every exit, including failed verification.

@@ -54,17 +54,7 @@ pub(crate) fn group_limit(groups: u32) -> Result<u32, AllocFailure> {
     })
 }
 
-/// Zero-cost lossless widening from `u32` to `usize` without an `as` cast.
-#[inline(always)]
-pub(crate) const fn u32_usize(v: u32) -> usize {
-    #[cfg(target_pointer_width = "32")]
-    { usize::from_ne_bytes(v.to_ne_bytes()) }
-    #[cfg(target_pointer_width = "64")]
-    {
-        let [a, b, c, d] = v.to_le_bytes();
-        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
-    }
-}
+pub(crate) use blaze_int::idx as u32_usize;
 
 /// Zero-stored-allocator capability-threaded hash map of `K` to `V` hashed by `S` (`24 B` on
 /// 64-bit with a zero-sized hasher such as [`FixedState`] or [`crate::BuildKeyHasher`]).

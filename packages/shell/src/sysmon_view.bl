@@ -6,6 +6,7 @@
 //! real Retina `.app` icons, and a sortable collapsible process tree table) matching
 //! `ix.dev/blaze`'s warm-charcoal dark-glass aesthetic.
 
+use blaze_int::Int as _;
 use blaze_own::Alloc;
 use blaze_sysmon::{HistoryRing, ProcessRow, SortColumn, SysMonEngine};
 
@@ -355,28 +356,14 @@ pub(crate) fn layout_count(value: f32) -> usize {
 
 /// Convert a count to screen coordinates without truncating large scroll offsets.
 pub(crate) fn count_f32(value: usize) -> f32 {
-    // Keep 32 significant bits. Fold discarded bits into the low bit so
-    // a value just above a midpoint still rounds up in the final addition.
-    let shift = (usize::BITS - value.leading_zeros()).saturating_sub(32);
-    let top = value >> shift;
-    let sticky = usize::from((top << shift) != value);
-    let [a, b, c, d, ..] = (top | sticky).to_le_bytes();
-    let high = f32::from(u16::from_le_bytes([c, d]));
-    let low = f32::from(u16::from_le_bytes([a, b]));
-    (high * 65_536.0 + low) * f32::from_bits((127 + shift) << 23)
-}
-
-fn byte_count_f64(bytes: u64) -> f64 {
-    let [a, b, c, d, e, f, g, h] = bytes.to_le_bytes();
-    f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0
-        + f64::from(u32::from_le_bytes([a, b, c, d]))
+    value.round_to()
 }
 
 fn memory_fraction(bytes: u64, total: u64) -> f32 {
     if total == 0 {
         return 0.0;
     }
-    crate::finite_f32(byte_count_f64(bytes.min(total)) / byte_count_f64(total))
+    crate::finite_f32(bytes.min(total).round_to::<f64>() / total.round_to::<f64>())
 }
 
 /// Format a byte count in human-readable IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
@@ -386,7 +373,7 @@ pub fn format_iec_bytes(bytes: u64) -> String {
     const GIB: f64 = MIB * 1024.0;
     const TIB: f64 = GIB * 1024.0;
 
-    let b = byte_count_f64(bytes);
+    let b = bytes.round_to::<f64>();
     if bytes < 1024 {
         format!("{bytes} B")
     } else if b < MIB {
@@ -1038,8 +1025,8 @@ fn draw_mem_card(
     // Activity Monitor "Memory Used" = App + Wired + Compressed
     let used_bytes = mem.used_bytes();
     let total_bytes = mem.total_bytes;
-    let used_gib = byte_count_f64(used_bytes) / (1024.0 * 1024.0 * 1024.0);
-    let total_gib = byte_count_f64(total_bytes) / (1024.0 * 1024.0 * 1024.0);
+    let used_gib = used_bytes.round_to::<f64>() / (1024.0 * 1024.0 * 1024.0);
+    let total_gib = total_bytes.round_to::<f64>() / (1024.0 * 1024.0 * 1024.0);
     let pct = mem.used_pct();
 
     // Header: "MEM" + "{used} / {total} GiB" + "%"
@@ -2276,7 +2263,7 @@ fn intersect_clip(
 mod tests {
     use super::{
         BlockId, CellMetrics, HitAction, INLINE_VISIBLE_ROWS, ProcessMetric, Scene, SortColumn,
-        SysMonState, byte_count_f64, draw_metric_cell, format_count_compact, format_iec_bytes,
+        SysMonState, draw_metric_cell, format_count_compact, format_iec_bytes,
         format_uptime, layout_sysmon_block, theme, visible_rows_for_height,
     };
     #[cfg(target_pointer_width = "64")]
@@ -2286,8 +2273,8 @@ mod tests {
     fn large_counts_round_once_across_byte_boundaries() {
         // Both bases have a spacing of 512 in their respective formats.
         let bytes = 1u64 << 61;
-        assert_eq!(byte_count_f64(bytes + 256), byte_count_f64(bytes));
-        assert_eq!(byte_count_f64(bytes + 257), byte_count_f64(bytes) + 512.0);
+        assert_eq!((bytes + 256).round_to::<f64>(), bytes.round_to::<f64>());
+        assert_eq!((bytes + 257).round_to::<f64>(), bytes.round_to::<f64>() + 512.0);
         #[cfg(target_pointer_width = "64")]
         {
             let count = 1usize << 32;

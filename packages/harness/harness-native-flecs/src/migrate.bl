@@ -15,6 +15,7 @@
 //!
 //! A core over the recipes: every function that keeps text takes `alloc` and returns it in that allocator; nothing is read
 //! but its arguments and the two per-image registries.
+use blaze_int::Int as _;
 use crate::string::TextOutput;
 use blaze_data::Value;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
@@ -371,14 +372,11 @@ impl<'a> Report<'a> {
 
 // Each 32-bit half is exact. Only the addition rounds to binary64.
 pub(crate) fn unsigned_float(value: u64) -> f64 {
-    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
-    f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0
-        + f64::from(u32::from_le_bytes([a, b, c, d]))
+    value.round_to()
 }
 
 pub(crate) fn signed_float(value: i64) -> f64 {
-    let magnitude = unsigned_float(value.unsigned_abs());
-    if value < 0 { -magnitude } else { magnitude }
+    value.round_to()
 }
 
 /// Truncate a finite number with magnitude below 2^64. Preserve the sign in

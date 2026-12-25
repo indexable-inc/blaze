@@ -27,6 +27,7 @@
 //! - **Hygiene**: secret keys and keygen scratch wipe their backing storage on `Drop`, secret keys
 //!   redact themselves in `Debug`, and every randomness input is passed explicitly.
 
+use blaze_int::Cast;
 use core::fmt;
 
 use crate::ct::{Choice, zeroize_bytes, zeroize_u16, zeroize_u64};
@@ -306,24 +307,6 @@ fn ct_bit_mask_u64(bit: u64) -> u64 {
     core::hint::black_box(0u64.wrapping_sub(core::hint::black_box(bit) & 1))
 }
 
-#[inline]
-const fn u32_low_u16(x: u32) -> u16 {
-    let [lo, hi, ..] = x.to_le_bytes();
-    u16::from_le_bytes([lo, hi])
-}
-
-#[inline]
-const fn u64_low_u16(x: u64) -> u16 {
-    let [lo, hi, ..] = x.to_le_bytes();
-    u16::from_le_bytes([lo, hi])
-}
-
-#[inline]
-const fn usize_low_u16(x: usize) -> u16 {
-    let [lo, hi, ..] = x.to_le_bytes();
-    u16::from_le_bytes([lo, hi])
-}
-
 // ---------------------------------------------------------------------------
 // Constant-time GF(2^12) arithmetic mod z^12 + z^3 + 1
 // ---------------------------------------------------------------------------
@@ -337,7 +320,7 @@ const fn gf_reduce(mut t: u32) -> u16 {
     // Second fold: bits 12..=13 (degree <= 1) * (z^3 + 1) -> degree <= 4.
     let hi2 = t >> 12;
     t = (t & 0x0fff) ^ (hi2 << 3) ^ hi2;
-    u32_low_u16(t)
+    Cast::<u32, u16>::truncate(t)
 }
 
 /// Constant-time multiplication in `GF(2^12) = GF(2)[z] / (z^12 + z^3 + 1)`.
@@ -653,7 +636,7 @@ fn berlekamp_massey(s: &[u16; 2 * MCELIECE_348864_T]) -> [u16; MCELIECE_348864_T
             d ^= gf_mul(ci, sni);
         }
 
-        let n_u16 = usize_low_u16(n);
+        let n_u16 = Cast::<usize, u16>::truncate(n);
         let mne = ct_nz_mask_u16(d);
         let mle = ct_le_mask_u16(l.wrapping_mul(2), n_u16);
         let update_b = core::hint::black_box(mne & mle);
@@ -741,7 +724,7 @@ pub fn keygen_into(
         for (idx, dst) in scratch.perm.iter_mut().enumerate() {
             reader.read(&mut key_buf);
             let r = u64::from_le_bytes(key_buf);
-            *dst = (r & !GF_MASK_U64) | u64::from(usize_low_u16(idx));
+            *dst = (r & !GF_MASK_U64) | u64::from(Cast::<usize, u16>::truncate(idx));
         }
         zeroize_bytes(&mut key_buf);
         bitonic_sort_4096(&mut scratch.perm);
@@ -763,7 +746,7 @@ pub fn keygen_into(
             *row = [0u64; ROW_WORDS];
         }
         for (j, &perm_entry) in scratch.perm.iter().take(MCELIECE_348864_N).enumerate() {
-            let alpha_j = u64_low_u16(perm_entry & GF_MASK_U64);
+            let alpha_j = Cast::<u64, u16>::truncate(perm_entry & GF_MASK_U64);
             let mut cur = gf_inv(eval_goppa(&g, alpha_j));
             let word = j >> 6;
             let bit_mask = 1u64 << (j & 63);
@@ -823,7 +806,7 @@ pub fn keygen_into(
                 .chunks_exact_mut(2)
                 .zip(scratch.perm.iter().take(MCELIECE_348864_N))
             {
-                let alpha_j = u64_low_u16(perm_entry & GF_MASK_U64);
+                let alpha_j = Cast::<u64, u16>::truncate(perm_entry & GF_MASK_U64);
                 dst.copy_from_slice(&alpha_j.to_le_bytes());
             }
         }
@@ -1021,7 +1004,10 @@ fn decapsulate_inner(
         delta_or |= core::hint::black_box(d);
     }
     let syndrome_ok = Choice::from_u16_eq(delta_or, 0);
-    let weight_ok = Choice::from_u16_eq(usize_low_u16(weight), usize_low_u16(MCELIECE_348864_T));
+    let weight_ok = Choice::from_u16_eq(
+        Cast::<usize, u16>::truncate(weight),
+        Cast::<usize, u16>::truncate(MCELIECE_348864_T),
+    );
     let valid = weight_ok.and(syndrome_ok);
     #[cfg(test)]
     let valid = if _skip_validation { Choice::TRUE } else { valid };

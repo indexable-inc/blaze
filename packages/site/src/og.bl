@@ -9,6 +9,7 @@
 //!   style ECS entities.
 //! - Zero headless browser, zero external image crates, zero `as` casts, zero stops, zero recursion!
 
+use blaze_int::Int as _;
 use core::alloc::Allocator;
 
 use blaze_ecs::{ChildOf, Entity, World, guarded::{GuardedIn, guard_in}};
@@ -599,8 +600,5 @@ fn f32_to_usize_clamped(v: f32, max: usize) -> usize {
 }
 
 fn usize_to_f32(v: usize) -> f32 {
-    let u = u32::try_from(v).unwrap_or(u32::MAX);
-    let hi = u16::try_from(u >> 16).unwrap_or(0);
-    let lo = u16::try_from(u & 0xffff).unwrap_or(0);
-    f32::from(hi) * 65536.0 + f32::from(lo)
+    u32::try_from(v).unwrap_or(u32::MAX).round_to()
 }

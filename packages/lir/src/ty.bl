@@ -21,6 +21,7 @@
 //!
 //! [`Op::Project`]: crate::Op::Project
 
+use blaze_int::Cast;
 use core::fmt;
 
 /// A LIR type. See the module for its encoding.
@@ -129,11 +130,6 @@ pub enum Form {
     Vector,
     Scalable,
     Compound,
-}
-
-const fn widen(bits: u16) -> u32 {
-    let [a, b] = bits.to_le_bytes();
-    u32::from_le_bytes([a, b, 0, 0])
 }
 
 const COMPOUND: u16 = 1 << 15;
@@ -387,7 +383,7 @@ impl Ty {
             return None;
         }
         let log2 = lanes.trailing_zeros();
-        if log2 > widen(LANES_MASK) || lanes * elem.bits(64) > VECTOR_BITS {
+        if log2 > Cast::<u16, u32>::widen(LANES_MASK) || lanes * elem.bits(64) > VECTOR_BITS {
             return None;
         }
         let [lo, hi, ..] = log2.to_le_bytes();
@@ -396,7 +392,7 @@ impl Ty {
 
     /// The compound type of row `row` of the function's `compounds` table.
     pub const fn compound(row: u32) -> Option<Ty> {
-        match row < widen(COMPOUND) {
+        match row < Cast::<u16, u32>::widen(COMPOUND) {
             true => {
                 let [lo, hi, ..] = row.to_le_bytes();
                 Some(Ty(COMPOUND | u16::from_le_bytes([lo, hi])))
@@ -467,7 +463,7 @@ impl Ty {
     /// The row of a compound type in its function's `compounds` table.
     pub const fn compound_row(self) -> Option<u32> {
         match self.0 & COMPOUND != 0 {
-            true => Some(widen(self.0 & !COMPOUND)),
+            true => Some(Cast::<u16, u32>::widen(self.0 & !COMPOUND)),
             false => None,
         }
     }

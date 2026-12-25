@@ -9,6 +9,7 @@
 //! - Floating hover cards (`layout_tip`), footnote jump flash, 60ms scrambled `ucki` glyphs
 //! - Native WebGPU `Cmd+F` Find Bar + Zoom HUD Pill rendered in the exact same single draw call!
 
+use blaze_int::Int as _;
 use core::alloc::Allocator;
 use core::f32::consts::PI;
 use core::fmt::Write as _;
@@ -2846,10 +2847,7 @@ fn color_vec(c: Rgba, alpha_mul: f32) -> Vec4 {
 }
 
 fn usize_to_f32(v: usize) -> f32 {
-    let u = u32::try_from(v).unwrap_or(u32::MAX);
-    let hi = u16::try_from(u >> 16).unwrap_or(0);
-    let lo = u16::try_from(u & 0xffff).unwrap_or(0);
-    f32::from(hi) * 65536.0 + f32::from(lo)
+    u32::try_from(v).unwrap_or(u32::MAX).round_to()
 }
 
 fn f32_to_u32_wrap(v: f32) -> u32 {

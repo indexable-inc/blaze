@@ -14,6 +14,7 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
+use blaze_int::Int as _;
 use blaze_own::cap::{BTreeSet, String, Vec};
 use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, replace_linear, take_option};
 
@@ -312,12 +313,7 @@ fn log2_pos(value: u64) -> f64 {
     if value <= 1 {
         return 0.0;
     }
-    // Convert both halves exactly, rounding only once when adding them.
-    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
-    let hi = u32::from_le_bytes([e, f, g, h]);
-    let lo = u32::from_le_bytes([a, b, c, d]);
-    let x = f64::from(hi) * 4_294_967_296.0 + f64::from(lo);
-    let bits = x.to_bits();
+    let bits = value.round_to::<f64>().to_bits();
     let [top, next, ..] = bits.to_be_bytes();
     let exp = f64::from(u16::from_be_bytes([top, next]) >> 4) - 1023.0;
     // Normalized mantissa `m` in `[1.0, 2.0)`.

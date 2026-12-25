@@ -11,9 +11,7 @@ use crate::error::{ErrorMsg, SiliconError};
 
 /// Convert both halves exactly and round once, when adding them.
 pub(crate) fn counter_f64(value: u64) -> f64 {
-    let hi = (value >> 32).truncate_to::<u32>();
-    let lo = value.truncate_to::<u32>();
-    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+    value.round_to()
 }
 
 /// Reject out-of-range values before dropping the fractional part.
@@ -37,19 +35,6 @@ pub(crate) fn finite_f32(value: f64) -> Option<FiniteF32> {
         return None;
     }
     FiniteF32::new(round_f32(value))
-}
-
-/// Preserve the side of a binary32 midpoint even beyond binary64's exact integers.
-pub(crate) fn counter_f32(value: u64) -> f32 {
-    // Above 2^53 every binary32 midpoint is a multiple of 2^29 or more.
-    // Keep 53 bits and fold discarded bits into the low bit before rounding.
-    let exact = if value < (1_u64 << 53) {
-        value
-    } else {
-        let mask = (1_u64 << 11) - 1;
-        (value & !mask) | (u64::from(value & mask != 0) << 11)
-    };
-    round_f32(counter_f64(exact))
 }
 
 /// Input must be finite and within the binary32 range.

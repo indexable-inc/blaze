@@ -21,16 +21,8 @@ const MAX_NAME_LEN: usize = 48;
 const MAX_THEOREM_LEN: usize = 80;
 const MAX_EXHAUSTIVE_WIDTH: u8 = 8;
 
-// From<u8> is not const on the bootstrap compiler.
 pub(super) const fn byte_to_usize(value: u8) -> usize {
-    let mut bytes = 0usize.to_le_bytes();
-    let [low, ..] = &mut bytes;
-    *low = value;
-    usize::from_le_bytes(bytes)
-}
-
-const fn digit_value(value: u8) -> u64 {
-    u64::from_le_bytes([value, 0, 0, 0, 0, 0, 0, 0])
+    blaze_int::Cast::<u8, usize>::widen(value)
 }
 
 // Slice::get_mut is not const on the bootstrap compiler.
@@ -2055,7 +2047,7 @@ const fn parse_u64(bytes: &[u8]) -> Option<u64> {
         if b < b'0' || b > b'9' {
             return None;
         }
-        let d = digit_value(b - b'0');
+        let d = blaze_int::Cast::<u8, u64>::widen(b - b'0');
         let Some(mul) = acc.checked_mul(10) else {
             return None;
         };
@@ -2113,7 +2105,7 @@ const fn parse_hex_u64(bytes: &[u8]) -> Option<u64> {
         } else {
             return None;
         };
-        acc = (acc << 4) | digit_value(d);
+        acc = (acc << 4) | blaze_int::Cast::<u8, u64>::widen(d);
         rest = tail;
     }
     Some(acc)
