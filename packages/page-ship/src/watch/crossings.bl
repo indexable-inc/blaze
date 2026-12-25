@@ -55,7 +55,7 @@ fn a_recall_and_a_lightning_strike_keep_everyone_clear() {
         if tick==105 { fire.ignite([-16.0,1.0,4.7],0.0); }
         crew.step(dt,size,wind,gale,0.0,if tick==105 { 1.0 } else { 0.0 });
         fire.advance(mut crew,0.0,dt);
-        emergency |= fire.splash>0.0;
+        emergency |= fire.summary()[4]>0.0;
         for (i,q) in crew.hands.iter().enumerate() {
             let Some(a) = place(*q) else { continue; };
             if let Some(Some(old)) = previous.get(i) {
