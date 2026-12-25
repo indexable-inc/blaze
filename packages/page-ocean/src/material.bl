@@ -33,6 +33,10 @@ pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
         let [x,y,z] = pos.to_array();
         writeln!(out,"const {name} = vec3f({x},{y},{z});")?;
     }
+    let [wheel,compass] = page_ship::helm::BASES;
+    for (name,[x,y,length,beam]) in [("wheelBase",wheel),("compassBase",compass)] {
+        writeln!(out,"const {name} = vec4f({x},{y},{length},{beam});")?;
+    }
     crate::bedding::emit(mut *out)
 }
 
@@ -778,8 +782,8 @@ fn deckVisibility(p: vec3f) -> f32 {
     // skylight aperture in backing(). The open deck still sees the sky.
     var furniture = 0.;
     if p.x < -10. && p.z > 4. {
-        let wheel = max(abs(p.xy + vec2f(12.77,0)) - vec2f(.164,.26), vec2f(0));
-        let compass = max(abs(p.xy + vec2f(12.25,0)) - vec2f(.239,.308), vec2f(0));
+        let wheel = max(abs(p.xy-wheelBase.xy)-wheelBase.zw,vec2f(0));
+        let compass = max(abs(p.xy-compassBase.xy)-compassBase.zw,vec2f(0));
         let hatch = max(abs(p.xy + vec2f(15.90,0)) - vec2f(.85,.75), vec2f(0));
         let d = min(min(length(wheel),length(compass)),length(hatch));
         furniture = .42 * exp(-17. * d) + .27 * exp(-3.7 * d);
