@@ -2038,6 +2038,21 @@ test "rust.flow the metadata of a thin pointer relates no lifetimes" {
     });
 }
 
+test "rust.flow many independent higher-ranked callbacks keep the caller's obligations" {
+    // Each conversion binds twelve independent lifetimes. T ties the signature to the body.
+    const bind = "let _:fn(&T,&T,&T,&T,&T,&T,&T,&T,&T,&T,&T,&T) = step::<T>;";
+    const calls = comptime blk: {
+        var text: [200 * bind.len]u8 = undefined;
+        for (0..200) |i| @memcpy(text[i * bind.len ..][0..bind.len], bind);
+        break :blk text;
+    };
+    const body = "{" ++ &calls ++ "x} fn step<T>(_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a:'b, 'b:'c, 'c, T>(x:&'a u8)->&'c u8" ++ body, 0 },
+        .{ "fn f<'a, 'b, T>(x:&'a u8)->&'b u8" ++ body, 1 },
+    });
+}
+
 test "rust.flow a projection that names a pointer's binder has its value once that is open" {
     const m = " trait Cv{type In;} impl<T> Cv for T{type In=T;} fn k<'x>(a:<&'x i32 as Cv>::In){} fn st<'x>(a:<&'x i32 as Cv>::In,b:&'x i32)-><&'x i32 as Cv>::In{a}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -3323,6 +3338,7 @@ test "rust.flow an opaque result captures and the temporaries of a tail live on 
     try symbols.init(a);
     const ts = try types(a);
     const guard = " struct M; struct G<'a>(&'a M); impl<'a> D for G<'a>{fn release(&mut self){}} impl M{fn g(&self)->G<'_>{G(self)}} impl D for M{fn release(&mut self){}} fn mk()->u8{1} fn two(g:G<'_>,n:u8)->u8{n}";
+    const future = guard ++ " struct Arg(M);" ++ @import("flow/future.zig").tasks;
     const Row = struct { []const u8, bool, bool };
     var failed = false;
     // What a closure names it captures in 2018, though nothing reads it.
@@ -3348,6 +3364,12 @@ test "rust.flow an opaque result captures and the temporaries of a tail live on 
         .{ "fn f(m:M)->u8 {let k=m; two(k.g(),mk())}" ++ guard, true, true },
         .{ "fn f(m:M)->u8 {let k=m; two(k.g(),return 1)}" ++ guard, true, true },
         .{ "fn f(m:M)->u8 {let k=m; (k.g(),mk()).1}" ++ guard, false, true },
+        // A future binds parameter patterns outside the written body. Only a
+        // binding in the body ends before its tail temporaries in Rust 2021.
+        .{ "async fn f(Arg(k):Arg)->u8 {match k.g(){G(_)=>1}}" ++ future, true, true },
+        .{ "async fn f((k,):(M,))->u8 {tick().await; (k.g(),mk()).1}" ++ future, true, true },
+        .{ "async fn f(Arg(m):Arg)->u8 {let k=m; (k.g(),mk()).1}" ++ future, false, true },
+        .{ "fn f(){let c=async |Arg(k):Arg| {(k.g(),mk()).1};}" ++ future, true, true },
     }) |row| for ([_]@import("../ids.zig").Edition{ .rust2021, .rust2024 }, [_]bool{ row[1], row[2] }) |edition, accepted| {
         const r = try loweredIn(edition, .whole, a, ts, symbols, try std.mem.concat(a, u8, &.{ row[0], markers }));
         const right = if (r.out) |out| (out == .body) == accepted else |_| false;

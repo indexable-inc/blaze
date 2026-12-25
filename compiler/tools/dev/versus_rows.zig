@@ -32,6 +32,7 @@ pub const Member = struct {
 
 pub const members = [_]Member{
     .{ .dir = "bench/wasm/blood" },
+    .{ .dir = "bench/zoekt/blood" },
     .{ .dir = "bench/1brc" },
     .{ .dir = "bench/jsonbench" },
     .{ .dir = "bench/bvr", .manifest = "Package { name: \"bvr_rows\", src: \".\", deps: [Dep { name: \"tls\", caps: [.Fs] }], caps: [.Fs, .Env, .Stdio, .Process] }\n" },
@@ -133,6 +134,21 @@ fn wasm(comptime name: S, comptime file: S, comptime turns: u64) Row {
         .inputs = &.{file},
         .scale = turns,
         .note = "import-free modules under Node/V8",
+    };
+}
+
+/// Round zero emits every range in order. Positive rounds instead print clock readings.
+fn zoekt(comptime mode: S, comptime documents: u64) Row {
+    const inputs = &[_]S{ "zoekt-corpus", "zoekt-queries" };
+    return .{
+        .suite = "zoekt",
+        .name = mode,
+        .ours = .{ .job = "zoekt" },
+        .rival = .{ .blood_app = "zoekt.main" },
+        .args = &.{ inputs[0], inputs[1], mode, "0" },
+        .inputs = inputs,
+        .scale = documents,
+        .note = "whole corpus, twelve queries and complete ordered hit ranges",
     };
 }
 
@@ -280,7 +296,11 @@ pub const rows = [_]Row{
 }
     // Whole suites that measure a library from inside, or a system around the program: every workload by its name there.
     ++ missing("ui", &.{ "short", "typical", "typical_memo", "long", "adversarial", "noop_warm_frame", "steady_hover" }, "nearest: packages/ui with graphics") //
-    ++ missing("zoekt", &.{ "scan", "index" }, "nearest: packages/ripgrep and automaton; the trigram index is missing") //
+    ++ [_]Row{
+        // One 8192-document corpus clears startup for the index. The scan needs three.
+        zoekt("scan", 3 * 8192),
+        zoekt("index", 8192),
+    } //
     ++ missing("tasks", &.{ "packed", "nested" }, "waves of 4,096 buffers; nearest: packages/parallel") //
     ++ missing("ingress", &.{ "steady", "overload", "storm", "recovery" }, "nearest: packages/net, live and rate") //
     ++ missing("bsqlite", &.{
@@ -319,7 +339,14 @@ pub const rows = [_]Row{
     } //
     ++ missing("packages", &.{"quic"}, "theirs reads headers and varints and has no connection; ours reads whole packets in a connection only") //
     ++ missing("packages", &.{"shader"}, "we have no parser of a shading language") //
-    ++ missing("packages", &.{"xz"}, "we have no xz package");
+    ++ missing("packages", &.{"xz"}, "we have no xz package") //
+    ++ [_]Row{
+        // Exercise the planned RFC 4180 suite with quoted commas, doubled quotes and multiline fields.
+        cli("bcsv", "select", "csv-rows", "bcsv", &.{ "select", "note,id,region", quoted }, &.{quoted}, 3),
+        cli("bcsv", "to-json", "csv-rows", "bcsv", &.{ "to-json", quoted }, &.{quoted}, 3),
+    };
+
+const quoted = "quoted500k.csv";
 
 fn wordFile(comptime name: S, comptime scale: u64, comptime note: S) Row {
     return with(pair(name, scale), .{ .args = &.{"ordered-insert"}, .inputs = &.{"ordered-insert"}, .note = note });
@@ -389,6 +416,46 @@ test "Mach-O UUIDs, cross products and varint lengths compare a whole file in or
         count += 1;
     }
     try std.testing.expectEqual(3, count);
+}
+
+test "quoted CSV projection and JSON conversion compare all rows in order" {
+    const commands = [_]S{ "select", "to-json" };
+    var count: usize = 0;
+    for (rows) |row| {
+        if (!std.mem.eql(u8, row.suite, "bcsv")) continue;
+        if (row.inputs.len != 1 or !std.mem.eql(u8, row.inputs[0], "quoted500k.csv")) continue;
+        try std.testing.expect(count < commands.len);
+        try std.testing.expectEqualStrings(commands[count], row.args[0]);
+        try std.testing.expectEqualStrings(row.inputs[0], row.args[row.args.len - 1]);
+        try std.testing.expect(row.same_work and !row.any_order and row.exit == 0);
+        try std.testing.expect(row.our_args == null and row.check_args == null);
+        try std.testing.expect(row.scale >= 1);
+        count += 1;
+    }
+    try std.testing.expectEqual(commands.len, count);
+}
+
+test "Zoekt compares every byte range on the same documents and queries" {
+    const modes = [_]S{ "scan", "index" };
+    const sizes = [_]u64{ 3 * 8192, 8192 };
+    var count: usize = 0;
+    for (rows) |row| {
+        if (!std.mem.eql(u8, row.suite, "zoekt")) continue;
+        try std.testing.expect(count < modes.len);
+        try std.testing.expectEqualStrings(modes[count], row.name);
+        try std.testing.expect(row.ours != null and row.rival != null);
+        try std.testing.expect(row.ours.? == .job and row.rival.? == .blood_app);
+        try std.testing.expectEqualStrings("zoekt", row.ours.?.job);
+        try std.testing.expectEqualStrings("zoekt.main", row.rival.?.blood_app);
+        try std.testing.expect(row.same_work and !row.any_order and row.exit == 0);
+        try std.testing.expect(row.our_args == null and row.args.len == 4 and row.inputs.len == 2);
+        for (row.inputs, row.args[0..2]) |file, arg| try std.testing.expectEqualStrings(file, arg);
+        try std.testing.expectEqualStrings(row.name, row.args[2]);
+        try std.testing.expectEqualStrings("0", row.args[3]);
+        try std.testing.expectEqual(sizes[count], row.scale);
+        count += 1;
+    }
+    try std.testing.expectEqual(modes.len, count);
 }
 
 test "Wasm jobs use one pinned input for both modules at every scale" {

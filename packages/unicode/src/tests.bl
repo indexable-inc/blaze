@@ -5,6 +5,19 @@ use alloc::{
 
 use super::*;
 
+#[test]
+fn simple_folding_preserves_a_scalar_and_uses_the_pinned_unicode_version() {
+    for (source, expected) in [
+        ('X', 'x'), ('Σ', 'σ'), ('ς', 'σ'), ('ſ', 's'), ('K', 'k'),
+        ('ı', 'ı'), ('İ', 'İ'), ('ß', 'ß'), ('ẞ', 'ß'), ('ﬃ', 'ﬃ'),
+        ('\u{1fd3}', 'ΐ'), ('\u{1fe3}', 'ΰ'), ('ﬅ', 'ﬆ'),
+        ('ꭰ', 'Ꭰ'), ('Ꭰ', 'Ꭰ'), ('ᏽ', 'Ᏽ'), ('\u{1df95}', '\u{1df95}'),
+    ] {
+        assert_eq!(simple_fold(source), expected);
+        assert_eq!(simple_fold(expected), expected);
+    }
+}
+
 const SETS: [(&str, &[(u32, u32)]); 8] = [
     ("XID_START", tables::XID_START),
     ("XID_CONTINUE", tables::XID_CONTINUE),
