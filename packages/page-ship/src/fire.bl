@@ -54,6 +54,8 @@ impl Fire {
             self.heat = (self.heat+dt*(growth-0.085*wet-0.25*water-0.12*self.splash)).clamp(0.0,1.0);
             if self.heat==0.0 {
                 self.splash = 0.0;
+                // The party switches jobs now. Credit work on the next tick.
+                self.repair = party;
                 watch.stand_down(PUMP);
             }
         } else if self.damage>0.0 {
@@ -182,7 +184,9 @@ fn the_crew_walk_to_the_pump_and_the_strike_before_they_can_help() {
         assert_eq!(fire.uniform(),held);
         for _ in 0..1800 {
             watch.step(dt,size,18.0,0.6,0.0,0.0);
+            let burning = fire.heat>0.0;
             fire.advance(mut watch,0.0,dt);
+            if burning && fire.heat==0.0 { assert!(fire.repair>0.0,"idle frame at extinguishment"); }
             assert!(!watch.hands[0].responding && !watch.hands[1].responding);
             if watch.hands.iter().any(|q|q.responding && q.slot==PUMP && q.path.left==0) {
                 assert_eq!(watch.pumps(),watch.workers(PUMP)+1.0);
