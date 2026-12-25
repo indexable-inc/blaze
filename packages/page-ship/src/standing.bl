@@ -31,6 +31,11 @@ const LANYARD: usize = 4*4*6;
 const PAIR: usize = 2*EYE.vertices().unwrap()+EYE.holes*LANYARD+turn_count(6,STRAP)
     +4*6+2*turn_count(8,SEIZING);
 const CHANNEL: usize = (4*7+2)*6;
+// Leave one foothold in front of the first stay, with room for a
+// sailor to round it. The first loaded stance lies just aft of it.
+const ENTRY:f64 = 0.68;
+const STANCE:f64 = 0.15;
+const TURN:f64 = ENTRY+STANCE;
 pub const VERTICES: usize = 2*FANS.len()*(6*PAIR+CHANNEL);
 pub type Standing(vertices:[[f32;14];VERTICES])
 
@@ -57,7 +62,7 @@ impl Mesh<'_> {
     // beyond each end and close only the two exposed cross sections.
     fn channel(mut self, mast:usize, port:bool) {
         let side = if port { 1.0 } else { -1.0 };
-        let mut bow = foot(mast,port,0).unwrap()+X*0.17;
+        let mut bow = foot(mast,port,0).unwrap()+X*(ENTRY+0.17);
         let span = math::Aabb3::new(Vec3::new(0.0,-0.32,-0.216),Vec3::new(1.0,0.085,-0.131));
         for i in 0..7 {
             let stern = if i==6 { bow-X*0.17 } else { foot(mast,port,i).unwrap() };
@@ -174,6 +179,13 @@ pub fn foot(mast:usize,port:bool,line:usize) -> Option<Vec3> {
     Some(gunwale(x,port)+Vec3::new(0.0,if port { 0.125 } else { -0.125 },0.03))
 }
 
+// Mount from the forward edge. The rail supports the boot while the
+// hips stay outboard of the lanyard, within reach of the first stay.
+fn boarding(mast:usize,port:bool) -> Vec3 {
+    let root = foot(mast,port,0).unwrap();
+    root+Vec3::new(-STANCE,if port { 0.24 } else { -0.24 },0.0)
+}
+
 /// The upper ends of the six shrouds converge here on the mast.
 pub fn head(mast:usize,port:bool) -> Option<Vec3> {
     let p = point(crate::SOLID as usize+*FANS.get(mast)?+1);
@@ -281,7 +293,7 @@ fn channels_continue_past_the_outermost_pins() {
             assert_eq!(mesh.cursor,CHANNEL);
             let bow = foot(mast,port,0).unwrap();
             let stern = foot(mast,port,5).unwrap();
-            assert!(mesh.vertices.iter().any(|v|(v[0] as f64)>bow.x+0.15));
+            assert!(mesh.vertices.iter().any(|v|(v[0] as f64)>bow.x+ENTRY+0.15));
             assert!(mesh.vertices.iter().any(|v|(v[0] as f64)<stern.x-0.15));
         }
     }
