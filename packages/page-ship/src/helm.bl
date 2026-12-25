@@ -1,6 +1,9 @@
 //! The quarterdeck steering gear, in metres. Replace the old pedestal,
 //! wheel and binnacle in the hull without touching the adjacent skylight.
 use math::Vec3;
+mod capstan;
+mod rose;
+pub use capstan::{CAPSTAN_FIRST,CAPSTAN_END,WINDING_RADIUS};
 
 pub const FIRST: usize = 55200;
 pub const END: usize = 57492;
@@ -10,18 +13,15 @@ const fn turn_count(sides: usize, profile: &[Section]) -> usize {
 const WHEEL: usize = turn_count(40,RIM)+turn_count(24,HUB)
     +8*(turn_count(8,SPOKE)+turn_count(8,HANDLE)+turn_count(6,BOLT));
 const FITTINGS: usize = 18*36+4*turn_count(6,BOLT)+turn_count(16,BEARING)
-    +turn_count(8,PIN)+turn_count(10,PIN)+2*turn_count(10,GIMBAL)+turn_count(32,BOWL);
-pub const VERTICES: usize = WHEEL+FITTINGS+32*3+8*6+6;
+    +turn_count(8,PIN)+turn_count(10,PIN)+2*turn_count(10,GIMBAL)+turn_count(48,BOWL);
+pub const VERTICES: usize = WHEEL+FITTINGS+rose::COUNT+capstan::COUNT;
 pub type Helm(vertices: [[f32;14];VERTICES])
 
 impl Helm {
     /// Interleaved hull vertices, baked once before the GPU upload.
     pub fn furnish(mut self) {
         let mut mesh = Mesh { vertices: &mut self.vertices, cursor:0, material:8.0 };
-        mesh.wheel();
-        mesh.pedestal();
-        mesh.binnacle();
-        debug_assert_eq!(mesh.cursor,VERTICES);
+        mesh.furnish();
     }
 }
 
@@ -51,6 +51,14 @@ fn radial(a: Vec3, b: Vec3, i: usize, sides: usize) -> Vec3 {
 }
 
 impl Mesh<'_> {
+    fn furnish(mut self) {
+        self.wheel();
+        self.pedestal();
+        self.binnacle();
+        self.capstan();
+        debug_assert_eq!(self.cursor,VERTICES);
+    }
+
     fn emit(mut self, p: Vec3, n: Vec3, color: Color) {
         let [x,y,z] = p.to_array().map(|v| v as f32);
         let [nx,ny,nz] = n.to_array().map(|v| v as f32);
@@ -129,7 +137,9 @@ const GIMBAL: &[Section] = &[
 const BOWL: &[Section] = &[
     (-0.161,0.0,BRONZE),(-0.145,0.106,BRONZE),(-0.085,0.186,BRASS),
     (-0.012,0.207,BRONZE),(0.004,0.217,BRASS),(0.023,0.217,BRASS),
-    (0.030,0.210,BRASS),(0.030,0.188,BRONZE),(0.0,0.182,ENAMEL),(0.0,0.0,ENAMEL),
+    (0.030,0.210,BRASS),(0.030,0.205,BRONZE),(0.027,0.202,IRON),
+    (0.027,0.192,BRASS),(0.031,0.190,BRASS),(0.031,0.187,BRONZE),
+    (0.021,0.184,IRON),(0.004,0.184,BRASS),(0.0,0.181,ENAMEL),(0.0,0.0,ENAMEL),
 ];
 const PIN: &[Section] = &[
     (0.0,0.015,IRON),(0.014,0.015,BRASS),(0.02,0.011,BRASS),(0.02,0.0,BRASS),
@@ -172,41 +182,8 @@ impl Mesh<'_> {
             self.board(p+Y*(side*0.23)+Z*1.042,Vec3::new(0.073,0.044,0.042),BRASS);
             self.turn(CARD,Y*side,X,10,GIMBAL);
         }
-        self.turn(CARD,NORMAL,NORTH,32,BOWL);
+        self.turn(CARD,NORMAL,NORTH,48,BOWL);
         self.dial();
-    }
-
-    // Split each point along its ridge. The compass card and lubber
-    // line stay on the ship, only the balanced needle turns to north.
-    fn dial(mut self) {
-        let card = CARD+NORMAL*0.001;
-        for i in 0..32 {
-            let ray = radial(NORTH,Y,i,32);
-            let across = NORMAL.cross(ray);
-            let tick = card+ray*0.178;
-            let length = if i%4==0 { 0.026 } else { 0.013 };
-            let ink = if i==0 { RED } else { IRON };
-            for p in [tick-across*0.004,tick+across*0.004,tick-ray*length] {
-                self.emit(p,NORMAL,ink);
-            }
-            if i%4==0 {
-                let length = if i%8==0 { 0.14 } else { 0.093 };
-                let tip = card+ray*length;
-                let left = card+ray*0.044+across*0.018;
-                let right = card+ray*0.044-across*0.018;
-                for p in [card,right,tip] { self.emit(p,NORMAL,BRONZE); }
-                for p in [card,tip,left] { self.emit(p,NORMAL,IRON); }
-            }
-        }
-        self.turn(CARD,NORMAL,NORTH,10,PIN);
-        self.material = 12.0;
-        let center = CARD+NORMAL*0.008;
-        for side in [-1.0,1.0] {
-            let color = if side>0.0 { RED } else { IRON };
-            for p in [center-Y*(0.018*side),center+NORTH*(0.166*side),center+Y*(0.018*side)] {
-                self.emit(p,NORMAL,color);
-            }
-        }
     }
 }
 
@@ -233,10 +210,14 @@ fn original_steering_gear_ends_before_the_skylight() {
 
 #[test]
 fn vertices_match_the_hull_and_face_outward() {
-    let mut helm = Helm { vertices:[[0.0;14];VERTICES] };
+    let mut vertices = [[0.0;14];VERTICES];
+    let mut helm = Mesh { vertices: &mut vertices, cursor:0, material:8.0 };
     helm.furnish();
+    assert_eq!(helm.cursor,VERTICES);
     let mut contacts = [false;8];
     let mut needles = 0;
+    let mut moving = 0;
+    let mut bars = 0;
     for face in helm.vertices.chunks_exact(3) {
         let point = |v: &[f32;14]| Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64);
         let [a,b,c] = face else { unreachable!() };
@@ -266,6 +247,16 @@ fn vertices_match_the_hull_and_face_outward() {
                     assert_eq!(d.dot(NORTH)>0.0,v[10]==RED[0]);
                 }
                 needles += 1;
+            } else if v[8]==14.0 {
+                let d = p-capstan::AXLE;
+                assert!((0.28..0.74).contains(&d.length()));
+                assert!(d.z.abs()<0.08);
+                bars += 1;
+            } else if v[8]==13.0 {
+                let d = p-capstan::AXLE;
+                assert!(d.x*d.x+d.y*d.y < 1.16*1.16);
+                assert!((4.0..5.22).contains(&p.z));
+                moving += 1;
             } else {
                 assert_eq!(v[8],7.0);
                 assert!(p.x > -12.95);
@@ -274,4 +265,6 @@ fn vertices_match_the_hull_and_face_outward() {
     }
     assert!(contacts.iter().all(|p| *p));
     assert_eq!(needles,6);
+    assert_eq!(moving,capstan::ROTATING);
+    assert_eq!(bars,capstan::LEVERS);
 }

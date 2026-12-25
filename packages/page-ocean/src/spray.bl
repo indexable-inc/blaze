@@ -84,7 +84,7 @@ struct SprayVertex {
                + (radius * axis + motion * .014) * corner.y;
     let xy = (vec2f(dot(q, u.Q), dot(q, u.U)) + offset) / (u.T * vec2f(u.A, 1.));
     let opacity = life * mix(.75, .21, mist);
-    return SprayVertex(vec4f(xy, far(f) * f, f), corner, opacity, mist);
+    return SprayVertex(vec4f(xy, clipDepth(f), f), corner, opacity, mist);
 }
 
 @fragment fn droplet(pixel: SprayVertex) -> @location(0) vec4f {

@@ -1,5 +1,17 @@
 //! The frigate's surfaces in direct light and in the water. Panel UVs stay
 //! with the sail as it fills. Wood is measured in ship space as the hull rolls.
+pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    let size = page_ship::gunnery::PORT;
+    writeln!(out,"const opening = vec3f({},{},{});",size.x,size.y,size.z)?;
+    let ports = page_ship::gunnery::openings();
+    writeln!(out,"const broadsideCount = {}u;",ports.len())?;
+    out.write_str("const broadside = array(")?;
+    for p in ports {
+        write!(out,"vec3f({},{},{}),",p.x as f32,p.y as f32,p.z as f32)?;
+    }
+    out.write_str(");\n")
+}
+
 pub const SOURCE: &str = r#"
 struct Finish {
     albedo: vec3f,
@@ -60,11 +72,27 @@ fn timber(uv: vec2f, px: vec2f) -> f32 {
     return tone * (1. - .77 * socket + .27 * head) + .56 * glint;
 }
 
+// Both sides of the gun deck share one set of ports. The outer hull
+// and the oak boards inboard of it must open onto the same lining.
+fn portEdge(i: Model) -> vec2f {
+    let p = vec3f(i.l.x,abs(i.l.y),i.l.z);
+    if i.m==0. || (i.m==7. && abs(i.tint.r-.30)<.003) {
+        for (var j=0u; j<broadsideCount; j++) {
+            let d = abs(p-broadside[j])-opening;
+            if d.y<=0. && d.x<.15 { return d.xz; }
+        }
+    }
+    return vec2f(1.);
+}
+
 // Apertures are measured in the hull's own coordinates. Cut through the
 // backing planks as well as the outer skin, including the coaming under
 // the skylight. The whole quarter gallery looks into one furnished room.
-fn backing(i: Model) -> bool {
+fn backing(i: Model, view: vec3f) -> bool {
     let p = i.l;
+    if i.m==7.25 { return dot(i.n,view)<0.; }
+    let edge = portEdge(i);
+    if max(edge.x,edge.y)<0. { return true; }
     if p.x > -14.8 || i.m > 8.5 { return false; }
     if p.z>4.40 && p.z<5.15 {
         if abs(i.m-1.)<.5 && abs(p.x+15.90)<.84 && abs(p.y)<.74 { return true; }
@@ -112,14 +140,28 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
     if i.tint.r>2. { return i.tint; }
     let p = i.l;
     let n = u.hull*(i.n*sign(dot(view,i.n)));
-    let warmth = lantern(p,n,vec3f(-18.44,0.,3.38))*2.7
-        + lantern(p,n,vec3f(-17.29,2.25,3.5))*1.8
-        + lantern(p,n,vec3f(-17.29,-2.25,3.5))*1.8;
+    let warmth = lantern(p,n,u.lamps[1].xyz)*2.7
+        + lantern(p,n,u.lamps[3].xyz)*1.8
+        + lantern(p,n,u.lamps[5].xyz)*1.8;
     let sky = saturate(n.z)*exp(-.8*dot(p.xy+vec2f(15.9,0),p.xy+vec2f(15.9,0)));
     let grain = vec2f(p.x+p.y,p.z*5.+abs(n.z)*p.y*3.);
     let boards = timber(grain,vec2f(.016,.06));
     let glow = vec3f(2.65,1.32,.47)*warmth+sky*vec3f(.4,.57,.8);
-    return i.tint*boards*(vec3f(.14,.12,.105)+glow);
+    let floor = smoothstep(1.46,1.60,p.z);
+    let under = 1.-smoothstep(.0,.28,length(max(abs(p.xy-vec2f(-18.38,0))-vec2f(.77,1.23),vec2f(0))));
+    let foot = length(abs(p.xy-vec2f(-18.37,0))-vec2f(.595,1.06));
+    let cabinets = length(max(abs(vec2f(p.x+16.15,abs(p.y)-2.60))-vec2f(1.,.50),vec2f(0)));
+    let contact = max(.53*under+.35*(1.-smoothstep(.04,.25,foot)),.66*(1.-smoothstep(.0,.28,cabinets)));
+    let shade = (1.-contact*(1.-floor))*(.55+.45*smoothstep(.0,.24,min(3.26-abs(p.y),p.x+19.46)));
+    let base = i.tint*(vec3f(.14,.12,.105)+glow)*shade;
+    if i.x.x<.5 { return base*boards; }
+    if i.x.x>1.5 { return base; }
+    let reflected = reflect(-normalize(u.hull*view),n);
+    var gloss = 0.;
+    for (var k=1u; k<6u; k+=2u) {
+        gloss += pow(saturate(dot(reflected,normalize(u.lamps[k].xyz-p))),42.);
+    }
+    return base*.6+i.tint*(.18+gloss*3.+.45*saturate(reflected.z));
 }
 
 fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, gale: f32) -> Finish {
@@ -291,6 +333,19 @@ fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<fun
     let tint = i.tint;
     let px = pixel.uv;
     let m = i.m;
+    let edge = portEdge(i);
+    let distance = max(edge.x,edge.y);
+    if distance < .085 {
+        let width = max(pixel.local.x,pixel.local.z);
+        let stud = disc_coverage(length(edge-.043),.014,width);
+        let outer = stripe(distance-.073,.008,width);
+        let rim = stripe(distance-.019,.008,width);
+        let oak = vec3f(.16,.054,.019) * (.65+.35*smoothstep(0.,.05,distance));
+        var frame = surface(mix(oak,vec3f(.029,.023,.018),max(outer,rim)),.26);
+        frame.albedo = mix(frame.albedo,vec3f(.48,.23,.064),stud);
+        frame.metal = max(max(outer,rim),stud);
+        return frame;
+    }
     if m < .5 {
         return topsides(x, px, tint.r > .5, l.z, pixel.local.z, height, u.gale);
     }
@@ -497,8 +552,8 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     let pixel = footprint(i, i.w);
     let coord = vec2f(i.pos.x, u.view.y - i.pos.y);
     if slash((coord / u.view * 2. - 1.) * vec2f(u.A, 1.)) > u.over { discard; }
-    if backing(i) { discard; }
     let view = normalize(u.eye-i.w);
+    if backing(i,view) { discard; }
     let pane = panes(i,pixel.uv,view);
     if pane.a>0. { return pane; }
     var visibility = 1.;
@@ -515,7 +570,7 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     let pixel = footprint(i, p);
     if i.w.z > .4 { discard; }
     let view = normalize(u.eye * mirrorSign - p);
-    if backing(i) { discard; }
+    if backing(i,view) { discard; }
     let pane = panes(i,pixel.uv,view);
     if pane.a>0. { return pane; }
     return vec4f(shadeShip(i, facing, p, pixel, view, 1.), 1.);
