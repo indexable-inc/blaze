@@ -327,17 +327,33 @@ fn string(text: &str, out: &mut impl Put, quote: Quote) {
     out.put_byte(b'"');
 }
 
+#[inline]
+fn next_escape(bytes: &[u8], mut at: usize) -> usize {
+    while at < bytes.len() && !(bytes[at] < b' ' || bytes[at] == b'\\' || bytes[at] == b'"') {
+        at += 1;
+    }
+    at
+}
+
 /// `text` as what stands between the quotes of a JSON string.
+#[inline]
 fn escape_content(text: &str, out: &mut impl Put, quote: Quote) {
+    let at = next_escape(text.as_bytes(), 0);
+    if at == text.len() {
+        out.put_str(text);
+    } else {
+        escape_from(text, at, out, quote);
+    }
+}
+
+/// A quote, backslash or control is ASCII, so its offsets are character boundaries.
+fn escape_from(text: &str, mut at: usize, out: &mut impl Put, quote: Quote) {
     let bytes = text.as_bytes();
     let mut from = 0;
     loop {
-        let mut at = from;
-        while at < bytes.len() && !(bytes[at] < b' ' || bytes[at] == b'\\' || bytes[at] == b'"') {
-            at += 1;
+        if from != at {
+            out.put_str(&text[from..at]);
         }
-        // The bytes that stop the loop are ASCII, so both ends are between characters.
-        out.put_str(&text[from..at]);
         if at == bytes.len() {
             return;
         }
@@ -355,6 +371,7 @@ fn escape_content(text: &str, out: &mut impl Put, quote: Quote) {
             }
         }
         from = at + 1;
+        at = next_escape(bytes, from);
     }
 }
 
@@ -740,18 +757,7 @@ impl<O: Buffer, S: Allocator + Clone> Sink for Writer<'_, O, S> {
     }
 
     fn key(&mut self, key: &str) -> Result<(), StreamError> {
-        self.key_as(|out, quote| {
-            // A field name usually needs no escapes. Check the bytes even for a renamed field.
-            let at = blaze_memchr::simd::find_json_string_special(key.as_bytes());
-            if at == key.len() {
-                out.put_str(key);
-            } else {
-                // The first special byte is ASCII, so it starts a character.
-                let (plain, rest) = key.split_at(at);
-                out.put_str(plain);
-                escape_content(rest, out, quote);
-            }
-        })
+        self.key_as(|out, quote| escape_content(key, out, quote))
     }
 
     fn key_shown<T: Show + ?Sized>(&mut self, key: &T) -> Result<(), StreamError> {
