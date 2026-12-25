@@ -15,7 +15,6 @@ extern crate std;
 #[cfg(test)]
 mod tests;
 
-#[derive(Default)]
 type Arcade(
     visit: u64,
     effects: Effects,
@@ -28,6 +27,20 @@ type Arcade(
     tracks: [drift::Track; 2],
     snakes: [long::Pit; 2],
 )
+
+// One live game and one preview. Finish each pair before constructing the
+// next, so their temporary grids and simulation buffers share stack space.
+#[inline(never)]
+fn pair<T: Default>() -> [T;2] {
+    [T::default(),T::default()]
+}
+
+impl Default for Arcade {
+    fn default() -> Self {
+        Self { visit:0, effects:Effects::default(), games:pair(), balls:pair(), piles:pair(),
+            ropes:pair(), boxes:pair(), crowds:pair(), tracks:pair(), snakes:pair() }
+    }
+}
 
 // One active frame can defeat 520 foes, fire once, take damage, lose,
 // and level up (two notifications). Other games produce fewer events.

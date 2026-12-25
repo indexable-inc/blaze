@@ -1,6 +1,22 @@
 //! Transverse deck beams frame the skylight. Lockers, a berth and a
 //! raised-panel door leave a clear route between the table and bulkhead.
 use super::*;
+use blaze_cad_mesh::panel::{Panel,Surface};
+use blaze_units::Length;
+
+// The applied mouldings lap the door leaf and bureau carcass by 2 mm.
+// Leave 4 mm of relief above the lock stile for the hinge straps.
+const LOWER: Panel = Panel {
+    width:Length::nm(404_000_000), height:Length::nm(570_000_000),
+    thickness:Length::nm(38_000_000), rim:Length::nm(23_000_000),
+    slope:Length::nm(35_000_000), rise:Length::nm(15_000_000),
+};
+const UPPER: Panel = Panel { height:Length::nm(910_000_000), ..LOWER };
+const DRAWER: Panel = Panel {
+    width:Length::nm(738_000_000), height:Length::nm(215_000_000),
+    thickness:Length::nm(34_000_000), rim:Length::nm(16_000_000),
+    slope:Length::nm(20_000_000), rise:Length::nm(9_000_000),
+};
 
 const FRAME: &[(Point,Point,Finish)] = &[
     ([-19.40,-3.45,1.34],[-14.70,3.45,1.47],OAK),
@@ -13,17 +29,17 @@ const FRAME: &[(Point,Point,Finish)] = &[
     ([-15.00,-0.72,3.59],[-14.81,0.72,3.76],BEAM),
     ([-15.025,-0.75,3.74],[-14.80,0.75,3.78],OAK),
     ([-14.94,-0.62,1.47],[-14.80,0.62,1.52],BEAM),
-    ([-14.965,-0.57,2.30],[-14.914,-0.45,2.49],BRASS),
+    // Stiles and rails carry the latch and strap hinges outside the fields.
+    ([-14.952,-0.56,1.52],[-14.918,-0.436,3.59],PAINT),
+    ([-14.952,0.436,1.52],[-14.918,0.56,3.59],PAINT),
+    ([-14.952,-0.032,1.66],[-14.918,0.032,2.23],PAINT),
+    ([-14.952,-0.032,2.52],[-14.918,0.032,3.43],PAINT),
+    ([-14.95,-0.436,1.52],[-14.918,0.436,1.66],PAINT),
+    ([-14.95,-0.436,2.23],[-14.918,0.436,2.52],PAINT),
+    ([-14.95,-0.436,3.43],[-14.918,0.436,3.59],PAINT),
+    ([-14.965,-0.556,2.30],[-14.914,-0.45,2.49],BRASS),
     ([-15.055,-0.54,2.37],[-14.95,-0.48,2.43],BRONZE),
     ([-15.08,-0.52,2.37],[-15.04,-0.32,2.43],BRASS),
-    // Bunk with two retaining boards, folded cover, pillow and bolster.
-    ([-17.23,-3.09,1.47],[-15.12,-2.19,2.03],WALNUT),
-    ([-17.22,-3.08,2.03],[-15.13,-2.20,2.17],LINEN),
-    ([-17.23,-3.09,2.16],[-15.84,-2.19,2.23],TEAL),
-    ([-15.95,-3.10,2.225],[-15.84,-2.18,2.25],RED),
-    ([-15.21,-3.13,2.02],[-15.12,-2.16,2.41],OAK),
-    ([-17.23,-3.13,2.02],[-17.15,-2.16,2.31],OAK),
-    ([-17.25,-2.21,2.01],[-15.09,-2.15,2.095],OAK),
     // A fitted writing bureau on the opposite side.
     ([-16.92,2.16,1.47],[-15.28,3.09,2.29],BEAM),
     ([-16.97,2.10,2.29],[-15.23,3.12,2.38],OAK),
@@ -35,21 +51,33 @@ const FRAME: &[(Point,Point,Finish)] = &[
 const BOOKS: &[(f64,Finish)] = &[
     (0.29,RED),(0.34,PAINT),(0.30,INK),(0.36,WALNUT),(0.31,TEAL),(0.33,RED),(0.28,BEAM),
 ];
-// Profile along the pillow seam. Compress the loft, transforming
-// normals by the inverse scale so the ticking catches the lamp light.
-const PILLOW: &[Section] = &[
-    (-0.358,0.0,LINEN),(-0.353,0.095,LINEN),(-0.308,0.181,LINEN),
-    (-0.17,0.201,LINEN),(0.17,0.201,LINEN),(0.308,0.181,LINEN),
-    (0.353,0.095,LINEN),(0.358,0.0,LINEN),
-];
 const PAGES: Finish = ([0.35,0.244,0.143],2.0);
 pub(super) const FOLIO: usize = 36+3*6;
-// Posts, beams, panelling, shelves, uprights and two strips per book.
-const SIDE: usize = 14+2*2+2*BOOKS.len();
-pub const COUNT: usize = 36*(FRAME.len()+2*SIDE+2*2+3*2*2+2*2)
-    +2*FOLIO+2*BOOKS.len()*6+math::revolution_vertices(10,PILLOW).unwrap();
+// Posts, beams, shelves, uprights and two strips per book.
+const SIDE: usize = 14+2*BOOKS.len();
+const DOOR: usize = 2*(LOWER.vertices()+UPPER.vertices())+2*2*36;
+const DRAWERS: usize = 3*2*(DRAWER.vertices()+3*36);
+pub const COUNT: usize = 36*(FRAME.len()+2*SIDE)+DOOR+DRAWERS
+    +2*FOLIO+2*BOOKS.len()*6+berth::COUNT;
 
 impl Mesh<'_> {
+    // Keep the grain upright. The local positive normal faces into the
+    // cabin, aft on the door and starboard on the bureau.
+    fn panel(mut self, panel:Panel, back:Vec3, across:Vec3, field:Finish) {
+        let front = across.cross(Z);
+        let orient = |v:Vec3| across*v.x+Z*v.y+front*v.z;
+        let made = panel.triangles(|p,n,surface| {
+            let finish = match surface {
+                Surface::Back | Surface::Edge | Surface::Rebate => BEAM,
+                Surface::Rim => WALNUT,
+                Surface::Bevel => OAK,
+                Surface::Face => field,
+            };
+            self.emit(back+orient(p),orient(n),finish);
+        });
+        debug_assert_eq!(made,Ok(panel.vertices()));
+    }
+
     // Paper is visible on three sides. Leave the spine bound.
     pub(super) fn folio(mut self, lo:Point, hi:Point, cover:Finish) {
         self.board(lo,hi,cover);
@@ -69,20 +97,9 @@ impl Mesh<'_> {
         }
     }
 
-    fn pillow(mut self) {
-        let center = Vec3::new(-15.435,-2.64,2.235);
-        let loft = 0.42;
-        let valid = math::revolve(Vec3::ZERO,Y,X,10,PILLOW,|p,n,color| {
-            let point = center+Vec3::new(p.x,p.y,p.z*loft);
-            let normal = Vec3::new(n.x,n.y,n.z/loft).normalized().unwrap();
-            self.emit(point,normal,color);
-        });
-        debug_assert!(valid.is_some());
-    }
-
     fn joinery(mut self) {
         for &(lo,hi,finish) in FRAME { self.board(lo,hi,finish); }
-        self.pillow();
+        self.berth();
         self.folio([-15.84,2.43,2.38],[-15.43,2.78,2.45],RED);
         self.folio([-15.82,2.41,2.45],[-15.49,2.74,2.52],INK);
         for side in [-1.0,1.0] {
@@ -99,12 +116,9 @@ impl Mesh<'_> {
             self.board([-14.91,y-1.35,1.47],[-14.80,y+1.35,1.60],BEAM);
             self.board([-14.87,y-1.35,2.41],[-14.80,y+1.35,2.50],OAK);
             self.board([-14.88,y-1.35,2.49],[-14.81,y+1.35,2.52],BRASS);
-            // Two recessed panels on each side of the door's centre stile.
             let y = side*0.234;
-            for [z,h] in [[1.66,2.23],[2.52,3.43]] {
-                self.board([-14.94,y-0.202,z],[-14.916,y+0.202,h],BEAM);
-                self.board([-14.956,y-0.18,z+0.022],[-14.93,y+0.18,h-0.022],TEAL);
-            }
+            self.panel(LOWER,Vec3::new(-14.918,y,1.945),-Y,PAINT);
+            self.panel(UPPER,Vec3::new(-14.918,y,2.975),-Y,PAINT);
             let y = side*2.48;
             self.board([-15.17,y-0.54,2.89],[-14.82,y+0.54,2.95],OAK);
             self.board([-15.18,y-0.55,2.95],[-15.13,y+0.55,3.01],BRASS);
@@ -123,19 +137,47 @@ impl Mesh<'_> {
             }
         }
         for z in [1.78,3.25] {
-            self.board([-14.98,0.29,z],[-14.952,0.62,z+0.052],BRONZE);
+            self.board([-14.989,0.29,z],[-14.948,0.62,z+0.052],BRONZE);
             self.board([-15.00,0.53,z-0.032],[-14.965,0.58,z+0.085],BRASS);
         }
-        // Drawers open into the cabin, with inset fronts and brass pulls.
+        // Leave a finger gap behind the grip and keep both posts seated
+        // on the flat field. The nearest brass stays 240 mm off the aisle.
         for x in [-16.49,-15.71] {
-            for z in [1.55,1.79,2.03] {
-                self.board([x-0.369,2.128,z],[x+0.369,2.17,z+0.215],PAINT);
-                self.board([x-0.065,2.080,z+0.096],[x+0.065,2.136,z+0.132],BRASS);
+            for z in [1.6575,1.8975,2.1375] {
+                self.panel(DRAWER,Vec3::new(x,2.162,z),X,WALNUT);
+                for end in [x-0.065,x+0.065] {
+                    self.board([end-0.011,2.093,z-0.012],[end+0.011,2.13,z+0.012],BRONZE);
+                }
+                self.board([x-0.084,2.080,z-0.009],[x+0.084,2.096,z+0.009],BRASS);
             }
         }
-        for x in [-16.68,-15.67] {
-            self.board([x-0.46,-2.20,1.57],[x+0.46,-2.15,1.96],OAK);
-            self.board([x-0.07,-2.16,1.83],[x+0.07,-2.11,1.87],BRONZE);
+    }
+}
+
+#[test]
+fn raised_fields_face_the_room_and_fit_their_frames() {
+    for (panel,back,across,low,high) in [
+        (LOWER,Vec3::new(-14.918,0.234,1.945),-Y,1.66,2.23),
+        (UPPER,Vec3::new(-14.918,0.234,2.975),-Y,2.52,3.43),
+        (DRAWER,Vec3::new(-16.49,2.162,1.6575),X,1.55,1.765),
+    ] {
+        let mut data = [[0.0;14];LOWER.vertices()];
+        let mut mesh = Mesh { vertices:&mut data, cursor:0, joint:0.0 };
+        mesh.panel(panel,back,across,PAINT);
+        assert_eq!(mesh.cursor,panel.vertices());
+        let front = across.cross(Z);
+        let mut bevel = false;
+        let mut face = false;
+        for v in mesh.vertices.iter() {
+            let p = Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64);
+            let n = Vec3::new(v[3] as f64,v[4] as f64,v[5] as f64);
+            assert!(p.z>=low-0.00001 && p.z<=high+0.00001);
+            if across==X { assert!(p.y>=2.12799 && p.y<2.163); }
+            else { assert!(p.x>= -14.95601 && p.x< -14.917 && p.y>0.031 && p.y<0.437); }
+            let facing = n.dot(front);
+            bevel |= facing>0.1 && facing<0.99;
+            face |= facing>0.999 && ((p-back).dot(front)-panel.thickness.as_m()).abs()<0.00001;
         }
+        assert!(bevel && face);
     }
 }

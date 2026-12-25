@@ -30,43 +30,70 @@ fn seam(start:Vec3, joint:Vec3, end:Vec3, detailed:bool, r:f64, s:f64, flat:f64)
     Seam { a:joint-upper*(0.045*open), b:joint+lower*(0.020+0.043*open),side,r,s,flat }
 }
 
-/// The pole fixes which way a knee or elbow bends. Clamp the reach so
-/// that wrists and ankles stay attached even at full extension.
+// A fixed endpoint leaves one freedom: the hinge moves on a circle in
+// the plane normal to the reach. The pole chooses a point on that circle.
+#[derive(Clone,Copy)]
+type Hinge(axis:Vec3, center:Vec3, radius:f64, end:Vec3)
+
+impl Hinge {
+    fn new(root:Vec3, target:Vec3, upper:f64, lower:f64, reach:f64) -> Self {
+        let axis = (target-root).normalized().unwrap_or(UP);
+        let along = (reach*reach+upper*upper-lower*lower)/(2.0*reach);
+        let radius = math::sqrt((upper*upper-along*along).max(0.0));
+        Self { axis,center:root+axis*along,radius,end:root+axis*reach }
+    }
+
+    fn plane(self, v:Vec3) -> Vec3 { v-self.axis*v.dot(self.axis) }
+
+    fn at(self, pole:Vec3) -> Vec3 { self.center+unit(self.plane(pole))*self.radius }
+}
+
 fn bend(root: Vec3, target: Vec3, upper: f64, lower: f64, pole: Vec3) -> (Vec3,Vec3) {
-    let delta = target-root;
-    let reach = delta.length().max(0.05).min(upper+lower-0.005);
+    let reach = (target-root).length().max(0.05).min(upper+lower-0.005);
     if reach<=0.0 { return (root,root); }
-    let axis = delta.normalized().unwrap_or(UP);
-    let along = (reach*reach+upper*upper-lower*lower)/(2.0*reach);
-    let h = math::sqrt((upper*upper-along*along).max(0.0));
-    let across = unit(pole-axis*pole.dot(axis));
-    (root+(axis*along+across*h), root+axis*reach)
+    let hinge = Hinge::new(root,target,upper,lower,reach);
+    (hinge.at(pole),hinge.end)
 }
 
 
 /// The palm, thumb and all four fingers share a frame. A tangent supplied by
 /// the pose runs along the object in hand. Otherwise let the arm hang loose.
 #[derive(Clone,Copy,Default)]
-type Hand(palm:Vec3, arm:Vec3, span:Vec3, fingers:Vec3, normal:Vec3, closed:bool)
+type Hand(palm:Vec3, arm:Vec3, span:Vec3, fingers:Vec3, normal:Vec3, closed:bool, radius:f64)
 
 impl Hand {
     // Keep the heel of the palm on the target while the knuckles rotate
     // along the rail. The four fingers can then close beside a spoke.
     fn knuckles(self, side:f64) -> Vec3 {
-        if self.closed { self.palm+self.fingers*0.031-self.span*(side*0.060) }
-        else { self.palm+self.fingers*0.033 }
+        if self.radius>0.0 { self.palm+self.fingers*(self.radius+0.009)-self.normal*0.006 }
+        else if self.closed { self.palm+self.fingers*0.031-self.span*(side*0.060) }
+        else { self.palm+self.fingers*0.032 }
     }
 
-    fn new(palm:Vec3, elbow:Vec3, tangent:Vec3, side:f64) -> Self {
+    fn new(palm:Vec3, elbow:Vec3, tangent:Vec3, side:f64, radius:f64) -> Self {
         let arm = unit(palm-elbow);
         if let Some(span) = tangent.normalized() {
+            if radius>0.0 && radius<=0.030 {
+                // Both thumbs point up a line, or inwards on a bar. Use
+                // the approach of the forearm to find the far side, even
+                // when a caller supplies the cylinder axis in reverse.
+                let toward = if span.z.abs()>span.y.abs() { span.z }
+                    else if span.y!=0.0 { -side*span.y } else { span.x };
+                let span = if toward<0.0 { span*(-1.0) } else { span };
+                let approach = arm+AHEAD*0.35;
+                let across = approach-span*span.dot(approach);
+                let cross = if span.z.abs()<0.8 { UP } else { LEFT };
+                let normal = across.normalized().unwrap_or(unit(span.cross(cross)));
+                let fingers = span.cross(normal)*side;
+                return Self { palm, arm, span, fingers, normal, closed:true, radius };
+            }
             let fingers = AHEAD.cross(span).normalized().unwrap_or(UP);
             let normal = span.cross(fingers);
-            Self { palm, arm, span, fingers, normal, closed:true }
+            Self { palm, arm, span, fingers, normal, closed:true, radius:0.0 }
         } else {
             let span = arm.cross(LEFT).normalized().unwrap_or(UP);
             let normal = arm.cross(span)*side;
-            Self { palm, arm, span, fingers:arm, normal, closed:false }
+            Self { palm, arm, span, fingers:arm, normal, closed:false, radius:0.0 }
         }
     }
 }
@@ -88,6 +115,14 @@ impl crate::HairPose {
 }
 
 impl Pose {
+    /// Test a solved palm in reference metres. A narrow handle needs
+    /// actual contact to close the fingers. A broad grip specifies
+    /// only the orientation of the hand.
+    pub fn holds(self, index:usize, palm:Vec3) -> bool {
+        if index>=2 || self.tangent[index]==Vec3::ZERO { return false; }
+        self.grip_radius[index]==0.0 || (palm-self.hands[index]).length()<1e-6
+    }
+
     fn axes(self) -> [Vec3;3] {
         let (s,c) = math::sin_cos(self.yaw);
         let (dip,rise) = math::sin_cos(self.lean*0.42);
@@ -99,10 +134,17 @@ impl Pose {
         [neck+crown*0.137+look*0.022,look,ear,crown]
     }
 
+    fn head_frame(self) -> [Vec3;4] {
+        let (s,c) = math::sin_cos(self.lean);
+        self.skull(Vec3::new(s*0.5,0.0,self.hip+c*0.5))
+    }
+
+    /// Centre of the head in reference metres before body scaling.
+    pub fn head(self) -> Vec3 { self.head_frame()[0] }
+
     /// The tied point at the nape, in reference metres before body scaling.
     pub fn hair_root(self) -> Vec3 {
-        let (s,c) = math::sin_cos(self.lean);
-        let [head,look,_,crown] = self.skull(Vec3::new(s*0.5,0.0,self.hip+c*0.5));
+        let [head,look,_,crown] = self.head_frame();
         head-look*0.128-crown*0.023
     }
 }
@@ -129,25 +171,71 @@ impl<F:FnMut(Part)> Model<F> {
         self.limb(a,b,r,s,color,LEFT,1.0,Material::Skin);
     }
 
+    fn palm(mut self, hand:Hand, side:f64, skin:Color) {
+        let end = hand.knuckles(side);
+        if hand.closed && hand.radius==0.0 {
+            self.limb(hand.palm,end,0.054,0.047,skin,hand.normal,0.62,Material::Skin);
+            return;
+        }
+        let axis = unit(end-hand.palm);
+        let dorsal = unit(axis*axis.dot(hand.normal)-hand.normal);
+        // The sign of the thumb side must survive mirroring. Preserve
+        // the dorsal direction and encode handedness in its length.
+        let marker = if axis.cross(dorsal).dot(hand.span)<0.0 { 1.1 } else { 1.0 };
+        self.limb(hand.palm,end,0.036,0.043,skin,dorsal*marker,if hand.closed {0.79} else {0.76},Material::Palm);
+    }
+
     fn fingers(mut self, hand:Hand, side:f64, skin:Color) {
         let Hand { palm, span, fingers, normal, closed, .. } = hand;
-        let thumb = palm-span*(side*0.030)-fingers*0.008;
-        let tip = if closed {
-            palm-fingers*0.043+normal*0.029-span*(side*0.047)
-        } else {
-            thumb+fingers*0.053+normal*0.026-span*0.014
-        };
-        self.flesh(thumb,tip,0.021,0.015,skin);
+        // Across the arch from index to little finger: distance from the
+        // midline, knuckle projection, length, pad radius and resting curl.
+        let digits = [
+            (0.030,0.005,0.065,0.0108,0.013),
+            (0.009,0.009,0.071,0.0112,0.019),
+            (-0.012,0.005,0.066,0.0103,0.024),
+            (-0.031,-0.005,0.051,0.0090,0.026),
+        ];
+        if hand.radius>0.0 {
+            let root = palm+span*0.026-normal*0.030-fingers*0.006;
+            let tip = palm+span*0.006+normal*0.011-fingers*(hand.radius+0.023);
+            // Flex toward the shaft. The knuckle bows away from it on
+            // either hand and the pad flattens against the handle.
+            let inward = unit((tip-root).cross(span))*(-side);
+            self.limb(root,tip,0.019,0.0115,skin,inward,0.82,Material::Thumb);
+            for (offset,arch,_,r,_) in digits.iter().copied() {
+                // Roll each knuckle a little around the same line. Its
+                // pad stays tangent to the material throughout the curl.
+                let center = palm+span*offset;
+                let (sn,cs) = math::sin_cos(-arch/(hand.radius+r));
+                let outward = fingers*cs+normal*sn;
+                let base = center+outward*(hand.radius+r);
+                let tip = center-outward*(hand.radius+r*0.80);
+                self.limb(base,tip,r,r*0.80,skin,normal*cs-fingers*sn,1.0,Material::Curl);
+            }
+            return;
+        }
         let bend = hand.knuckles(side);
+        if !closed {
+            let root = palm+span*0.022-fingers*0.012+normal*0.007;
+            let tip = palm+span*0.055+fingers*0.041+normal*0.021;
+            self.limb(root,tip,0.019,0.0115,skin,span*(-1.0),1.0,Material::Thumb);
+            for (offset,arch,length,r,curl) in digits.iter().copied() {
+                let base = bend+span*offset+fingers*arch;
+                let tip = base+fingers*length+normal*curl+span*(offset*0.14);
+                self.limb(base,tip,r,r*0.78,skin,normal,1.0,Material::Finger);
+            }
+            return;
+        }
+        let thumb = palm-span*(side*0.030)-fingers*0.008;
+        let tip = palm-fingers*0.043+normal*0.029-span*(side*0.047);
+        self.limb(thumb,tip,0.021,0.013,skin,normal,1.0,Material::Thumb);
         for digit in 0..4 {
             let index = digit as f64-1.5;
             let length = 0.076-0.006*index.abs();
             let base = bend+span*(index*0.021);
-            let base = if closed { base+fingers*0.020-span*(side*0.010) }
-                else { base+fingers*0.009 };
-            let tip = if closed { base+normal*length-span*(side*0.011) }
-                else { base+fingers*(length-0.017)+normal*0.015 };
-            self.flesh(base,tip,0.012,0.010,skin);
+            let base = base+fingers*0.020-span*(side*0.010);
+            let tip = base+normal*length-span*(side*0.011);
+            self.limb(base,tip,0.012,0.010,skin,fingers*(-1.0),1.0,Material::Finger);
         }
     }
 
@@ -248,9 +336,9 @@ impl<F:FnMut(Part)> Model<F> {
             let hip = Vec3::new(0.0,sign*0.085*p.hips,z.hip-0.02);
             let foot = z.feet[i]+UP*0.08;
             let (knee,ankle) = bend(hip,foot,0.425*p.legs,0.42*p.legs,Vec3::new(1.0,sign*0.12,0.15));
-            let shoulder = sh+LEFT*(sign*p.shoulder());
-            let (elbow,palm) = bend(shoulder,z.hands[i],0.305*p.arms,0.333*p.arms,Vec3::new(-0.70,sign*0.55,-0.55));
-            let hand = Hand::new(palm,elbow,z.tangent[i],sign);
+            let (elbow,palm) = crate::arm::solve(p,sh,front,sign,head,z.hands[i]);
+            let tangent = if z.holds(i,palm) { z.tangent[i] } else { Vec3::ZERO };
+            let hand = Hand::new(palm,elbow,tangent,sign,z.grip_radius[i]);
             let wrist = palm-hand.arm*0.043;
             let leg = seam(hip,knee,ankle,self.close,0.073,0.066,0.93);
             self.limb(hip,leg.a,0.103,leg.r,o.legs,leg.side,leg.flat,Material::Trousers);
@@ -259,10 +347,10 @@ impl<F:FnMut(Part)> Model<F> {
                 0.058,0.054,LEATHER,UP,0.59,Material::Shoe);
             let sleeve = seam(armhole(sign),elbow,wrist,self.close,0.066,0.058,0.97);
             self.limb(armhole(sign),sleeve.a,0.092,sleeve.r,o.shirt,sleeve.side,sleeve.flat,Material::Sleeve(o.pattern));
-            self.limb(sleeve.b,wrist,if o.coat {sleeve.s} else {0.053},0.039,
+            self.limb(sleeve.b,wrist,if o.coat {sleeve.s} else {0.053},if o.coat {0.039} else {0.038},
                 if o.coat { o.shirt } else { body.skin },sleeve.side,sleeve.flat,
                 if o.coat { Material::Plain } else { Material::Skin });
-            self.limb(palm,hand.knuckles(sign),0.054,0.047,body.skin,hand.normal,0.62,Material::Skin);
+            self.palm(hand,sign,body.skin);
             hands[i] = hand;
             elbows[i] = sleeve;
             knees[i] = leg;
@@ -331,5 +419,107 @@ impl<F:FnMut(Part)> Model<F> {
         let k = self.scale;
         Attachments { head:head*k, neck:neck*k, hands:hands.map(|h|h.palm*k),
             feet:ankles.map(|ankle|(ankle-UP*0.08)*k) }
+    }
+}
+
+#[test]
+fn relaxed_palms_bridge_the_wrist_and_follow_the_knuckle_arch() {
+    let mut model = [crate::Part::default();crate::MAX_PARTS];
+    let mut count = 0;
+    let joints = parts(Body::default(),Clothing::default(),Pose::default(),true,|p| {
+        *model.get_mut(count).unwrap() = p;
+        count += 1;
+    });
+    for i in 0..2 {
+        let palm = *model.get(12+6*i).unwrap();
+        let arm = *model.get(11+6*i).unwrap();
+        let thumb = *model.get(count-15+10*i).unwrap();
+        assert_eq!(palm.a,joints.hands[i]);
+        assert_eq!(palm.kind,Material::Palm);
+        assert_eq!(thumb.kind,Material::Thumb);
+        assert!(palm.s>palm.r && palm.flat<1.0);
+        assert!((arm.b-palm.a).length()+0.020<arm.s*arm.flat+palm.r*palm.flat);
+        let forward = unit(palm.b-palm.a);
+        let mut extent = [0.0;4];
+        for k in 0..4 {
+            let digit = *model.get(count-14+10*i+k).unwrap();
+            assert_eq!(digit.kind,Material::Finger);
+            assert!(digit.s<digit.r && digit.side.dot(palm.side)<0.0);
+            extent[k] = forward.dot(digit.b-palm.a);
+        }
+        assert!(extent[1]>extent[0] && extent[1]>extent[2]);
+        assert!(extent[3]+0.015<extent[2]);
+    }
+}
+
+#[test]
+fn reversing_a_handle_axis_keeps_both_thumbs_on_the_same_side() {
+    for axis in [UP,LEFT,AHEAD,unit(Vec3::new(0.4,0.3,0.8))] {
+        for side in [-1.0,1.0] {
+            let pose = |v| Hand::new(AHEAD,Vec3::ZERO,v,side,0.016);
+            let a = pose(axis);
+            let b = pose(axis*(-1.0));
+            assert_eq!(a.span,b.span);
+            assert_eq!(a.fingers,b.fingers);
+            assert_eq!(a.normal,b.normal);
+            assert!((a.normal.length()-1.0).abs()<1e-8);
+        }
+    }
+}
+
+test reaching_for_a_distant_handle_keeps_the_fingers_open {
+    let mut pose = Pose::default();
+    pose.hands[0] = Vec3::new(1.2,0.20,1.30);
+    pose.tangent[0] = UP;
+    pose.grip_radius[0] = 0.016;
+    let solved = parts(Body::default(),Clothing::default(),pose,true,|p| {
+        assert_ne!(p.kind,Material::Curl);
+    });
+    assert!(!pose.holds(0,solved.hands[0]));
+    assert!((solved.hands[0]-pose.hands[0]).length()>0.40);
+}
+
+#[test]
+fn gripping_a_cylinder_wraps_four_fingers_without_moving_the_wrist() {
+    let mut pose = Pose::default();
+    pose.tangent = [unit(Vec3::new(0.3,0.2,1.0)),LEFT];
+    let mut ordinary = 0;
+    let body = Body::default();
+    let clothes = Clothing::default();
+    let joints = parts(body,clothes,pose,true,|p| {
+        assert_ne!(p.kind,Material::Curl);
+        ordinary += 1;
+    });
+    for i in 0..2 {
+        pose.grip_radius = [0.0;2];
+        pose.grip_radius[i] = if i==0 { 0.016 } else { 0.023 };
+        let radius = pose.grip_radius[i];
+        let axis = pose.tangent[i];
+        let origin = joints.hands[i];
+        let mut count = 0;
+        let mut curls = 0;
+        let mut grips = 0;
+        let loaded = parts(body,clothes,pose,true,|p| {
+            count += 1;
+            if p.kind==Material::Thumb && p.flat<1.0 {
+                grips += 1;
+                assert!(p.side.dot(axis).abs()<1e-8);
+                assert!(p.side.dot(p.b-p.a).abs()<1e-8);
+                assert!(p.side.dot(origin-(p.a+p.b)*0.5)>0.0);
+            }
+            if p.kind==Material::Curl {
+                curls += 1;
+                assert_eq!(p.instance()[15],-4.0);
+                let chord = p.b-p.a;
+                let center = p.a+unit(chord)*(radius+p.r);
+                assert!((center-origin).cross(axis).length()<1e-8);
+                assert!((chord.length()-p.r-p.s-2.0*radius).abs()<1e-8);
+                assert!(p.side.dot(axis).abs()<1e-8 && p.side.dot(chord).abs()<1e-8);
+            }
+        });
+        assert_eq!(curls,4);
+        assert_eq!(grips,1);
+        assert_eq!(count,ordinary);
+        assert_eq!(loaded,joints);
     }
 }

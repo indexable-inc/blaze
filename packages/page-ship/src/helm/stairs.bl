@@ -1,0 +1,140 @@
+//! Four companionways. Each original tread is housed into both oak
+//! stringers, which run from the cambered waist to the upper sill.
+use super::{Mesh,BRASS,BRONZE,OAK,WALNUT,Z};
+use crate::{planks,standing,walk};
+use math::Vec3;
+
+const SIDE:usize = 10*36;
+const LINER:usize = standing::RAIL+3*standing::BAYS*6;
+const AFT:core::ops::Range<usize> = 44..48;
+const FORE:core::ops::Range<usize> = 110..112;
+const CHEEKS:usize = 2*6*((AFT.end-AFT.start)+(FORE.end-FORE.start));
+const COUNT:usize = planks::ROWS*6+4*2*SIDE+CHEEKS;
+
+impl Mesh<'_> {
+    fn stairs(mut self) {
+        // Carry the quarterdeck over the old strip that dives under the
+        // sill. Use the very triangles sampled for planks::height.
+        self.material = 1.0;
+        for row in 0..planks::ROWS {
+            let start = planks::LANDING+planks::STRIDE*row;
+            for triangle in [0,3] {
+                let [a,b,c] = [0,1,2].map(|i| planks::corner(start+triangle+i));
+                let n = (b-a).cross(c-a).normalized().unwrap_or(Z);
+                for (i,p) in [a,b,c].into_iter().enumerate() {
+                    let vertex = triangle+i;
+                    let u = if matches!(vertex,0|2|5) { 13.0/14.0 } else { 1.0 };
+                    let v = row+if matches!(vertex,2|4|5) { 1 } else { 0 };
+                    self.emit_uv(p,n,OAK,[u,v as f32/planks::ROWS as f32]);
+                }
+            }
+        }
+        self.material = 7.0;
+        self.cheeks();
+        for end in [-1.0,1.0] {
+            let s = walk::stairs(end);
+            for lane in [-1.0,1.0] {
+                for side in [-1.0,1.0] {
+                    let y = lane*s.first.y+side*(s.half.y+0.019);
+                    let toe = s.first.x-end*0.04;
+                    let head = s.sill.x+end*0.06;
+                    let deck = planks::height(toe,y).unwrap();
+                    let center = (head+toe)*0.5;
+                    let run = (head-toe).abs()*0.5;
+                    let grade = s.pitch.z/s.pitch.x;
+                    let height = s.first.z+grade*(center-s.first.x)-0.066;
+                    self.raked(Vec3::new(center,y,height),Vec3::new(run,0.046,0.148),grade,OAK);
+
+                    // Newels and brass shoes bear directly on the planks.
+                    let low = s.first.z+0.85;
+                    let high = s.sill.z+0.86;
+                    for (x,foot,top) in [(toe,deck,low),(head,s.sill.z,high)] {
+                        self.board(Vec3::new(x,y,(foot+top)*0.5),Vec3::new(0.047,0.047,(top-foot)*0.5+0.012),WALNUT);
+                        self.board(Vec3::new(x,y,foot+0.047),Vec3::new(0.055,0.055,0.057),BRONZE);
+                        self.board(Vec3::new(x,y,top+0.043),Vec3::new(0.056,0.056,0.036),BRASS);
+                    }
+                    let rail = Vec3::new(center,y,(low+high)*0.5-0.021);
+                    self.raked(rail,Vec3::new(run,0.036,0.057),(high-low)/(head-toe),WALNUT);
+                    self.board(Vec3::new(head,y+side*0.123,high),Vec3::new(0.042,0.123,0.031),WALNUT);
+                    self.board(rail-Z*0.455,Vec3::new(0.026,0.026,0.455),OAK);
+                }
+            }
+        }
+    }
+
+    // The liner hangs a fixed distance below the rail. As the rail
+    // rises beside each flight it leaves a wedge above the lower deck.
+    // Extend its existing seams to the waist, just behind the bulkheads.
+    fn cheeks(mut self) {
+        let bottom = planks::corner(planks::WAIST).z-0.01;
+        for side in [-1.0,1.0] {
+            for bay in AFT.chain(FORE) {
+                let [a,b] = [2,4].map(|i| {
+                    let p = planks::corner(LINER+6*bay+i);
+                    Vec3::new(p.x,side*p.y,p.z)
+                });
+                let c = Vec3::new(a.x,a.y,bottom.min(a.z-0.01));
+                let d = Vec3::new(b.x,b.y,bottom.min(b.z-0.01));
+                let n = (b-a).cross(c-a).normalized().unwrap();
+                for p in [a,b,c,b,d,c] { self.emit(p,n,[0.30,0.20,0.11]); }
+            }
+        }
+    }
+}
+
+#[test]
+fn both_rail_linings_reach_the_waist_outside_the_walking_lane() {
+    let mut vertices = [[0.0;14];CHEEKS];
+    let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
+    mesh.cheeks();
+    assert_eq!(mesh.cursor,CHEEKS);
+    for face in mesh.vertices.chunks_exact(6) {
+        let [a,b,c,_,d,_] = face else { unreachable!() };
+        for (top,foot) in [(a,c),(b,d)] {
+            assert_eq!(&top[..2],&foot[..2]);
+            let (x,y,z) = (foot[0] as f64,foot[1] as f64,foot[2] as f64);
+            assert!(y.abs()>crate::deck::rail(x));
+            assert!(z<planks::corner(planks::WAIST).z);
+            let height = top[2] as f64;
+            assert!(height>z);
+            assert!((0..standing::BAYS).any(|j| {
+                let p = planks::corner(LINER+6*j+2);
+                p.x==x && p.y==y.abs() && p.z==height
+            }));
+        }
+    }
+}
+
+#[test]
+fn each_plank_tenons_into_both_stringers_from_deck_to_sill() {
+    let mut vertices = [[0.0;14];COUNT];
+    let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
+    mesh.stairs();
+    assert_eq!(mesh.cursor,COUNT);
+    // Test the half-spaces of the emitted boards, including their rake.
+    let contains = |board:&[[f32;14]], p:Vec3| board.chunks_exact(6).all(|face| {
+        let Some(a) = face.first() else { return false; };
+        let point = Vec3::new(a[0] as f64,a[1] as f64,a[2] as f64);
+        let normal = Vec3::new(a[3] as f64,a[4] as f64,a[5] as f64);
+        (p-point).dot(normal)<1e-5
+    });
+    for (i,side) in mesh.vertices[planks::ROWS*6+CHEEKS..].chunks_exact(SIDE).enumerate() {
+        let end = if i<4 { -1.0 } else { 1.0 };
+        let lane = if i%4<2 { -1.0 } else { 1.0 };
+        let edge = if i%2==0 { -1.0 } else { 1.0 };
+        let s = walk::stairs(end);
+        let beam = &side[..36];
+        for k in 0..walk::STEPS {
+            let p = s.first+s.pitch*k as f64;
+            let joint = Vec3::new(p.x,lane*p.y+edge*(s.half.y-0.01),p.z-0.025);
+            assert!(contains(beam,joint));
+        }
+        let y = lane*s.first.y+edge*(s.half.y+0.019);
+        let x = s.first.x-end*0.04;
+        let foot = Vec3::new(x,y,planks::height(x,y).unwrap());
+        assert!(contains(beam,foot) && contains(&side[36..72],foot));
+        let head = Vec3::new(s.sill.x+end*0.06,y,s.sill.z-0.08);
+        assert!(contains(beam,head));
+        assert!(contains(&side[144..180],head+Z*0.08));
+    }
+}

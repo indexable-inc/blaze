@@ -1,0 +1,137 @@
+//! Caps, bearing cheeks and cooperage fitted to the original lathed wood.
+use crate::gunnery::point;
+use crate::obstacles::{CASKS,CASK};
+use math::Vec3;
+use super::{Mesh,Section,turn_count,X,Y,Z,IRON,BRONZE,OAK,WALNUT};
+
+// First vertices of the turned rods in the hull stream. The two rings
+// are interleaved in strips of six vertices per side.
+const BARS: usize = 46068;
+const POSTS: usize = BARS + 4*6*6;
+const OARS: usize = 48504;
+const SPRIT: usize = 92166;
+
+// Section coordinates in end radii. The first ring laps the cut edge,
+// the last strip runs all the way to the axis to close the end.
+const FERRULE: [Section;8] = [
+    (-0.22,0.98,IRON),(-0.195,1.045,IRON),(-0.012,1.045,BRONZE),
+    (0.018,1.01,IRON),(0.018,0.89,OAK),(0.038,0.86,WALNUT),
+    (0.038,0.81,OAK),(0.038,0.00,OAK),
+];
+const PIN: &[Section] = &[
+    (-0.115,0.0,BRONZE),(-0.115,0.027,BRONZE),(-0.104,0.027,IRON),
+    (-0.104,0.020,IRON),(0.104,0.020,BRONZE),(0.104,0.027,BRONZE),
+    (0.115,0.027,BRONZE),(0.115,0.0,BRONZE),
+];
+// The chine is wider at the belly. Turn the strap to match, seating
+// its return just under the staves so the ends have no visible gap.
+const HOOP: &[Section] = &[
+    (-0.029,0.284,IRON),(-0.027,0.305,IRON),
+    (0.027,0.313,IRON),(0.029,0.299,IRON),
+];
+const RIM: &[Section] = &[
+    (-0.056,0.257,WALNUT),(-0.048,0.272,WALNUT),
+    (0.021,0.251,OAK),(0.026,0.231,WALNUT),(-0.008,0.222,WALNUT),
+];
+const CAP: usize = 2*6*3;
+const WELL: usize = turn_count(8,&FERRULE)+turn_count(8,PIN)+2*36;
+const KEG: usize = 2*turn_count(10,HOOP)+turn_count(10,RIM);
+const CLEATS: usize = 10*2*36;
+const COUNT: usize = 2*turn_count(12,&FERRULE)+2*WELL+6*CAP+5*KEG+CLEATS;
+
+/// Axis of the pump handle, clear of the well even at full stroke.
+pub fn pump(y:f64) -> Vec3 { Vec3::new(-1.75,y,3.23) }
+
+fn center(first:usize, sides:usize) -> Vec3 {
+    (point(first)+point(first+3*sides))*0.5
+}
+
+impl Mesh<'_> {
+    // Recover the actual axis and clocking of a lathed tube. The profile
+    // points out of either end, including on inclined and tapered spars.
+    fn cap(mut self, ring:usize, other:usize, sides:usize, band:bool) {
+        let p = center(ring,sides);
+        let axis = p-center(other,sides);
+        let seam = point(ring)-p;
+        let radius = seam.length();
+        if band {
+            let profile = FERRULE.map(|(z,r,c)| (radius*z,radius*r,c));
+            self.turn(p,axis,seam,sides,profile);
+        } else {
+            self.turn(p,axis,seam,sides,&[(0.0,radius,WALNUT),(0.0,0.0,WALNUT)]);
+        }
+    }
+
+    fn fittings(mut self) {
+        self.material = 7.0;
+        self.cap(SPRIT,SPRIT+2,12,true);
+        self.cap(SPRIT+2,SPRIT,12,true);
+        for (begin,count) in [(BARS,4),(OARS,2)] {
+            for i in 0..count {
+                let a = begin+i*6*6;
+                self.cap(a,a+2,6,false);
+                self.cap(a+2,a,6,false);
+            }
+        }
+        for i in 0..2 {
+            let a = POSTS+i*8*6;
+            self.cap(a+2,a,8,true);
+            let pivot = pump(center(a,8).y);
+            for side in [-1.0,1.0] {
+                self.board(pivot+Y*(side*0.080)-Z*0.047,Vec3::new(0.042,0.022,0.089),IRON);
+            }
+            self.turn(pivot,Y,X,8,PIN);
+        }
+        for i in 0..5 {
+            let a = CASKS+i*CASK;
+            let seam = point(a)-center(a,10);
+            for (j,up) in [(1,1.0),(3,-1.0)] {
+                self.turn(center(a+j*60,10),Z*up,seam,10,HOOP);
+            }
+            self.turn(center(a+4*60,10),Z,seam,10,RIM);
+        }
+        self.cleats();
+    }
+
+    fn cleats(mut self) {
+        for spot in crate::deck::spots(13) {
+            let pin = crate::pose::equipment::cleat(spot);
+            let at = pin+Y*(0.029*pin.y.signum());
+            self.board(at-Z*0.028,Vec3::new(0.045,0.032,0.027),IRON);
+            self.board(at+Z*0.011,Vec3::new(0.102,0.026,0.016),WALNUT);
+        }
+    }
+}
+
+test each_fall_meets_a_cleat_seated_in_the_planks {
+    let mut vertices = [[0.0;14];CLEATS];
+    let mut mesh = Mesh { vertices:&mut vertices,cursor:0,material:7.0 };
+    mesh.cleats();
+    assert_eq!(mesh.cursor,CLEATS);
+    for (spot,boards) in crate::deck::spots(13).zip(mesh.vertices.chunks_exact(72)) {
+        let pin = crate::pose::equipment::cleat(spot);
+        let bottom = boards.get(..36).unwrap();
+        for p in bottom {
+            let z = p[2] as f64;
+            if z<pin.z-0.03 {
+                assert!(z<crate::planks::waist(p[0] as f64,p[1] as f64));
+            }
+        }
+        // The inboard face of the horn overlaps the 16 mm hemp.
+        let lip = boards.get(36..).unwrap();
+        assert!(lip.iter().any(|p|(p[1] as f64-pin.y).abs()<0.016 && (p[2] as f64-pin.z).abs()<0.016));
+    }
+}
+
+#[test]
+fn pump_handles_clear_the_well_at_both_stops() {
+    for (i,y) in [0.95,-0.95].into_iter().enumerate() {
+        let ring = POSTS+i*8*6+2;
+        let lip = center(ring,8);
+        let pivot = pump(y);
+        assert!((pivot.x-lip.x).abs()<1e-6 && (pivot.y-lip.y).abs()<1e-6);
+        let radius = (point(ring)-lip).length();
+        let (s,c) = math::sin_cos(0.62);
+        assert!((pivot.z-lip.z)*c > radius*s+0.029);
+    }
+}

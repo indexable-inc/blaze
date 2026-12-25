@@ -4,10 +4,12 @@
 #![forbid(unsafe_code)]
 
 mod deck;
+mod obstacles;
 pub mod walk;
 pub mod cabin;
 pub mod helm;
 pub mod gunnery;
+pub mod planks;
 pub mod standing;
 pub mod fire;
 mod watch;
@@ -20,6 +22,15 @@ pub use formation::Formation;
 /// The first vertices form triangles. The remainder form pairs of rigging endpoints.
 pub const SOLID: u32 = 99006;
 pub const COUNT: u32 = 100444;
+
+// Full triangle streams can exceed the test thread's stack. Grow the
+// same interleaved rows on the test heap, one small value at a time.
+#[cfg(test)]
+fn test_vertices(count:usize) -> own::Vec<[f32;14],own::Alloc<'static>> {
+    let mut rows = own::Vec::try_with_capacity_in(count,own::testing::heap().alloc()).unwrap();
+    rows.resize(count,[0.0;14]);
+    rows
+}
 
 /// Position, normal, texture coordinates, material and rig (3 + 3 + 2 + 2 + 4).
 pub fn hull() -> &'static [u8] {

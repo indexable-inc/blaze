@@ -202,7 +202,7 @@ fn leaderPoint(y: f32, seed: f32, lean: f32) -> vec2f {
 @fragment fn lightning(pixel: Quad) -> @location(0) vec4f {
     let bolt = u.bolt;
     if bolt.w<=0. { discard; }
-    let p = (pixel.v*2.-1.)*vec2f(u.A,1.)-bolt.xy;
+    let p = (pixel.v*2.-1.)*vec2f(u.A,1.)-u.bolt_tip;
     if abs(p.x)>.67 || p.y< -.14 { discard; }
     let unit = 2./max(1.,u.view.y);
     let seed = 71.*rnd(floor(bolt.xy*200.)+bolt.z);

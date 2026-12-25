@@ -1,0 +1,120 @@
+//! Swivel a two-bone arm clear of the clothed body while keeping the
+//! hand fixed. See Tolani, Goswami & Badler (2000), section 3.2.2.
+use math::Vec3;
+use crate::shape::Hinge;
+
+const OUT:Vec3 = Vec3::new(0.0,1.0,0.0);
+const FORWARD:Vec3 = Vec3::new(1.0,0.0,0.0);
+
+impl Hinge {
+    // Clip the elbow circle by a contact plane. The two intersection
+    // points differ only along the tangent. Take the nearer one.
+    fn clear(self, elbow:Vec3, normal:Vec3, depth:f64) -> Vec3 {
+        if depth<=0.0 { return elbow; }
+        let plane = self.plane(normal);
+        let Some(n) = plane.normalized() else { return elbow; };
+        let tangent = self.axis.cross(n);
+        let old = elbow-self.center;
+        let x = (old.dot(n)+depth/plane.length()).min(self.radius);
+        let y = math::sqrt((self.radius*self.radius-x*x).max(0.0));
+        self.center+n*x+tangent*if old.dot(tangent)<0.0 {-y} else {y}
+    }
+}
+
+// Forward, out from the midline, and up the spine. The sleeve and
+// forearm have thickness, even where the skeleton clears the body.
+#[derive(Clone,Copy)]
+type Chest(width:f64, head:Vec3)
+
+impl Chest {
+    fn ribs(self, point:Vec3, margin:f64) -> (Vec3,f64) {
+        let z = point.z.clamp(-0.370,-0.047);
+        let width = self.width+(self.width-0.145)*(z+0.047)/0.323;
+        let depth = (width+margin)/(0.66*width+margin);
+        let offset = Vec3::new(point.x*depth,point.y,point.z-z);
+        let radial = offset.normalized().unwrap_or(OUT);
+        (Vec3::new(radial.x*depth,radial.y,radial.z),width+margin-offset.length())
+    }
+
+    fn palm(self, target:Vec3) -> Vec3 {
+        // A grip across the body must pass in front of the neck. Pure
+        // radial projection can put a hand on the far side of the face.
+        let across = (-target.y/0.10).clamp(0.0,1.0);
+        let high = (1.0+target.z/0.20).clamp(0.0,1.0);
+        let target = target+FORWARD*((0.195-target.x).max(0.0)*across*high);
+        let (normal,depth) = self.ribs(target,0.060);
+        let p = target+normal*(depth.max(0.0)/normal.dot(normal));
+        let d = p-self.head;
+        p+d.normalized().unwrap_or(FORWARD)*(0.190-d.length()).max(0.0)
+    }
+
+    // Near full extension even the outermost point on the elbow circle
+    // can be inside the ribs. Intersect the sleeve contact plane with
+    // the upper arm's sphere to get the farthest feasible reach.
+    fn limit(self, arm:Hinge, shoulder:Vec3, elbow:Vec3, upper:f64, lower:f64) -> f64 {
+        let seam = shoulder*0.86;
+        let (normal,gap) = self.ribs(seam+(elbow-seam)*0.60,0.079);
+        let reach = (arm.end-shoulder).length();
+        if gap<=1e-8 { return reach; }
+        let n = normal.normalized().unwrap_or(OUT);
+        let offset = ((elbow-shoulder).dot(n)+gap/(0.60*normal.length())).clamp(-upper,upper);
+        let cosine = n.dot(arm.axis);
+        let along = offset*cosine+math::sqrt(((upper*upper-offset*offset)*(1.0-cosine*cosine)).max(0.0));
+        reach.min(along+math::sqrt(lower*lower-upper*upper+along*along))
+    }
+
+    fn swivel(self, arm:Hinge, seam:Vec3, elbow:Vec3) -> Vec3 {
+        // The cap is stitched into the shoulder. Clear the rest of the
+        // sleeve, then the closest part of the forearm to the spine.
+        let (n,gap) = self.ribs(seam+(elbow-seam)*0.60,0.079);
+        let elbow = arm.clear(elbow,n,gap/0.60);
+        let p = arm.end;
+        let v = elbow-p;
+        let a = Vec3::new(p.x*1.36,p.y,0.0);
+        let b = Vec3::new(v.x*1.36,v.y,0.0);
+        let t = (-a.dot(b)/b.dot(b).max(1e-9)).clamp(0.12,1.0);
+        let (n,gap) = self.ribs(p+v*t,0.053+0.018*t);
+        let elbow = arm.clear(elbow,n,gap/t);
+        let v = elbow-p;
+        let t = ((self.head-p).dot(v)/v.dot(v)).clamp(0.12,1.0);
+        let d = p+v*t-self.head;
+        arm.clear(elbow,d.normalized().unwrap_or(OUT),(0.190+0.012*t-d.length())/t)
+    }
+}
+
+fn solve(p:crate::Proportions, sh:Vec3, front:Vec3, sign:f64, head:Vec3, target:Vec3) -> (Vec3,Vec3) {
+    let up = front.cross(OUT);
+    let local = |d:Vec3| Vec3::new(d.dot(front),d.y*sign,d.dot(up));
+    let world = |d:Vec3| sh+front*d.x+OUT*(sign*d.y)+up*d.z;
+    let shoulder = OUT*p.shoulder();
+    let chest = Chest { width:0.208*p.shoulders, head:local(head-sh) };
+    let palm = chest.palm(local(target-sh));
+    // 14 to 145 degrees of flexion. Leave a little bend even at full
+    // extension so the elbow cannot invert when the grip moves away.
+    if p.arms<=0.0 { return (world(shoulder),world(shoulder)); }
+    let mut reach = (palm-shoulder).length().clamp(0.194*p.arms,0.633*p.arms);
+    let upper = 0.305*p.arms;
+    let lower = 0.333*p.arms;
+    let make = |r:f64| Hinge::new(shoulder,palm,upper,lower,r);
+    let mut arm = make(reach);
+    // Rotate a relaxed elbow pole with the reach from straight ahead.
+    // A fixed world pole would flip on a backswing parallel to it.
+    let rest = Vec3::new(0.0,0.55,-1.0);
+    let bisector = FORWARD+arm.axis;
+    let pole = rest-bisector*(rest.dot(arm.axis)/(1.0+arm.axis.x).max(1e-6));
+    let mut elbow = arm.at(pole);
+    for _ in 0..4 {
+        let next = chest.swivel(arm,shoulder*0.86,elbow);
+        if next==elbow { break; }
+        let limit = chest.limit(arm,shoulder,next,upper,lower).max(0.194*p.arms);
+        if limit<reach-1e-8 {
+            reach = limit;
+            let side = next-arm.center;
+            arm = make(reach);
+            elbow = arm.at(side);
+        } else {
+            elbow = next;
+        }
+    }
+    (world(elbow),world(arm.end))
+}
