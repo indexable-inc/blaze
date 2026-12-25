@@ -2250,7 +2250,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         Ok((kind, edge))
     }
 
-    /// Union with a constant rounded fillet (quadratic blend).
+    /// Union with a constant rounded fillet (quadratic blend). Where a face of one solid lies in a
+    /// face of the other, it swells by a quarter of the radius. For a circular fillet with flat
+    /// faces, draw the section with [`Profile::Rounded`] and extrude it.
     pub fn round_union<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
         let (_, edge) = Self::blend_edge(false, &o)?;
         Ok(Solid::new(self.boolean(Boolean::Union, edge, a.id, b.id, o.name)?))
