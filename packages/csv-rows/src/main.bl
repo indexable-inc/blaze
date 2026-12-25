@@ -333,14 +333,27 @@ fn slice(matches: &tool::Matches<'_>, mut table: Table, first: Option<&[Vec<u8>]
     })
 }
 
-/// The field as JSON writes it.
-fn quoted(field: &[u8], row: u64) -> Result<String, Stop> {
-    match str::from_utf8(field) {
-        Ok(text) => json::to_string_in(text, json::WriteOptions::COMPACT, std::alloc::Global)
-            .map(|text| text.as_str().to_owned())
-            .map_err(|error| Stop::Said(error.to_string())),
-        Err(_) => Err(Stop::Said(format!("row {row} has a field that is not UTF-8"))),
+/// Append a field as a JSON string.
+fn quote(field: &[u8], row: u64, mut out: own::String<std::alloc::Global>) -> Result<(), Stop> {
+    let text = str::from_utf8(field).map_err(|_| Stop::Said(format!("row {row} has a field that is not UTF-8")))?;
+    json::write_string(text, mut out);
+    Ok(())
+}
+
+#[test]
+fn quoted_fields_reuse_storage_and_match_json() {
+    let mut out = own::String::new_in(std::alloc::Global);
+    let ascii: Vec<u8> = (0..=127).collect();
+    for text in ["東京 café", str::from_utf8(&ascii).unwrap(), "", "123", "first\r\nsecond", "a\"b\\c", ""] {
+        let expected = json::to_string_in(text, json::WriteOptions::COMPACT, std::alloc::Global).unwrap();
+        out.clear();
+        assert!(quote(text.as_bytes(), 1, mut out).is_ok());
+        assert_eq!(out.as_str(), expected.as_str());
     }
+    out.clear();
+    out.push('[');
+    assert!(matches!(quote(&[0xff], 7, mut out), Err(Stop::Said(text)) if text == "row 7 has a field that is not UTF-8"));
+    assert_eq!(out.as_str(), "[");
 }
 
 fn objects(mut table: Table, first: Option<&[Vec<u8>]>, named: bool, mut out: Out<'_>) -> Result<(), Stop> {
@@ -348,31 +361,40 @@ fn objects(mut table: Table, first: Option<&[Vec<u8>]>, named: bool, mut out: Ou
     let mut names = Vec::new();
     if named {
         for name in first.unwrap_or_default() {
-            names.push(quoted(name, 1)?);
+            let mut key = own::String::new_in(std::alloc::Global);
+            quote(name, 1, mut key)?;
+            key.push(':');
+            names.push(move key);
         }
     }
+    let mut line = own::String::new_in(std::alloc::Global);
     all(mut table, first, |row: Row<'_>| {
         row_number += 1;
         // An empty line says nothing.
         if named && row_number == 1 || row.is_empty() {
             return Ok(true);
         }
-        out.put(if named { b"{" } else { b"[" })?;
+        line.clear();
+        line.push(if named { '{' } else { '[' });
         for at in 0..row.len().max(names.len()) {
             if at > 0 {
-                out.put(b",")?;
+                line.push(',');
             }
             if named {
                 match names.get(at) {
-                    Some(name) => out.put(name.as_str().as_bytes())?,
+                    Some(name) => line.push_str(name.as_str()),
                     // The row has more fields than there are names.
-                    None => out.put(format!("\"_extra_{}\"", at + 1 - names.len()).as_bytes())?,
+                    None => line.push_str(&format!("\"_extra_{}\":", at + 1 - names.len())),
                 }
-                out.put(b":")?;
             }
-            out.put(quoted(&row.get(at).unwrap_or_default(), row_number)?.as_bytes())?;
+            if let Err(error) = quote(&row.get(at).unwrap_or_default(), row_number, mut line) {
+                // Keep the prefix the streaming command has already accepted.
+                out.put(line.as_str().as_bytes())?;
+                return Err(error);
+            }
         }
-        out.put(if named { b"}\n" } else { b"]\n" })?;
+        line.push_str(if named { "}\n" } else { "]\n" });
+        out.put(line.as_str().as_bytes())?;
         Ok(true)
     })
 }

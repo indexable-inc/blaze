@@ -2685,7 +2685,7 @@ impl PrefixPruner {
 
 #[cfg(test)]
 #[derive(Debug)]
-enum PrefixTestError {
+pub(crate) enum PrefixTestError {
     InternInput,
     InternOperator,
     Walk(ExprWalkError),

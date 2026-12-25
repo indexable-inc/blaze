@@ -4,7 +4,7 @@ use blaze_gpu_device::{AccelStructId, BindingAccess, GpuBackend, GpuBufId, GpuDi
 use blaze_int::Int;
 use blaze_machine::{Handler, Perform};
 use blaze_own::FixedVec;
-use blaze_core::lock::Lock;
+use blaze_lock::Lock;
 use blaze_text::{PutDisplay, Writes};
 use core::sync::atomic::{AtomicU32, Ordering};
 

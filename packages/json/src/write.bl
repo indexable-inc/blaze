@@ -316,6 +316,17 @@ enum Quote {
     Bare,
 }
 
+/// Append one JSON string, including both quotes and all required escapes.
+pub fn write_string(text: &str, out: &mut impl Put) {
+    string(text, out, Quote::Escaped);
+}
+
+fn string(text: &str, out: &mut impl Put, quote: Quote) {
+    out.put_byte(b'"');
+    escape_content(text, out, quote);
+    out.put_byte(b'"');
+}
+
 /// `text` as what stands between the quotes of a JSON string.
 fn escape_content(text: &str, out: &mut impl Put, quote: Quote) {
     let bytes = text.as_bytes();
@@ -693,9 +704,7 @@ impl<O: Buffer, S: Allocator + Clone> Sink for Writer<'_, O, S> {
 
     fn text(&mut self, value: &str) -> Result<(), StreamError> {
         self.before_value()?;
-        self.out.put_byte(b'"');
-        escape_content(value, self.out, self.quote);
-        self.out.put_byte(b'"');
+        string(value, self.out, self.quote);
         self.after_value();
         Ok(())
     }
@@ -765,4 +774,15 @@ impl<P: Put> Put for Escaped<'_, P> {
     fn put_str(&mut self, text: &str) {
         escape_content(text, self.0, self.1);
     }
+}
+
+#[test]
+fn strings_append_with_quotes_and_escapes() {
+    let mut out = String::new_in(crate::tests::heap());
+    out.push_str("[");
+    crate::write_string("", &mut out);
+    out.push_str(",");
+    crate::write_string("東京 \"\\\r\n\t\u{8}\u{c}\0", &mut out);
+    out.push_str("]");
+    assert_eq!(out.as_str(), r#"["","東京 \"\\\r\n\t\b\f\u0000"]"#);
 }

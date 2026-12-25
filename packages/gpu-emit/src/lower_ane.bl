@@ -963,9 +963,13 @@ mod tests {
                 policy,
             });
             graph.set_output(node);
+            assert!(matches!(
+                graph.verify(),
+                Err(crate::gpu::ComputeGraphError::InvalidRank { node: bad, rank: 1 }) if bad == node
+            ));
             assert_eq!(
                 check_npu_eligible(&graph, u64::MAX),
-                Err(NpuIneligibleReason::UnsupportedOp { node, op: "2D causal mask" })
+                Err(NpuIneligibleReason::UnverifiedGraph)
             );
             graph.free();
         }

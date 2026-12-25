@@ -238,9 +238,13 @@ fn both_gpu_dialects_use_the_same_field_and_lighting() {
     look(&mut gl).unwrap();
     wgsl(&mut gpu).unwrap();
     assert!(gl.starts_with("#version 300 es"));
-    assert!(gpu.contains("@vertex fn triangle("));
-    assert!(gpu.contains("@fragment fn paste("));
-    assert!(gpu.contains("@fragment fn look("));
+    let compact: std::string::String = gpu.split_whitespace().collect();
+    assert!(compact.contains("@vertexfntriangle("));
+    assert!(compact.contains("@fragmentfnpaste("));
+    assert!(compact.contains("@fragmentfnlook("));
+    assert!(compact.contains("@group(0)@binding(1)var<uniform>frame:Frame;"));
+    assert_eq!(compact.matches("@binding(0)").count(), 1);
+    assert!(compact.contains("textureLoad("));
     for source in [&gl, &gpu] {
         assert!(source.contains("joinRound(body, fins, .055)"));
         assert!(source.contains("metal(p, ray, light, turn)"));
