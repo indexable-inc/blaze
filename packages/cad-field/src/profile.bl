@@ -419,9 +419,46 @@ fn naca_point(m: f64, p: f64, t: f64, x: f64, upper: bool) -> Vec2 {
     if upper { Vec2::new(x - yt * s, yc + yt * c) } else { Vec2::new(x + yt * s, yc - yt * c) }
 }
 
+/// This close to a path, in metres (or times the coordinates when they are larger), the way to its
+/// nearest point is all rounding, or has no length: the path's own normal is the gradient there.
+const ON_PATH: f64 = 1e-12;
+
+/// This close, the distance is rounding as well, and its sign would change from one point of a flat
+/// face to the next: it is zero. A quarter of the slack that the box form allows.
+const ZERO_PATH: f64 = 16.0 * f64::EPSILON;
+
+/// Whether the ray from `(x, y)` towards `+x` crosses this piece an odd number of times: by its
+/// chord, with an arc's circular segment flipping it.
+fn crosses(row: &[f64; SEG_WIDTH], x: f64, y: f64) -> bool {
+    let &[x0, y0, x1, y1, cx, cy, rad, b] = row;
+    let chord = (y0 > y) != (y1 > y) && x < x0 + ((y - y0) / (y1 - y0)) * (x1 - x0);
+    if b == 0.0 {
+        return chord;
+    }
+    let (qx, qy) = (x - cx, y - cy);
+    let side = (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0);
+    let bulge_side = if b > 0.0 { side < 0.0 } else { side > 0.0 };
+    chord != (qx * qx + qy * qy < rad * rad && bulge_side)
+}
+
+/// The outward unit normal of the path where its piece `row` passes `(x, y)`.
+#[cold]
+fn normal_on(rows: &[[f64; SEG_WIDTH]], row: &[f64; SEG_WIDTH], x: f64, y: f64) -> (f64, f64) {
+    let &[x0, y0, x1, y1, cx, cy, _, b] = row;
+    let (nx, ny) = if b == 0.0 { (y1 - y0, x0 - x1) } else { (x - cx, y - cy) };
+    let l = blaze_math::sqrt(nx * nx + ny * ny);
+    if !(l > 0.0) {
+        return (0.0, 0.0);
+    }
+    let (nx, ny) = (nx / l, ny / l);
+    // Step off the path to see which side is the inside.
+    let h = 100.0 * ON_PATH * x.abs().max(y.abs()).max(1.0);
+    let inside = rows.iter().fold(false, |inside, row| inside != crosses(row, x + nx * h, y + ny * h));
+    if inside { (-nx, -ny) } else { (nx, ny) }
+}
+
 /// The signed distance from `(x, y)` to the closed path of `rows` (each [`SEG_WIDTH`] values),
-/// and the unit direction of its gradient. Lines and arcs; the sign is by crossings of the
-/// chords, with each arc's circular segment flipping it.
+/// and the unit direction of its gradient. Lines and arcs; the sign is by crossings.
 pub(crate) fn path_field(rows: &[f64], x: f64, y: f64) -> (f64, f64, f64) {
     if !x.is_finite() || !y.is_finite() {
         return (f64::NAN, 0.0, 0.0);
@@ -435,33 +472,31 @@ pub(crate) fn path_field(rows: &[f64], x: f64, y: f64) -> (f64, f64, f64) {
         let norm = blaze_math::sqrt(sx * sx + sy * sy);
         return ((scale * norm).min(f64::MAX), sx / norm, sy / norm);
     }
+    let (rows, rest) = rows.as_chunks::<SEG_WIDTH>();
+    if !rest.is_empty() {
+        return (f64::NAN, 0.0, 0.0);
+    }
     let mut best = f64::INFINITY;
     let (mut dx, mut dy) = (0.0, 0.0);
+    let mut nearest = None;
     let mut inside = false;
-    let mut consider = |d2: f64, vx: f64, vy: f64, best: &mut f64| {
-        if d2 < *best {
-            *best = d2;
-            dx = vx;
-            dy = vy;
-        }
-    };
-    for r in rows.chunks_exact(SEG_WIDTH) {
-        let &[x0, y0, x1, y1, cx, cy, rad, b] = r else {
-            return (f64::NAN, 0.0, 0.0);
-        };
-        if (y0 > y) != (y1 > y) {
-            let xi = x0 + ((y - y0) / (y1 - y0)) * (x1 - x0);
-            if x < xi {
-                inside = !inside;
+    for row in rows {
+        let mut consider = |vx: f64, vy: f64| {
+            let d2 = vx * vx + vy * vy;
+            if d2 < best {
+                best = d2;
+                (dx, dy) = (vx, vy);
+                nearest = Some(row);
             }
-        }
-        let (ex, ey) = (x1 - x0, y1 - y0);
+        };
+        let &[x0, y0, x1, y1, cx, cy, rad, b] = row;
+        inside = inside != crosses(row, x, y);
         if b == 0.0 {
+            let (ex, ey) = (x1 - x0, y1 - y0);
             let (px, py) = (x - x0, y - y0);
             let ee = ex * ex + ey * ey;
             let t = if ee > 0.0 { (px * ex + py * ey).clamp(0.0, ee) / ee } else { 0.0 };
-            let (qx, qy) = (px - ex * t, py - ey * t);
-            consider(qx * qx + qy * qy, qx, qy, &mut best);
+            consider(px - ex * t, py - ey * t);
         } else {
             let (qx, qy) = (x - cx, y - cy);
             let (ax, ay, bx, by) = if b > 0.0 { (x0 - cx, y0 - cy, x1 - cx, y1 - cy) } else { (x1 - cx, y1 - cy, x0 - cx, y0 - cy) };
@@ -471,23 +506,23 @@ pub(crate) fn path_field(rows: &[f64], x: f64, y: f64) -> (f64, f64, f64) {
             } else {
                 !(cross(bx, by, qx, qy) > 0.0 && cross(qx, qy, ax, ay) > 0.0)
             };
-            let qq = qx * qx + qy * qy;
-            let ql = blaze_math::sqrt(qq);
+            let ql = blaze_math::sqrt(qx * qx + qy * qy);
             if in_sector && ql.is_finite() && ql > 0.0 {
                 let gap = ql - rad;
-                consider(gap * gap, qx / ql * gap, qy / ql * gap, &mut best);
+                consider(qx / ql * gap, qy / ql * gap);
             } else {
-                consider((x - x0) * (x - x0) + (y - y0) * (y - y0), x - x0, y - y0, &mut best);
-                consider((x - x1) * (x - x1) + (y - y1) * (y - y1), x - x1, y - y1, &mut best);
-            }
-            let side = ex * (y - y0) - ey * (x - x0);
-            let bulge_side = if b > 0.0 { side < 0.0 } else { side > 0.0 };
-            if qq < rad * rad && bulge_side {
-                inside = !inside;
+                consider(x - x0, y - y0);
+                consider(x - x1, y - y1);
             }
         }
     }
     let d = blaze_math::sqrt(best);
-    let (gx, gy) = if d.is_finite() && d > 0.0 { (dx / d, dy / d) } else { (0.0, 0.0) };
-    if inside { (-d, -gx, -gy) } else { (d, gx, gy) }
+    let sign = if inside { -1.0 } else { 1.0 };
+    let unit = scale.max(1.0);
+    if d <= ON_PATH * unit {
+        let (nx, ny) = nearest.map_or((0.0, 0.0), |row| normal_on(rows, row, x, y));
+        return (if d <= ZERO_PATH * unit { 0.0 } else { sign * d }, nx, ny);
+    }
+    let (gx, gy) = if d.is_finite() { (dx / d, dy / d) } else { (0.0, 0.0) };
+    (sign * d, sign * gx, sign * gy)
 }
