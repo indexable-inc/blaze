@@ -105,46 +105,50 @@ impl<F:FnMut(Part)> Cut<'_,F> {
             // Brows, temple, hair behind the ear and two overlapping
             // tufts at the nape. Keep the cheek clear above the beard.
             self.lock([98,16*s,22+s],[81,52*s,23],4.9,1.3,0.84);
-            self.lock([38,76*s,48],[26,71*s,-24],31.0,10.0,0.92);
-            self.lock([-31,69*s,48],[-48,62*s,-47],39.0,17.0,1.14);
+            self.lock([39,74*s,49],[24,72*s,-33],32.0,13.0,0.94);
+            self.lock([-22,75*s,54],[-42,62*s,-48],42.0,15.0,1.10);
             self.lock([-79,41*s,44],[-83,33*s,-65],44.0,16.0,0.86);
 
             if beard!=Beard::None {
-                self.lock([89,5*s,-32],[74,41*s,-38],7.3,2.6,1.02);
+                self.lock([87,2*s,-34],[73,44*s,-41],8.7,2.3,1.05);
             }
             if beard==Beard::Moustache {
                 self.lock([75,34*s,-37],[76,59*s,-27],3.8,1.2,1.10);
             } else if beard!=Beard::None {
                 // The sideburn fans across the cheek and rolls under
                 // the jaw. Its inner edge grows into the chin tuft.
-                self.lock([20,70*s,-13],[32,55*s,-65],17.0,21.0,0.87);
-                self.lock([38,65*s,-27],[59,38*s,-72],21.0,22.0,1.05);
-                self.lock([31,47*s,-59],[40,8*s,-85],30.0,25.0,0.81);
-                let end = if pointed { [50,11*s,-121] } else { [60,13*s,-87] };
-                self.lock([68,39*s,-43],end,14.0,19.0,1.12);
+                self.lock([23,69*s,-17],[31,51*s,-74],22.0,10.0,0.94);
+                self.lock([38,61*s,-30],[57,32*s,-80],26.0,9.0,1.06);
+                self.lock([29,44*s,-60],[38,6*s,-93],31.0,16.0,0.90);
+                let end = if pointed { [47,9*s,-124] } else { [56,10*s,-96] };
+                self.lock([64,39*s,-48],end,21.0,7.0,1.13);
             }
         }
         if pointed {
-            self.lock([73,0,-71],[63,-4,-143],21.0,6.0,1.06);
+            self.lock([70,0,-70],[59,-4,-143],23.0,5.0,1.08);
         } else if beard==Beard::Short {
-            self.lock([76,0,-68],[55,0,-92],16.0,17.0,1.09);
+            self.lock([72,0,-68],[48,0,-99],20.0,8.0,1.11);
         }
     }
 
     // Overlapping diagonal rows fan out from the part and tuck back
     // above the ears. Keep the grain running across the whole crown.
     fn swept(mut self) {
-        self.lock([67,41,71],[9,96,28],33.0,8.0,1.02);
-        self.lock([44,67,91],[-95,70,28],37.0,10.0,1.17);
-        self.lock([91,20,73],[78,-54,40],20.0,4.0,1.31);
-        self.lock([73,32,96],[63,-73,38],31.0,7.0,1.09);
-        self.lock([54,47,111],[19,-91,48],42.0,13.0,1.34);
-        self.lock([22,50,128],[-41,-91,69],45.0,12.0,1.12);
-        self.lock([-18,42,136],[-79,-69,66],42.0,13.0,1.27);
-        self.lock([-47,35,127],[-105,-43,37],40.0,14.0,1.10);
-        self.lock([-72,19,102],[-116,41,23],36.0,10.0,1.16);
-        self.lock([32,-70,60],[-86,-60,7],39.0,11.0,1.03);
-        self.lock([22,70,60],[-87,60,12],38.0,12.0,0.98);
+        // The near side curves back in layers over the cap. Bed the tips
+        // in the temple and nape so the wind cannot expose the wall behind.
+        self.lock([65,49,75],[4,85,27],32.0,5.0,1.11);
+        self.lock([43,72,106],[-74,68,34],41.0,8.0,1.28);
+        self.lock([23,70,140],[-92,46,60],39.0,8.0,1.14);
+        self.lock([36,87,61],[-65,68,13],34.0,7.0,1.05);
+        // A long forelock runs into the hairline. Stagger the ridges,
+        // with the longest sweep crossing the crown towards the other ear.
+        self.lock([88,27,70],[72,-51,38],23.0,4.0,1.27);
+        self.lock([78,34,93],[57,-74,48],32.0,6.0,1.13);
+        self.lock([53,49,119],[9,-89,43],43.0,9.0,1.35);
+        self.lock([17,42,147],[-46,-83,69],47.0,10.0,1.20);
+        self.lock([-26,36,151],[-86,-62,61],43.0,11.0,1.29);
+        self.lock([-64,28,119],[-109,-31,37],39.0,8.0,1.12);
+        self.lock([35,-81,67],[-75,-59,13],38.0,10.0,1.07);
     }
 
     fn quiff(mut self) {
@@ -246,6 +250,11 @@ test the_chin_grows_down_from_the_jaw_and_meets_both_cheeks {
         cut.frame(beard);
         let chin = *locks.get(count-1).unwrap();
         assert!(chin.a.z>chin.b.z+0.02 && chin.a.z> -0.075);
+        // The two cheek fans overlap at their broad roots and taper
+        // towards the chin. A bulb at the end reads as a separate bead.
+        for part in locks.iter().take(count).filter(|p|p.a.z<0.0) {
+            assert!(part.s<part.r*0.6);
+        }
         for sign in [-1.0,1.0] {
             assert!(locks.iter().any(|p| {
                 if p.a.y*sign<=0.0 { return false; }
