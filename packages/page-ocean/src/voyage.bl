@@ -260,6 +260,7 @@ impl<'a> Voyage<'a> {
 
     fn water_level(self) -> f64 {
         if self.flood.sunk>=1.0 { return GROUND; }
+        if self.flood.sunk>0.0 { return self.lift.x; }
         (self.sea.lift-self.flood.sinkage()).max(GROUND)
     }
 
@@ -442,7 +443,10 @@ impl<'a> Voyage<'a> {
         if !physics {
             self.flex = physics::Motion::default();
             self.joint = 0.0;
-            self.lift = physics::Motion::default();
+            // Stopping the springs neither pumps out the hull nor
+            // raises it from the seabed.
+            let z = if self.flood.sunk>0.0 { self.water_level() } else { -self.flood.sinkage() };
+            self.lift = physics::Motion(x:z,v:0.0);
             self.pitch = physics::Motion::default();
             self.roll = physics::Motion::default();
         }
