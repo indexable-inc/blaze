@@ -1,5 +1,5 @@
 //! Solve each limb once and emit directly to the caller's sink.
-use crate::{Attachments,Body,Clothing,Color,Hat,Material,Part,Pose};
+use crate::{Attachments,Body,Clothing,Color,Hat,Material,Part,Pose,HEAD};
 use math::Vec3;
 
 const LEFT: Vec3 = Vec3::new(0.0,1.0,0.0);
@@ -107,17 +107,18 @@ impl<F:FnMut(Part)> Model<F> {
         let neck = spine(0.50);
         let (s,c) = math::sin_cos(z.yaw);
         let (dip,rise) = math::sin_cos(z.lean*0.42);
-        let look = Vec3::new(c*rise,s*rise,-dip);
-        let ear = Vec3::new(-s,c,0.0);
-        let crown = look.cross(ear);
-        let head = neck+crown*0.145+look*0.022;
+        let look = Vec3::new(c*rise,s*rise,-dip)*HEAD;
+        let ear = Vec3::new(-s,c,0.0)*HEAD;
+        let crown = Vec3::new(c*dip,s*dip,rise)*HEAD;
+        let head = neck+crown*0.137+look*0.022;
         let nape = head-look*0.019-crown*0.045;
         self.limb(spine(-0.010),spine(0.086),0.155,0.140,o.legs,front,0.75,Material::Fold);
-        self.limb(spine(0.070),spine(0.393),0.142,0.190,o.shirt,front,0.68,Material::Shirt(o.pattern));
+        let outer = o.vest.unwrap_or(o.shirt);
+        self.limb(spine(0.070),spine(0.393),0.142,0.190,outer,front,0.68,Material::Shirt(o.pattern));
         self.flesh(spine(0.406),nape,0.062,0.052,body.skin);
-        self.limb(head-crown*0.032,head+crown*0.027,0.075,0.088,body.skin,look,1.14,Material::Face);
+        self.limb(head-crown*0.032,head+crown*0.027,HEAD*0.075,HEAD*0.088,body.skin,look,1.14,Material::Face);
         self.limb(head+look*0.087+crown*0.009,head+look*0.100-crown*0.018,
-            0.010,0.014,body.skin,ear,0.86,Material::Skin);
+            HEAD*0.010,HEAD*0.014,body.skin,ear,0.86,Material::Skin);
         if o.coat {
             self.limb(spine(0.12),Vec3::new(sn*0.1-0.05,0.0,z.hip-0.27),
                 0.144,0.19,o.shirt,front,0.80,Material::Fold);
@@ -125,18 +126,19 @@ impl<F:FnMut(Part)> Model<F> {
         }
         let cap = head+crown*0.054-look*0.007;
         if o.hat == Hat::Bandana {
-            self.limb(cap,cap+crown*0.032-look*0.022,0.097,0.086,o.cap,look,1.08,Material::Fold);
-            self.tube(cap-look*0.095,cap-look*0.117+ear*0.034-crown*0.072,0.026,0.014,o.cap);
+            self.limb(cap,cap+crown*0.032-look*0.022,HEAD*0.097,HEAD*0.086,o.cap,look,1.08,Material::Fold);
+            self.tube(cap-look*0.095,cap-look*0.117+ear*0.034-crown*0.072,HEAD*0.026,HEAD*0.014,o.cap);
         } else if o.hat == Hat::None {
-            self.limb(cap,cap+crown*0.020-look*0.02,0.095,0.087,body.hair,look,1.12,Material::Hair);
+            self.limb(head+crown*0.067,head+crown*0.084-look*0.030,
+                HEAD*0.083,HEAD*0.078,body.hair,look,1.12,Material::Hair);
             self.limb(head-look*0.064+crown*0.025,nape-look*0.072,
-                0.063,0.035,body.hair,ear,1.18,Material::Hair);
+                HEAD*0.063,HEAD*0.035,body.hair,ear,1.18,Material::Hair);
         } else {
             let hat = o.cap;
-            let rim = if o.hat == Hat::Tricorn { 0.16 } else { 0.185 };
+            let rim = HEAD*if o.hat == Hat::Tricorn { 0.16 } else { 0.185 };
             self.limb(cap+crown*0.013,cap+crown*0.019,rim,rim,hat,look,1.10,
                 if o.hat == Hat::Tricorn { Material::Tricorn } else { Material::Band });
-            self.limb(cap+crown*0.021,cap+crown*0.085,0.101,0.085,hat,look,1.09,Material::Fold);
+            self.limb(cap+crown*0.021,cap+crown*0.085,HEAD*0.101,HEAD*0.085,hat,look,1.09,Material::Fold);
         }
         let mut hands = [Hand::default();2];
         let mut elbows = [Vec3::ZERO;2];
@@ -168,13 +170,13 @@ impl<F:FnMut(Part)> Model<F> {
             // These parts do not affect the silhouette in the distant camera.
             let scarf = o.scarf;
             let dark = [0.027,0.016,0.010];
-            let trim = if o.hat == Hat::Bandana { o.cap } else if o.hat == Hat::None { body.hair } else { dark };
-            let brim = matches!(o.hat,Hat::Brim|Hat::Tricorn);
-            let back = if brim { head-look*0.056+crown*0.008 } else { head-look*0.044-crown*0.018 };
-            self.limb(nape-look*0.038,back,0.050,0.062,body.hair,ear,1.23,Material::Hair);
-            let band = if brim { cap+crown*0.032 } else { cap };
-            self.limb(band,band+crown*0.019,0.099,0.098,trim,look,1.12,Material::Band);
-            self.limb(sh-LEFT*(0.160*p.shoulders),sh+LEFT*(0.160*p.shoulders),0.079,0.079,o.shirt,front,1.30,Material::Plain);
+            self.hair(body,o.hat,head,look,ear,crown);
+            if o.hat!=Hat::None {
+                let band = if o.hat==Hat::Bandana { cap } else { cap+crown*0.032 };
+                let trim = if o.hat==Hat::Bandana { o.cap } else { dark };
+                self.limb(band,band+crown*0.019,HEAD*0.103,HEAD*0.102,trim,look,1.12,Material::Band);
+            }
+            self.limb(sh-LEFT*(0.160*p.shoulders),sh+LEFT*(0.160*p.shoulders),0.079,0.079,outer,front,1.30,Material::Plain);
             self.limb(spine(0.480),spine(0.51),0.094,0.078,scarf,front,1.04,Material::Fold);
             let knot = spine(0.341)+front*0.138;
             self.tube(knot,knot-front*0.009-UP*0.040,0.026,0.019,scarf);
@@ -184,9 +186,7 @@ impl<F:FnMut(Part)> Model<F> {
             for i in 0..2 {
                 let side = if i == 0 { 1.0 } else { -1.0 };
                 let rim = head+ear*(0.083*side)-look*0.009;
-                self.limb(rim-crown*0.024,rim+crown*0.004,0.012,0.016,body.skin,look,1.03,Material::Skin);
-                let lock = rim+look*0.009;
-                self.limb(lock+crown*0.041,lock+crown*0.007,0.019,0.012,body.hair,ear,0.72,Material::Hair);
+                self.limb(rim-crown*0.024,rim+crown*0.004,HEAD*0.012,HEAD*0.016,body.skin,look,1.03,Material::Skin);
                 self.limb(spine(0.486)+LEFT*(side*0.076)+front*0.079,knot+LEFT*(side*0.009),
                     0.031,0.019,scarf,front,0.76,Material::Plain);
                 let ankle = ankles[i];

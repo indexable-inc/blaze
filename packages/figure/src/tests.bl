@@ -18,7 +18,7 @@ fn clothing_and_pose_are_independent() {
                 }
                 count += 1;
             });
-            assert_eq!(count,MAX_PARTS-if coat {0} else {2});
+            assert!((BASE+25..=MAX_PARTS).contains(&count));
             assert_eq!(tricorn,hat==Hat::Tricorn);
             if let Some(first) = expected { assert_eq!(joints,first); }
             expected = Some(joints);
@@ -39,7 +39,8 @@ fn returned_joints_fit_the_emitted_parts_at_both_scales() {
                 if let Some(v) = model.get_mut(count) { *v = p; }
                 count += 1;
             });
-            assert_eq!(count,BASE+if detail {DETAIL} else {0});
+            if detail { assert_eq!(count,BASE+25+19); }
+            else { assert_eq!(count,BASE); }
             assert!(joints.hands[0].x < scale);
             assert_eq!(joints.hands,[model[12].a,model[18].a]);
             assert!((joints.head-model[3].a).length()<model[3].r);

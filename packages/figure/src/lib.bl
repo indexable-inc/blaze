@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod shape;
+mod hair;
 pub use shape::parts;
 
 /// Linear RGB.
@@ -12,8 +13,9 @@ pub type Color = [f64;3];
 /// Standing height in metres of the reference skeleton without a hat.
 pub const HEIGHT: f64 = 1.66;
 pub const BASE: usize = 19;
-pub const DETAIL: usize = 29;
-pub const MAX_PARTS: usize = BASE+DETAIL+2;
+// Basic body, coat, close-up parts and the fullest hairstyle.
+pub const MAX_PARTS: usize = BASE+2+26+hair::MAX;
+const HEAD: f64 = 1.16;
 
 /// Width of the shoulder and hip joints and length of the arm and leg
 /// bones, as ratios to the reference skeleton.
@@ -25,12 +27,17 @@ impl Default for Proportions {
 }
 
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub type Body(height:f64, proportions:Proportions, skin:Color, hair:Color)
+pub type Hair { Swept | Quiff | Twists | Braid }
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub type Beard { None | Short | Pointed | Moustache }
+
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub type Body(height:f64, proportions:Proportions, skin:Color, hair:Color, style:Hair, beard:Beard)
 
 impl Default for Body {
     fn default() -> Self {
         Self { height:HEIGHT, proportions:Proportions::default(),
-            skin:[0.50,0.30,0.19], hair:[0.10,0.05,0.022] }
+            skin:[0.50,0.30,0.19], hair:[0.10,0.05,0.022], style:Hair::Swept, beard:Beard::None }
     }
 }
 
@@ -38,7 +45,7 @@ impl Body {
     pub fn scale(self) -> f64 { self.height/HEIGHT }
 
     /// Clearance around the head at the hat band, excluding hair and hats.
-    pub fn head_radius(self) -> f64 { 0.11*self.scale() }
+    pub fn head_radius(self) -> f64 { 0.11*HEAD*self.scale() }
 }
 
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -49,12 +56,12 @@ impl Default for Hat { fn default() -> Self { Self::None } }
 /// Set pattern to zero for a solid shirt or a stripe count for a striped one.
 /// The coat adds long sleeves, trim and tails, independently of the hat.
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub type Clothing(shirt:Color, pattern:f64, legs:Color, cap:Color, scarf:Color, hat:Hat, coat:bool)
+pub type Clothing(shirt:Color, pattern:f64, legs:Color, cap:Color, scarf:Color, hat:Hat, coat:bool, vest:Option<Color>)
 
 impl Default for Clothing {
     fn default() -> Self {
         Self { shirt:[0.74,0.69,0.58], pattern:0.0, legs:[0.07,0.08,0.11], cap:[0.10,0.27,0.31],
-            scarf:[0.40,0.043,0.017], hat:Hat::None, coat:false }
+            scarf:[0.40,0.043,0.017], hat:Hat::None, coat:false, vest:None }
     }
 }
 
