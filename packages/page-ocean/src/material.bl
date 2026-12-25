@@ -1,7 +1,6 @@
 //! The frigate's surfaces in direct light and in the water. Panel UVs stay
 //! with the sail as it fills. Wood is measured in ship space as the hull rolls.
 mod chart;
-mod contact;
 
 // The brightest part of the deck map must include the camera's feet,
 // a portrait subject and the helm at the start of a walk, at any yaw.
@@ -85,7 +84,6 @@ pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     for (name,[x,y,length,beam]) in [("wheelBase",wheel),("compassBase",compass)] {
         writeln!(out,"const {name} = vec4f({x},{y},{length},{beam});")?;
     }
-    contact::emit(mut *out)?;
     chart::emit(mut *out)?;
     crate::bedding::emit(mut *out)
 }
@@ -995,7 +993,7 @@ fn contactSun(i: Model, n: vec3f, view: vec3f) -> f32 {
         let depths = textureGather(3,radiance,smoothSampler,(cell+1.)/size);
         // Empty pixels store zero. Their gap exceeds the short trace
         // because this lens clips the scene at least 12 cm from the eye.
-        let hit = contact_coverage(vec4f(z)-depths,at-.5-cell,slope,bias);
+        let hit = contact_coverage(vec4f(z)-depths,at-.5-cell,slope,bias,vec3f(.003,.014,.032));
         // Fade short or incomplete traces at the image boundary. A
         // nearer blocker carries more weight than the last distant tap.
         let weight = smoothstep(.5,4.,border)*(.68-12.*travel);
@@ -1268,7 +1266,10 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     let direct = sun * (max(k, 0.) * .47 + vec3f(1., .75, .42) * max(-k, 0.) * f.transmission * .57);
     let grazing = 1.-saturate(dot(n,view));
     let skin = limbSkin(i);
-    let aperture = select(1.,finger_aperture(i.x.x,incoming.w),skin && i.furl>0.);
+    // Recover the outward cosine packed by fingerShape. Light reaches
+    // the backs of the fingers directly and the web through diffuse fill.
+    let outward = saturate(1.-2.*i.x.x);
+    let aperture = select(1.,.18+.82*incoming.w*outward,skin && i.furl>0.);
     let rim = grazing*grazing*grazing*grazing*aperture;
     let diffuse = f.albedo*(1.-.87*f.metal);
     var c = diffuse * (ambient * visibility + direct * s);
