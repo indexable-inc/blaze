@@ -226,7 +226,8 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     let strike = if bolt>0.0 { ship.strike_at() } else { None };
     let hit = strike.map_or([0.0;4],|[x,y,z]| [x,y,z,1.0]);
     write!(out,r#""flood":{:?},"strike":{:?},"#,flood,hit)?;
-    incidents(mut *out,still,|i| ship.fire.site(i))?;
+    incidents(mut *out,still,|i| ship.fire.site(i),
+        |i| ship.deck.actors.nozzle(ship.fire.responders(i)[0]?))?;
     write!(out, r#""highlight":{:?},"panel":{},"#,hot,(!photo && ship.deck.pending(t)) as u32)?;
     write!(out, r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,speed,(speed/7.0).min(1.0),ox,oy,by,off)?;
     write!(out, r#""trim":{:?},"#,trim.as_flattened())?;
@@ -242,9 +243,11 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
 // Compact the visible sites into a single draw. Keep the simulation index
 // so a particle keeps its phase when an earlier fire goes out. Stains
 // remain in the lighting pass even when there are no particles to draw.
-fn incidents(out: &mut impl core::fmt::Write, still:bool, site:impl Fn(usize)->[f64;8]) -> core::fmt::Result {
+fn incidents(out: &mut impl core::fmt::Write, still:bool, site:impl Fn(usize)->[f64;8],
+    nozzle:impl Fn(usize)->Option<[f32;3]>) -> core::fmt::Result {
     let mut active = 0;
     let mut first = 0;
+    let mut nozzles = [[0.0f32;4];page_ship::fire::SITES];
     out.write_str(r#""fires":["#)?;
     for i in 0..page_ship::fire::SITES {
         let row = site(i);
@@ -254,29 +257,38 @@ fn incidents(out: &mut impl core::fmt::Write, still:bool, site:impl Fn(usize)->[
         let end = first+count;
         if active>0 { out.write_str(",")?; }
         write!(out,"{x},{y},{z},{heat},{damage},{smoke},{repair},{water},{first},{end},{i},0")?;
+        if water>0.0 {
+            if let Some([a,b,c]) = nozzle(i) { nozzles[active] = [a,b,c,1.0]; }
+        }
         active += 1;
         first = end;
     }
-    write!(out,r#"],"incidents":[{active},{first},{},0],"incident_count":{first},"#,still as u32)
+    write!(out,r#"],"incidents":[{active},{first},{},0],"incident_count":{first},"nozzles":{:?},"#,
+        still as u32,nozzles[..active].as_flattened())
 }
 
 #[test]
 fn only_live_sites_take_frame_space_and_only_particles_take_draw_space() {
     let mut out = crate::std::string::String::new();
-    incidents(mut out,false,|_| [0.0;8]).unwrap();
-    assert_eq!(out,r#""fires":[],"incidents":[0,0,0,0],"incident_count":0,"#);
+    incidents(mut out,false,|_| [0.0;8],|_| None).unwrap();
+    assert_eq!(out,r#""fires":[],"incidents":[0,0,0,0],"incident_count":0,"nozzles":[],"#);
     out.clear();
     incidents(mut out,false,|i| match i {
         1 => [1.0,0.0,2.0,1.0,1.0,0.0,0.0,0.0],
         3 => [3.0,0.0,2.0,0.0,1.0,0.0,0.0,0.0],
         7 => [7.0,0.0,2.0,0.0,0.0,1.0,0.0,0.0],
         _ => [0.0;8],
-    }).unwrap();
+    },|_| None).unwrap();
     assert!(out.contains("1,0,2,1,1,0,0,0,0,64,1,0,3,0,2,0,1,0,0,0,64,64,3,0,7,0,2,0,0,1,0,0,64,84,7,0"));
     assert!(out.contains(r#""incidents":[3,84,0,0],"incident_count":84,"#));
     out.clear();
-    incidents(mut out,false,|_| [1.0;8]).unwrap();
+    incidents(mut out,false,|_| [1.0;8],|_| None).unwrap();
     assert!(out.contains(r#""incidents":[8,1152,0,0],"incident_count":1152,"#));
+    out.clear();
+    incidents(mut out,false,|i| if i==2 || i==7 { [1.0;8] } else { [0.0;8] },
+        |i| if i==7 { Some([1.0,2.0,3.0]) } else { None }).unwrap();
+    let origins = [0.0f32,0.0,0.0,0.0,1.0,2.0,3.0,1.0];
+    assert!(out.contains(&crate::std::format!(r#""nozzles":{:?},"#,origins)));
 }
 
 #[test]

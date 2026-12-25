@@ -3,7 +3,7 @@
 use crate::{Watch,pose::Pose,body::{Rig,Limb}};
 
 #[derive(Clone,Copy)]
-type Station(at:[f32;3], first:usize, end:usize)
+type Station(at:[f32;3], grip:[f32;3], first:usize, end:usize)
 // A distant figure needs a body, up to two coat parts and two tools.
 // Keep enough room for fingers and individual locks on the nearest group.
 const NEAR:usize = 8;
@@ -71,6 +71,11 @@ impl Formation {
 
     fn station(self, index: usize) -> Option<Station> { *self.stations.get(index)? }
 
+    /// Water leaves the assigned sailor's two hands, in ship coordinates.
+    pub fn nozzle(self, index:usize) -> Option<[f32;3]> {
+        Some(self.station(index)?.grip)
+    }
+
     fn nearest(self, crew:Watch) -> u64 {
         let at = self.focus_at.or_else(||crew.hands.get(self.focus).map(|q|q.path.at));
         let Some(at) = at else { return 0; };
@@ -132,10 +137,10 @@ impl Formation {
                     hair = lock.move_with(pose,rig,self.motion,self.air,dt);
                 }
             }
-            rig.draw(mut self.instances[first..],hand,pose,hair);
+            let grip = rig.draw(mut self.instances[first..],hand,pose,hair);
             self.count += rig.count;
             let at = rig.origin.to_array().map(|v| v as f32);
-            self.stations[i] = Some(Station { at, first, end:self.count });
+            self.stations[i] = Some(Station { at, grip, first, end:self.count });
         }
     }
 }
@@ -444,6 +449,12 @@ fn head_and_hands_overlap_the_neck_and_wrists_on_both_cameras() {
             let detailed = scale<1.29 && frame.nearest(crew)&(1u64<<id)!=0;
             figure::parts(q.body,q.clothing,frame.pose(id).unwrap(),detailed,|_|size+=1);
             let extra = if id==0 {2} else {0};
+            let grip = frame.nozzle(id).unwrap();
+            let left = frame.instances.get(p.first+12+extra).unwrap();
+            let right = frame.instances.get(p.first+18+extra).unwrap();
+            for axis in 0..3 {
+                assert!((grip[axis]-0.5*(left[axis]+right[axis])).abs()<0.00001);
+            }
             assert!((size..=size+2).contains(&(p.end-p.first)));
             for (a,b) in [(2,3),(11+extra,12+extra),(17+extra,18+extra)] {
                 let first = frame.instances.get(p.first+a).unwrap();
