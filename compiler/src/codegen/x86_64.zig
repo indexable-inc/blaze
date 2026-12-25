@@ -879,8 +879,7 @@ const Lower = struct {
                 }
                 const call_saves = regalloc.Save.atInst(lowering.call_saves, @intCast(inst_index));
                 for (call_saves) |save| {
-                    if (save.store) {
-                        assert(save.place.tag == .spill);
+                    if (save.store and save.place.tag == .spill) {
                         assert(save.place.val + 8 <= @as(u32, @intCast(lowering.frame)));
                         try enc.storeRsp64(
                             machine_code,
@@ -893,14 +892,12 @@ const Lower = struct {
                 try lowering.emitInst(&machine, block_id, blk.inst_end, inst_index, ssa_inst, &fused);
                 for (call_saves) |save| {
                     if (save.load) {
-                        assert(save.place.tag == .spill);
-                        assert(save.place.val + 8 <= @as(u32, @intCast(lowering.frame)));
-                        try enc.loadRsp64(
-                            machine_code,
-                            a,
-                            @fromBackingInt(@intCast(save.register)),
-                            @intCast(save.place.val),
-                        );
+                        if (save.place.tag == .spill) {
+                            assert(save.place.val + 8 <= @as(u32, @intCast(lowering.frame)));
+                        } else {
+                            assert(save.place.tag == .remat);
+                        }
+                        try lowering.emitMove(.{ .tag = .reg, .val = save.register }, save.place);
                     }
                 }
             }
@@ -1527,6 +1524,60 @@ test "x86 counts zeros with one scan and gives the width for zero" {
                     @clz(low);
                 try t.expectEqual(expected, run(v));
             }
+        }
+    }
+}
+
+test "x86 call save rematerializes constant across call under callee-saved pressure" {
+    const t = testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const helper_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "helper", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.mul(x, try b.constU64(3));
+        try b.ret(try b.add(y, try b.constU64(1)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const caller_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64, .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        var ps: [6]u32 = undefined;
+        for (0..6) |k| ps[k] = try b.param(@intCast(k));
+        const big = try b.constU64(0x1234_5678_9abc_def1);
+        const fn_ptr = try b.fnPtr(helper_id);
+        const pre = try b.binop(.bit_xor, .u64, ps[0], big);
+        const r1 = try b.callIndirect(fn_ptr, .u64, &.{pre});
+        var acc = try b.add(r1, big);
+        for (0..6) |k| {
+            acc = try b.add(acc, ps[k]);
+            acc = try b.binop(.bit_xor, .u64, acc, big);
+        }
+        try b.ret(acc);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try compileModule(a, &m, mode);
+        defer code.deinit(a);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const abi: std.lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const run = try arena.getFn(*const fn (u64, u64, u64, u64, u64, u64) callconv(abi) u64, caller_id);
+            const big: u64 = 0x1234_5678_9abc_def1;
+            const args = [6]u64{ 10, 20, 30, 40, 50, 60 };
+            var expected: u64 = ((args[0] ^ big) *% 3 +% 1) +% big;
+            for (args) |v| {
+                expected = (expected +% v) ^ big;
+            }
+            try t.expectEqual(expected, run(args[0], args[1], args[2], args[3], args[4], args[5]));
         }
     }
 }
