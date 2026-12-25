@@ -302,6 +302,11 @@ impl<'a> OverflowableItem<'a> {
         }
     }
 
+    /// `..EMPTY` at the end of `Group(tree: true, ..EMPTY)`, after which no comma may stand.
+    fn is_rest(&self) -> bool {
+        matches!(self, OverflowableItem::Expr(expr) if matches!(expr.kind, ast::ExprKind::Range(None, ..)))
+    }
+
     /// `(0, 1, -1)`: a table of them fills its lines, as a table of numbers does.
     fn is_point(&self) -> bool {
         let OverflowableItem::Expr(expr) = self else { return false };
@@ -795,6 +800,7 @@ impl<'a> Context<'a> {
                             ))
                             || (self.context.config.is_blaze()
                                 && self.items.len() > MAX_ROWS
+                                && !list_items.iter().any(ListItem::has_comment)
                                 && no_long_items(list_items, MAX_POINT_WIDTH)
                                 && self.items.iter().all(OverflowableItem::is_point))
                         {
@@ -834,7 +840,9 @@ impl<'a> Context<'a> {
         let tactic = self.try_overflow_last_item(&mut list_items);
         let trailing_separator = if let Some(tactic) = self.force_separator_tactic {
             tactic
-        } else if !self.context.use_block_indent() {
+        } else if !self.context.use_block_indent()
+            || (self.context.config.is_blaze() && self.items.last().is_some_and(OverflowableItem::is_rest))
+        {
             SeparatorTactic::Never
         } else {
             self.context.config.trailing_comma()

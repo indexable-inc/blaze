@@ -96,6 +96,10 @@ fn the_forms_of_blaze_are_laid_out() {
             "fn f(){match x{.A(y)=>{let z=y;z},.B=>{let z=1;z},}}",
             "fn f() {\n    match x {\n        .A(y) => {\n            let z = y;\n            z\n        },\n        .B => {\n            let z = 1;\n            z\n        },\n    }\n}\n",
         ),
+        (
+            "fn f(){let a=Group(corners:some_long_name_of_a_value,height:another_long_name,first:a_third_long_name,end:last,..EMPTY);}",
+            "fn f() {\n    let a = Group(\n        corners: some_long_name_of_a_value,\n        height: another_long_name,\n        first: a_third_long_name,\n        end: last,\n        ..EMPTY\n    );\n}\n",
+        ),
         ("fn f(){rows.where(.cost>2).take(1);}", "fn f() {\n    rows.where(.cost > 2).take(1);\n}\n"),
         ("fn f(n:u8)yields (u8,u8){}", "fn f(n: u8) yields (u8, u8) {}\n"),
         ("unsafe(ptr,len) fn f(){}", "unsafe(ptr, len) fn f() {}\n"),
