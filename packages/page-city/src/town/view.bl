@@ -6,8 +6,8 @@ use super::lots::{Quad,center};
 
 const GROUPS:usize=2048;
 #[derive(Clone,Copy)]
-type Group(corners:[[f32;2];4],height:f64,first:usize,end:usize,tree:bool,start:f32,target:f32,current:f32)
-const EMPTY:Group=Group {corners:[[0.0;2];4],height:0.0,first:0,end:0,tree:false,start:0.0,target:0.0,current:0.0};
+type Group(corners:[[f32;2];4],height:f64,first:usize,end:usize,tree:bool,velocity:f32,target:f32,current:f32)
+const EMPTY:Group=Group {corners:[[0.0;2];4],height:0.0,first:0,end:0,tree:false,velocity:0.0,target:0.0,current:0.0};
 type Model(a:f64,groups:[Group;GROUPS],count:usize,houses:usize,bridges:usize)
 const NEW:Model=Model {a:0.0,groups:[EMPTY;GROUPS],count:0,houses:0,bridges:0};
 
@@ -40,6 +40,21 @@ impl Road {
 }
 
 impl Group {
+    fn step(mut self,dt:f64,still:bool) {
+        if !still {
+            let w=if self.target>self.current {11.0} else {8.5};
+            let mut sink=physics::Motion(x:self.current as f64,v:self.velocity as f64);
+            for _ in 0..2 {sink.spring(self.target as f64,w*w,2.0*w,dt*0.5);}
+            if (sink.x-self.target as f64).abs()>=0.0002 || sink.v.abs()>=0.002 {
+                self.current=sink.x as f32;
+                self.velocity=sink.v as f32;
+                return;
+            }
+        }
+        self.current=self.target;
+        self.velocity=0.0;
+    }
+
     fn cover(self,road:Road)->f32 {
         let mut q=[ZERO;4];
         for i in 0..4 {
@@ -80,9 +95,9 @@ impl Town {
 
     fn focus(mut self,scene:Scene) {
         let groups=&mut self.model.groups[..self.model.count];
-        for g in groups.iter_mut() {g.start=g.current;g.target=0.0;}
+        for g in groups.iter_mut() {g.target=0.0;}
         for id in 1..128 {
-            if !self.search.lit[id] {continue;}
+            if !self.trail.soon[id] {continue;}
             let s=scene.plan.links[id];
             if s.width==0 {continue;}
             let Some(a)=scene.plan.world.get(s.a) else {continue;};
@@ -96,16 +111,19 @@ impl Town {
     }
 
     // The packed stream is roads, animated strips, solids, then traffic.
-    // Each street can supply at most one strip. Use the free tail to make
-    // the new strips before moving the solids into place in one copy.
-    fn update(mut self,scene:Scene,age:f64)->core::fmt::Result {
+    // A fading route can share a street with a search mark and a closure.
+    // Build these in the free tail before moving the solids in one copy.
+    fn update(mut self,scene:Scene,dt:f64,still:bool)->core::fmt::Result {
         let fresh=self.model.a!=scene.plan.a;
-        if fresh {self.construct(scene)?;}
-        if fresh || self.built!=scene.revision {self.focus(scene);}
-        let scratch=LIMIT-128;
+        if fresh {
+            self.construct(scene)?;
+            self.trail=super::trail::NEW;
+        }
+        self.advance(scene,dt,still)?;
+        let scratch=LIMIT-3*self.trail.edges.len();
         if self.used>scratch {return Err(core::fmt::Error);}
         self.used=scratch;
-        self.tracks(scene,age)?;
+        self.tracks(scene)?;
         let tracks=self.used-scratch;
         let start=self.data[0] as usize+tracks;
         let end=start+self.data[2] as usize;
@@ -118,24 +136,37 @@ impl Town {
         }
         data.copy_within(scratch*STRIDE..(scratch+tracks)*STRIDE,(start-tracks)*STRIDE);
         for g in &mut self.model.groups[..self.model.count] {
-            if g.start==g.target && g.current==g.target {continue;}
-            let t=age*if g.target>g.start {11.0} else {8.5};
-            let k=if age>=1.8 {0.0} else {((1.0+t)*math::exp(-t)) as f32};
-            let next=g.target+(g.start-g.target)*k;
-            let shift=g.current-next;
-            if shift==0.0 {continue;}
+            if g.current==g.target && g.velocity==0.0 {continue;}
+            let before=g.current;
+            g.step(dt,still || self.built==0);
+            if g.current!=g.target || g.velocity!=0.0 {self.trail.active=true;}
+            if before==g.current {continue;}
+            // Undo the old translation first so ground floors return to exact zero.
+            let height=|z:f32|(z+before)-g.current;
             for p in data[(start+g.first)*STRIDE..(start+g.end)*STRIDE].chunks_exact_mut(STRIDE) {
                 if p.len()<STRIDE {return Err(core::fmt::Error);}
-                if g.tree {p[2]+=shift;} else {
-                    p[8]+=shift;
-                    p[9]+=shift;
-                    if p[15]==1024.0+super::houses::OPEN as f32 {p[11]=next;}
+                if g.tree {p[2]=height(p[2]);} else {
+                    p[8]=height(p[8]);
+                    p[9]=height(p[9]);
+                    if p[15]==1024.0+super::houses::OPEN as f32 {p[11]=g.current;}
                 }
             }
-            g.current=next;
         }
         self.used=end;
         self.data[1]=tracks as f32;
         Ok(())
     }
+}
+
+#[test]
+fn an_interrupted_house_finishes_its_downward_motion_before_rising() {
+    let mut house=Group(target:0.1,..EMPTY);
+    house.step(0.016,false);
+    let before=house.current;
+    assert!(before>0.0 && before<house.target);
+    house.target=0.0;
+    house.step(0.016,false);
+    assert!(house.current>before);
+    for _ in 0..90 {house.step(0.016,false);}
+    assert_eq!((house.current,house.velocity),(0.0,0.0));
 }

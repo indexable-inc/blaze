@@ -1,0 +1,265 @@
+//! One light model for WebGPU and WebGL 2. Positions and derivatives are
+//! in bottom-left coordinates in both languages. WebGPU uses top-left
+//! texture coordinates, so only offscreen draws invert clip Y.
+#![forbid(unsafe_code)]
+
+type Stage { Vertex | Fragment | WebGpu }
+#[derive(Clone,Copy)]
+type Shape { Scalar | Vec2 | Vec3 }
+
+fn locals(out: &mut impl core::fmt::Write, web: bool, fields: &[(Shape,&str,&str)]) -> core::fmt::Result {
+    for (shape,name,value) in fields.iter().copied() {
+        let (gl,wg)=match shape {
+            Shape::Scalar=>("float","f32"),
+            Shape::Vec2=>("vec2","vec2f"),
+            Shape::Vec3=>("vec3","vec3f"),
+        };
+        if web { writeln!(out,"var {name}:{wg}={value};")?; }
+        else { writeln!(out,"{gl} {name}={value};")?; }
+    }
+    Ok(())
+}
+
+const GL: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+uniform int phase;
+"#;
+
+const GPU: &str = r#"
+struct Frame {
+  phase:f32, night:f32, at:vec2f, by:vec2f, height:f32, pad:f32,
+}
+@group(0) @binding(0) var<uniform> frame:Frame;
+@group(0) @binding(1) var up:texture_2d<f32>;
+@group(0) @binding(2) var soft:texture_2d<f32>;
+@group(0) @binding(3) var linearFilter:sampler;
+struct Varyings {
+  @builtin(position) pos:vec4f,
+  @location(0) surface:vec4f,
+  @location(1) weave:vec4f,
+  @location(2) shadow:vec2f,
+  @location(3) @interpolate(flat) layer:i32,
+}
+"#;
+
+fn vertex(out: &mut impl core::fmt::Write, web: bool) -> core::fmt::Result {
+    if web {
+        out.write_str(r#"
+fn fall(p:vec3f)->vec2f {
+  let at = frame.at;
+"#)?;
+    } else {
+        out.write_str(r#"
+layout(location=0) in vec4 point;
+layout(location=1) in vec4 facing;
+layout(location=2) in vec4 detail;
+uniform vec2 at;
+out vec4 surface;
+out vec4 weave;
+out vec2 shadow;
+flat out int layer;
+vec2 fall(vec3 p) {
+"#)?;
+    }
+    out.write_str("return (p.xy+p.z*vec2(0.52,-0.50))*at; }\n")?;
+    if web {
+        out.write_str(r#"
+@vertex fn vertex(@location(0) point:vec4f,@location(1) facing:vec4f,
+                  @location(2) detail:vec4f,@builtin(vertex_index) id:u32)->Varyings {
+  let phase = i32(frame.phase);
+  let at = frame.at;
+  let layer = i32(point.w);
+  var surface:vec4f;
+  var weave:vec4f;
+  var shadow:vec2f;
+  var pos:vec4f;
+"#)?;
+    } else {
+        out.write_str("void main() { int id=gl_VertexID; layer=int(point.w); vec4 pos;\n")?;
+    }
+    out.write_str(r#"
+  surface = facing;
+  weave = vec4(detail.xyz,point.z);
+  shadow = fall(point.xyz + facing.xyz * 0.004) * 0.5 + vec2(0.5);
+  if (phase == 0) {
+    pos = vec4(fall(point.xyz),0.0,1.0);
+  } else if (phase < 6) {
+"#)?;
+    if web { out.write_str("shadow = vec2f(vec2u((id << 1u) & 2u,id & 2u));\n")?; }
+    else { out.write_str("shadow = vec2((id << 1) & 2,id & 2);\n")?; }
+    out.write_str("pos=vec4(shadow*2.0-vec2(1.0),0.0,1.0); } else {\n")?;
+    locals(mut *out,web,&[(Shape::Vec2,"p","point.xy/(1.0-point.z*0.16)"),(Shape::Scalar,"z","-point.z*0.8")])?;
+    out.write_str("if(layer==2){p+=detail.xy/30.0; z=-0.95;} pos=vec4(p*at,z,1.0); }\n")?;
+    if web {
+        out.write_str(r#"
+  if (phase < 5) { pos.y = -pos.y; }
+  pos.z = pos.z * 0.5 + 0.5;
+  return Varyings(pos,surface,weave,shadow,layer);
+}
+"#)
+    } else { out.write_str("gl_Position=pos; }\n") }
+}
+
+const SAMPLING: &str = r#"
+fn lightAt(p:vec2f)->vec2f { return textureSampleLevel(up,linearFilter,p,0.0).rg; }
+fn softAt(p:vec2f)->vec2f { return textureSampleLevel(soft,linearFilter,p,0.0).rg; }
+fn size()->vec2f { return vec2f(textureDimensions(up)); }
+fn scalar(i:i32)->f32 { return f32(i); }
+fn noise1(x:f32)->f32 { return fract(sin(x*91.7)*43758.5); }
+fn band(y:f32,lo:f32,hi:f32,w:f32)->f32 {
+"#;
+
+const TEXTURES: &str = r#"
+in vec4 surface;
+in vec4 weave;
+in vec2 shadow;
+flat in int layer;
+uniform float night;
+uniform sampler2D up;
+uniform sampler2D soft;
+uniform vec2 by;
+out vec4 color;
+vec2 lightAt(vec2 p) { return texture(up,p).rg; }
+vec2 softAt(vec2 p) { return texture(soft,p).rg; }
+vec2 size() { return vec2(textureSize(up,0)); }
+float scalar(int i) { return float(i); }
+float noise1(float x) { return fract(sin(x*91.7)*43758.5); }
+float band(float y,float lo,float hi,float w) {
+"#;
+
+const PIXEL: &str = r#"
+@fragment fn fragment(input:Varyings,@builtin(front_facing) front:bool)->@location(0) vec4f {
+  let phase = i32(frame.phase);
+  let night = frame.night;
+  let by = frame.by;
+  let shadow = input.shadow;
+  let weave = input.weave;
+  let surface = input.surface;
+  let layer = input.layer;
+  let pixel = vec2(input.pos.x,frame.height-input.pos.y);
+"#;
+
+fn fragment(out: &mut impl core::fmt::Write, web: bool) -> core::fmt::Result {
+    out.write_str(if web { SAMPLING } else { TEXTURES })?;
+    out.write_str("return smoothstep(lo-w,lo+w,y)*(1.0-smoothstep(hi-w,hi+w,y)); }\n")?;
+    out.write_str(if web { PIXEL } else { "vec4 shade(){ bool front=gl_FrontFacing; vec2 pixel=gl_FragCoord.xy;\n" })?;
+    out.write_str("if(phase==0){return vec4(1.0,weave.w,0.0,1.0);} if(phase<5){\n")?;
+    locals(mut *out,web,&[(Shape::Vec2,"sum","vec2(0.0)"),(Shape::Scalar,"total","0.0")])?;
+    out.write_str(if web { "for(var i=-9;i<=9;i++){\n" } else { "for(int i=-9;i<=9;i++){\n" })?;
+    locals(mut *out,web,&[(Shape::Scalar,"weight","exp(-scalar(i*i)/28.0)")])?;
+    out.write_str(r#"
+      sum += lightAt(shadow+by*scalar(i))*weight;
+      total += weight;
+    }
+    return vec4(sum/total,0.0,1.0);
+  }
+  if(phase==5){
+"#)?;
+    locals(mut *out,web,&[
+        (Shape::Vec2,"a","lightAt(shadow)"),
+        (Shape::Vec2,"b","softAt(shadow)"),
+        (Shape::Scalar,"h","b.g/max(b.r,0.02)"),
+        (Shape::Scalar,"amount","mix(a.r,b.r,smoothstep(0.03,0.34,h))"),
+        (Shape::Vec2,"e","min(shadow,vec2(1.0)-shadow)"),
+    ])?;
+    out.write_str(r#"
+    amount *= smoothstep(0.0,0.05,min(e.x,e.y));
+    return vec4(0.0,0.0,0.0,amount*mix(0.42,0.62,night)*mix(1.0,0.72,smoothstep(0.1,0.9,h)));
+  }
+"#)?;
+    // All derivatives precede the per-triangle pin branch and the tear discard.
+    locals(mut *out,web,&[
+        (Shape::Vec2,"u","weave.xy"),
+        (Shape::Vec2,"ed","u*vec2(228.0,201.0)"),
+        (Shape::Scalar,"cut","weave.z"),
+        (Shape::Scalar,"cutWidth","fwidth(cut)"),
+        (Shape::Vec2,"t","ed*3.14159"),
+        (Shape::Scalar,"fine","1.0-smoothstep(0.7,2.2,max(fwidth(t.x),fwidth(t.y)))"),
+        (Shape::Scalar,"y","u.y"),
+        (Shape::Scalar,"w","fwidth(y)*0.7"),
+        (Shape::Vec2,"edge","min(u,vec2(1.0)-u)"),
+        (Shape::Scalar,"hem","min(edge.x,edge.y)"),
+        (Shape::Scalar,"wh","fwidth(hem)"),
+    ])?;
+    out.write_str("if(layer==2){\n")?;
+    locals(mut *out,web,&[(Shape::Scalar,"r","dot(u,u)")])?;
+    out.write_str("if(r>1.0){discard;}\n")?;
+    locals(mut *out,web,&[
+        (Shape::Vec3,"n","vec3(u,sqrt(1.0-r))"),
+        (Shape::Scalar,"d","max(dot(n,normalize(vec3(-0.52,0.5,1.0))),0.0)"),
+        (Shape::Scalar,"specular","pow(max(dot(n,normalize(vec3(-0.3,0.3,1.0))),0.0),60.0)*0.8"),
+    ])?;
+    out.write_str(r#"
+    return vec4(vec3(1.0,0.40,0.03)*(0.32+d*0.8)+vec3(specular),1.0)*(1.0-smoothstep(0.86,1.0,r));
+  }
+  if(cut>0.02 && cutWidth>1e-5) {
+"#)?;
+    locals(mut *out,web,&[(Shape::Scalar,"fray","max(noise1(floor(ed.x)+3.0),noise1(floor(ed.y)+71.0))")])?;
+    out.write_str("if(cut>0.62+0.38*fray){discard;} }\n")?;
+    linen(mut *out,web)?;
+    if !web { out.write_str("void main(){color=shade();}\n")?; }
+    Ok(())
+}
+
+fn linen(out: &mut impl core::fmt::Write, web: bool) -> core::fmt::Result {
+    locals(mut *out,web,&[(Shape::Vec3,"m","normalize(surface.xyz)")])?;
+    out.write_str("if(!front){m=-m;} if(m.z<0.0){m.z*=0.3;} m=normalize(m);\n")?;
+    locals(mut *out,web,&[
+        (Shape::Vec3,"face","m"),
+        (Shape::Vec3,"light","normalize(vec3(-0.52,0.50,1.0))"),
+        (Shape::Scalar,"over","sign(sin(t.x*0.5+1.57)*sin(t.y*0.5+1.57)+1e-4)"),
+        (Shape::Scalar,"raised","mix(abs(sin(t.y)),abs(sin(t.x)),over*0.5+0.5)"),
+        (Shape::Scalar,"slub","noise1(floor(ed.x))*0.5+noise1(floor(ed.y)+40.0)*0.5"),
+        (Shape::Vec2,"threadSlope","vec2(0.0)"),
+    ])?;
+    out.write_str(r#"
+  if(over>0.0){threadSlope.x=cos(t.x)*0.15;}
+  if(over<0.0){threadSlope.y=-cos(t.y)*0.15;}
+  m=normalize(m+vec3(threadSlope,0.0)*fine);
+"#)?;
+    locals(mut *out,web,&[(Shape::Vec3,"k","vec3(0.905,0.875,0.81)*(1.0-(slub-0.5)*0.075)")])?;
+    out.write_str("k=mix(k,vec3(0.055,0.27,0.33),band(y,0.795,0.875,w));\n")?;
+    locals(mut *out,web,&[(Shape::Scalar,"line","band(y,0.76,0.772,w)+band(y,0.898,0.910,w)+band(y,0.09,0.102,w)")])?;
+    out.write_str(r#"
+  k=mix(k,vec3(1.0,0.40,0.02),min(line,1.0));
+  if(!front){k=mix(k,vec3(0.8),0.12);}
+  k*=1.0-0.16*(1.0-smoothstep(0.0,0.0015+wh,abs(hem-0.014)));
+  k*=1.0+0.03*step(hem,0.014);
+"#)?;
+    // Sample height along the light ray to find which folds block the sun.
+    locals(mut *out,web,&[
+        (Shape::Scalar,"sum","0.0"),
+        (Shape::Scalar,"start","fract(sin(dot(pixel,vec2(12.9,78.2)))*43758.5)*6.283"),
+        (Shape::Vec2,"px","vec2(1.5)/size()"),
+    ])?;
+    out.write_str(if web { "for(var i=0;i<10;i++){\n" } else { "for(int i=0;i<10;i++){\n" })?;
+    locals(mut *out,web,&[
+        (Shape::Scalar,"a","start+scalar(i)*2.4"),
+        (Shape::Scalar,"r","sqrt((scalar(i)+0.5)/10.0)*3.6"),
+        (Shape::Scalar,"h","lightAt(shadow+vec2(cos(a),sin(a))*r*px).g"),
+    ])?;
+    out.write_str("sum+=1.0-smoothstep(0.030,0.075,h-weave.w); }\n")?;
+    locals(mut *out,web,&[
+        (Shape::Scalar,"sun","sum/10.0"),
+        (Shape::Scalar,"d","dot(m,light)"),
+        (Shape::Scalar,"lit","max(d*0.90+0.10,0.0)*sun"),
+        (Shape::Scalar,"back","max(-d,0.0)*0.35*sun"),
+        (Shape::Scalar,"ao","exp(-max(surface.w,0.0)*15.0)*(1.0+clamp(-surface.w,0.0,0.03)*3.0)"),
+    ])?;
+    out.write_str("ao*=mix(0.80,1.0,sun);\n")?;
+    locals(mut *out,web,&[
+        (Shape::Scalar,"sheen","pow(1.0-abs(m.z),3.0)*0.18"),
+        (Shape::Vec3,"r","k*(mix(vec3(0.23,0.22,0.21),vec3(0.33,0.36,0.41),face.y*0.5+0.5)*ao
+            +vec3(1.04,0.985,0.91)*(lit*mix(0.6,1.0,ao)+back)*0.84)+sheen*lit*k"),
+    ])?;
+    out.write_str("r*=1.0-(1.0-raised)*0.20*fine; return vec4(pow(r*mix(1.0,0.86,night),vec3(0.88)),1.0); }\n")
+}
+
+fn emit(out: &mut impl core::fmt::Write, stage: Stage) -> core::fmt::Result {
+    match stage {
+        Stage::Vertex=>{ out.write_str(GL)?; vertex(mut *out,false) }
+        Stage::Fragment=>{ out.write_str(GL)?; fragment(mut *out,false) }
+        Stage::WebGpu=>{ out.write_str(GPU)?; vertex(mut *out,true)?; fragment(mut *out,true) }
+    }
+}

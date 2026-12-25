@@ -61,10 +61,33 @@ impl Rows {
 }
 
 #[derive(Clone, Copy, Default)]
-type Change(before: Rows, count: usize, undo: usize, undone: bool, action: Option<&'static str>)
+type Change(before: Rows, count: usize, undo: usize, undone: bool, first: usize, end: usize, action: Option<&'static str>)
+
+/// Committed changes keep ranges into a single text buffer. Only the suffix
+/// after `start` belongs to the open draft, even when someone else edits main.
+type Commands(bytes: [u8; 16384], start: usize, end: usize)
+
+impl Default for Commands {
+    fn default() -> Self { Self { bytes: [0; 16384], start: 0, end: 0 } }
+}
+
+impl Commands {
+    fn pending(self) -> bool { self.end > self.start }
+
+    fn append(mut self, command: &str) -> Result<(), &'static str> {
+        let join = if self.pending() { ", then " } else { "" };
+        let next = self.end + join.len() + command.len();
+        if next > self.bytes.len() { return Err("Example history full. Reload to start over."); }
+        let mid = self.end + join.len();
+        self.bytes[self.end..mid].copy_from_slice(join.as_bytes());
+        self.bytes[mid..next].copy_from_slice(command.as_bytes());
+        self.end = next;
+        Ok(())
+    }
+}
 
 #[derive(Default)]
-type Project(main: Rows, draft: Rows, changes: [Change; 16], len: usize, mode: usize, pick: u8, selected: bool, operation: Option<&'static str>)
+type Project(main: Rows, draft: Rows, changes: [Change; 16], len: usize, mode: usize, pick: u8, selected: bool, commands: Commands)
 
 /// Quotes and their contents stay in the text colour, including an unfinished
 /// argument while editing. Use the upgrade lesson's highlighter everywhere else.
@@ -115,12 +138,16 @@ impl Project {
 
     fn reset(mut self) {
         self.draft = self.main;
-        self.operation = None;
+        self.commands.end = self.commands.start;
         self.selected = false;
     }
 
-    fn record(mut self, count: usize, action: &'static str, undo: usize) {
-        let Some(slot) = self.changes.get_mut(self.len) else { return; }; *slot = Change { before: self.main, count, action: Some(action), undo, undone: false };
+    fn record(mut self, count: usize, action: Option<&'static str>, undo: usize) {
+        let Some(slot) = self.changes.get_mut(self.len) else { return; };
+        let first = self.commands.start;
+        let end = if action.is_none() { self.commands.end } else { first };
+        *slot = Change { before: self.main, count, action, first, end, undo, undone: false };
+        self.commands.start = end;
         self.len += 1;
     }
 
@@ -137,8 +164,8 @@ impl Project {
         let count = self.changed();
         match id {
             101..=104 => self.mode = (id - 101) as usize,
-            112 if self.draft.broken().is_none() && self.operation.is_some() => {
-                self.record(count, self.operation.ok_or(core::fmt::Error)?, 0);
+            112 if self.draft.broken().is_none() && self.commands.pending() => {
+                self.record(count, None, 0);
                 self.main = self.draft;
                 self.reset();
                 self.draw(mut *out)?;
@@ -151,7 +178,7 @@ impl Project {
                 return super::say(mut *out, "ask", true, format_args!("Draft discarded. Main is unchanged."));
             }
             114 if !self.main.gift && self.draft.broken().is_none() && self.draft.live(2) => {
-                self.record(1, "someone else added `gift`", 0);
+                self.record(1, Some("someone else added `gift`"), 0);
                 self.main.gift = true;
                 self.draft.gift = true;
                 self.draw(mut *out)?;
@@ -159,7 +186,8 @@ impl Project {
             }
             115 => {
                 if let Some(i) = self.undoable() {
-                    let item = *self.changes.get(i).ok_or(core::fmt::Error)?; self.record(item.count, "undo", i + 1);
+                    let item = *self.changes.get(i).ok_or(core::fmt::Error)?;
+                    self.record(item.count, Some("undo"), i + 1);
                     self.changes.get_mut(i).ok_or(core::fmt::Error)?.undone = true;
                     self.main = item.before;
                     self.reset();
@@ -215,25 +243,24 @@ impl Project {
             }
             return Ok(());
         }
-        let verb = if let Some(to) = op.strip_prefix(".rename(\"").and_then(|s| s.strip_suffix("\")")) {
+        let mut next = self.draft;
+        if let Some(to) = op.strip_prefix(".rename(\"").and_then(|s| s.strip_suffix("\")")) {
             if (0..7).any(|j| self.draft.live(j) && self.draft.name(j) == to) || to == "gift" {
                 return Err("A function already has that name. Pick a different one.");
             }
-            *self.draft.names.get_mut(i).ok_or("Unknown function.")? = Name::read(to)?;
-            "rename"
+            *next.names.get_mut(i).ok_or("Unknown function.")? = Name::read(to)?;
         } else if let Some(rate) = op.strip_prefix(".lift(19%,").and_then(|s| s.trim().strip_prefix('"')).and_then(|s| s.strip_suffix("\")")) {
             if i != 1 || self.draft.rate.len != 0 || rate == "sum" { return Err("Choose a new parameter for the 19% in the tax function."); }
-            self.draft.rate = Name::read(rate)?;
-            "lift"
+            next.rate = Name::read(rate)?;
         } else if op == ".remove()" {
-            self.draft.removed |= 1 << i;
-            "remove"
+            next.removed |= 1 << i;
         } else if op == ".inline()" && i == 1 && self.draft.live(2) {
-            self.draft.inline_tax = true;
-            self.draft.removed |= 1 << i;
-            "inline"
+            next.inline_tax = true;
+            next.removed |= 1 << i;
         } else { return Err("Try rename, remove, or inline the tax expression."); };
-        self.operation = Some(if self.operation.is_none() { verb } else { "multiple edits" });
+        self.commands.append(q)?;
+        self.draft = next;
+        if self.mode == 3 { self.mode = 0; }
         Ok(())
     }
 }
@@ -252,7 +279,12 @@ impl Project {
             _ => {
                 out.write_str("<table><tr><th>change</th><th>operation</th><th>definitions</th></tr>")?;
                 for (i, row) in self.changes.iter().take(self.len).enumerate().rev() {
-                    write!(out, "<tr><td>{}</td><td>{}", i + 1, row.action.ok_or(core::fmt::Error)?)?;
+                    write!(out, "<tr><td>{}</td><td style=\"overflow-wrap:anywhere\">", i + 1)?;
+                    let action = match row.action {
+                        Some(label) => label,
+                        None => core::str::from_utf8(&self.commands.bytes[row.first..row.end]).map_err(|_| core::fmt::Error)?,
+                    };
+                    super::upgrade::escaped(mut *out, action)?;
                     if row.undo != 0 { write!(out, " of change {}", row.undo)?; }
                     write!(out, "</td><td>{}</td></tr>", row.count)?;
                 }
@@ -261,7 +293,7 @@ impl Project {
         }
         out.write_str("</template><template data-target=\"#ask .acts\">")?;
         let broken = self.draft.broken();
-        if self.operation.is_some() {
+        if self.commands.pending() {
             let disabled = if broken.is_some() { " disabled" } else { "" };
             write!(out, r#"<button type="button" data-control="112"{disabled}>Apply draft</button><button type="button" data-control="113">Discard</button>"#)?;
             if !self.main.gift && broken.is_none() && self.draft.live(2) {
@@ -273,7 +305,7 @@ impl Project {
         out.write_str("</template>")?;
         if let Some((i, j)) = broken {
             super::say(mut *out, "ask", false, format_args!("Can’t apply this draft. `{}` still calls `{}`.", self.draft.name(i), self.draft.name(j)))
-        } else if self.operation.is_some() {
+        } else if self.commands.pending() {
             let n = self.changed();
             let plural = if n == 1 { "" } else { "s" };
             super::say(mut *out, "ask", true, format_args!("Draft · {n} definition{plural} changed. All calls resolve."))
@@ -402,24 +434,33 @@ impl Project {
         out.write_str("</table>")
     }
 
-    fn y(self, i: usize) -> usize {
+    fn y(self, i: usize) -> f64 {
         let group = if i < 2 { 0..2 } else if i == 2 { 2..3 } else { 3..7 };
         let rank = group.clone().filter(|&j| j < i && self.draft.live(j)).count();
         let count = group.filter(|&j| self.draft.live(j)).count();
-        (rank + 1) * 450 / (count + 1)
+        100.0 * (rank + 1) as f64 / (count + 1) as f64
     }
 
     fn graph(self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
-        out.write_str(r#"<div class="graph"><svg viewBox="0 0 900 450" preserveAspectRatio="none">"#)?;
+        // Keep space for each name and its arrow even on narrow screens.
+        let longest = (0..7).filter(|&i| self.draft.live(i)).map(|i| self.draft.name(i).len()).max().unwrap_or(0);
+        write!(out, r#"<div style="overflow-x:auto"><div class="graph" style="min-width:calc({}ch + 96px)"><svg aria-hidden="true">"#, 3 * longest)?;
         for i in 2..7 {
             for j in 0..3 {
                 if !self.draft.calls(i, j) || !self.draft.live(j) { continue; }
-                let (x, end) = if i == 2 { (425, 582) } else { (122, 282) };
-                let mid = (x + end) / 2;
+                let column = if i == 2 { 1 } else { 0 };
+                let n = self.draft.name(i).len();
                 let a = self.y(i);
                 let b = self.y(j);
                 let dim = if self.dim(i) == "" { "" } else { self.dim(j) };
-                write!(out, r#"<path class="{dim}" d="M{x} {a}C{mid} {a} {mid} {b} {end} {b}l-7 -4m7 4l-7 4"/>"#)?;
+                // One monospace column per letter. Space-evenly positions the
+                // label centres across a box extended by half a label at each end.
+                // Scale only the curve, keeping the arrowhead in screen pixels.
+                write!(out, r#"<svg class="{dim}" x="calc(100% * {column} / 3 + {n}ch + 10px)" width="calc(100% / 3 - {n}ch - 22px)"
+                    y="calc(-.625em - .5px)" height="calc(100% + 1.25em + 1px)" style="overflow:visible">
+                    <svg viewBox="0 0 100 100" preserveAspectRatio="none" style="overflow:visible">
+                    <path vector-effect="non-scaling-stroke" d="M0 {a}C50 {a} 50 {b} 100 {b}"/></svg>
+                    <path style="transform:translate(100%,{b}%)" d="M-6 -4L0 0L-6 4"/></svg>"#)?;
             }
         }
         out.write_str("</svg>")?;
@@ -430,6 +471,6 @@ impl Project {
             }
             out.write_str("</div>")?;
         }
-        out.write_str("</div>")
+        out.write_str("</div></div>")
     }
 }
