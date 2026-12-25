@@ -30,7 +30,10 @@ fn place(name: &str) -> Place {
 
 /// The amounts by path under the place, what went wrong too, and the total.
 fn walk(place: &Place, move rules: Rules, names: &[&str]) -> (BTreeMap<String, u64>, Vec<String>, u64) {
-    let mut walk = Walk::new(move rules);
+    collect(place, Walk::new(move rules), names)
+}
+
+fn collect(place: &Place, move mut walk: Walk, names: &[&str]) -> (BTreeMap<String, u64>, Vec<String>, u64) {
     let (mut found, mut wrong) = (BTreeMap::new(), Vec::new());
     let root = place.path.as_os_str().as_bytes();
     let short = |path: &[u8]| String::from_utf8_lossy(path.strip_prefix(root).unwrap()).into_owned();
@@ -102,6 +105,29 @@ fn a_file_with_two_names_counts_once() {
     // The second tree is in the first.
     let (found, _, _) = walk(&place, Rules { overlap: true, ..length() }, &["a", "a/deep"]);
     assert_eq!(found.len(), 4);
+}
+
+#[test]
+fn directories_count_files_without_reporting_them() {
+    let place = place("directories");
+    fn directories(move rules: Rules) -> Walk {
+        let mut walk = Walk::new(move rules);
+        walk.report_files = false;
+        walk
+    }
+    let (found, wrong, total) = collect(&place, directories(length()), &["a", "b", "a/deep/three"]);
+    let expected = [("/a", 5010), ("/a/deep", 10), ("/b", 4), ("/a/deep/three", 10)];
+    assert_eq!(found, expected.map(|(path, amount)| (path.to_owned(), amount)).into());
+    assert_eq!((wrong.len(), total), (0, 5024));
+
+    std::os::unix::fs::symlink("nowhere", place.path.join("a/broken")).unwrap();
+    let rules = Rules { follow: .All, ..length() };
+    let (found, wrong, total) = collect(&place, directories(move rules), &["b"]);
+    assert_eq!((found.get("/b/link/deep"), found.len(), total), (Some(&10), 3, 5010));
+    assert_eq!(wrong, vec!["/b/link/broken".to_owned()]);
+    let rules = Rules { follow: .All, without: vec![Pattern::new(b"broken"), Pattern::new(b"three")], ..length() };
+    let (found, wrong, total) = collect(&place, directories(move rules), &["a"]);
+    assert_eq!((found.get("/a/deep"), wrong.len(), total), (Some(&0), 0, 5000));
 }
 
 #[test]
