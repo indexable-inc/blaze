@@ -127,19 +127,19 @@ fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
         let across = if corner { (c[1]-v).abs()<(a[0]-u).abs() }
             else { dy.abs()-b.beam>dx.abs()-b.half };
         let (first,second) = if across { (c,a) } else { (a,c) };
-        p = support(from,first);
+        let candidate = support(from,first);
         // A head-on move can be entirely consumed by the normal. Use
         // the remaining step to reach a nearby corner along this face.
         let turn = [a[0],c[1]];
-        let advancing = if across { (turn[0]-old[0])*(p[0]-old[0])>=0.0 }
-            else { (turn[1]-old[1])*(p[1]-old[1])>=0.0 };
+        let advancing = if across { (turn[0]-old[0])*(candidate[0]-old[0])>=0.0 }
+            else { (turn[1]-old[1])*(candidate[1]-old[1])>=0.0 };
         let touching = if across { (dy.abs()-b.beam).abs()<1e-5 } else { (dx.abs()-b.half).abs()<1e-5 };
-        if !corner && touching && advancing {
+        p = if !corner && touching && advancing {
             let step = (u-old[0])*(u-old[0])+(v-old[1])*(v-old[1]);
             let x = turn[0]-old[0];
             let y = turn[1]-old[1];
-            if x*x+y*y<=step { p = support(from,turn); }
-        }
+            if x*x+y*y<=step { support(from,turn) } else { candidate }
+        } else { candidate };
         if contact(p[0],p[1],z).is_none() { break; }
         let q = support(from,second);
         if contact(q[0],q[1],z).is_none() { p=q;break; }
