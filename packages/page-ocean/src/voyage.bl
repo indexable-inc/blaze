@@ -49,6 +49,8 @@ fn waterline(h: [f32; 11]) -> Waterline {
 
 #[derive(Default)]
 type Voyage(
+    motion:physics::platform::Frame,
+    lamps:[physics::platform::Pendulum;3],
     deck: crate::deck::Deck,
     watch: page_ship::Watch,
     rig: crate::rig::Rig,
@@ -281,21 +283,27 @@ impl Voyage {
         }
         self.fixed_hull = !physics;
         if !physics {
+            self.lamps = [physics::platform::Pendulum::default();3];
             self.flex = physics::Motion::default();
             self.joint = 0.0;
             self.lift = physics::Motion::default();
             self.pitch = physics::Motion::default();
             self.roll = physics::Motion::default();
         }
+        if !physics || snap {
+            self.motion = physics::platform::Frame { up:math::Vec3::new(0.0,0.0,GRAVITY), ..Default::default() };
+        }
         if dt > 0.0 {
             self.origin = [self.east,self.north];
             let steps = (math::ceil(dt*120.0) as usize).max(1);
             let interval = dt/steps as f64;
             for _ in 0..steps {
+                let before = self.rates();
                 self.navigate(steer,area,interval);
                 if physics {
                     self.float_on_sea(interval);
                     self.stress(interval);
+                    self.load(before,interval);
                 }
             }
         }

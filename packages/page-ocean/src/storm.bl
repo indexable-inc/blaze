@@ -193,7 +193,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     ship.cable(mut *out,still)?;
     write!(out,r#""flow":{:?},"strain":[{},{},{},{}],"#,ship.rig.air.as_flattened(),
         ship.flex.x,ship.flex.v,ship.side_load,ship.mooring.pull)?;
-    write!(out,r#""footprints":{},"#,if close>0.25 { 6 } else { 0 })?;
+    write!(out,r#""lamps":{:?},"footprints":{},"#,ship.lights(),if close>0.25 { 6 } else { 0 })?;
     ship.spray(mut out,gale,dt > 0.0)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
 }

@@ -112,14 +112,25 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
     if i.tint.r>2. { return i.tint; }
     let p = i.l;
     let n = u.hull*(i.n*sign(dot(view,i.n)));
-    let warmth = lantern(p,n,vec3f(-18.44,0.,3.38))*2.7
-        + lantern(p,n,vec3f(-17.29,2.25,3.5))*1.8
-        + lantern(p,n,vec3f(-17.29,-2.25,3.5))*1.8;
+    let warmth = lantern(p,n,u.lamps[1].xyz)*2.7
+        + lantern(p,n,u.lamps[3].xyz)*1.8
+        + lantern(p,n,u.lamps[5].xyz)*1.8;
     let sky = saturate(n.z)*exp(-.8*dot(p.xy+vec2f(15.9,0),p.xy+vec2f(15.9,0)));
     let grain = vec2f(p.x+p.y,p.z*5.+abs(n.z)*p.y*3.);
     let boards = timber(grain,vec2f(.016,.06));
     let glow = vec3f(2.65,1.32,.47)*warmth+sky*vec3f(.4,.57,.8);
-    return i.tint*boards*(vec3f(.14,.12,.105)+glow);
+    let floor = smoothstep(1.46,1.60,p.z);
+    let under = 1.-smoothstep(.0,.28,length(max(abs(p.xy-vec2f(-18.38,0))-vec2f(.77,1.23),vec2f(0))));
+    let shade = (1.-.53*under*(1.-floor))*(.55+.45*smoothstep(.0,.24,min(3.26-abs(p.y),p.x+19.46)));
+    let base = i.tint*(vec3f(.14,.12,.105)+glow)*shade;
+    if i.x.x<.5 { return base*boards; }
+    if i.x.x>1.5 { return base; }
+    let reflected = reflect(-normalize(u.hull*view),n);
+    var gloss = 0.;
+    for (var k=1u; k<6u; k+=2u) {
+        gloss += pow(saturate(dot(reflected,normalize(u.lamps[k].xyz-p))),42.);
+    }
+    return base*.6+i.tint*(.18+gloss*3.+.45*saturate(reflected.z));
 }
 
 fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, gale: f32) -> Finish {
