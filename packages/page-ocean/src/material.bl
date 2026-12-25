@@ -12,6 +12,22 @@ const EXTENT:[f64;2] = [12.0,10.0];
 // rounding, plus the footprint of a sloping surface inside the texel.
 const DEPTH_ROUNDING:f64 = 0.5/1024.0;
 
+// Linear reflectance before skylight, transmitted sun and the display
+// curve. The sheltered laps and hems retain more of the flax colour.
+const LINEN:[f64;3] = [0.87,0.80,0.71];
+const UNBLEACHED:[f64;3] = [0.72,0.65,0.56];
+const BRIGHTEST_WEAVE:f64 = 1.10;
+
+test sunlit_linen_is_warm_and_the_shaded_folds_still_pick_up_the_sky {
+    for [red,green,blue] in [LINEN,UNBLEACHED] {
+        assert!(red>green && green>blue && blue>0.0);
+        assert!(red*BRIGHTEST_WEAVE<1.0);
+        // Under the upper hemisphere's diffuse fill in shadeShip,
+        // the same linen should read cooler than neutral.
+        assert!(0.36*red < 0.45*green && 0.45*green < 0.56*blue);
+    }
+}
+
 test a_telephoto_lens_does_not_turn_depth_rounding_into_occlusion {
     // At this range the stored depths are multiples of 1/256 metre.
     // The same wall, just behind the stored value, must stay unshadowed.
@@ -37,6 +53,10 @@ test contact_map_covers_the_near_deck_and_the_working_distance {
 }
 
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    for (name,[r,g,b]) in [("sunBleached",LINEN),("unbleached",UNBLEACHED)] {
+        writeln!(out,"const {name} = vec3f({r},{g},{b});")?;
+    }
+    writeln!(out,"const brightestWeave:f32 = {BRIGHTEST_WEAVE};")?;
     writeln!(out,"const contactAhead:f32 = {AHEAD};")?;
     writeln!(out,"const depthRounding:f32 = {DEPTH_ROUNDING};")?;
     writeln!(out,"const contactSize = vec2f({},{});",EXTENT[0],EXTENT[1])?;
@@ -555,8 +575,8 @@ fn sailcloth(i: Model, pixel: Footprint, n: ptr<function, vec3f>) -> Finish {
     canvas *= 1. - weather * wear - .26 * creaseShadow - .19 * (crease - .5) - .24*stain*resolved;
     // Sunlight crossing the linen is warmer than the skylight on its
     // reverse. Seams, reef bands and bundled cloth admit less light.
-    let linenColor = mix(vec3f(.76,.89,1.),vec3f(.75,.69,.65),weather*.23);
-    var f = surface(linenColor * max(.03,canvas), .012);
+    let linenColor = mix(sunBleached,unbleached,weather*.23);
+    var f = surface(linenColor * clamp(canvas,.03,brightestWeave), .012);
     let thin = .54 - .30*weight + .18*(bolt-.5)*bolts;
     f.transmission = thin * (1. - .94 * i.furl) * (1. - .58 * doubler) * (1. - .35 * creaseShadow);
     f.scatter = .13 + .18 * f.transmission;
