@@ -56,13 +56,36 @@ fn near(p:Vec3,rig:Rig) -> Option<Stairs> {
     Some(s)
 }
 
+// The two wall quads immediately precede the captured door solids.
+// Their upper edge meets the sill. Below it, use the same reveal that
+// encloses the replacement leaves and hardware. Ease out of the reveal
+// at 45 degrees so crossing a jamb never adds its full depth in one tick.
+fn bulkhead(p:Vec3,boot:Aabb3) -> Vec3 {
+    let first = if p.x<0.0 { crate::helm::AFT_DOORS } else { crate::helm::FORE_DOORS };
+    let top = crate::gunnery::point(first-12+2);
+    if p.z+boot.lo.z>=top.z || p.y+boot.lo.y>=top.y.abs() || p.y+boot.hi.y<=-top.y.abs() {
+        return p;
+    }
+    let i = if p.y<0.0 { first } else { first+36 };
+    let leaf = Aabb3::new(crate::gunnery::point(i+8),crate::gunnery::point(i+4));
+    if p.z+boot.hi.z<=leaf.lo.z { return p; }
+    let beside = (leaf.lo.y-p.y-boot.hi.y).max(p.y+boot.lo.y-leaf.hi.y);
+    let gap = beside.max(p.z+boot.lo.z-leaf.hi.z).max(0.0);
+    let x = if p.x<0.0 {
+        p.x.max(top.x.max(leaf.hi.x-gap)-boot.lo.x+CLEARANCE)
+    } else {
+        p.x.min(top.x.min(leaf.lo.x+gap)-boot.hi.x-CLEARANCE)
+    };
+    Vec3::new(x,p.y,p.z)
+}
+
 // Plan a new touchdown only. At the narrow last tread the sill can
 // occupy the space needed by the heel. Catch it on that exposed edge
 // instead. Overhanging the first step from deck only needs a toe lift.
 fn contact(at:Vec3,rig:Rig) -> Vec3 {
     let Some(s) = near(at,rig) else { return at; };
     let boot = shoe(rig);
-    let mut p = at;
+    let mut p = bulkhead(at,boot);
     for row in 0..=STEPS {
         let board = s.board(row,at.y);
         if !overlap(p,boot,board) { continue; }
@@ -104,9 +127,9 @@ fn purchase(at:Vec3,rig:Rig) -> Vec3 {
 fn passing(from:Vec3,at:Vec3,rig:Rig,limit:f64) -> Vec3 {
     let Some(s) = near(at,rig).or_else(||near(from,rig)) else { return at; };
     let boot = shoe(rig);
-    let d = at-from;
-    let room = (limit*limit-d.y*d.y).max(0.0);
     let mut p = at;
+    let d = at-from;
+    let mut room = (limit*limit-d.y*d.y).max(0.0);
     let run = d.x*d.x+d.z*d.z;
     if run>room {
         let scale = math::sqrt(room/run);
@@ -114,8 +137,20 @@ fn passing(from:Vec3,at:Vec3,rig:Rig,limit:f64) -> Vec3 {
         p.z = from.z+d.z*scale;
         p.y = from.y+d.y.clamp(-limit,limit);
     }
+    // At 45 degrees each metre along the jamb may require another
+    // metre of retreat. Reserve both before sampling the nearer face.
+    let clear = bulkhead(p,boot);
+    if clear.x!=p.x {
+        let travel = clear-from;
+        let slide = travel.y*travel.y+travel.z*travel.z;
+        p = if travel.dot(travel)>limit*limit && 2.0*slide>limit*limit {
+            bulkhead(from+travel*(limit/math::sqrt(2.0*slide)),boot)
+        } else { clear };
+        let across = p.y-from.y;
+        room = (limit*limit-across*across).max(0.0);
+    }
     for row in 0..=STEPS {
-        let board = s.board(row,at.y);
+        let board = s.board(row,p.y);
         if !over(p,boot,board) { continue; }
         let high = board.hi.z-boot.lo.z;
         let low = board.lo.z-boot.hi.z;
@@ -149,6 +184,55 @@ fn passing(from:Vec3,at:Vec3,rig:Rig,limit:f64) -> Vec3 {
         }
     }
     p
+}
+
+test both_ends_of_a_boot_clear_the_waist_walls_and_door_reveals {
+    // The aft toe entered a door turning at 24 Hz. At the other end
+    // the heel centre stayed clear but its rounded cap cut the wall.
+    for (heel,delta,door) in [
+        (Vec3::new(-8.229,1.151,2.322),Vec3::new(-0.084,-0.136,0.0),true),
+        (Vec3::new(8.152,1.393,2.248),Vec3::new(-0.103,0.114,0.0),false),
+    ] {
+        for side in [-1.0,1.0] {
+            let upper = figure::SHOE[0];
+            let mut q = crate::watch::Sailor::default();
+            q.path.facing = math::atan2(side*delta.y,delta.x);
+            q.body.height = delta.length()/(upper.b.x-upper.a.x)*figure::HEIGHT;
+            let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.32);
+            let at = Vec3::new(heel.x,side*heel.y,heel.z)-ends(rig,upper).0;
+            let boot = shoe(rig);
+            let face = if door { -8.22 } else { 8.2 };
+            let gap = |x:f64| if door { x+boot.lo.x-face } else { face-x-boot.hi.x };
+            assert!(gap(at.x)<0.0);
+            let from = at-Vec3::new(heel.x.signum()*0.21,0.0,0.0);
+            let limit = 6.8/24.0;
+            assert_eq!(contact(from,rig),from);
+            for p in [purchase(at,rig),passing(from,at,rig,limit)] {
+                assert!(gap(p.x)>=0.0 && gap(p.x)<0.003);
+                assert!(p.y==at.y && p.z==at.z && (p-from).length()<=limit);
+                assert_eq!(contact(p,rig),p);
+            }
+            let high = Vec3::new(at.x,at.y,stairs(at.x).sill.z+0.1);
+            assert_eq!(contact(high,rig),high);
+        }
+    }
+}
+
+test a_side_step_along_the_wall_spends_travel_to_clear_the_jamb {
+    let mut q = crate::watch::Sailor::default();
+    q.path.facing = core::f64::consts::PI;
+    let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+    let boot = shoe(rig);
+    let mut p = contact(Vec3::new(-8.2,1.28-boot.lo.y,2.23),rig);
+    let start = p;
+    let limit = 0.03;
+    for _ in 0..10 {
+        let next = passing(p,p-Vec3::new(0.0,limit,0.0),rig,limit);
+        assert!((next-p).length()<=limit+1e-7 && next.y<p.y);
+        assert_eq!(contact(next,rig),next);
+        p = next;
+    }
+    assert!(p.x-start.x>0.079 && p.y+boot.lo.y<1.18);
 }
 
 test a_side_step_under_the_second_board_clears_the_first {
