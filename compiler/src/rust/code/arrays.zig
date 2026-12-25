@@ -143,12 +143,17 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
             if (n == 0 or size == 0) return;
             if (v == .word and size <= 8 and !places.records_api.nominal(c.ts, arr.elem))
                 return transferBytes(c, base, @intCast(size), try b.constU64(n * size), .{ .fill = try @import("floats.zig").bits(b, v.word, .u64) }, .{});
-            // The first element, copied forward over the rest. The range runs into itself, so what is loaded late must be
-            // what was stored early: this is no `transferBytes`.
+            // Let the normal store encode the first element, including any tag.
             try values.store(c, arr.elem, base, 0, v);
             if (n * size <= short) {
                 for (1..n) |i| try moveBytes(c, try b.add(base, try b.constU64(i * size)), base, size);
-            } else try loopBytes(c, try b.add(base, try b.constU64(size)), unitOf(size), try b.constU64((n - 1) * size), .{ .copy = base }, .{ .ascending = true });
+                return;
+            }
+            // Hold a whole element in a register if it fits. Otherwise the
+            // overlapping copy must read what earlier iterations wrote.
+            const unit = unitOf(size);
+            const source: Source = if (unit == size) .{ .fill = try places.loadWord(b, base, 0, unit) } else .{ .copy = base };
+            try loopBytes(c, try b.add(base, try b.constU64(size)), unit, try b.constU64((n - 1) * size), source, .{ .ascending = true });
         },
         .use => |op| {
             const src = switch (op) {
