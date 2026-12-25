@@ -124,9 +124,11 @@ fn backing(i: Model, view: vec3f) -> bool {
 fn panes(i: Model, px: vec2f, view: vec3f) -> vec4f {
     var uv = i.x;
     var pixel = px;
+    var sash = vec2f(0.);
     if abs(i.m-6.)<.5 {
         let cell = vec2f(uv.x*7.,(uv.y-.505)/.155);
         if cell.y<=0. || cell.y>=2. { return vec4f(0); }
+        sash = floor(cell);
         uv = (fract(cell)-.15)/.7;
         pixel *= vec2f(7.,1./.155)/.7;
     } else if abs(i.m-9.)>.5 || i.tint.r>3.4 { return vec4f(0); }
@@ -136,11 +138,24 @@ fn panes(i: Model, px: vec2f, view: vec3f) -> vec4f {
     let frame = max(stripe(.5-max(d.x,d.y),.083,edgeWidth),
                     max(stripe(d.x,.022,pixel.x),stripe(d.y,.024,pixel.y)));
     let normal = normalize(i.n);
-    let fresnel = .065+.68*pow(1.-saturate(abs(dot(normal,view))),5.);
     let reflection = reflect(-view,normal);
-    let skyLight = edge(reflection.xy+1e-4) * (.25+.55*saturate(reflection.z+.5));
-    let brass = vec3f(.15,.065,.017) + stripe(.5-max(d.x,d.y)-.047,.017,edgeWidth)*vec3f(.44,.19,.035);
-    return vec4f(mix(skyLight*fresnel,brass,frame),mix(fresnel,1.,frame));
+    // The four lights of each window are set separately. A slight bow
+    // in each sheet breaks the horizon reflection at the glazing bars.
+    let pane = fract(2.*uv)-.5;
+    let tilt = rnd(2.*sash+floor(2.*uv))-.5;
+    let angle = reflection.z + .22*pane.y + .065*pane.x + .08*tilt;
+    let horizon = stripe(angle-.035,.021,.24*edgeWidth+.04);
+    let facet = pane.x+.53*pane.y+.20*tilt+.32*reflection.z-.23*reflection.y;
+    let fleck = stripe(facet-.14,.024,.12+2.*edgeWidth);
+    let glint = max(horizon,.26*exp(-21.*facet*facet)+fleck);
+    let lip = stripe(max(abs(pane.x),abs(pane.y))-.396,.010,.016+2.*edgeWidth);
+    let sky = smoothstep(-.16,.06,angle);
+    let fresnel = .078+.68*pow(1.-saturate(abs(dot(normal,view))),5.);
+    let reflectance = min(.84,fresnel+.08+.085*sky+.21*glint+.08*lip);
+    let blue = vec3f(.38,.63,.84)*(.69+.27*sky+.74*glint+.22*lip);
+    let skyLight = mix(blue,edge(reflection.xy+1e-4),.23) * (1.-.44*u.gale);
+    let brass = vec3f(.118,.066,.025) + stripe(.5-max(d.x,d.y)-.047,.012,edgeWidth)*vec3f(.47,.235,.05);
+    return vec4f(mix(skyLight*reflectance,brass,frame),mix(reflectance,1.,frame));
 }
 
 fn lantern(p: vec3f, n: vec3f, light: vec3f) -> f32 {
@@ -177,7 +192,7 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
     return base*.6+i.tint*(.18+gloss*3.+.45*saturate(reflected.z));
 }
 
-const naval = vec3f(.012,.024,.035);
+const naval = vec3f(.007,.014,.024);
 const ivory = vec3f(.72,.696,.596);
 
 // Sight through the lower port to the inner face of the lining, 18 cm
@@ -203,14 +218,14 @@ fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, view
     var moulding = r - .8;
     var aperture = 0.;
     if rail {
-        f.metal = stripe(moulding, .026, px.y);
+        f.metal = stripe(moulding, .017, px.y);
     } else {
         let water = 1. - smoothstep(-.38, .08, z+.12*(.5-wear));
         f.albedo = mix(naval, vec3f(.113, .034, .021), water);
         let band = max(stripe(r - .668, .088, px.y), stripe(r - .913, .062, px.y));
         f.albedo = mix(f.albedo,ivory,band);
         moulding = select(r - .80, r - .987, r > .9);
-        f.metal = max(stripe(moulding, .006, px.y), stripe(r - .559, .003, px.y));
+        f.metal = max(stripe(moulding, .004, px.y), stripe(r - .559, .002, px.y));
         f.albedo *= 1.-.43*stripe(moulding+.011,.005,px.y);
 
         // The paint follows the sheer, but the lower barrels cross
@@ -235,13 +250,13 @@ fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, view
             }
         }
     }
-    let bead = stripe(moulding - select(.005, .016, rail), select(.003, .011, rail), px.y);
+    let bead = stripe(moulding - select(.002, .009, rail), select(.001, .004, rail), px.y);
     let brass = bronze * (.24 + .19 * grain + .79 * bead + .32 * wear);
-    let wet = 1. - smoothstep(0., 2.45, height - .46 * wear);
-    f.sheen = (f.sheen + .22 * wet)*(1.-aperture);
+    let wet = 1. - smoothstep(.12, 2.25, mix(height,z,.62) - .46 * wear);
+    f.sheen = (f.sheen + .37 * wet)*(1.-aperture);
     let salt = smoothstep(.67,.96,wear) * wet * (1.-aperture);
     f.albedo = f.albedo*(.88+.19*wear) + vec3f(.016,.021,.019)*salt;
-    f.albedo = mix(f.albedo * grain, brass, f.metal) * (1. - .24 * wet);
+    f.albedo = mix(f.albedo * grain, brass, f.metal) * (1. - .36 * wet);
     return f;
 }
 
@@ -256,12 +271,12 @@ fn transom(x: vec2f, dx: vec2f) -> Finish {
     let dist = max(d.x, d.y);
     let rail = repeatDist(row);
     if row > -.08 && row < 3.08 {
-        f.metal = stripe(rail,.047,px.y);
+        f.metal = stripe(rail,.029,px.y);
     }
     if row > 0. && row < 2. {
-        f.metal = max(f.metal, stripe(dist - .375, .016, max(px.x, px.y)));
+        f.metal = max(f.metal, stripe(dist - .375, .011, max(px.x, px.y)));
     }
-    let bead = stripe(rail-.023,.009,px.y);
+    let bead = stripe(rail-.014,.005,px.y);
     let stain = val(x*vec2f(60.,18.));
     f.albedo = mix(f.albedo,bronze*(.42+.68*bead+.32*stain),f.metal);
     return f;
@@ -369,6 +384,23 @@ fn longGrain(uv: vec2f, pixel: vec2f) -> f32 {
          + .53 * (streak - .5) * (1. - smoothstep(.004, .015, pixel.x));
 }
 
+// Sky glints reflected from a broken water surface into wet paint.
+// Carry the ripples with the short-wave band and filter them before
+// they fall below a pixel. The film dries above the splash line.
+fn wetVarnish(i: Model, pixel: Footprint, height: f32, view: vec3f) -> vec3f {
+    let ray = reflect(-view,normalize(i.n));
+    let fresnel = pow(1.-saturate(abs(dot(view,i.n))),3.);
+    let wave = i.w.xy + u.off[2].xy*u.size.z;
+    let q = vec2f(dot(wave,u.body[0].xy)*.61, height*3.4 + 1.7*ray.z);
+    let swell = val(q+u.time*vec2f(.12,-.31));
+    let ripple = val(q*vec2f(2.2,3.1)+2.*swell);
+    let scale = max(pixel.local.x*1.4,pixel.local.z*10.);
+    let broken = (1.-smoothstep(.012,.118,abs(swell+.35*ripple-.7)))*(1.-smoothstep(.24,.86,scale));
+    let wet = 1.-smoothstep(.2,1.22,i.l.z-.22*swell);
+    let sky = edge(ray.xy+1e-4)*vec3f(.49,.74,.89);
+    return sky * wet * (.008+.04*fresnel+.102*broken) * (.82-.59*u.gale);
+}
+
 fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function, vec3f>) -> Finish {
     let x = i.x;
     let l = i.l;
@@ -389,7 +421,11 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
         return frame;
     }
     if m < .5 {
-        return topsides(x, px, tint.r > .5, l.z, pixel.local.z, height, view);
+        var paint = topsides(x, px, tint.r > .5, l.z, pixel.local.z, height, view);
+        if l.z<1.44 && paint.sheen>0. {
+            paint.emission = wetVarnish(i,pixel,height,view)*(1.-paint.metal);
+        }
+        return paint;
     }
     if m < 1.5 {
         let scale = vec2f(.28, 4.2);
