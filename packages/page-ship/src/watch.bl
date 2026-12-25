@@ -397,7 +397,7 @@ impl Watch {
             }
         }
         q.path.walk(dt,index,rush,pace);
-        let mut aim = q.path.target;
+        let mut aim = entry(q.path,rush).unwrap_or(q.path.target);
         if q.slot != FREE && !(q.responding && q.slot==MEND) {
             // Turn into the job during the last stride, including its
             // approach to the anchor. Keep the route heading for dodging.
@@ -425,6 +425,26 @@ impl Watch {
             q.offset[i] += (by[i].clamp(-0.62,0.62)-q.offset[i])*physics::response(8.0,dt);
         }
     }
+}
+
+// A short link can run back towards the bottom tread. Start turning
+// on the approach so the walker's boots enter the stair already aligned.
+// Scan just the distance covered in the next half second at cruise.
+fn entry(path:deck::Path,rush:bool) -> Option<f64> {
+    let mut at = path.at;
+    let mut room = if rush { 1.55 } else { 0.675 };
+    for leg in path.legs[..path.left].iter().rev() {
+        if leg.mode==1 {
+            let [x,y,_] = deck::node(leg.n);
+            return Some(math::atan2(y-at[1],x-at[0]));
+        }
+        if leg.mode!=0 || leg.spot.is_some() { break; }
+        let end = deck::node(leg.n);
+        room -= deck::distance(at,end);
+        if room<0.0 { break; }
+        at = end;
+    }
+    None
 }
 
 // Walking only consumes legs. Save the cursor after rerouting so waiting

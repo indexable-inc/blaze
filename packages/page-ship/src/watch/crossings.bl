@@ -131,6 +131,26 @@ fn a_turn_takes_the_short_arc_at_the_same_rate_across_frame_sizes() {
 }
 
 #[test]
+fn the_turn_onto_a_flight_begins_before_the_last_short_link() {
+    let crew = Watch::default();
+    let mut q = Sailor::default();
+    q.slot = FREE;
+    q.path.at = deck::node(102);
+    q.path.at[0] += 1.0;
+    q.path.left = 3;
+    q.path.legs[2] = deck::Leg(n:102,mode:0,spot:None);
+    q.path.legs[1] = deck::Leg(n:245,mode:0,spot:None);
+    q.path.legs[0] = deck::Leg(n:246,mode:1,spot:None);
+    q.path.facing = core::f64::consts::PI;
+    for _ in 0..60 {
+        crew.walk(mut q,0,1.0/30.0,true);
+        assert!(math::cos(q.path.facing)< -0.99);
+        if q.path.left==1 { break; }
+    }
+    assert_eq!(q.path.left,1);
+}
+
+#[test]
 fn the_pump_approach_starts_turning_before_the_hands_take_the_bar() {
     let crew = Watch::default();
     let mut q = Sailor::default();
