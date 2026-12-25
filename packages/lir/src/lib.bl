@@ -201,6 +201,7 @@ pub mod func;
 /// The one generator of random LIR functions for tests (rule 30): the tier fuzzer's flat
 /// programs and the simplify passes' structured inputs, each drawn from a `blaze_sim` tape.
 /// For tests only. (Not `gen`: a reserved word in edition 2024.)
+#[cfg(not(target_os = "unknown"))]
 pub mod random;
 /// The trivial inliner (D98's first point): small loop-free bodies and `#[inline(always)]`
 /// spliced in front of the fast tier.
