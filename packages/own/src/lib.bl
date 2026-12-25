@@ -131,6 +131,7 @@ mod host {
 mod macros;
 
 pub mod alloc_ref;
+mod counted;
 pub mod arc;
 pub mod archetypal;
 pub mod indexed_soa;

@@ -1,6 +1,7 @@
 //! The authored quantities, held exactly: [`Length`] in whole nanometres, [`Angle`] in whole
 //! micro-arcseconds. One rounding at the constructor, one fixed conversion at the accessor.
 
+use blaze_int::Int as _;
 use core::{
     marker::PhantomData,
     ops::{Add, Div, Mul, Neg, Sub},
@@ -109,15 +110,8 @@ pub(super) fn from_grid(count: i64, unit: i64) -> f64 {
 #[blaze::limit(block, io, suspend, positions, state)]
 pub(crate) fn ratio(magnitude: u64, divisor: u64) -> f64 {
     if magnitude == 0 || divisor == 0 || (magnitude <= 1u64 << 53 && divisor <= 1u64 << 53) {
-        // Each half converts exactly. The sum is exact through 2^53, and
-        // larger operands here only occur opposite a zero.
-        let float = |value: u64| {
-            let [a, b, c, d, e, f, g, h] = value.to_be_bytes();
-            let hi = u32::from_be_bytes([a, b, c, d]);
-            let lo = u32::from_be_bytes([e, f, g, h]);
-            f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
-        };
-        return float(magnitude) / float(divisor);
+        // Both are exact through 2^53, and larger operands here only occur opposite a zero.
+        return magnitude.round_to::<f64>() / divisor.round_to::<f64>();
     }
     // Align the top bits 52 places apart. The quotient is in (2^51, 2^53),
     // so one more shift may be needed. The numerator uses at most 64 + 53 bits.

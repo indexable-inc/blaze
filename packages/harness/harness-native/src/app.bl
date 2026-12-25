@@ -5,6 +5,7 @@
 //!
 //! The frame loop is den's (den-native ui/native.rs): write `Viewport`, `PointerState` and `Paint`, typeset, `progress`,
 //! typeset again while sizes move, then turn the painted nodes into Metal instances (`emit`).
+use blaze_int::Int as _;
 use crate::draw::Draw;
 use crate::link::Link;
 use crate::pack::Frame;
@@ -380,26 +381,12 @@ fn scalar(value: f64) -> f32 {
 }
 
 fn count(n: usize) -> f32 {
-    match u16::try_from(n) {
-        Ok(small) => f32::from(small),
-        Err(_) => {
-            let n = u64::try_from(n).unwrap_or(u64::MAX);
-            // Above 2^53, rounding to f64 first can land exactly on an f32
-            // midpoint. Keep the top 52 bits and one sticky bit instead.
-            let rounded = if n > (1 << 53) && n & 0xfff != 0 {
-                (n & !0xfff) | 0x800
-            } else {
-                n
-            };
-            scalar(wide(rounded))
-        }
-    }
+    n.round_to()
 }
 
 /// Both halves are exactly representable. Only the final sum rounds.
 fn wide(n: u64) -> f64 {
-    let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
-    f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0 + f64::from(u32::from_le_bytes([a, b, c, d]))
+    n.round_to()
 }
 
 /// Truncate nonnegative UI quantities, saturating at the unsigned limits.

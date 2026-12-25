@@ -10,6 +10,7 @@ mod audio;
 mod main_queue;
 pub mod config;
 mod music;
+use blaze_int::Int as _;
 use harness_native_render::{boxdraw, draw, gpu, pack, text};
 mod gallery;
 mod haptic;
@@ -41,26 +42,11 @@ fn narrow(value: f64) -> f32 {
 /// Convert counters without decimal formatting in the audio and glyph loops.
 /// Two exact 16-bit halves need just one rounding at the final addition.
 fn unsigned_f32(n: u64) -> f32 {
-    let from_word = |small: u32| {
-        let [a, b, c, d] = small.to_le_bytes();
-        f32::from(u16::from_le_bytes([c, d])) * 65_536.0 + f32::from(u16::from_le_bytes([a, b]))
-    };
-    if let Ok(small) = u32::try_from(n) {
-        return from_word(small);
-    }
-    // Keep 24 significant bits and round the discarded suffix to nearest, ties to even.
-    let shift = 40 - n.leading_zeros();
-    let high = n >> shift;
-    let low = n - (high << shift);
-    let half = 1_u64 << (shift - 1);
-    let rounded = high + u64::from(low > half || (low == half && high & 1 != 0));
-    let scale = f32::from_bits((127 + shift) << 23);
-    from_word(u32::try_from(rounded).unwrap_or(1 << 24)) * scale
+    n.round_to()
 }
 
 fn signed_f32(n: i64) -> f32 {
-    let magnitude = unsigned_f32(n.unsigned_abs());
-    if n < 0 { -magnitude } else { magnitude }
+    n.round_to()
 }
 
 /// Truncate a duration, pixel count or sample index, saturating at both ends.

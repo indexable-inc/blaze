@@ -19,8 +19,7 @@ use crate::Idx;
 #[inline(always)]
 #[must_use]
 pub const fn low_u32(v: u64) -> u32 {
-    let [b0, b1, b2, b3, ..] = v.to_le_bytes();
-    u32::from_le_bytes([b0, b1, b2, b3])
+    blaze_int::Cast::<u64, u32>::truncate(v)
 }
 
 #[cfg(target_pointer_width = "64")]

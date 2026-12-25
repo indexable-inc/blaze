@@ -5,6 +5,7 @@
 //! stores (`merge`) takes per-key `max(visits)` and `max(last_ns)` — strictly commutative,
 //! associative, and idempotent across SSH syncs (`blaze-ssh` `BSH1`) with zero central server.
 
+use blaze_int::Int as _;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -34,11 +35,7 @@ impl FrecencyEntry {
         } else {
             0.25
         };
-        // Preserve the full counter range. Only the final sum needs rounding.
-        let [a, b, c, d, e, f, g, h] = self.visits.max(1).to_le_bytes();
-        let lo = u32::from_le_bytes([a, b, c, d]);
-        let hi = u32::from_le_bytes([e, f, g, h]);
-        (f64::from(hi) * 4_294_967_296.0 + f64::from(lo)) * recency
+        self.visits.max(1).round_to::<f64>() * recency
     }
 }
 

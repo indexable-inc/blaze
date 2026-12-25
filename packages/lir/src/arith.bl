@@ -411,8 +411,7 @@ pub(crate) fn wide_value(words: &[u32], width: u32) -> u128 {
 
 #[inline]
 pub(crate) fn low_u32(v: u128) -> u32 {
-    let [a, b, c, d, ..] = v.to_le_bytes();
-    u32::from_le_bytes([a, b, c, d])
+    blaze_int::Cast::<u128, u32>::truncate(v)
 }
 
 #[inline]

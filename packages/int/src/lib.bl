@@ -10,6 +10,7 @@
 //! | [`narrow_or_stop`](Int::narrow_or_stop) | the same value, or a panic naming it and both types, at the caller (`#[track_caller]`) | the pairs of `narrow`, where a value that does not fit is a bug: say the invariant in a comment beside it |
 //! | [`truncate_to`](Int::truncate_to) | the low bits, kept on purpose (hash mixing, codecs) | pairs whose target has no more bits than the source on every supported target |
 //! | [`saturate`](Int::saturate) | the value, clamped to the target's range | the pairs of `narrow` |
+//! | [`round_to`](Int::round_to) | the nearest float, ties to even, rounded once | the pairs of an integer and a float that can lose something; the others are core's `f64::from` |
 //! | `T::from_ne_bytes(x.to_ne_bytes())` | the same bits read with the other sign | pairs of equal width |
 //!
 //! `use blaze_int::Int` brings the methods; `x.widen_to::<u64>()` names the target where
@@ -30,7 +31,8 @@
 //! `Cast::<u64, u32>::narrow(x)`, `Cast::<u32, usize>::widen(x)`; the traits call it. Trait
 //! methods cannot be `const` on stable Rust, so a `const` item or `const fn` uses `Cast`. The
 //! one difference: `Cast::narrow_or_stop`'s panic names the two types but not the value (a
-//! `const fn` cannot format one); the trait method's names all three.
+//! `const fn` cannot format one); the trait method's names all three. `round_to` has no `Cast`
+//! form: no constant needs one yet.
 //!
 //! `usize` and `isize` are 32 or 64 bits: a pair with one of them is a widening only where it
 //! loses nothing at both widths, so `u32 -> usize` and `usize -> u64` widen, while `u64 ->
@@ -59,6 +61,7 @@
 use core::{fmt, marker::PhantomData};
 
 mod narrow;
+mod round;
 mod truncate;
 mod widen;
 
@@ -130,6 +133,12 @@ pub trait Saturate<T>: Copy {
     fn saturated(self) -> T;
 }
 
+/// The `T` nearest to `Self`, ties to even. Implemented for the pairs of an integer and a float
+/// that can lose something.
+pub trait Round<T>: Copy {
+    fn rounded(self) -> T;
+}
+
 /// The conversions as methods with the target as a type parameter: `x.widen_to::<u64>()`,
 /// `x.narrow::<u32>()?`. Implemented for every primitive integer.
 pub trait Int: Copy {
@@ -181,6 +190,15 @@ pub trait Int: Copy {
         Self: Saturate<T>,
     {
         self.saturated()
+    }
+
+    /// The nearest float, ties to even. The value is rounded once, however wide the integer.
+    #[inline(always)]
+    fn round_to<T>(self) -> T
+    where
+        Self: Round<T>,
+    {
+        self.rounded()
     }
 }
 

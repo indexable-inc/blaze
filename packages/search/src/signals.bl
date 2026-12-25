@@ -1,6 +1,7 @@
 //! Behavioral frecency, dwell-time, Navboost query-document voting, and BLAKE3-checksummed
 //! `BSG1` binary persistence.
 
+use blaze_int::Int as _;
 use core::alloc::Allocator;
 use core::fmt;
 
@@ -8,7 +9,7 @@ use blaze_hash::cap::Map;
 use blaze_own::{DropWith, Erased, Vec, cap, replace_linear};
 
 use crate::model::{ActorKind, DocId, EventKind, SignalEvent};
-use crate::{narrow, u64_to_f64};
+use crate::narrow;
 use crate::normalize::for_each_token;
 
 /// Magic header for serialized signal ledgers (`BSG1`).
@@ -142,7 +143,7 @@ pub fn decay_factor(event_ts_ms: u64, now_ms: u64, half_life_ms: u64) -> f32 {
         return 1.0;
     }
     let dt = now_ms.abs_diff(event_ts_ms);
-    let age_half_lives = u64_to_f64(dt) / u64_to_f64(half_life_ms);
+    let age_half_lives = dt.round_to::<f64>() / half_life_ms.round_to::<f64>();
     if age_half_lives >= 120.0 {
         return 0.0;
     }

@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 pub mod btree;
+mod bytes;
 pub mod catalog;
 pub mod error;
 pub mod exec;

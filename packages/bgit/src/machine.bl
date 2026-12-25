@@ -182,47 +182,6 @@ enum State<'io, 'a> {
 #[inline]
 fn abandon_lock_for_planted_bug(_lock: Lock<'_>) {}
 
-fn cleanup_unexpected_answer<'io, 'a>(answer: FsAnswer<'io, 'a, '_>) -> Option<FsRequest<'io, 'a>> {
-    match answer {
-        FsAnswer::OpenedWrite(Ok(file)) => Some(FsRequest::Close(file.close())),
-        FsAnswer::OpenedRead(Ok(file)) => Some(FsRequest::Close(file.close())),
-        FsAnswer::Flushed(Ok((file, _))) => Some(FsRequest::Close(file.close())),
-        FsAnswer::Flushed(Err((file, _))) => Some(FsRequest::Close(file.close())),
-        FsAnswer::Locked(Ok(LockOutcome::Acquired(lock))) => Some(FsRequest::Unlock(lock.unlock())),
-        FsAnswer::ReadInto(Ok(filled)) | FsAnswer::ReadAll(Ok(filled)) => {
-            filled.buf.release();
-            None
-        }
-        FsAnswer::ReadInto(Err(be))
-        | FsAnswer::ReadAll(Err(be))
-        | FsAnswer::Written(Err(be))
-        | FsAnswer::WrittenDurable(Err(be)) => {
-            be.buf.release();
-            None
-        }
-        FsAnswer::Written(Ok(buf)) | FsAnswer::WrittenDurable(Ok(buf)) => {
-            buf.release();
-            None
-        }
-        FsAnswer::OpenedWrite(Err(_))
-        | FsAnswer::OpenedRead(Err(_))
-        | FsAnswer::Closed(_)
-        | FsAnswer::Read(_)
-        | FsAnswer::Renamed(_)
-        | FsAnswer::SyncedDir(_)
-        | FsAnswer::Stat(_)
-        | FsAnswer::Listed(_)
-        | FsAnswer::Removed(_)
-        | FsAnswer::MadeDir(_)
-        | FsAnswer::RemovedDir(_)
-        | FsAnswer::Truncated(_)
-        | FsAnswer::Locked(Ok(LockOutcome::Contended))
-        | FsAnswer::Locked(Err(_))
-        | FsAnswer::Unlocked(_)
-        | FsAnswer::CopiedData(_) => None,
-    }
-}
-
 /// Explicit typestate sans-IO machine performing a lock-protected atomic Git ref update over
 /// [`FsRequest`].
 pub struct AtomicRefUpdateMachine<'io, 'a, P: Planted<RefUpdatePlant> = NoPlant> {
@@ -677,7 +636,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                     | State::UnlockingOnError { .. }
                     | State::UnlockingOnCancel { .. } => (None, None),
                 };
-                let r3 = cleanup_unexpected_answer(answer);
+                let r3 = answer.release();
                 // Up to three cleanup requests: one is asked now, the others wait in the state.
                 match r1 {
                     Some(first) => Self::clean_up(dir, bytes, plant, first, (r2, r3), MSG),

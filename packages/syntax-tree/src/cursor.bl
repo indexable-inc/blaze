@@ -347,11 +347,19 @@ impl Ref {
     fn key(&self) -> (*const FlatTree, u32, u32) {
         // Cloning a FlatTree shares the Arc of each already parsed part. Children
         // in the two files have distinct parents even when their part is shared.
-        let (file, part) = match flat(&self.root).file {
-            Some(location) => location,
-            None => (self.root, crate::view::NodeId::FILE),
-        };
-        (Arc::as_ptr(&flat(&file).tree), part, self.at)
+        let (file, part) = self.place();
+        (Arc::as_ptr(file), part, self.at)
+    }
+
+    /// The file's tree this element is in, and the lazy node whose part holds it, or
+    /// [`crate::view::NodeId::FILE`].
+    #[inline]
+    fn place(&self) -> (&Arc<FlatTree>, u32) {
+        let root = flat(&self.root);
+        match &root.file {
+            Some((file, part)) => (&flat(file).tree, *part),
+            None => (&root.tree, crate::view::NodeId::FILE),
+        }
     }
 }
 
@@ -383,6 +391,13 @@ impl SyntaxNode {
     #[inline]
     pub fn flat(&self) -> Option<(&Arc<FlatTree>, u32)> {
         Some((&flat(&self.0.root).tree, self.0.at))
+    }
+
+    /// This node, borrowed from its tree.
+    #[inline]
+    pub(crate) fn as_view<L: crate::Language>(&self) -> crate::view::Node<'_, L> {
+        let (file, part) = self.0.place();
+        crate::view::Node::new(file, self.0.tree(), part, self.0.at)
     }
 
     /// Element `at` of the flat tree this node is in.

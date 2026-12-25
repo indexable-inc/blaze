@@ -1385,11 +1385,8 @@ impl Used {
     /// what an earlier stretch did). The one figure of the meter that can go below zero; its
     /// two columns ([`Count::HeapBytes`], [`Count::HeapFreedBytes`]) never do.
     pub const fn heap_kept(&self) -> i128 {
-        const fn widen(value: u64) -> i128 {
-            let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
-            i128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
-        }
-        widen(self.count(Count::HeapBytes)) - widen(self.count(Count::HeapFreedBytes))
+        blaze_int::Cast::<u64, i128>::widen(self.count(Count::HeapBytes))
+            - blaze_int::Cast::<u64, i128>::widen(self.count(Count::HeapFreedBytes))
     }
 
     /// The checked sum of `cells` of `group`, or which add passed `u64`.

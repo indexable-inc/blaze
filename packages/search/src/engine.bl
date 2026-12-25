@@ -1,6 +1,7 @@
 //! Generic multi-signal [`SearchEngine`], multi-branch cross-language RRF, and LLM-first
 //! structured output (`blaze-data::Value`, `blaze-tab`, `blaze-json`, and `--explain`).
 
+use blaze_int::Int as _;
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
@@ -12,7 +13,7 @@ use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, Erased, LinearGuard
 
 use crate::graph::{EntityGraph, authority_boost};
 use crate::model::{ActorKind, DocId, DocInput, DocKind, Edge, FieldKind, SignalEvent};
-use crate::{narrow, u64_to_f64};
+use crate::narrow;
 use crate::normalize::{ScriptKind, dominant_script_from_counts, for_each_token};
 use crate::signals::{
     DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS, SignalLedger, decay_factor,
@@ -900,10 +901,10 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         };
 
         // Precompute average field lengths across corpus.
-        let n_f64 = u64_to_f64(u64::try_from(doc_count).unwrap_or(u64::MAX));
+        let n_f64 = doc_count.round_to::<f64>();
         let mut avg_field_len = [1.0f32; FieldKind::COUNT];
         for (dst, &total) in avg_field_len.iter_mut().zip(self.index.total_field_lengths.iter()) {
-            let avg = u64_to_f64(total) / n_f64;
+            let avg = total.round_to::<f64>() / n_f64;
             *dst = if avg > 0.0 { narrow(avg) } else { 1.0 };
         }
 
@@ -963,7 +964,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 if posting_list.is_empty() {
                     continue;
                 }
-                let df = u64_to_f64(u64::try_from(posting_list.len()).unwrap_or(u64::MAX));
+                let df = posting_list.len().round_to::<f64>();
                 let idf = narrow(blaze_math::ln(1.0 + (n_f64 - df + 0.5) / (df + 0.5)));
 
                 for posting in posting_list.iter() {
@@ -1009,7 +1010,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             });
 
             for (&(doc_id, bm25f), rank) in ranked.iter().zip(1u64..=u64::MAX) {
-                let rank_one = u64_to_f64(rank);
+                let rank_one = rank.round_to::<f64>();
                 let weight = f64::from(branch.weight);
                 let rrf_contrib = weight / (f64::from(rrf_k) + rank_one);
                 if let Some(cand) = candidates.get_mut(&doc_id) {
@@ -1047,7 +1048,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             });
             for (&(doc_id, score), rank) in ranked.iter().zip(1u64..=u64::MAX) {
                 if let Some(cand) = candidates.get_mut(&doc_id) {
-                    let rank = u64_to_f64(rank);
+                    let rank = rank.round_to::<f64>();
                     let ext_rrf = (rrf_k + 1.0) / (rrf_k + narrow(rank));
                     cand.external_raw = blaze_math::lnf(1.0 + score) + ext_rrf;
                 }
