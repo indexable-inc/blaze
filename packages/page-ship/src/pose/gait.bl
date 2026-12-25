@@ -391,9 +391,12 @@ impl Gait {
             // Do not leave an unreachable anchor in the following step.
             // A boot still on the landing belongs to the deck until it
             // lifts. The leading foot may already be on the stringer.
-            let deck = lane.is_some_and(|y|crate::walk::tread(at.x,y).is_none());
             let planted = supporting && self.planted[i].is_some();
-            let base = if deck && planted { rig.origin } else { center };
+            let on_deck = |p:Vec3| lane.is_some_and(|y|crate::walk::tread(p.x,y).is_none());
+            // While both boot targets are on the approach, the first
+            // transfer must not straddle two different stance centres.
+            let deck = on_deck(at) && (planted || other.is_some_and(on_deck));
+            let base = if deck { rig.origin } else { center };
             let limited = fit(at,rig,q,side,base);
             let keep = planted && (secure(at,side) || stair && base==rig.origin && (at-limited).length()<0.055);
             let mut foot = if limited==at || keep { at } else {
