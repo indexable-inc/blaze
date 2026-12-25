@@ -3,6 +3,7 @@
 use crate::deck;
 use math::{Vec2,Vec3};
 use crate::pose::equipment::{Line,line};
+mod flight;
 
 const FREE: usize = 23;
 const LEAD: usize = 22;
@@ -19,7 +20,7 @@ type Sailor(
     body: figure::Body, clothing: figure::Clothing, time: f64, offset: [f64;2], hidden: bool, away: bool, activity: usize,
     path: deck::Path, course: Option<deck::Point>, slot: usize, spot: usize, tired: f64, hungry: f64, since: f64,
     delay: f64, start: f64, known: u32, taste: [f64;FREE], choices: [Option<npc::Choice>;3], responding: bool,
-    queued:f64,
+    queued:f64, passage:Option<flight::Passage>,
 )
 
 type Watch(
@@ -412,7 +413,9 @@ impl Watch {
                 by[1] = -dy.signum()*0.24*rank;
             }
         }
-        q.path.walk(dt,index,rush,pace);
+        let pace = self.admit(mut q,index,dt,pace,mut by);
+        if pace>0.0 { q.path.walk(dt,index,rush,pace); }
+        else { q.path.speed = 0.0; }
         let mut aim = entry(q.path,rush).unwrap_or(q.path.target);
         if q.slot != FREE && !(q.responding && q.slot==MEND) {
             // Turn into the job during the last stride, including its
@@ -543,8 +546,8 @@ impl Footing {
     fn bound(mut self) {
         self.limit_step();
         if self.stair {
-            // Stay on the same tread, with room for one lane each way.
-            self.offset = [0.0,self.offset[1].clamp(-0.32,0.32)];
+            let room = crate::walk::stairs(self.at[0]).throat(CORE*0.5);
+            self.offset = [0.0,self.offset[1].clamp(-room,room)];
         } else if self.aloft {
             self.offset[0] = self.offset[0].clamp(-self.reach,self.reach);
             self.offset[1] = self.offset[1].clamp(-0.08,0.08);
@@ -1023,14 +1026,15 @@ fn walkers_give_way_at_the_landings_and_stay_inside_the_bow() {
         let mut a = Footing(at:origin, offset:[0.0;2],moving:true,stair:true,aloft:false,old:None,reach:0.72,limit:2.0);
         let mut b = a;
         assert!(a.separate(mut b));
-        assert!(a.offset[1]-b.offset[1]>0.6);
+        let room = crate::walk::stairs(origin[0]).throat(CORE*0.5);
+        assert!(a.offset[1]>b.offset[1] && room*2.0<CORE);
         let mut passer = Footing(at:origin,offset:[0.0;2],moving:true,stair:false,aloft:false,old:None,reach:0.72,limit:2.0);
         let lane = a.offset;
         assert!(a.separate(mut passer));
         assert_eq!(a.offset,lane);
         for p in [a,b] {
             assert_eq!(p.offset[0],0.0);
-            assert!(p.offset[1].abs()<=0.32);
+            assert!(p.offset[1].abs()<=room);
         }
     }
     let x = 14.0;
