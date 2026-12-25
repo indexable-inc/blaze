@@ -57,7 +57,9 @@ pub const FnFlags = packed struct(u32) {
     code_params: bool = false,
     /// `yields T` stands where `-> T` would. It says what `is_gen` says, in the words of the blaze editions.
     yields: bool = false,
-    _: u18 = 0,
+    /// A module test. Only the harness can name this body.
+    runner: bool = false,
+    _: u17 = 0,
 
     /// Whether a call only makes a value that runs the body later: a future, or a walk.
     pub fn suspends(f: FnFlags) bool {
