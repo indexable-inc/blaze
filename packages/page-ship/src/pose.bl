@@ -135,6 +135,7 @@ impl Pose {
     fn advance(mut self, q: Sailor, i: usize, helm: f64, dt: f64, rig: Rig) {
         let mut to = Pose::default();
         to.gait = self.gait;
+        to.soles = self.soles;
         to.footing = self.footing;
         let mode = q.path.next().map(|leg| leg.mode);
         let work = mode.map(|m| crate::watch::FREE+1+m as usize).unwrap_or(q.slot);

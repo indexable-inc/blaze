@@ -22,19 +22,12 @@ impl Pose {
         let standing = mode.is_none() && crate::deck::deck(q.path.n);
         for i in 0..2 {
             let from = Vec3::from_array(self.soles[i].map(|x|x as f64));
-            let goal = rig.origin+rig.direction(to.frame.feet[i])*rig.size;
+            let mut goal = rig.origin+rig.direction(to.frame.feet[i])*rig.size;
             // A first sample after teleporting has no nearby support.
             if (from-rig.origin).length()>1.5*rig.size { continue; }
             let old = gait::bound(from,rig,q,sign(i));
             let mut at = old;
-            if walking && to.gait.planted[i].is_some() {
-                if !change { continue; }
-                let support = gait::over_coils(gait::landing(old,lane),rig,0.0);
-                // A tread on another level belongs to the new gait.
-                if (support.z-goal.z).abs()>0.16 { continue; }
-                to.gait.planted[i] = Some(support);
-                at = support;
-            } else if standing {
+            if standing {
                 // Settle into work one foot at a time, swinging the
                 // raised foot first. Blend out the remaining distance.
                 let delay = if self.right_first==(i==1) { 0.0 } else { 0.12 };
@@ -46,14 +39,31 @@ impl Pose {
                 let rise = (goal-old).length().min(0.065)*lift(v);
                 at.z = at.z.max(floor.z+rise);
             } else {
-                if walking && change { to.gait.lift_off[i] = old; }
+                let plant = walking && to.gait.planted[i].is_some();
+                if plant && change {
+                    // Inherit the old footprint, not the rung height. The
+                    // platform level comes from the new route segment.
+                    let below = Vec3::new(old.x,old.y,rig.origin.z);
+                    let support = gait::over_coils(gait::landing(below,lane),rig,0.0);
+                    if (support.z-goal.z).abs()<=0.16 {
+                        goal = support;
+                        to.gait.planted[i] = Some(goal);
+                    }
+                } else if walking && change { to.gait.lift_off[i] = old; }
                 let delta = goal-old;
                 let speed = 6.0*dt.max(0.0);
                 at += delta*(speed/delta.length().max(1e-8)).min(1.0);
-                if walking {
+                if plant && delta.length()>speed {
+                    // Still transferring weight. Keep the destination for
+                    // the next heel strike without claiming contact early.
+                    to.gait.planted[i] = None;
+                    to.gait.goal[i] = goal;
+                    to.gait.lift_off[i] = at;
+                }
+                if walking && !plant && (lane.is_some() || crate::deck::deck(q.path.n)) {
                     let floor = gait::over_coils(gait::landing(at,lane),rig,0.0);
                     at.z = at.z.max(floor.z);
-                } else {
+                } else if !walking {
                     at = gait::bound(at,rig,q,sign(i));
                 }
             }
@@ -160,6 +170,36 @@ impl Step {
             *foot += rig.local_offset(d);
         }
         pose.hip -= 0.024*rise;
+    }
+}
+
+test a_high_boot_steps_down_from_the_last_ratline_before_planting {
+    use crate::deck::Leg;
+    for hz in [24,60] {
+        let dt = 1.0/hz as f64;
+        let mut q = Sailor::default();
+        q.path.n = 403;
+        q.path.left = 1;
+        q.path.legs[0] = Leg(n:404,mode:2,spot:None);
+        q.path.at = [-11.394,-0.943,14.28];
+        q.path.facing = core::f64::consts::FRAC_PI_2;
+        q.path.target = q.path.facing;
+        let mut pose = Pose::default();
+        let up = Vec3::new(0.0,0.0,1.0);
+        pose.advance(q,0,0.0,dt,Rig::new(q,up,1.0));
+        q.path.n = 404;
+        q.path.legs[0] = Leg(n:386,mode:0,spot:None);
+        q.path.at = [-11.390,-0.917,14.35];
+        let rig = Rig::new(q,up,1.0);
+        assert!(pose.soles[0][2] as f64>rig.origin.z+0.30);
+        for tick in 0..hz/2 {
+            let before = pose.soles[0][2];
+            pose.advance(q,0,0.0,dt,rig);
+            let drop = (before-pose.soles[0][2]) as f64;
+            assert!(drop.abs()<=6.0*dt+1e-5,"{hz} Hz tick {tick} drop {drop}");
+            if tick==0 { assert!(pose.gait.planted[0].is_none()); }
+        }
+        assert!(pose.gait.planted[0].is_some());
     }
 }
 
