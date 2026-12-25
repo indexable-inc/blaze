@@ -17,6 +17,19 @@ fn expectVerdict(got: ?[]const u8, want: ?[]const u8) !void {
     }
 }
 
+test "rust.items inferred named constants use the initializer signature rather than a use site" {
+    const make = "const fn pair(below:u32)->[u32;2]{[below,below]} const PAIR = pair(below:30);";
+    try t.expectEqual(null, try source.checkIn(.blaze2027, "fn first()->[u32;2]{PAIR}" ++ make ++ lang));
+    try t.expectEqual(.mismatched_types, try source.checkIn(.blaze2027, "fn first()->bool{PAIR}" ++ make ++ lang));
+    try t.expectEqual(null, try source.checkIn(.blaze2027, "fn first()->bool{COPY} const COPY = YES; const YES = { true };" ++ lang));
+    try t.expectEqual(null, try source.checkIn(.blaze2027, "fn first()->u16{N} const N = 0xf32u16;" ++ lang));
+    try t.expectEqual(null, try source.checkIn(.blaze2027, "fn first()->u7{N} const N = 5u7;" ++ lang));
+    try t.expectEqual(null, try source.checkIn(.blaze2027, "fn first()->f32{X} const X = 1.5f32;" ++ lang));
+    const need = "E0282 write `: Type` after the constant name because its type is unknown before checking the initializer";
+    inline for (.{ "const N = 1;", "const N = 0xf32;", "const N = make(); const fn make<T>()->T{loop{}}" }) |src|
+        try expectItems(.blaze2027, src ++ lang, need);
+}
+
 test "rust.items a path to a trait is a trait object before edition 2021" {
     const defs = lang ++ "trait E{} mod m{pub trait E{}} struct B<T:?Sized>(*const T); trait Has{type X;} ";
     inline for (.{
