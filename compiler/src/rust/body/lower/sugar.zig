@@ -686,7 +686,11 @@ pub fn awaitExpr(b: anytype, i: I, operand: I) Error!h.Node {
 // binding is consumed once, in source order, even when the places overlap.
 pub fn assignment(b: anytype, x: @FieldType(t.Node, "expr_assign")) Error!h.Node {
     var lhs = x.lhs;
-    while (b.tree().tag(lhs) == .expr_paren) lhs = b.tree().as(.expr_paren, lhs).value;
+    // Each is inside of the one before.
+    while (true) lhs = switch (b.tree().get(lhs)) {
+        inline .expr_paren, .expr_attrs => |p| p.value,
+        else => break,
+    };
     switch (b.tree().tag(lhs)) {
         .expr_tuple, .expr_array, .expr_infer, .expr_struct, .expr_call => {},
         .expr_path => if (!try constructor(b, b.tree().as(.expr_path, lhs).path))
@@ -734,7 +738,7 @@ fn assignee(b: anytype, i: I) Error!P {
     const tr = b.tree();
     switch (tr.get(i)) {
         .expr_infer => return b.pushPat(i, .wild),
-        .expr_paren => |x| return assignee(b, x.value),
+        inline .expr_paren, .expr_attrs => |x| return assignee(b, x.value),
         .expr_path => |x| if (try constructor(b, x.path)) return b.pushPat(i, try b.unit(i, try b.named(x.path))),
         .expr_range => |x| if (x.start == .none and x.end == .none and x.kind != .closed) return b.pushPat(i, .rest),
         .expr_struct => |x| {

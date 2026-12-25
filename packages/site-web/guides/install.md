@@ -46,9 +46,9 @@ On macOS and Linux, try `blaze check`, `blaze run` and `blaze test` on a small p
 A build script that starts a tool such as cmake or perl can still fail on every system.
 
 For Rust projects, a successful `blaze check` can still miss a lint error. Blaze checks
-`overflowing_literals`, but does not enforce `unsafe_code`, `unused_variables` or `unused_must_use`,
-even with `deny` or `forbid` in source or in `[lints.rust]`. Keep a Rust toolchain check in CI
-if you rely on those rules.
+`overflowing_literals` for integers and `patterns_in_fns_without_body`, but does not enforce `unsafe_code`,
+`unused_variables` or `unused_must_use`, even with `deny` or `forbid` in source or in `[lints.rust]`.
+Keep a Rust toolchain check in CI if you rely on those rules.
 
 ## Windows
 

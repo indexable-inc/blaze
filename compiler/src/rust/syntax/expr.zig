@@ -33,12 +33,31 @@ pub fn condition(p: *P) E!I {
     return rhs(p, true, 0);
 }
 
-pub fn stmtExpr(p: *P) E!I {
-    return parse(p, false, 0, true);
+/// An expression that is a statement or the body of an arm, behind the attributes `leading`. As in rustc, of `#[x] a +
+/// b` they belong to `a` alone, so they are given back only if no operator follows.
+pub fn stmtExpr(p: *P, leading: t.List) E!struct { t.List, I } {
+    try p.enter();
+    defer p.leave();
+    const at = if (leading.len != 0) p.tree.token(p.tree.list(leading)[0]) else p.at();
+    const outer = try attrs(p, false);
+    const start = p.at();
+    const first = try prefix(p, false);
+    // Parentheses, indexing and prefix operators start the next statement.
+    if (withBlock(p, first) and p.tag() != .dot and p.tag() != .question) {
+        return .{ leading, try wrap(p, at, outer, first) };
+    }
+    const lhs = try wrap(p, at, outer, try postfix(p, start, first));
+    if (operator(p).prec == 0) return .{ leading, lhs };
+    return .{ .{}, try infix(p, at, try wrap(p, at, leading, lhs), false, 0) };
 }
 
 pub fn rhs(p: *P, r: bool, m: u8) E!I {
-    return parse(p, r, m, false);
+    try p.enter();
+    defer p.leave();
+    const at = p.at();
+    const outer = try attrs(p, false);
+    const start = p.at();
+    return infix(p, at, try wrap(p, at, outer, try postfix(p, start, try prefix(p, r))), r, m);
 }
 
 fn modes(p: *P) bool {
@@ -76,7 +95,7 @@ pub fn withBlock(p: *P, n: I) bool {
     };
 }
 
-const Op = struct { prec: u8 = 0, op: ?t.Binary = null };
+const Op = struct { prec: u8 = 0, op: ?t.Binary = null, is: bool = false };
 const ops = blk: {
     var a: [256]Op = @splat(.{});
     for ([_]Tag{
@@ -102,38 +121,31 @@ pub const bit_or_prec = ops[@backingInt(Tag.pipe)].prec;
 pub const comparison_prec = ops[@backingInt(Tag.eq_eq)].prec;
 const cast_prec = ops[@backingInt(Tag.kw_as)].prec;
 
-fn parse(p: *P, r: bool, m: u8, stmt: bool) E!I {
-    try p.enter();
-    defer p.leave();
-    const at = p.at();
-    const outer = try attrs(p, false);
-    const start = p.at();
-    var lhs = try prefix(p, r);
-    // Parentheses, indexing and prefix operators start the next statement.
-    if (stmt and withBlock(p, lhs) and p.tag() != .dot and p.tag() != .question) return wrap(p, at, outer, lhs);
-    lhs = try wrap(p, at, outer, try postfix(p, start, lhs));
+/// What the next token does between two operands. `prec` is 0 if it is no operator.
+fn operator(p: *P) Op {
+    if (p.tag() == .ident and p.word("is") and modes(p)) return .{ .prec = comparison_prec, .is = true };
+    return if (atDefault(p)) .{ .prec = default_prec } else ops[@backingInt(p.tag())];
+}
+
+/// The operators from `m` up behind `first`, which starts at `at`, and their right sides.
+fn infix(p: *P, at: t.Token, first: I, r: bool, m: u8) E!I {
+    var lhs = first;
     var last: u8 = 0;
     while (true) {
         if (p.tag() == .pipe and p.peek(1) == .gt and p.tokens.touchesNext(p.pos)) {
             return p.fail("use a method call instead of `|>`");
         }
-        const is_pattern = p.tag() == .ident and p.word("is") and modes(p);
-        const o: Op = if (is_pattern)
-            .{ .prec = comparison_prec }
-        else if (atDefault(p))
-            .{ .prec = default_prec }
-        else
-            ops[@backingInt(p.tag())];
+        const o = operator(p);
         if (o.prec == 0 or o.prec < m) return lhs;
         if (last == comparison_prec and o.prec == comparison_prec) {
-            if (is_pattern or p.tree.tag(lhs) == .expr_is) {
+            if (o.is or p.tree.tag(lhs) == .expr_is) {
                 return p.fail("use parentheses around a comparison before comparing again");
             }
             return p.fail("chained comparison");
         }
         last = o.prec;
         const tok = p.bump();
-        if (is_pattern) {
+        if (o.is) {
             if (p.tag() == .pipe) return p.fail("write alternatives in parentheses after `is`");
             const pat = try @import("patterns.zig").singleRestricted(p, r);
             if (p.tag() == .pipe) return p.fail("write alternatives in parentheses after `is`");

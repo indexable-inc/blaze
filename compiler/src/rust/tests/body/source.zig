@@ -153,6 +153,10 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(p:P)->fn(){move ||{let _=p;}} struct P;", .mismatched_types },
         .{ "fn f()-><P as A>::X { 5u8 } trait A { type X; } struct P; impl A for P {type X=u8;}", null },
         .{ "fn f(mut a:u8,mut b:u8)->u8 {(a,b)=(b,a); _=b; a}", null },
+        .{
+            "fn f(mut a:u8,mut b:u8)->u8 {#[allow(unused)] (a,b)=(b,a); #[allow(unused)] _=b; #[allow(unused)] a=b; a}",
+            null,
+        },
         .{ "fn f(mut a:u8,x:[u8;3])->u8 { [_,..,a]=x; a }", null },
         .{ "fn f(mut a:u8,p:P)->u8 { P { x:a,.. }=p; a } struct P{x:u8,y:bool}", null },
         .{ "fn f(mut a:u8,x:(bool,u8)) { (a,_)=x; }", .mismatched_types },

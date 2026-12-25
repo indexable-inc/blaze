@@ -1,6 +1,7 @@
 //! Language features and unstable attributes that a crate writes (E0658). The blaze edition has them all on.
 //! A compiler probe must not accept what the pinned compiler refuses, so an
 //! attribute or ABI that no table lists is unknown and never accepted. `Crate.gate` judges the predicates of a `cfg`.
+//! It also refuses, in every edition, a `cfg` that would remove an expression where one has to stand.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
@@ -8,9 +9,10 @@ const Token = @import("../syntax/tokens.zig").Tag;
 const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const stability = @import("stability.zig");
-const Crate = @import("crate.zig").Crate;
+const names = @import("crate.zig");
 const wordAt = @import("attrs.zig").wordAt;
 const known = @import("../symbols.zig").known;
+const Crate = names.Crate;
 const Str = []const u8;
 const ArrayList = std.ArrayList;
 const StaticStringMap = std.StaticStringMap;
@@ -23,8 +25,18 @@ const doc = "doc";
 const rustdoc_internals = "rustdoc_internals";
 const receiver_type = "receiver type";
 
-/// `feature` names the missing feature. Without one, `what` is not judged here.
-pub const Use = struct { place: defs.Place, what: Str, feature: bool };
+pub const Use = struct {
+    place: defs.Place,
+    what: Str,
+    kind: enum {
+        /// `what` names the missing feature.
+        feature,
+        /// rustc refuses it with every feature.
+        refused,
+        /// Nothing here knows what rustc says of it. Only a probe asks.
+        unjudged,
+    },
+};
 
 const Gate = struct { Str, Str };
 
@@ -175,12 +187,14 @@ const Walk = struct {
     }
 
     fn needs(w: Walk, token: tree.Token, feature: Str) !void {
-        if (!try w.enabled(token, feature)) try w.out.append(w.a, .{ .place = w.at, .what = feature, .feature = true });
+        if (!try w.enabled(token, feature)) {
+            try w.out.append(w.a, .{ .place = w.at, .what = feature, .kind = .feature });
+        }
     }
 
     fn unknown(w: Walk, what: Str) !void {
         if (!w.probing) return;
-        try w.out.append(w.a, .{ .place = w.at, .what = what, .feature = false });
+        try w.out.append(w.a, .{ .place = w.at, .what = what, .kind = .unjudged });
     }
 
     fn word(w: Walk, token: tree.Token) Str {
@@ -409,11 +423,33 @@ const Walk = struct {
                 if (w.probing) try w.tail(x);
             },
             .expr_attrs => |x| {
+                const stands = try w.free.find(w.a, w.c, w.at);
+                const removed = w.c.inactive.contains(w.at);
+                if (stands != .element and (removed or w.conditional(token, x.attrs))) {
+                    try w.out.append(w.a, .{
+                        .place = w.at,
+                        .what = "`#[cfg]` is only of the expression after it and cannot remove that: put `{ }` around the statement",
+                        .kind = .refused,
+                    });
+                    return;
+                }
+                if (removed) return;
                 try w.tracked(x.attrs, x.value);
-                if (!try w.free.has(w.a, w.c, w.at)) try w.needs(token, "stmt_expr_attributes");
+                if (stands == null) try w.needs(token, "stmt_expr_attributes");
             },
             else => {},
         }
+    }
+
+    /// Whether our own language has a `#[cfg]` here. Where one holds, Rust says that a feature is missing. Our language
+    /// has the feature, so it would show the mistake only on targets where none holds. One that a `#[cfg_attr]` gives
+    /// is not looked for.
+    fn conditional(w: Walk, token: tree.Token, attrs: tree.List) bool {
+        if (!w.c.view(w.at.buffer).tokens.editionAt(@backingInt(token)).isBlaze()) return false;
+        for (w.c.ast(w.at.buffer).list(attrs)) |n| {
+            if (wordAt(w.c, .{ .buffer = w.at.buffer, .node = n }) == known(cfg_word)) return true;
+        }
+        return false;
     }
 
     fn tail(w: Walk, x: @FieldType(tree.Node, "stmt_expr")) !void {
@@ -433,7 +469,7 @@ const Walk = struct {
     }
 };
 
-/// Refuses what the crate writes without its feature.
+/// Refuses what the crate writes without its feature, and what no feature allows.
 pub fn check(a: Allocator, c: *Crate) !void {
     return checkFrom(a, c, .{});
 }
@@ -444,8 +480,12 @@ pub fn checkFrom(a: Allocator, c: *Crate, from: From) !void {
     try scan(a, c, &out, false, from);
     for (out.items) |use| {
         const token = c.ast(use.place.buffer).token(use.place.node);
-        if (c.view(use.place.buffer).tokens.editionAt(@backingInt(token)).isBlaze()) continue;
-        try c.fault(use.place, .feature_gate, use.what);
+        switch (use.kind) {
+            .feature => if (!c.view(use.place.buffer).tokens.editionAt(@backingInt(token)).isBlaze())
+                try c.fault(use.place, .feature_gate, use.what),
+            .refused => try c.fault(use.place, .invalid_attribute, use.what),
+            .unjudged => unreachable,
+        }
     }
 }
 
@@ -501,7 +541,14 @@ fn scan(a: Allocator, c: *const Crate, out: *ArrayList(Use), probing: bool, from
         var dead = try std.DynamicBitSetUnmanaged.initEmpty(a, t.len());
         for (0..t.len()) |i| {
             const at: defs.Place = .{ .buffer = buffer, .node = @fromBackingInt(@as(u32, @intCast(i))) };
-            if (!c.active(at)) try bury(a, t, at.node, &dead);
+            // Not `active`, which also says so of the parentheses around it.
+            if (!c.inactive.contains(at)) continue;
+            // What `judge` says of a removed expression is about its place, so only what is in it is gone.
+            if (t.tag(at.node) == .expr_attrs) {
+                const x = t.as(.expr_attrs, at.node);
+                try bury(a, t, x.value, &dead);
+                for (t.list(x.attrs)) |n| try bury(a, t, n, &dead);
+            } else try bury(a, t, at.node, &dead);
         }
         var kept = before;
         for (out.items[before..]) |use| {
@@ -533,26 +580,30 @@ fn scan(a: Allocator, c: *const Crate, out: *ArrayList(Use), probing: bool, from
 /// the dot of a method call.
 const Free = struct {
     /// Those of a buffer that was asked about.
-    buffers: std.AutoHashMapUnmanaged(ids.Buffer, std.AutoHashMapUnmanaged(tree.Index, void)) = .empty,
+    buffers: std.AutoHashMapUnmanaged(ids.Buffer, std.AutoHashMapUnmanaged(tree.Index, Stands)) = .empty,
 
-    fn has(f: *Free, a: Allocator, c: *const Crate, from: defs.Place) !bool {
+    /// `#[cfg]` can remove an element or a statement, but not a receiver.
+    const Stands = enum { element, receiver };
+
+    /// Null: an expression has no attributes here.
+    fn find(f: *Free, a: Allocator, c: *const Crate, from: defs.Place) !?Stands {
         var at = from;
         while (true) {
             const t = c.ast(at.buffer);
-            if (t.tag(at.node) == .stmt_macro) return true;
+            if (t.tag(at.node) == .stmt_macro) return .element;
             const slot = try f.buffers.getOrPut(a, at.buffer);
             if (!slot.found_existing) {
                 slot.value_ptr.* = .empty;
                 try collect(a, c.ast(at.buffer), c.view(at.buffer).tokens.tags, slot.value_ptr);
             }
-            if (slot.value_ptr.contains(at.node)) return true;
+            if (slot.value_ptr.get(at.node)) |stands| return stands;
             // What a macro makes stands where its call does.
             const call = switch (c.sources()[@backingInt(at.buffer)].from) {
-                .file => return false,
+                .file => return null,
                 .call => |call| call,
             };
-            const made = c.output(call) orelse return false;
-            if (made.buffer != at.buffer or bare(t, c.view(at.buffer).tokens.tags, made.node) != at.node) return false;
+            const made = c.output(call) orelse return null;
+            if (made.buffer != at.buffer or t.bare(c.view(at.buffer).tokens.tags, made.node) != at.node) return null;
             at = call;
         }
     }
@@ -561,38 +612,29 @@ const Free = struct {
         a: Allocator,
         t: *const tree.Tree,
         tags: []const Token,
-        out: *std.AutoHashMapUnmanaged(tree.Index, void),
+        out: *std.AutoHashMapUnmanaged(tree.Index, Stands),
     ) !void {
         for (0..t.len()) |i| {
             const list: []const tree.Index = switch (t.get(@fromBackingInt(@as(u32, @intCast(i))))) {
                 .expr_call => |x| t.list(x.args),
                 .expr_method => |x| method: {
-                    try out.put(a, bare(t, tags, x.receiver), {});
+                    try out.put(a, t.bare(tags, x.receiver), .receiver);
                     break :method t.list(x.args);
                 },
                 inline .expr_tuple, .expr_array => |x| t.list(x.elems),
                 .stmt_expr => |x| {
-                    try out.put(a, bare(t, tags, x.value), {});
+                    try out.put(a, t.bare(tags, x.value), .element);
                     continue;
                 },
                 else => continue,
             };
             for (list) |n| {
-                const value = bare(t, tags, n);
+                const value = t.bare(tags, n);
                 if (t.tag(value) == .expr_attrs or t.tag(value) == .expr_macro or t.tag(value) == .expr_text) {
-                    try out.put(a, value, {});
+                    try out.put(a, value, .element);
                 }
             }
         }
-    }
-
-    /// What a macro was given is in parentheses that nobody wrote.
-    fn bare(t: *const tree.Tree, tags: []const Token, from: tree.Index) tree.Index {
-        var n = from;
-        while (n != .none and t.tag(n) == .expr_paren and tags[@backingInt(t.token(n))] == .open_none) {
-            n = t.as(.expr_paren, n).value;
-        }
-        return n;
     }
 };
 
@@ -608,6 +650,60 @@ fn bury(a: Allocator, t: *const tree.Tree, from: tree.Index, dead: *std.DynamicB
                 if (@TypeOf(field) == tree.Index) try stack.append(a, field);
                 if (@TypeOf(field) == tree.List) try stack.appendSlice(a, t.list(field));
             },
+        }
+    }
+}
+
+test "rust.names cfg removes elements and statements, and no other expression" {
+    const fixture = struct {
+        fn read(_: Allocator, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    const t = std.testing;
+    // How often rustc refuses to remove an expression, with the feature `stmt_expr_attributes`, and how often our own
+    // language refuses the same with `cfg(true)`.
+    for ([_]struct { Str, usize, usize }{
+        .{ "let _=(#[cfg(false)] 1,2); #[cfg(false)] 1; #[cfg(false)] 1", 0, 0 },
+        // Nobody asks for the features of what is removed.
+        .{
+            "let _=[#[cfg(false)] #[coverage(off)] 1,2]; g2(#[cfg(false)] #[coverage(off)] 1); m!(#[cfg(false)] #[coverage(off)] 1)",
+            0,
+            0,
+        },
+        .{ "let _=[m!(#[cfg(false)] 1)]; let _=v![#[cfg(false)] 1]; m!(#[cfg(false)] 1)", 0, 0 },
+        .{ "#[cfg(false)] {let _=(#[cfg(false)] 1);}", 0, 1 },
+        .{ "let mut a=1; #[cfg(false)] a=2;", 1, 1 },
+        .{ "let mut a=1; #[cfg(false)] a+=1; #[cfg(false)] a+1;", 2, 2 },
+        .{ "let _=#[cfg(false)] 1; let _=(#[cfg(false)] 1); let _=||#[cfg(false)] 1;", 3, 3 },
+        .{ "let _=m!(#[cfg(false)] 1u8); let _=m!(#[cfg(false)] 1u8).count_ones();", 2, 2 },
+        .{ "match 1{_=>#[cfg(false)] 1}; if #[cfg(false)] true {}", 2, 2 },
+    }) |case| {
+        for ([_]struct { ids.Edition, bool }{ .{ .rust2021, false }, .{ .blaze, false }, .{ .blaze, true } }) |run| {
+            const edition, const holds = run;
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            errdefer std.debug.print("{t} {} {s}\n", .{ edition, holds, case[0] });
+            const body = if (holds) try mem.replaceOwned(u8, a, case[0], "false", "true") else case[0];
+            const syms = try a.create(tt.Symbols);
+            try syms.init(a);
+            const text = try std.fmt.allocPrint(
+                a,
+                "#![feature(stmt_expr_attributes)] macro_rules! m{{($e:expr)=>{{$e}}}} macro_rules! v{{($($e:expr),*)=>{{[$($e),*]}}}} fn g2(){{}} fn g(){{{s}}}",
+                .{body},
+            );
+            var c = try names.build(a, .{
+                .symbols = syms,
+                .id = @fromBackingInt(0),
+                .name = "sample",
+                .file = text,
+                .read = fixture.read,
+                .edition = edition,
+            });
+            try check(a, &c);
+            for (c.faults()) |f| try t.expectEqual(defs.Code.invalid_attribute, f.code);
+            try t.expectEqual(if (holds) case[2] else case[1], c.faults().len);
         }
     }
 }

@@ -45,6 +45,10 @@ pub fn module(unit: Unit, inputs: Inputs, earlier: []const Digest) !Digest {
         const bits = unit.package.limit.bits;
         h.update(&.{ 'l', @truncate(bits), @intCast(bits >> 8) });
     }
+    // The levels of lints can stand in the manifest of the workspace, which is not among the sources, and
+    // `host/cache.zig` keeps a refusal by this id. A package from outside has none, and the id that it always had: see
+    // `scheme`.
+    if (unit.package.lints != .capped) h.update(&.{ 'a', unit.package.lints.code() });
     h.update(&.{ @intFromBool(unit.host), @intFromBool(unit.harness) });
     for (unit.cfgs) |v| {
         h.update("c");
@@ -275,6 +279,30 @@ test "rust.host 3377 3399 4500 nested host modules follow source and script edit
             if (i == 0) before = keys[1] else try t.expect(!mem.eql(u8, &before.?, &keys[1]));
             if (case.script) try t.expectError(error.MissingBuildScriptOutput, plan(a, t.io, &pair, &.{ null, null }));
         }
+    }
+}
+
+test "rust.host what a manifest says of a lint gives a build script another id" {
+    const lints = [_]@import("../package/model.zig").Lints{ .unsaid, .{ .ruled = .initFill(.allowed) } };
+    var ids: [lints.len]Digest = undefined;
+    for (lints, &ids, 0..) |given, *id, i| {
+        const script = Unit{
+            .package = .{ .dir = "a", .name = "a", .version = "1.0.0", .lints = given },
+            .target = .{ .kind = .build, .name = "a", .path = "build.rs" },
+            .root = "a/build.rs",
+            .crate_name = "a",
+            .edition = .rust2021,
+            .features = &.{},
+            .cfgs = &.{},
+            .env = &.{},
+            .run_env = &.{},
+            .dependencies = &.{},
+            .build_script = null,
+            .host = true,
+            .harness = false,
+        };
+        id.* = try module(script, .{ .sources = @splat(0) }, &.{});
+        for (ids[0..i]) |other| try std.testing.expect(!mem.eql(u8, &other, id));
     }
 }
 

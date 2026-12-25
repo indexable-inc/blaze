@@ -83,30 +83,25 @@ fn statement(p: *P, place: Place) E!I {
         } });
     }
     if (items.starts(p)) return items.item(p, outer);
-    const value = try expr.stmtExpr(p);
+    const leading, const value = try expr.stmtExpr(p, outer);
     const semi = !fragment and p.eat(.semi);
     if (!semi and !fragment and p.tag() != .r_brace and p.tag() != .eof and !expr.withBlock(p, value)) {
         return p.fail("expected semicolon after expression");
     }
     // `$e;` with a call captured as `$e:expr` is a statement call. A call without braces before the
     // end of a block gives an expression, `m!() }`, and not statements.
-    var called = value;
-    if (semi) {
-        while (p.tree.tag(called) == .expr_paren and p.tokens.tags[@backingInt(p.tree.token(called))] == .open_none) {
-            called = p.tree.as(.expr_paren, called).value;
-        }
-    }
+    const called = if (semi) p.tree.bare(p.tokens.tags, value) else value;
     if (p.tree.tag(called) == .expr_macro and
         (place == .fragment or semi or (place == .listed and p.tag() != .r_brace) or expr.withBlock(p, called)))
     {
         const call = p.tree.as(.expr_macro, called);
         return p.add(at, .{ .stmt_macro = .{
-            .attrs = outer,
+            .attrs = leading,
             .path = call.path,
             .open = call.open,
             .args = call.args,
             .semi = if (semi) .yes else .no,
         } });
     }
-    return p.add(at, .{ .stmt_expr = .{ .attrs = outer, .value = value, .semi = if (semi) .yes else .no } });
+    return p.add(at, .{ .stmt_expr = .{ .attrs = leading, .value = value, .semi = if (semi) .yes else .no } });
 }

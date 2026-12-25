@@ -865,7 +865,7 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     try @import("../gates.zig").uses(a, &c, &uses);
     // Their attributes are the compiler's own words, for which no crate needs a gate.
     for (uses.items) |use| {
-        if (use.feature) try std.testing.expect(use.place.buffer != b and use.place.buffer != failure);
+        if (use.kind == .feature) try std.testing.expect(use.place.buffer != b and use.place.buffer != failure);
     }
     const v = c.view(b);
     var count: usize = 0;
@@ -918,5 +918,5 @@ test "rust.builtin attributes write the allocator shim of a static that a macro 
     const b = c.expansion(c.builtins.attributes.allocator.?) orelse return error.MissingShim;
     var uses: ArrayList(@import("../gates.zig").Use) = .empty;
     try @import("../gates.zig").uses(a, &c, &uses);
-    for (uses.items) |use| if (use.feature) try std.testing.expect(use.place.buffer != b);
+    for (uses.items) |use| if (use.kind == .feature) try std.testing.expect(use.place.buffer != b);
 }

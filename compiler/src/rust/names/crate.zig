@@ -87,7 +87,7 @@ pub const Options = struct {
     unit: u32 = 0,
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
-    overflowing: @import("../package/model.zig").Overflowing = .wrong,
+    lints: @import("../package/model.zig").Lints = .unsaid,
     /// Unpacked from a registry's archive. A program can hold a package under test and the published copy of the same
     /// version, which a dev-dependency needs, and their types differ.
     published: bool = false,
@@ -161,6 +161,11 @@ pub const Case = struct { path: []const u8, how: []const u8, ignored: bool };
 /// The other two: what a header says beyond its words, which blaze-2027 always has.
 const meanings = [_][]const u8{ "staged_api", "generic_const_exprs", "blaze_implied_bounds", "blaze_anon_params" };
 
+/// Whether `C` is a crate with tokens. Those of small tests have none.
+pub fn hasTokens(comptime C: type) bool {
+    return @hasDecl(C, "view");
+}
+
 pub const Crate = struct {
     pub const unsaved = .{ "scratch", "work", "files", "reader", "raw", "splice" };
     /// Other crates point to it.
@@ -224,6 +229,8 @@ pub const Crate = struct {
     /// By file: what `line!()` and `column!()` in it gave.
     lines: Map(ids.Buffer, List(Line)) = .empty,
     inactive: defs.Inactive = .empty,
+    /// By literal: what the attributes around it, up to the item, say of one that its type cannot hold. See `lints.zig`.
+    numbers: Map(Place, @import("../package/model.zig").Ruling) = .empty,
     params: Map(Key, Def) = .empty,
     owners: defs.Places = .{},
     edges: []Def = &.{},
@@ -620,8 +627,9 @@ pub const Crate = struct {
                 inline .expr_attrs, .stmt_expr => |tag| at.node = written.as(tag, at.node).value,
                 // What a macro was given as `$e:expr` keeps its `#[cfg]`. Written parentheses hide it.
                 .expr_paren => {
-                    if (c.view(at.buffer).tokens.tags[@backingInt(written.token(at.node))] != .open_none) return true;
-                    at.node = written.as(.expr_paren, at.node).value;
+                    const given = written.bare(c.view(at.buffer).tokens.tags, at.node);
+                    if (given == at.node) return true;
+                    at.node = given;
                 },
                 else => return true,
             }
@@ -1285,6 +1293,7 @@ pub const Crate = struct {
         c.mates = .fromOwnedSlice(mates);
         try c.inactive.settle(c.a, c.options.again);
         c.outputs = try c.outputs.clone(c.a);
+        c.numbers = try c.numbers.clone(c.a);
         c.params = try c.params.clone(c.a);
         c.matchers = .empty;
         if (c.options.again) {
@@ -1679,6 +1688,12 @@ test "rust.names a feature that a crate writes needs its gate" {
         .{ "fn g(){let _=(#[allow(unused)] 1);}", "stmt_expr_attributes" },
         .{ "fn g(){let _=||#[allow(unused)] 1;}", "stmt_expr_attributes" },
         .{ "fn g()->u8{#[allow(unused)] 1}", null },
+        .{ "fn g(){#[allow(unused)] 1; #[allow(unused)] [1][0]; #[allow(unused)] {} -1;}", null },
+        .{ "fn g(){#[allow(unused)] 1+1;}", "stmt_expr_attributes" },
+        .{ "fn g(){#[allow(unused)] 1..2;}", "stmt_expr_attributes" },
+        .{ "fn g()->u8{#[allow(unused)] 1 as u8}", "stmt_expr_attributes" },
+        .{ "fn g(mut a:u8){#[allow(unused)] a=1;}", "stmt_expr_attributes" },
+        .{ "fn g(a:u8){#[cfg(false)] a;}", null },
         .{
             "fn f(x:u8)->u8{x} fn g(){f(#[allow(unused)] 1); let _=[#[allow(unused)] 1]; let _=(#[allow(unused)] 1,2);}",
             null,

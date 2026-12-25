@@ -22,6 +22,13 @@ pub const Table = struct {
         return t.path.len == 1 and eq(t.path[0], key);
     }
 
+    /// The rest of its path after `header`, or null if it does not begin with that.
+    pub fn below(t: Table, header: []const S) ?[]const S {
+        if (t.path.len < header.len) return null;
+        for (header, t.path[0..header.len]) |x, y| if (!eq(x, y)) return null;
+        return t.path[header.len..];
+    }
+
     pub fn field(t: Table, key: S) ?Field {
         for (t.fields) |f| if (eq(f.key, key)) return f;
         return null;

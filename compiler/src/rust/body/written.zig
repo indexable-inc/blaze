@@ -7,7 +7,7 @@ const hir = @import("hir.zig");
 pub fn known(comptime Q: type) bool {
     if (@typeInfo(Q) != .pointer or !@hasField(std.meta.Child(Q), "db")) return false;
     const Db = std.meta.Child(@FieldType(std.meta.Child(Q), "db"));
-    return @hasDecl(@FieldType(Db, "crates").Crate, "view");
+    return @import("../names/crate.zig").hasTokens(@FieldType(Db, "crates").Crate);
 }
 
 /// The edition in which the source at `o` was written. A macro of an older crate

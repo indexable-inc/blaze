@@ -4,6 +4,8 @@ const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
+const numbers = @import("../types/numbers.zig");
+const lints = @import("../names/lints.zig");
 const paths = @import("paths.zig");
 const params = @import("generics.zig");
 const Context = @import("context.zig").Context;
@@ -551,25 +553,12 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
     if (tag == .char_lit and expected != ty.Term.prim(.char)) return q.fail(d, mismatched_types);
     if (tag == .byte_lit and expected != ty.Term.prim(.u8)) return q.fail(d, mismatched_types);
     if (tag == .int_lit or scaled != null) {
-        const kind = q.types.get(expected);
-        if (kind != .prim) return q.fail(d, "unresolved integer constant type");
-        const width: u8 = switch (kind.prim) {
-            .u8, .i8 => 8,
-            .u16, .i16 => 16,
-            .u32, .i32 => 32,
-            .u64, .i64 => 64,
-            .u128, .i128 => 128,
-            .usize, .isize => 0,
-            else => return q.fail(d, mismatched_types),
-        };
-        const signed = @tagName(kind.prim)[0] == 'i';
-        if (negative and !signed) return q.fail(d, "E0600");
-        if (width != 0) {
-            const mask = @as(u128, math.maxInt(u128)) >> @as(u7, @intCast(128 - width));
-            const max = if (signed) (mask >> 1) + @as(u128, @intFromBool(negative)) else mask;
-            if (value > max) return q.fail(d, "overflowing integer constant");
-        }
-        if (negative) value = 0 -% value;
+        if (q.types.tag(expected) != .prim) return q.fail(d, "unresolved integer constant type");
+        const kind = numbers.integer(q.types, expected) orelse return q.fail(d, mismatched_types);
+        if (negative and !kind.signed) return q.fail(d, "E0600");
+        if (!kind.fits(value, negative) and !lints.wraps(q, d, .{ .buffer = q.bufferOf(d), .node = n }))
+            return q.fail(d, "overflowing integer constant");
+        value = kind.stored(value, negative);
     } else if (negative) return q.fail(d, "E0600");
     return q.types.make(.{ .ct_int = .{
         .ty = expected,

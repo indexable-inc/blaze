@@ -160,6 +160,34 @@ fn compilerAbi(triple: Str) [16]u8 {
     return std.fmt.bytesToHex(id, .lower);
 }
 
+test "rust.front what a manifest says of a lint is part of a crate's key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lints = [_]@import("package/model.zig").Lints{ .unsaid, .{ .ruled = .initFill(.allowed) } };
+    var keys: [lints.len]Key = undefined;
+    for (lints, &keys, 0..) |given, *key, i| {
+        const unit: Unit = .{
+            .package = .{ .name = "a", .version = "1.0.0", .lints = given },
+            .target = .{ .kind = .lib, .name = "a", .path = "lib.rs" },
+            .crate_name = "a",
+            .root = "lib.rs",
+            .edition = .rust2021,
+            .features = &.{},
+            .cfgs = &.{},
+            .env = &.{},
+            .run_env = &.{},
+            .dependencies = &.{},
+            .build_script = null,
+            .host = false,
+            .harness = false,
+        };
+        const plan = try Plan.init(a, &.{unit}, &.{0});
+        key.* = (try plan.keys(a))[0];
+        for (keys[0..i]) |other| try std.testing.expect(!mem.eql(u8, &other, key));
+    }
+}
+
 test "rust.front compiler ABI is constant, reserved and part of reuse" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -520,8 +548,7 @@ pub const Plan = struct {
                 put.text(&h, s);
             }
             put.number(&h, u.package.limit.bits);
-            // A manifest edit alone can make a previously accepted literal an error.
-            put.number(&h, @backingInt(u.package.overflowLevel()));
+            put.number(&h, u.package.lints.code());
             // What a crate may name decides whether it has a fault.
             put.text(&h, u.package.workspace orelse "");
             if (u.primary) {
@@ -812,7 +839,7 @@ pub const Plan = struct {
             .proc_macro_target = u.target.kind == .proc_macro,
             .harness = u.harness,
             .published = u.package.checksum != null,
-            .overflowing = u.package.overflowLevel(),
+            .lints = u.package.lints,
         };
     }
 };

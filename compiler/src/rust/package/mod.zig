@@ -32,6 +32,7 @@ const fmt = std.fmt;
 const fs = std.fs;
 const heap = std.heap;
 const mem = std.mem;
+const meta = std.meta;
 
 test {
     _ = fetch;
@@ -125,8 +126,7 @@ pub const Cache = struct {
         while (roots.next()) |root| {
             if (!ws.within(root.*, dir)) continue;
             if (c.git_sources.get(dir)) |p| return p;
-            var p = try ws.singleBelow(c.a, c.io, dir, root.*);
-            p.overflowing = .capped;
+            const p = try ws.singleBelow(c.a, c.io, dir, root.*);
             try no_script.check(c, p.dir, p.edition, p.targets);
             try c.git_sources.put(c.a, p.dir, p);
             return p;
@@ -599,6 +599,10 @@ test "rust.package a published crate ignores its author's paths" {
     );
     const units = try plan(a, &c, try fs.path.join(a, &.{ src_dir, "outer-1.0.0" }), .own);
     try t.expectEqual(3, units.len);
+    // Its author, who checks it, hears of its own lints.
+    for (units, [_]meta.Tag(m.Lints){ .capped, .capped, .ruled }) |unit, lints| {
+        try t.expectEqual(lints, meta.activeTag(unit.package.lints));
+    }
     var scratch = heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();
     const saved = try snapshot(scratch.allocator(), &c, units[2].package.dir, .own);
@@ -716,6 +720,9 @@ test "rust.package locked git plans a nested proc macro from the pinned tree" {
     // Its sources name files of its own repository and none of ours.
     const checkout = try tmp.dir.realPathFileAlloc(t.io, root, a);
     for (units, [_]S{ checkout, checkout, app }) |unit, dir| try t.expectEqualStrings(dir, unit.package.workspace.?);
+    for (units, [_]meta.Tag(m.Lints){ .capped, .capped, .ruled }) |unit, lints| {
+        try t.expectEqual(lints, meta.activeTag(unit.package.lints));
+    }
 }
 
 test "rust.package locked git rejects checkout escapes before probing targets and workspaces" {
