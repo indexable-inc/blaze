@@ -25,15 +25,32 @@ fn stride(speed:f64) -> f64 {
     (0.62+0.60*speed).min(0.32+0.95*speed).min(1.94)
 }
 
+const TREAD_ROOM:f64 = 0.27;
+
+// A shoulder can lean over the stringer. The boots need a common
+// centre inside it, otherwise both heels clamp to the same edge.
+fn stance(rig:Rig, lane:Option<f64>) -> Vec3 {
+    let Some(y) = lane else { return rig.origin; };
+    if crate::walk::tread(rig.origin.x,y).is_none() { return rig.origin; }
+    let room = (TREAD_ROOM-0.12*rig.size).max(0.0);
+    Vec3::new(rig.origin.x,y+(rig.origin.y-y).clamp(-room,room),rig.origin.z)
+}
+
 // The pelvis turns with the body, even when the route has already
 // reversed. Leave a boot radius on either side and retain knee flexion.
 // Project horizontally so the caller can sample the actual tread again.
 fn bound(at:Vec3, rig:Rig, q:Sailor, side:f64) -> Vec3 {
+    let lane = q.path.next().filter(|leg|leg.mode==1).map(|_|crate::deck::node(q.path.n)[1]);
+    fit(at,rig,q,side,stance(rig,lane))
+}
+
+fn fit(at:Vec3, rig:Rig, q:Sailor, side:f64, center:Vec3) -> Vec3 {
     let (s,c) = math::sin_cos(q.path.facing);
-    let d = at-rig.origin;
+    let d = at-center;
     let x = c*d.x+s*d.y;
     let y = side*(c*d.y-s*d.x);
-    let width = y.clamp(0.075*rig.size,0.235*rig.size);
+    let inner = if center==rig.origin { 0.075 } else { 0.11 };
+    let width = y.clamp(inner*rig.size,0.235*rig.size);
     let reach = 0.445*q.body.proportions.legs.min(1.0)*rig.size;
     let along = math::sqrt((reach*reach-width*width).max(0.0));
     let dx = x.clamp(-along,along)-x;
@@ -47,7 +64,7 @@ fn landing(at:Vec3, lane:Option<f64>) -> Vec3 {
     // on the deck must stay still when the body enters the stair lane.
     let y = lane.unwrap_or(at.y);
     let step = crate::walk::tread(at.x,y);
-    let across = if step.is_some() { y+(at.y-y).clamp(-0.27,0.27) } else { at.y };
+    let across = if step.is_some() { y+(at.y-y).clamp(-TREAD_ROOM,TREAD_ROOM) } else { at.y };
     let height = step.or_else(||crate::planks::height(at.x,at.y));
     // At a gap between surfaces the path still supplies a support level.
     let z = height.filter(|z|(*z-at.z).abs()<0.7).unwrap_or(at.z-0.08);
@@ -109,12 +126,20 @@ fn swing(start:Vec3, end:Vec3, u:f64, height:f64, stair:bool) -> Vec3 {
 fn adjacent(at:Vec3, support:Option<Vec3>, lane:Option<f64>) -> Vec3 {
     let Some(y) = lane else { return at; };
     let Some(other) = support else { return at; };
-    let pitch = crate::walk::stairs(other.x).pitch;
+    let stairs = crate::walk::stairs(other.x);
+    let pitch = stairs.pitch;
     if (at.z-other.z).abs()<=pitch.z.abs()+0.04 { return at; }
     let dx = pitch.x.abs();
     let x = other.x+(at.x-other.x).clamp(-dx,dx);
     let next = landing(Vec3::new(x,at.y,other.z),Some(y));
-    if (next.z-other.z).abs()<=pitch.z.abs()+0.04 { next }
+    if (next.z-other.z).abs()<=pitch.z.abs()+0.04 && next.z!=other.z { return next; }
+    // The sill covers the centre of the highest plank. Aim at the
+    // exposed nose rather than keeping both boots on the sill.
+    let row = math::floor((other.z-stairs.first.z)/pitch.z+0.5);
+    let i = (row+(at.z-other.z).signum()).clamp(0.0,(crate::walk::STEPS-1) as f64);
+    let nose = stairs.first.x+i*pitch.x-pitch.x.signum()*stairs.half.x.abs()*0.5;
+    let tread = landing(Vec3::new(nose,at.y,other.z),Some(y));
+    if (tread.z-other.z).abs()<=pitch.z.abs()+0.04 { tread }
     else { Vec3::new(other.x,at.y,other.z) }
 }
 
@@ -163,6 +188,7 @@ impl Gait {
             Vec3::new(delta.x,delta.y,0.0).normalized().unwrap_or(forward)
         } else { forward };
         let lane = if stair { Some(crate::deck::node(q.path.n)[1]) } else { None };
+        let center = stance(rig,lane);
         let ground = |at:Vec3| over_coils(landing(at,lane),rig,0.0);
         // A lateral crowd correction is not a new cruising velocity.
         // Aim along the stride and reserve the rest for a short side step.
@@ -176,11 +202,11 @@ impl Gait {
         // A planted boot has a little more room to roll than a landing
         // target. Do not take another step just because the pelvis yawed.
         let secure = |p:Vec3,side:f64| {
-            let d = p-rig.origin;
+            let d = p-center;
             let y = side*d.dot(left);
             let x = d.dot(forward);
             let reach = 0.45*rig.size*q.body.proportions.legs.min(1.0);
-            let inner = if x.abs()>0.22*rig.size { 0.03 } else { 0.065 };
+            let inner = if center!=rig.origin { 0.09 } else if x.abs()>0.22*rig.size { 0.03 } else { 0.065 };
             y>=inner*rig.size && y<=0.27*rig.size && x*x+y*y<=reach*reach
         };
         // On a pivot the root may be stationary. Start a recovery swing
@@ -213,7 +239,7 @@ impl Gait {
             let offset = width+pose.footing.landing(side,left);
             let aim = |ahead:f64| {
                 let by = side*(side*lateral*ahead).clamp(-0.05*rig.size,0.10*rig.size);
-                rig.origin+offset+(travel*ahead+left*by)*moving
+                center+offset+(travel*ahead+left*by)*moving
             };
             let supporting = supports[i].is_some();
             let other = supports[1-i];
@@ -247,9 +273,13 @@ impl Gait {
             };
             // A late shove can invalidate even a committed landing.
             // Do not leave an unreachable anchor in the following step.
-            let limited = bound(at,rig,q,side);
+            // A boot still on the landing belongs to the deck until it
+            // lifts. The leading foot may already be on the stringer.
+            let deck = lane.is_some_and(|y|crate::walk::tread(at.x,y).is_none());
+            let base = if deck { rig.origin } else { center };
+            let limited = fit(at,rig,q,side,base);
             let planted = supporting && self.planted[i].is_some();
-            let keep = planted && (secure(at,side) || stair && (at-limited).length()<0.055);
+            let keep = planted && (secure(at,side) || stair && base==rig.origin && (at-limited).length()<0.055);
             let mut foot = if limited==at || keep { at } else {
                 let support = adjacent(ground(Vec3::new(limited.x,limited.y,rig.origin.z)),other,lane);
                 if self.planted[i].is_some() {
@@ -278,7 +308,7 @@ impl Gait {
                 if span>limit {
                     self.planted[i] = None;
                     let to = from+d*(limit/span);
-                    foot = bound(to,rig,q,side);
+                    foot = fit(to,rig,q,side,center);
                 }
             }
             pose.frame.feet[i] = rig.local_offset(foot-rig.origin);
@@ -424,6 +454,35 @@ mod tests {
                 pose.advance(q,2,0.0,1.0/60.0,rig);
                 let foot = rig.origin+rig.direction(pose.frame.feet[0])*rig.size;
                 assert!((foot-anchor).length()<1e-7,"{start} step {tick} at {foot:?} expected {anchor:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_boot_centres_fit_on_a_tread_when_the_shoulders_pass() {
+        for start in 245..253 {
+            let mut q = walking();
+            q.path.n = start;
+            let end = if start%2==1 { start+1 } else { start-1 };
+            q.path.legs[0] = crate::deck::Leg { n:end,mode:1,spot:None };
+            let [x,y,_] = crate::deck::node(start);
+            let stair = crate::walk::stairs(x);
+            let p = stair.first+stair.pitch*3.0;
+            q.path.at = [p.x,y,p.z];
+            q.path.facing = if crate::deck::node(end)[0]>x { 0.0 } else { core::f64::consts::PI };
+            q.path.target = q.path.facing;
+            q.path.speed = 0.0;
+            for shift in [-0.32,0.32] {
+                q.offset[1] = shift;
+                let mut pose = Pose::default();
+                let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+                pose.advance(q,2,0.0,1.0/30.0,rig);
+                let [a,b] = pose.frame.feet;
+                assert!(a.y-b.y>0.18);
+                for foot in [a,b] {
+                    let at = rig.origin+rig.direction(foot)*rig.size;
+                    assert!((at.y-y).abs()<=crate::pose::gait::TREAD_ROOM+1e-7);
+                }
             }
         }
     }
