@@ -92,7 +92,7 @@ fn solve(p:crate::Proportions, sh:Vec3, front:Vec3, sign:f64, head:Vec3, target:
     // 14 to 145 degrees of flexion. Leave a little bend even at full
     // extension so the elbow cannot invert when the grip moves away.
     if p.arms<=0.0 { return (world(shoulder),world(shoulder)); }
-    let mut reach = (palm-shoulder).length().clamp(0.194*p.arms,0.633*p.arms);
+    let mut reach = (palm-shoulder).length().clamp(0.194*p.arms,p.reach());
     let upper = 0.305*p.arms;
     let lower = 0.333*p.arms;
     let make = |r:f64| Hinge::new(shoulder,palm,upper,lower,r);

@@ -1,10 +1,69 @@
-//! Read the same capsule instances as placeMan. Every loaded fall must
-//! miss both its own sailor and the rest of the watch in ship space.
+//! Read the same capsule instances as placeMan. Check the solved body
+//! and its equipment in ship space after the watch moves.
 use crate::{Formation,Watch,body::Limb,deck};
 use math::Vec3;
 
 fn start(p:Limb) -> Vec3 { Vec3::new(p[0] as f64,p[1] as f64,p[2] as f64) }
 fn end(p:Limb) -> Vec3 { Vec3::new(p[4] as f64,p[5] as f64,p[6] as f64) }
+
+// The change of watch sent sailors into a split while turning, then
+// put both boots on the same stair. Measure after leg IK and deck tilt.
+test boots_stay_apart_and_within_stride_through_turns_and_stairs {
+    let mut crew = Watch::default();
+    let mut frame = Formation::default();
+    let mut fire = crate::fire::Fire::default();
+    let mut previous = [None;40];
+    let mut stairs = false;
+    let mut turn = false;
+    let mut supports = 0;
+    let dt = 1.0/30.0;
+    for tick in 0..400 {
+        let (wind,gale) = if tick<75 { (18.0,0.606414) } else { (32.0,1.0) };
+        crew.step(dt,if tick<40 {24} else {40},wind,gale,0.0,0.0);
+        fire.advance(mut crew,0.7,dt);
+        frame.update(crew,dt,0.0,[0.0,-0.17,0.985],1.0);
+        for (id,(q,last)) in crew.hands.iter().zip(previous.iter_mut()).enumerate() {
+            let before = last.take();
+            let Some(station) = frame.station(id) else { continue; };
+            let Some(leg) = q.path.next() else { continue; };
+            if leg.mode>1 { continue; }
+            stairs |= leg.mode==1;
+            let parts = frame.instances.get(station.first..station.end).unwrap();
+            let mut boots = parts.iter().filter(|p|p[15]== -7.0);
+            let a = *boots.next().unwrap();
+            let b = *boots.next().unwrap();
+            let anchors = frame.poses.get(id).unwrap().gait.planted;
+            let heels = [start(a),start(b)];
+            *last = Some((q.path.facing,anchors,heels));
+            if let Some((angle,old,from)) = before {
+                turn |= math::cos(q.path.facing-angle)<0.998;
+                for i in 0..2 {
+                    // The toe can lift while the heel is still supporting
+                    // the body. Compare only consecutive identical plants.
+                    if anchors[i].is_none() || anchors[i]!=old[i] { continue; }
+                    let d = heels[i]-from[i];
+                    let drift = math::Vec2::new(d.x,d.y).length();
+                    assert!(drift<=0.01,"tick {tick}, sailor {id}, foot {i}, heel moved {drift} m");
+                    supports += 1;
+                }
+            }
+            let delta = start(a)-start(b);
+            let span = math::Vec2::new(delta.x,delta.y).length();
+            let (s,c) = math::sin_cos(q.path.facing);
+            let width = c*delta.y-s*delta.x;
+            // Limit horizontal heel span to 55% of the wearer's height.
+            // An elevated foot still has to stay on its own side.
+            assert!(span<=0.55*q.body.height && width>0.0,
+                "tick {tick}, sailor {id}, mode {}, span {span}, width {width}, height {}",leg.mode,q.body.height);
+            let (u,v,p,r) = math::closest_points_segment_segment(start(a),end(a),start(b),end(b));
+            // Inscribed radii of the flattened boots at closest approach.
+            let radius = |part:Limb,t:f64| (part[3] as f64+(part[7]-part[3]) as f64*t)*part[11].min(1.0) as f64;
+            let gap = (p-r).length()-radius(a,u)-radius(b,v);
+            assert!(gap>=0.0,"tick {tick}, sailor {id}, mode {}, boot gap {gap} at {p:?}, {r:?}",leg.mode);
+        }
+    }
+    assert!(stairs && turn && supports>0,"stairs {stairs}, turning {turn}, plants {supports}");
+}
 
 #[test]
 fn startled_walkers_keep_their_heads_apart_before_their_feet_meet() {

@@ -1,0 +1,97 @@
+//! Print in metres on the sheet. A line's projected width determines its
+//! coverage in the main view, water reflection and lower resolution bounce.
+pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    let p = page_ship::cabin::navigation::ROSE;
+    let r = page_ship::cabin::navigation::RADIUS;
+    writeln!(out,"const cardCentre = vec2f({},{});",p.x,p.y)?;
+    writeln!(out,"const cardRadius: f32 = {r};")?;
+    out.write_str(SOURCE)
+}
+
+const SOURCE: &str = r#"
+// Box-filtered ink strokes, in the same units as their endpoints.
+fn inkLine(p: vec2f, a: vec2f, b: vec2f, width: f32, px: f32) -> f32 {
+    let ab = b-a;
+    let t = saturate(dot(p-a,ab)/dot(ab,ab));
+    return stripe(length(p-a-t*ab),width,px);
+}
+
+// Small slanted lead-line soundings. The two loops of an eight form
+// the bowls of six and nine. Thin out before individual strokes alias.
+fn sounding(p: vec2f, value: i32, px: f32) -> f32 {
+    let q = vec2f(p.x-.14*p.y,p.y);
+    let upper = stripe(length(q-vec2f(0.,.235))-.235,.054,px);
+    let lower = stripe(length(q+vec2f(0.,.235))-.235,.054,px);
+    if value==8 { return max(upper,lower); }
+    if value==6 || value==9 {
+        let v = select(-q,q,value==6);
+        let stem = inkLine(v,vec2f(-.235,-.21),vec2f(-.147,.264),.055,px);
+        let hook = inkLine(v,vec2f(-.147,.264),vec2f(.19,.464),.055,px);
+        return max(select(upper,lower,value==6),max(hook,stem));
+    }
+    let stem = inkLine(q,vec2f(.12,.44),vec2f(.12,-.46),.055,px);
+    let bar = inkLine(q,vec2f(-.29,-.12),vec2f(.26,-.12),.054,px);
+    return max(bar,max(stem,inkLine(q,vec2f(-.29,-.12),vec2f(.12,.44),.054,px)));
+}
+
+fn chartInk(p: vec3f, paper: vec3f, px: f32) -> vec3f {
+    let center = .5*(sheetLo.xy+sheetHi.xy);
+    let q = vec2f(p.y-center.y,center.x-p.x);
+    let margin = min(p.xy-sheetLo.xy,sheetHi.xy-p.xy);
+    let edge = min(margin.x,margin.y);
+    let inner = smoothstep(.039-px,.039+px,edge);
+    let water = p.z<sheetHi.z+.001;
+    let grain = val(q*vec2f(29.,66.));
+    let age = val(q*7.+.15*grain);
+    let crease = max(repeating_stripe(q.x/.43,.006,px/.43),repeating_stripe(q.y/.29,.009,px/.29));
+    var pigment = paper*(.80+.16*age+.15*grain-.11*crease);
+    if water {
+        pigment *= mix(vec3f(.96,.91,.77),vec3f(.73,.92,1.06),inner);
+    }
+    let border = stripe(edge-.022,.002,px)+stripe(edge-.038,.0014,px);
+    let along = select(q.x,q.y,margin.y<margin.x);
+    let scale = repeating_stripe(along*10.,.25,px*10.)*stripe(edge-.03,.0065,px);
+    var ink = max(border,scale);
+    let grid = max(repeating_stripe(q.x*5.,.0045,px*5.),repeating_stripe(q.y*5.,.0045,px*5.));
+    ink = max(ink,.4*grid*inner);
+
+    let d = p.xy-cardCentre;
+    let r = max(length(d),.0001);
+    let turn = atan2(d.y,d.x+1e-7)/6.2831853;
+    let cycle = px/(6.2831853*r);
+    let rays = repeating_stripe(turn*16.,.0021/r,cycle*16.);
+    ink = max(ink,.34*inner*rays*smoothstep(cardRadius,.24,r));
+    if r<cardRadius+.06 {
+        let rings = stripe(r-cardRadius,.0015,px)+stripe(r-cardRadius-.033,.002,px);
+        let fine = repeating_stripe(turn*96.,.071,cycle*96.)*stripe(r-cardRadius-.026,.006,px);
+        let major = repeating_stripe(turn*32.,.047,cycle*32.)*stripe(r-cardRadius-.017,.016,px);
+        ink = max(ink,max(rings,max(major,fine)));
+    }
+
+    if !water {
+        // Short engraved hatching on land. Leave the shoal wash clear.
+        let hatch = repeating_stripe(49.*q.y-14.*q.x+age,.072,px*51.);
+        ink = max(ink,.38*hatch*smoothstep(.45,.72,age)*select(0.,1.,paper.r>paper.g));
+    } else if r>.25 && edge>.052 && px<.009 {
+        let cell = floor(q*vec2f(7.,8.));
+        let seed = rnd(cell);
+        let offset = vec2f(seed,rnd(cell+23.))*.42+.29;
+        let glyph = (fract(q*vec2f(7.,8.))-offset)*vec2f(1./7.,1./8.);
+        if seed>.32 && max(abs(glyph.x),abs(glyph.y))<.018 {
+            let depth = select(select(4,6,q.x > -.21),select(8,9,seed>.68),q.x>.08);
+            let mark = sounding(glyph/.021,depth,px/.021);
+            ink = max(ink,.82*mark*(1.-smoothstep(.003,.009,px)));
+        }
+    }
+    return mix(pigment,vec3f(.029,.030,.024),saturate(ink));
+}
+"#;
+
+#[test]
+fn the_outer_graduations_lie_inside_the_chart_border() {
+    let p = page_ship::cabin::navigation::ROSE;
+    let paper = page_ship::cabin::navigation::CHART;
+    let gap = page_ship::cabin::navigation::RADIUS+0.033+0.04;
+    assert!(p.x-gap>paper.lo.x && p.x+gap<paper.hi.x);
+    assert!(p.y-gap>paper.lo.y && p.y+gap<paper.hi.y);
+}
