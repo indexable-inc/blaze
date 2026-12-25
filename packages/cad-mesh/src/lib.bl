@@ -87,6 +87,7 @@ fn slot<T>(column: &mut [T], index: usize) -> Result<&mut T, AllocFailure> {
 }
 
 pub mod bake;
+pub mod bolt_circle;
 pub mod cache;
 pub mod canon;
 pub mod check;
