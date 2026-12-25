@@ -1,6 +1,6 @@
 //! Texts searched and checked, and values written as bytes and read again.
 use crate::data::{Batch, SEED, WORDS, fold, mix};
-use std::fmt::Write;
+use text::Writes;
 
 /// How often each word occurs and where, for the first eight and for all.
 pub fn find_words(text: [u8]) -> u64 {
@@ -32,10 +32,10 @@ pub fn check_utf8(text: [u8]) -> u64 {
 
 /// The shortest text of each number, read again.
 pub fn floats_there_and_back(numbers: [f64]) -> u64 {
-    let mut text = String::with_capacity(64);
+    let mut text = own::String::with_capacity_in(64, own::Heap::process().shared());
     numbers.iter().fold(SEED, |sum, number| {
         text.clear();
-        let again: Option<f64> = write!(text, "{number}").ok().and_then(|()| text.parse().ok());
+        let again = text.float(*number).as_str().parse::<f64>();
         fold(sum, again.unwrap_or(0.0).to_bits())
     })
 }
