@@ -31,7 +31,7 @@ impl crate::Voyage {
             let gust = 1.0+0.08*sin(self.seconds*1.68-x*0.15+z*0.34);
             let wind = self.wind*gust;
             let dx = c*wind-self.speed+z*self.pitch.v;
-            let dy = s*wind-x*self.rate+z*self.roll.v;
+            let dy = s*wind-self.leeway-x*self.rate+z*self.roll.v;
             let normal = (fore*dx+side*dy).max(0.0);
             let across = fore*dy-side*dx;
             // Pressure scales with the square of normal air speed. Sheet

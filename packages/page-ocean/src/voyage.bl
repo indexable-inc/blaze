@@ -30,19 +30,21 @@ fn sail(speed: f64, wind: f64, area: f64, dt: f64) -> f64 {
     surge(speed,forces(speed,0.0,0.0,wind,area).0,0.0,dt)
 }
 
-// Fit a water plane to the ten symmetric hull sites in water.bl. Their
-// squared longitudinal and transverse lever arms sum to 808 and 172 m².
-// The eleventh site is at the stem and measures spray contact separately.
+// Both the GPU sampler and the buoyancy fit take their sites from here.
+const SITES: [[f64;2];10] = [
+    [15.0,0.0],[9.0,0.0],[-15.0,0.0],[-9.0,0.0],[0.0,6.0],
+    [7.0,5.0],[-7.0,5.0],[0.0,-6.0],[7.0,-5.0],[-7.0,-5.0],
+];
+
 #[derive(Default)]
 type Waterline(lift: f64, pitch: f64, roll: f64, bow: f64)
 
 fn waterline(h: [f32; 11]) -> Waterline {
-    let x = 15.0*(h[0]-h[2]) + 9.0*(h[1]-h[3]) + 7.0*(h[5]-h[6]+h[8]-h[9]);
-    let y = 6.0*(h[4]-h[7]) + 5.0*(h[5]-h[8]+h[6]-h[9]);
-    let mut sum = 0.0;
-    for i in 0..10 { sum += h[i] as f64; }
-    Waterline(lift: sum/10.0, pitch: atan2(x as f64,808.0),
-        roll: atan2(y as f64,172.0), bow: h[10] as f64)
+    let mut readings = [0.0;10];
+    for i in 0..10 { readings[i] = h[i] as f64; }
+    let Some(patch) = ocean::surface(SITES,readings) else { return Waterline::default(); };
+    Waterline(lift:patch.height,pitch:atan2(patch.slope[0],1.0),
+        roll:atan2(patch.slope[1],1.0),bow:h[10] as f64)
 }
 
 #[derive(Default)]
@@ -62,6 +64,22 @@ type Voyage(
 
 impl Voyage {
     pub fn gale(self) -> f64 { crate::storm::ramp(6.0,27.0,self.wind) }
+
+    /// Levels for the original wind and surf recordings in the page mixer.
+    /// Air moves relative to the deck. Water grows louder during a turn
+    /// and as the bow meets a rising wave.
+    pub fn levels(self) -> [f64;2] {
+        let (s,c) = math::sin_cos(-2.35-COURSE-self.heading);
+        let air = self.wind*c-self.speed;
+        let side = self.wind*s-self.leeway;
+        let breeze = crate::storm::ramp(2.0,26.0,sqrt(air*air+side*side));
+        let wind = 0.26+0.6*breeze+0.14*self.side_load.abs();
+        let wash = (self.speed/8.0).clamp(0.0,1.0);
+        let turn = (self.rate.abs()*3.0).min(1.0);
+        let slap = (self.bow_impact()/6.0).min(1.0);
+        let surf = 0.18+0.30*self.gale()+0.25*wash+0.09*turn+0.18*slap;
+        [wind.min(1.0),surf.min(1.0)]
+    }
 
     pub fn next_effect(mut self) -> Option<(u32,f64,f64,f64,f64)> {
         self.splash.take().map(|level| (8,level,-0.2,0.0,0.0))

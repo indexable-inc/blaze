@@ -259,9 +259,9 @@ pub extern "C" fn ambience(id: usize, t: f64, top: f64, h: f64, window: f64) {
         let near = (1.5-2.0*d).clamp(0.0,1.0);
         match id {
             1 => {
-                let gale = s.voyage.gale();
-                s.fx.bed(16,gate*(0.35+gale*0.65),0.0);
-                s.fx.bed(17,gate*(0.4+gale*0.6),0.0);
+                let [wind,surf] = s.voyage.levels();
+                s.fx.bed(16,gate*wind,0.0);
+                s.fx.bed(17,gate*surf,0.0);
             }
             6 => if s.sheet != 0 {
                 let dt = (t-s.fx.time).clamp(0.0,0.034);

@@ -74,7 +74,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let pose = ship.pose;
     let gale = ship.gale();
     let seconds = if mask & 4 == 0 { dt } else { 0.0 };
-    let mut turn = ((steer-ship.heading).abs()+ship.rate.abs()*0.6)
+    let mut turn = ship.turn_demand(steer)
         .max(ship.watch.turn*math::exp(-seconds/5.0));
     if turn < 0.05 { turn = 0.0; }
     if !repeated || ship.watch.n != crew as usize || ship.watch.wind != wind {
@@ -84,9 +84,8 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let roll = ship.roll.x;
     let (sp,cp) = math::sin_cos(pitch);
     let (sr,cr) = math::sin_cos(roll);
-    let wheel = (steer-ship.heading)*2.6+ship.rate*2.0-sin((ship.seconds+46.3)*0.7)*0.12*(1.0+gale);
-    ship.wheel += (wheel-ship.wheel)*physics::response(5.0,seconds);
-    ship.deck.actors.update(ship.watch,seconds,ship.wheel,[sp,cp*sr,cp*cr],1.32-0.32*saved.2);
+    let scale = if print.is_some_and(|i| i>0) { 1.0 } else { 1.32-0.32*ship.board };
+    ship.deck.actors.update(ship.watch,seconds,ship.wheel,[sp,cp*sr,cp*cr],scale);
     if let Some(index) = print {
         (ship.pan,ship.tilt,ship.board) = saved;
         if index > 0 {
@@ -164,7 +163,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let set = if still { page_ship::sails(0.0,wind as f32).map(|x| x as f64) } else { ship.watch.set };
     let grid = if w < 800.0 { [300,186] } else { [620,384] };
     let strip = (2*grid[0]+4)*grid[1];
-    let by = [ca*speed*dt,sa*speed*dt];
+    let by = ship.displacement(dt);
     let [x,y] = ship.origin;
     let off = [x/397.0,y/397.0,x/61.0,y/61.0,x/9.7,y/9.7];
     write!(out, r#"{{"eye":{:?},"F":{:?},"Q":{:?},"U":{:?},"S":{:?},"#,eye,f,q,up,sun)?;

@@ -24,12 +24,6 @@ fn moved(q: vec2f, lod: vec3f) -> vec3f {
 }
 
 // Invert the horizontal chop before measuring height at a fixed hull site.
-const soundings = array<vec2f, 11>(
-    vec2f(15,0), vec2f(9,0), vec2f(-15,0), vec2f(-9,0),
-    vec2f(0,6), vec2f(7,5), vec2f(-7,5), vec2f(0,-6), vec2f(7,-5), vec2f(-7,-5),
-    vec2f(17,0)
-);
-
 fn heightAt(i: u32) -> f32 {
     if i >= 11u { return 0.; }
     let axis = normalize(u.body[0].xy);

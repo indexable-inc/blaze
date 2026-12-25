@@ -98,7 +98,7 @@ const SETUP: &str = r#"
   "cd":["full","fft",[0,2,3],null,{"sources":{"2":"c","3":"d"}}],
   "keep":["full","keep",[0,2,3,5]],
   "probe":["full","probe",[0,7,13]],
-  "churn":["full","churn",[0,4,6]],
+  "churn":["full","churn",[0,4,6,7,13]],
   "veil":["veilShip","veil",[0],"solid"],
   "dome":["full","dome",[0]],
   "shadeship":["darkShip",null,[0],"solid",{"bias":3,"slope":2}],

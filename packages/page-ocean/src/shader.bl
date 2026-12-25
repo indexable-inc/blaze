@@ -3,6 +3,9 @@
 pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     gpu::fullscreen::emit_views(mut *out)?;
     writeln!(out,"const SOLID: u32 = {}u;",page_ship::SOLID)?;
+    out.write_str("const soundings = array<vec2f,11>(")?;
+    for [x,y] in crate::voyage::SITES { write!(out,"vec2f({x},{y}),")?; }
+    out.write_str("vec2f(17,0));\n")?;
     for source in [COMMON,crate::sky::SOURCE,crate::rig::SOURCE,crate::material::SOURCE,
         crate::spectrum::SOURCE,crate::water::SOURCE,crate::spray::SOURCE] {
         out.write_str(source)?;
