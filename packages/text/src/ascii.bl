@@ -2,7 +2,7 @@
 //! check.
 //!
 //! The invariant: every byte in `bytes[start..end]` is below 0x80. It holds by construction:
-//! the only writes are [`Ascii::front`]/[`Ascii::back`], which assert the byte is ASCII (the
+//! [`Ascii::front`], [`Ascii::insert`] and [`Ascii::back`] assert the byte is ASCII (the
 //! assert folds away for a literal), and [`Ascii::front_pair`]/[`Ascii::front_digit`], which
 //! copy from [`PAIRS`] and blaze-hex's [`LOWER`](blaze_hex::LOWER) and
 //! [`UPPER`](blaze_hex::UPPER) (the digit tables of every radix up to 16, their one home), whose
@@ -74,6 +74,16 @@ impl<const N: usize> Ascii<N> {
         assert!(byte.is_ascii(), "blaze_text: 0x{byte:02x} is not ASCII");
         self.start -= 1;
         self.bytes[self.start] = byte;
+    }
+
+    /// Insert a byte using one free slot before the text. Only the prefix moves.
+    #[inline]
+    pub(crate) fn insert(&mut self, at: usize, byte: u8) {
+        assert!(byte.is_ascii() && at <= self.len());
+        let start = self.start;
+        self.start -= 1;
+        self.bytes.copy_within(start..start + at, self.start);
+        self.bytes[self.start + at] = byte;
     }
 
     /// `byte` after the last.

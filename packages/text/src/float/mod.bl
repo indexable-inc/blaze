@@ -190,6 +190,47 @@ fn shortest_of<F: Float>(x: F) -> Shortest {
     Shortest::Digits { negative, digits, e10 }
 }
 
+/// Lay out a finite nonzero number without an exponent. Both layouts
+/// reuse the original digits when the point lies inside them.
+#[inline]
+fn plain<P: Put + ?Sized>(digits: &mut Decimal, negative: bool, e10: i32, debug: bool, out: &mut P) {
+    if e10 >= 0 {
+        if negative {
+            digits.front(b'-');
+        }
+        out.put_str(digits.as_str());
+        zeros(e10.unsigned_abs(), out);
+        if debug {
+            out.put_str(".0");
+        }
+        return;
+    }
+
+    let point = digits.len().narrow_or_stop::<i32>() + e10;
+    if point > 0 {
+        digits.insert(idx(point.unsigned_abs()), b'.');
+    } else {
+        // Leave room for the sign, zero and point with up to 17 digits.
+        // Long runs of zeros in display mode go out a block at a time.
+        let places = point.unsigned_abs();
+        if places > 20 {
+            out.put_str(if negative { "-0." } else { "0." });
+            zeros(places, out);
+            out.put_str(digits.as_str());
+            return;
+        }
+        for _ in 0..places {
+            digits.front(b'0');
+        }
+        digits.front(b'.');
+        digits.front(b'0');
+    }
+    if negative {
+        digits.front(b'-');
+    }
+    out.put_str(digits.as_str());
+}
+
 /// `x` as `{}` writes it: the shortest digits that read back as `x`, in plain decimal with no
 /// exponent and no forced point: `0.1`, `1`, `-0`, `1e16` as `10000000000000000`, `inf`,
 /// `NaN`.
@@ -197,35 +238,7 @@ pub(crate) fn display<F: Float, P: Put + ?Sized>(x: F, out: &mut P) {
     match shortest_of(x) {
         Shortest::Special(text) => out.put_str(text),
         Shortest::Zero { negative } => out.put_str(if negative { "-0" } else { "0" }),
-        Shortest::Digits { negative, digits, e10 } => {
-            // Up to 17 digits, a sign, a point and a few zeros fit in one piece; the long zero
-            // runs of `1e300` or `5e-324` go out in blocks.
-            let digits = digits.as_bytes();
-            let n = digits.len().narrow_or_stop::<i32>();
-            let point = n + e10;
-            let mut text = Ascii::<64>::at_start();
-            if negative {
-                text.back(b'-');
-            }
-            if e10 >= 0 {
-                text.back_all(digits);
-                out.put_str(text.as_str());
-                zeros(u32::from_ne_bytes(e10.to_ne_bytes()), out);
-            } else if point > 0 {
-                let point = idx(u32::from_ne_bytes(point.to_ne_bytes()));
-                text.back_all(&digits[..point]);
-                text.back(b'.');
-                text.back_all(&digits[point..]);
-                out.put_str(text.as_str());
-            } else {
-                text.back_all(b"0.");
-                out.put_str(text.as_str());
-                zeros(point.unsigned_abs(), out);
-                let mut tail = Ascii::<64>::at_start();
-                tail.back_all(digits);
-                out.put_str(tail.as_str());
-            }
-        }
+        Shortest::Digits { negative, mut digits, e10 } => plain(&mut digits, negative, e10, false, out),
     }
 }
 
@@ -246,13 +259,17 @@ pub(crate) fn debug<F: Float, P: Put + ?Sized>(x: F, out: &mut P) {
     match shortest_of(x) {
         Shortest::Special(text) => out.put_str(text),
         Shortest::Zero { negative } => out.put_str(if negative { "-0.0" } else { "0.0" }),
-        Shortest::Digits { negative, digits, e10 } => {
-            let mut text = Ascii::<64>::at_start();
-            if negative {
-                text.back(b'-');
+        Shortest::Digits { negative, mut digits, e10 } => {
+            if x.scientific() {
+                let mut text = Ascii::<64>::at_start();
+                if negative {
+                    text.back(b'-');
+                }
+                exponent_form(digits.as_bytes(), e10, b'e', &mut text);
+                out.put_str(text.as_str());
+            } else {
+                plain(&mut digits, negative, e10, true, out);
             }
-            lay_out(digits.as_bytes(), e10, x.scientific(), &mut text);
-            out.put_str(text.as_str());
         }
     }
 }
@@ -311,34 +328,4 @@ fn exponent_form(digits: &[u8], e10: i32, mark: u8, text: &mut Ascii<64>) {
         text.back(b'-');
     }
     text.back_all(e.as_bytes());
-}
-
-/// `digits * 10^e10` laid out as `{:?}` does, into `text`.
-fn lay_out(digits: &[u8], e10: i32, scientific: bool, text: &mut Ascii<64>) {
-    if scientific {
-        exponent_form(digits, e10, b'e', text);
-        return;
-    }
-    // At most 17 digits.
-    let n = digits.len().narrow_or_stop::<i32>();
-    // Digits before the point.
-    let point = n + e10;
-    if e10 >= 0 {
-        text.back_all(digits);
-        for _ in 0..e10 {
-            text.back(b'0');
-        }
-        text.back_all(b".0");
-    } else if point > 0 {
-        let point = idx(u32::from_ne_bytes(point.to_ne_bytes()));
-        text.back_all(&digits[..point]);
-        text.back(b'.');
-        text.back_all(&digits[point..]);
-    } else {
-        text.back_all(b"0.");
-        for _ in 0..point.unsigned_abs() {
-            text.back(b'0');
-        }
-        text.back_all(digits);
-    }
 }
