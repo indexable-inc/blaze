@@ -3,7 +3,7 @@
 use math::Vec3;
 mod capstan;
 mod rose;
-pub use capstan::{CAPSTAN_FIRST,CAPSTAN_END,bar_angle,grips};
+pub use capstan::{CAPSTAN_FIRST,CAPSTAN_END,WINDING_RADIUS};
 
 pub const FIRST: usize = 55200;
 pub const END: usize = 57492;
@@ -217,6 +217,7 @@ fn vertices_match_the_hull_and_face_outward() {
     let mut contacts = [false;8];
     let mut needles = 0;
     let mut moving = 0;
+    let mut bars = 0;
     for face in helm.vertices.chunks_exact(3) {
         let point = |v: &[f32;14]| Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64);
         let [a,b,c] = face else { unreachable!() };
@@ -246,6 +247,11 @@ fn vertices_match_the_hull_and_face_outward() {
                     assert_eq!(d.dot(NORTH)>0.0,v[10]==RED[0]);
                 }
                 needles += 1;
+            } else if v[8]==14.0 {
+                let d = p-capstan::AXLE;
+                assert!((0.28..1.15).contains(&d.length()));
+                assert!(d.z.abs()<0.08);
+                bars += 1;
             } else if v[8]==13.0 {
                 let d = p-capstan::AXLE;
                 assert!(d.x*d.x+d.y*d.y < 1.16*1.16);
@@ -260,4 +266,5 @@ fn vertices_match_the_hull_and_face_outward() {
     assert!(contacts.iter().all(|p| *p));
     assert_eq!(needles,6);
     assert_eq!(moving,capstan::ROTATING);
+    assert_eq!(bars,capstan::LEVERS);
 }
