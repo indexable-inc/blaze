@@ -124,7 +124,7 @@ fn opt_passing_mode<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
         return;
     }
     // The parser sees kinds only: whoever reads the tree checks the word `code`.
-    if p.at(MOVE_KW) || (p.at(IDENT) && is_name_before_colon(p, 1)) {
+    if p.at(MOVE_KW) || (p.at(IDENT) && !at_comptime_param(p) && is_name_before_colon(p, 1)) {
         p.bump_any();
     }
     if p.at(MUT_KW) && p.nth_at(1, L_PAREN) {

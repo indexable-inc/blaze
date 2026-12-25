@@ -173,6 +173,7 @@ fn ty_ends_in_bare_fn_effects(ty: &ast::Ty) -> bool {
         | TyKind::FieldOf(..)
         | TyKind::View(..)
         | TyKind::GcaMacro(..)
+        | TyKind::Yields(..)
         | TyKind::Optional(..)
         | TyKind::Written(..)
         | TyKind::Dummy

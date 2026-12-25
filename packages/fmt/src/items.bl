@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use crate::ast;
 use crate::ast::visit;
-use crate::span::{BytePos, DUMMY_SP, Ident, Span, symbol};
+use crate::span::{BytePos, DUMMY_SP, Ident, Span, Symbol, symbol};
 use blaze_trace::debug;
 
 use crate::attr::filter_inline_attrs;
@@ -256,6 +256,7 @@ pub(crate) struct FnSig<'a> {
     ext: ast::Extern,
     coroutine_marker: &'a Option<ast::CoroutineMarker>,
     is_pure: bool,
+    hazards: Option<Symbol>,
     constness: ast::Const,
     defaultness: ast::Defaultness,
     safety: ast::Safety,
@@ -273,6 +274,7 @@ impl<'a> FnSig<'a> {
             safety: method_sig.header.safety,
             coroutine_marker: &method_sig.header.coroutine_marker,
             is_pure: method_sig.header.is_pure,
+            hazards: method_sig.header.hazards,
             constness: method_sig.header.constness,
             defaultness,
             ext: method_sig.header.ext,
@@ -305,7 +307,14 @@ impl<'a> FnSig<'a> {
         result.push_str(format_constness(self.constness));
         self.coroutine_marker
             .map(|coroutine_marker| result.push_str(format_coro(coroutine_marker)));
-        result.push_str(format_safety(self.safety));
+        match self.hazards {
+            Some(hazards) => {
+                result.push_str(format_safety(self.safety).trim_end());
+                result.push_str(hazards.as_str());
+                result.push(' ');
+            }
+            None => result.push_str(format_safety(self.safety)),
+        }
         result.push_str(&format_extern(
             self.ext,
             context.config.force_explicit_abi(),
@@ -2276,6 +2285,8 @@ impl ast::FnRetTy {
             && ends_in_callable_without_effects(ty)
         {
             ("-> (", ")")
+        } else if matches!(ty.kind, ast::TyKind::Yields(_)) {
+            ("", "")
         } else {
             ("-> ", "")
         };
@@ -2323,6 +2334,7 @@ pub(crate) fn ends_in_callable_without_effects(ty: &ast::Ty) -> bool {
         | TyKind::FieldOf(..)
         | TyKind::View(..)
         | TyKind::GcaMacro(..)
+        | TyKind::Yields(..)
         | TyKind::Optional(..)
         | TyKind::Written(..)
         | TyKind::Dummy

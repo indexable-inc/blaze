@@ -9,7 +9,7 @@ use syntax::{NodeOrToken, SyntaxKind};
 
 use super::{Lower, first_token, last_token, prev_real_token};
 use crate::ast::{self, DUMMY_NODE_ID, ThinVec};
-use crate::span::{Ident, Span, kw, sym};
+use crate::span::{Ident, Span, Symbol, kw, sym};
 
 impl Lower<'_> {
     /// The crate root: rustc's `parse_mod(Eof)`, whose inner span runs from the file's first
@@ -329,6 +329,29 @@ impl Lower<'_> {
         }
     }
 
+    /// `(ptr, len)` after the `unsafe` of a function, whose parameters are in a node of their own.
+    fn hazards(&self, function: ra::Node<'_>) -> Option<Symbol> {
+        function.child_token(SyntaxKind::L_PAREN)?;
+        let mut text = String::new();
+        let inside = function
+            .children_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+            .skip_while(|token| token.kind() != SyntaxKind::L_PAREN);
+        for token in inside {
+            match token.kind() {
+                SyntaxKind::WHITESPACE => {}
+                SyntaxKind::COMMENT => self.unsupported(self.tsp(token), "a comment between hazards"),
+                SyntaxKind::COMMA => text.push_str(", "),
+                SyntaxKind::PIPE => text.push_str(" | "),
+                _ => text.push_str(token.text()),
+            }
+            if token.kind() == SyntaxKind::R_PAREN {
+                break;
+            }
+        }
+        Some(Symbol::intern(&text))
+    }
+
     fn safety(&self, unsafe_: Option<ra::Token<'_>>, safe: Option<ra::Token<'_>>) -> ast::Safety {
         match (unsafe_, safe) {
             (Some(u), Some(s)) => {
@@ -391,6 +414,7 @@ impl Lower<'_> {
         let generics = self.item_generics(f, ident.span, decl_end);
         let header = ast::FnHeader {
             is_pure: node.child_token(SyntaxKind::PURE_KW).is_some(),
+            hazards: self.hazards(node),
             constness: match f.const_token() {
                 Some(c) => ast::Const::Yes(self.tsp(c)),
                 None => ast::Const::No,

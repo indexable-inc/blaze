@@ -479,8 +479,9 @@ pub enum WherePredicateKind {
 /// E.g., `for<'c> Foo: Send + Clone + 'c`.
 #[derive(Clone, Debug)]
 pub struct WhereBoundPredicate {
-    /// `where each T: Bound`, for every type of the list `T`.
-    pub each: bool,
+    /// What stands before the type: `each ` for every type of a list, or
+    /// `for<F in fields(T)> ` for the type of every field.
+    pub quantifier: Option<Symbol>,
     /// Any generics from a `for` binding.
     pub bound_generic_params: ThinVec<GenericParam>,
     /// The type being bounded.
@@ -2417,6 +2418,7 @@ impl FnPtrTy {
     pub fn header(&self) -> FnHeader {
         FnHeader {
             is_pure: self.is_pure,
+            hazards: None,
             constness: Const::No,
             coroutine_marker: None,
             safety: self.safety,
@@ -2502,6 +2504,8 @@ pub enum TyKind {
     View(Box<Ty>, ThinVec<Ident>),
     /// An mGCA `gca!()` expression.
     GcaMacro(Box<Expr>),
+    /// `yields T` in place of a result: the function gives any number of them.
+    Yields(Box<Ty>),
     /// `T?`: a value that may be missing.
     Optional(Box<Ty>),
     /// A type that stands as it is written, on one line: `T ! own::Error`, `0..100`,
@@ -3719,6 +3723,8 @@ impl Extern {
 #[derive(Clone, Copy, Debug)]
 pub struct FnHeader {
     pub is_pure: bool,
+    /// `(ptr)` in `unsafe(ptr) fn`: the hazards that a caller has to rule out.
+    pub hazards: Option<Symbol>,
     /// The `const` keyword, if any
     pub constness: Const,
     /// The `async`/`gen`/`gen asyn` marker, if there is one.
@@ -3741,6 +3747,7 @@ impl FnHeader {
     pub fn has_qualifiers(&self) -> bool {
         let Self {
             is_pure,
+            hazards: _,
             safety,
             coroutine_marker,
             constness,
@@ -3782,6 +3789,7 @@ impl Default for FnHeader {
     fn default() -> FnHeader {
         FnHeader {
             is_pure: false,
+            hazards: None,
             safety: Safety::Default,
             coroutine_marker: None,
             constness: Const::No,

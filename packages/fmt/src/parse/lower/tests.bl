@@ -93,6 +93,13 @@ fn the_forms_of_blaze_are_laid_out() {
         ("fn f()->T ! own::E{}", "fn f() -> T ! own::E {}\n"),
         ("fn f(){match x{.A=>1,.B(b)=>b}}", "fn f() {\n    match x {\n        .A => 1,\n        .B(b) => b,\n    }\n}\n"),
         ("fn f(){rows.where(.cost>2).take(1);}", "fn f() {\n    rows.where(.cost > 2).take(1);\n}\n"),
+        ("fn f(n:u8)yields (u8,u8){}", "fn f(n: u8) yields (u8, u8) {}\n"),
+        ("unsafe(ptr,len) fn f(){}", "unsafe(ptr, len) fn f() {}\n"),
+        (
+            "fn f<T>() where for<F in fields(T)> F:Copy{}",
+            "fn f<T>()\nwhere\n    for<F in fields(T)> F: Copy,\n{\n}\n",
+        ),
+        ("fn f<T>() where each T:Copy{}", "fn f<T>()\nwhere\n    each T: Copy,\n{\n}\n"),
         ("type R=(w:f32,h:f32);", "type R = (w:f32,h:f32);\n"),
         ("fn f(){let (a:x,b:)=(a:1,b:);}", "fn f() {\n    let (a:x, b:) = (a: 1, b:);\n}\n"),
         ("pub pure fn f(g:pure fn(u8)->u8){}", "pub pure fn f(g: pure fn(u8) -> u8) {}\n"),

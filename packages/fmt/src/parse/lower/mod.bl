@@ -770,7 +770,20 @@ impl<'a> Lower<'a> {
             self.unsupported(self.nsp(pat.syntax()), "a named return value");
         }
         match ret.and_then(|r| r.ty()) {
-            Some(ty) => ast::FnRetTy::Ty(self.ty(ty)),
+            Some(ty) => {
+                let ty = self.ty(ty);
+                let word = ret.and_then(|ret| ret.syntax().child_token(SyntaxKind::IDENT));
+                ast::FnRetTy::Ty(match word {
+                    Some(word) => {
+                        if word.text() != "yields" {
+                            self.unsupported(self.tsp(word), "a result without its `->`");
+                        }
+                        let span = self.tsp(word).to(ty.span);
+                        Box::new(ast::Ty { id: DUMMY_NODE_ID, kind: ast::TyKind::Yields(ty), span })
+                    }
+                    None => ty,
+                })
+            }
             None => {
                 if let Some(ret) = ret {
                     self.unsupported(
@@ -897,6 +910,14 @@ impl<'a> Lower<'a> {
             if each.is_some_and(|word| word.text() != "each") {
                 self.unsupported(span, "a where predicate that starts with an unknown word");
             }
+            let quantifier = match p.for_binder() {
+                // alloc: the text of the binder
+                Some(binder) if binder.syntax().child_token(SyntaxKind::IN_KW).is_some() => {
+                    Some(Symbol::intern(&format!("{} ", self.written(binder.syntax()))))
+                }
+                Some(_) => None,
+                None => each.map(|_| Symbol::intern("each ")),
+            };
             let bounded_ty = match p.ty() {
                 Some(ty) => self.ty(ty),
                 None => {
@@ -910,7 +931,7 @@ impl<'a> Lower<'a> {
                 .map(|l| l.generic_params().map(|g| self.generic_param(g)).collect())
                 .unwrap_or_default();
             ast::WherePredicateKind::BoundPredicate(ast::WhereBoundPredicate {
-                each: each.is_some(),
+                quantifier,
                 bound_generic_params,
                 bounded_ty,
                 bounds,

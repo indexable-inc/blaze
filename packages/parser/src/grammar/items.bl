@@ -22,8 +22,8 @@ use crate::SyntaxKind::{
     GEN_KW, GLOBAL_ASM_KW, IDENT, IF_KW, IMPL_KW, IMPL_RESTRICTION, IN_KW, ITEM_LIST,
     LAZY_BODY, LET_KW, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MACHINE_DEF, MACHINE_KW, MACHINE_STATE,
     MACHINE_TRANSITION, MACRO_CALL, MACRO_DEF, MACRO_KW, MACRO_RULES, MACRO_RULES_KW, MINUS, MODULE,
-    MOD_KW, MOVE_KW, MUT_KW, ON_KW, PIPE, PIPE2, POUND, PUB_KW, R_ANGLE, R_BRACK, R_CURLY,
-    R_PAREN, SAFE_KW, SELF_KW, SEMICOLON, STATE_KW, STATIC_KW, STRUCT_KW, SUPER_KW,
+    MOD_KW, MOVE_KW, MUT_KW, ON_KW, PIPE, PIPE2, POUND, PUB_KW, RET_TYPE, R_ANGLE, R_BRACK,
+    R_CURLY, R_PAREN, SAFE_KW, SELF_KW, SEMICOLON, STATE_KW, STATIC_KW, STRUCT_KW, SUPER_KW,
     THIN_ARROW, TOKEN_TREE, TRAIT_KW, TUPLE_PAT, TYPE_ALIAS, TYPE_KW, UNDERSCORE, UNION_KW,
     UNSAFE_KW, USE_KW, USING_CLAUSE, USING_KW, USING_PARAM, WHERE_KW,
 };
@@ -699,7 +699,18 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
     let prefix_using = opt_using_clause(p);
     // With no return type, a clause's keyword (`fn f(x: u32) requires x < 10 {}`,
     // `fn f(x: u32) using alloc: Alloc {}`) is the clause, not a return type missing its `->`.
-    if !verify::fn_ret_type(p) && !prefix_using && !verify::at_clause_kw(p, 0) {
+    if p.blaze_enabled_at(0)
+        && p.at(IDENT)
+        && !prefix_using
+        && !verify::at_clause_kw(p, 0)
+        && types::TYPE_FIRST.contains(p.nth(1))
+    {
+        // `fn f() yields T`. Whoever reads the tree checks the word.
+        let m = p.start();
+        p.bump(IDENT);
+        types::type_(p);
+        m.complete(p, RET_TYPE);
+    } else if !verify::fn_ret_type(p) && !prefix_using && !verify::at_clause_kw(p, 0) {
         // test_err function_ret_type_missing_arrow
         // fn foo() usize {}
         // fn bar() super::Foo {}
