@@ -480,6 +480,102 @@ fn drape(limb: LimbVertex, d: vec3f, s: vec3f, e: vec3f, side: vec3f, len: f32, 
     (*r).furl = cloth.x;
 }
 
+// The capsule supplies ten rings. A palm spans the wrist, the raised
+// ball of the thumb and a shallow arch across the metacarpals. Each
+// row holds the station, breadth, thickness and axial normal component.
+const palmSections = array<vec4f,10>(
+    vec4f(-.91,0.,0.,-1.),vec4f(-.73,.63,.75,-.77),
+    vec4f(-.43,.84,1.04,-.33),vec4f(-.10,.95,1.08,-.15),
+    vec4f(.26,1.,1.,-.06),vec4f(.61,1.03,.85,.04),
+    vec4f(.88,1.04,.79,.10),vec4f(1.,.99,.73,.28),
+    vec4f(1.18,.76,.54,.80),vec4f(1.28,0.,0.,1.)
+);
+
+fn palmShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32,
+             r: ptr<function,Model>) {
+    let q = palmSections[ring];
+    let t = saturate(q.x);
+    let u0 = limb.a.w;
+    let u1 = limb.b.w;
+    let width = mix(u0,u1,t);
+    let depth = .72*limb.side.w;
+    let travel = t*len+min(0.,q.x)*u0+max(0.,q.x-1.)*u1;
+    let heel = select(0.,.55*u0,limb.side.w>.775);
+    let c = limb.capsule.xy;
+    // The sign of the thumb is carried by the unprojected side length.
+    let thumb = select(1.,-1.,length(limb.side.xyz)>1.05);
+    let pad = smoothstep(-.25,.85,thumb*c.y)*(1.-smoothstep(.08,.92,t));
+    let inside = max(0.,-c.x);
+    let arch = .13*c.y*c.y;
+    let lateral = c.y*(1.+.13*c.x*c.x+.06*pad);
+    let dorsal = c.x*(1.+.18*c.y*c.y)-arch-.25*pad*inside;
+    let section = width*(q.y*lateral*e+q.z*depth*dorsal*s);
+    (*r).l = limb.a.xyz+d*travel+s*(heel*(1.-t))+section;
+    let tilt = q.w+heel*c.x*t*(1.-t)*4./max(len,.01);
+    let n = s*(c.x*q.z/depth)+e*(c.y*q.y*(1.+.20*c.x)) + d*tilt;
+    (*r).n = u.body*normalize(n);
+    (*r).x = vec2f(.44*inside*q.z,-3.);
+    (*r).furl = -.18*inside*select(0.,1.,ring==3u || ring==6u);
+}
+
+// Two cap rings at either end leave six stations for the three bones.
+// Station, radius multiplier, slope at the knuckle, crease strength.
+const digitSections = array<vec4f,10>(
+    vec4f(0.,1.,0.,0.),vec4f(0.,1.,0.,0.),vec4f(0.,1.035,.04,.18),
+    vec4f(.23,.95,-.04,0.),vec4f(.42,1.10,.01,.51),
+    vec4f(.57,.93,.04,0.),vec4f(.74,1.055,.06,.38),
+    vec4f(1.,.94,.04,0.),vec4f(1.,.94,0.,0.),vec4f(1.,.94,0.,0.)
+);
+
+fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32,
+               r: ptr<function,Model>) {
+    let q = digitSections[ring];
+    let t = q.x;
+    let c = limb.capsule.xy;
+    let bend = (f32(ring)-clamp(f32(ring),2.,7.))*.78539816;
+    let radial = max(0.,cos(bend));
+    let axial = sin(bend);
+    let thumb = limb.color.w == -3.75;
+    let held = limb.color.w == -4.;
+    let width = mix(limb.a.w,limb.b.w,t);
+    let thick = width*q.y*select(1.,1.+.11*(1.-t)*(1.-t),thumb);
+    var center: vec3f;
+    var outer: vec3f;
+    var along: vec3f;
+    var slope = (limb.a.w-limb.b.w)/len;
+    if held {
+        // Keep the inner envelope exactly on the cylinder. An enlarged
+        // joint thickens the back of the finger without lifting its pad.
+        let radius = max(0.,.5*(len-limb.a.w-limb.b.w));
+        let axis = limb.a.xyz+d*(radius+limb.a.w);
+        let angle = 3.14159265*t;
+        outer = s*sin(angle)-d*cos(angle);
+        along = d*sin(angle)+s*cos(angle);
+        center = axis+outer*(radius+thick);
+        slope = (limb.a.w-limb.b.w)*(1.+c.x)/(3.14159265*(radius+thick));
+    } else {
+        // Side points into the curl. Arch away from it between the
+        // endpoints so the final phalanx flexes towards the palm.
+        let bow = select(-.11,-.10,thumb);
+        let rise = 4.*t*(1.-t)*(.82+.36*t);
+        let grade = 4.*bow*(.82-.92*t-1.08*t*t);
+        along = normalize(d+s*grade);
+        outer = normalize(s-d*grade);
+        center = mix(limb.a.xyz,limb.b.xyz,t)+s*(len*bow*rise);
+    }
+    let back = select(-c.x,c.x,held);
+    let nail = smoothstep(.51,.94,back)*select(0.,1.,ring==7u || ring==8u);
+    let pad = max(0.,-back);
+    let lateral = .96-.06*t;
+    let cap = select(.88,.73,ring>7u);
+    let section = outer*c.x*(1.-.09*nail)+e*c.y*lateral;
+    (*r).l = center+thick*(section*radial+along*(axial*cap));
+    let normal = outer*c.x+e*(c.y*(1.-.38*nail)/lateral);
+    (*r).n = u.body*normalize(normal*radial+along*(axial/cap+(slope+q.z)*radial));
+    (*r).x = vec2f(radial*(.25*abs(c.y)+.55*pad+.16*(1.-t)),-3.);
+    (*r).furl = nail-q.w*radial*(.31+.69*pad);
+}
+
 // Limb coordinates use an axial segment and two oriented hemispheres.
 // The endpoint radii interpolate along the shaft. Clothing and helmets
 // may squash a cross section, so the normal needs the inverse scale.
@@ -513,24 +609,12 @@ fn placeMan(limb: LimbVertex) -> Model {
     if kind <= -11. {
         drape(limb,d,s,e,side,len,&r);
     }
-    if kind == -4. {
-        // Keep two rings for each rounded end. Sweep the remaining six
-        // around the grip, tapering the finger against the same cylinder.
-        let ring = round(c.z*2.546479)+4.+c.w;
-        let t = saturate((ring-2.)/5.);
-        let angle = t*3.14159265;
-        let bend = (ring-2.-5.*t)*.78539816;
-        let outDir = s*sin(angle)-d*cos(angle);
-        let along = d*sin(angle)+s*cos(angle);
-        let grip = .5*(len-limb.a.w-limb.b.w);
-        let center = limb.a.xyz+d*(grip+limb.a.w);
-        let thick = mix(limb.a.w,limb.b.w,t);
-        let section = (outDir*c.x+e*c.y)*max(0.,cos(bend));
-        let slope = (limb.a.w-limb.b.w)*(1.+c.x)/(3.14159265*(grip+thick));
-        r.l = center+outDir*(grip+thick)+thick*(section+along*sin(bend));
+    if kind == -3. { r.x.x = 0.; }
+    if kind<=-3.25 && kind>=-4. {
+        let ring = u32(round(c.z*2.546479)+4.+c.w);
+        if kind == -3.25 { palmShape(limb,ring,d,s,e,len,&r); }
+        else { fingerShape(limb,ring,d,s,e,len,&r); }
         r.w = u.body*r.l+vec3f(0,0,u.lift);
-        r.n = u.body*normalize(section+along*(sin(bend)+slope*cos(bend)));
-        r.x.y = -3.; // Ordinary skin in every lighting pass.
     }
     let face = kind <= -2. && kind >= -2.5;
     if face || kind == -5. {
