@@ -190,7 +190,10 @@ impl<F:FnMut(Part)> Model<F> {
         if hand.radius>0.0 {
             let root = palm+span*0.026-normal*0.030-fingers*0.006;
             let tip = palm+span*0.006+normal*0.011-fingers*(hand.radius+0.023);
-            self.limb(root,tip,0.019,0.0115,skin,span,1.0,Material::Thumb);
+            // Flex toward the shaft. The knuckle bows away from it on
+            // either hand and the pad flattens against the handle.
+            let inward = unit((tip-root).cross(span))*(-side);
+            self.limb(root,tip,0.019,0.0115,skin,inward,0.82,Material::Thumb);
             for (offset,arch,_,r,_) in digits.iter().copied() {
                 // Roll each knuckle a little around the same line. Its
                 // pad stays tangent to the material throughout the curl.
@@ -474,8 +477,15 @@ fn gripping_a_cylinder_wraps_four_fingers_without_moving_the_wrist() {
         let origin = joints.hands[i];
         let mut count = 0;
         let mut curls = 0;
+        let mut grips = 0;
         let loaded = parts(body,clothes,pose,true,|p| {
             count += 1;
+            if p.kind==Material::Thumb && p.flat<1.0 {
+                grips += 1;
+                assert!(p.side.dot(axis).abs()<1e-8);
+                assert!(p.side.dot(p.b-p.a).abs()<1e-8);
+                assert!(p.side.dot(origin-(p.a+p.b)*0.5)>0.0);
+            }
             if p.kind==Material::Curl {
                 curls += 1;
                 assert_eq!(p.instance()[15],-4.0);
@@ -487,6 +497,7 @@ fn gripping_a_cylinder_wraps_four_fingers_without_moving_the_wrist() {
             }
         });
         assert_eq!(curls,4);
+        assert_eq!(grips,1);
         assert_eq!(count,ordinary);
         assert_eq!(loaded,joints);
     }

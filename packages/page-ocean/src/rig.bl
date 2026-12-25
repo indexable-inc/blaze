@@ -545,7 +545,10 @@ fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f
     let thumb = limb.color.w == -3.75;
     let held = limb.color.w == -4.;
     let width = mix(limb.a.w,limb.b.w,t);
-    let thick = width*q.y*select(1.,1.+.11*(1.-t)*(1.-t),thumb);
+    // The palm already carries the thenar pad. Seat the proximal thumb
+    // in that pad with a short, narrow cap and one prominent joint.
+    let thumbWidth = mix(.68,.93,smoothstep(0.,.36,t))-.09*smoothstep(.58,1.,t);
+    let thick = width*q.y*select(1.,thumbWidth,thumb);
     var center: vec3f;
     var outer: vec3f;
     var along: vec3f;
@@ -563,7 +566,9 @@ fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f
     } else {
         // Side points into the curl. Arch away from it between the
         // endpoints so the final phalanx flexes towards the palm.
-        let bow = select(-.11,-.10,thumb);
+        // A thumb opposed to a shaft turns more sharply at the joint.
+        // Move only its intermediate sections. Both anchors stay fixed.
+        let bow = select(-.11,-.10-.94*(1.-limb.side.w),thumb);
         let rise = 4.*t*(1.-t)*(.82+.36*t);
         let grade = 4.*bow*(.82-.92*t-1.08*t*t);
         along = normalize(d+s*grade);
@@ -574,13 +579,15 @@ fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f
     let nail = smoothstep(.51,.94,back)*select(0.,1.,ring==7u || ring==8u);
     let pad = max(0.,-back);
     let lateral = .96-.06*t;
-    let cap = select(.88,.73,ring>7u);
-    let section = outer*c.x*(1.-.09*nail)+e*c.y*lateral;
+    let cap = select(select(.88,.35,thumb),.73,ring>7u);
+    let depth = select(1.,mix(limb.side.w,1.,t),thumb);
+    let section = outer*c.x*depth*(1.-.09*nail)+e*c.y*lateral;
     (*r).l = center+thick*(section*radial+along*(axial*cap));
-    let normal = outer*c.x+e*(c.y*(1.-.38*nail)/lateral);
+    let normal = outer*(c.x/depth)+e*(c.y*(1.-.38*nail)/lateral);
     (*r).n = u.body*normalize(normal*radial+along*(axial/cap+(slope+q.z)*radial));
     (*r).x = vec2f(radial*(.25*abs(c.y)+.55*pad+.16*(1.-t)),-3.);
-    (*r).furl = nail-q.w*radial*(.31+.69*pad);
+    let crease = select(q.w,0.,thumb && ring==6u);
+    (*r).furl = nail-crease*radial*(.31+.69*pad);
 }
 
 // Limb coordinates use an axial segment and two oriented hemispheres.
@@ -616,7 +623,20 @@ fn placeMan(limb: LimbVertex) -> Model {
     if kind <= -11. {
         drape(limb,d,s,e,side,len,&r);
     }
-    if kind == -3. { r.x.x = 0.; }
+    if kind == -3. {
+        r.x.x = 0.;
+        // Carry the forearm taper through the wrist instead of ending
+        // the shaft in a spherical bead against the heel of the hand.
+        if c.w>.5 && len>3.*radius && limb.a.w>radius && limb.side.w<1. {
+            let taper = .84+.16*axial*axial;
+            let rim = s*c.x*limb.side.w+e*c.y;
+            r.l = point+radius*(rim*(radial*taper)+d*axial);
+            r.w = u.body*r.l+vec3f(0,0,u.lift);
+            let slope = (limb.a.w-radius*taper)/len;
+            let n = (s*c.x/limb.side.w+e*c.y)*radial;
+            r.n = u.body*normalize(n+d*(axial*axial*taper+slope*radial));
+        }
+    }
     if kind<=-3.25 && kind>=-4. {
         let ring = u32(round(c.z*2.546479)+4.+c.w);
         if kind == -3.25 { palmShape(limb,ring,d,s,e,len,&r); }
