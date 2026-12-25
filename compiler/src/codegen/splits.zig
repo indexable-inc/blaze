@@ -25,7 +25,10 @@ const webs_ = @import("webs.zig");
 const Given = webs_.Given;
 const splits_check = @import("splits_check.zig");
 const ArrayList = std.ArrayList;
+const heap = std.heap;
+const math = std.math;
 const mem = std.mem;
+const assert = std.debug.assert;
 
 /// For tests: a split stays though it costs more, so that random programs have many.
 pub threadlocal var always_in_test = false;
@@ -61,7 +64,7 @@ pub fn For(comptime Ra: type) type {
             for (search.waiting) |w| try search.fill(w);
             for (search.waiting) |w| try search.take(w);
             if (search.cuts.items.len == 0) return whole;
-            var edit: Edit = .{ .s = &search, .row = try a.alloc(u32, f.insts.len) };
+            var edit: Edit = .{ .s = &search };
             const parted = try edit.make();
             const now = try a.create(Plan);
             now.* = try Plan.init(a, parted.func, mode, masks, parted.given);
@@ -97,6 +100,8 @@ pub fn For(comptime Ra: type) type {
 
         const Search = struct {
             a: Allocator,
+            /// For what is tried for one web. `fill` and `take` give it back.
+            brief: heap.ArenaAllocator,
             f: *const Function,
             plan: *Plan,
             /// Webs in memory, those with the most to win first.
@@ -149,6 +154,7 @@ pub fn For(comptime Ra: type) type {
                 }
                 var self: Search = .{
                     .a = a,
+                    .brief = .init(a),
                     .f = f,
                     .plan = plan,
                     .waiting = waiting.items,
@@ -217,6 +223,7 @@ pub fn For(comptime Ra: type) type {
                 const alive = s.plan.alive;
                 const often = s.plan.often;
                 const spans = s.plan.placing.webs.web[w].spans;
+                const brief = s.brief.allocator();
                 var blocks: ArrayList(u32) = .empty;
                 for (spans) |span| {
                     const from = 32 * @as(usize, span.chunk);
@@ -225,10 +232,10 @@ pub fn For(comptime Ra: type) type {
                         const i = from + @ctz(bits) / 2;
                         const b = alive.home[@min(i, alive.home.len - 1)];
                         const end = f.blocks.items[b].inst_end - from;
-                        bits = if (end >= 32) 0 else bits & @as(u64, std.math.maxInt(u64)) << @intCast(2 * end);
+                        bits = if (end >= 32) 0 else bits & @as(u64, math.maxInt(u64)) << @intCast(2 * end);
                         if (s.place[b] != NONE) continue;
                         s.place[b] = @intCast(blocks.items.len);
-                        try blocks.append(s.a, b);
+                        try blocks.append(brief, b);
                     }
                 }
                 const inside = try s.a.alloc(u64, blocks.items.len);
@@ -262,7 +269,7 @@ pub fn For(comptime Ra: type) type {
                         {
                             continue;
                         }
-                        try edges.append(s.a, .{
+                        try edges.append(brief, .{
                             .from = p,
                             .to = b,
                             .often = @min(often[p], often[b]),
@@ -272,7 +279,11 @@ pub fn For(comptime Ra: type) type {
                 }
                 for (blocks.items) |b| s.place[b] = NONE;
                 const life = try s.a.create(Life);
-                life.* = .{ .blocks = blocks.items, .inside = inside, .edges = edges.items };
+                life.* = .{
+                    .blocks = try s.a.dupe(u32, blocks.items),
+                    .inside = inside,
+                    .edges = try s.a.dupe(Life.Edge, edges.items),
+                };
                 s.lives[w] = life;
                 return life;
             }
@@ -282,7 +293,7 @@ pub fn For(comptime Ra: type) type {
             fn parts(s: *Search, life: *const Life, limit: u32) !u16 {
                 const f = s.f;
                 var count: u16 = 0;
-                const unseen = std.math.maxInt(u16);
+                const unseen = math.maxInt(u16);
                 for (life.blocks) |b| s.side[b] = if (s.plan.often[s.callOf(b)] >= limit) unseen else 0;
                 for (life.blocks) |b| {
                     if (s.side[b] != unseen) continue;
@@ -321,7 +332,8 @@ pub fn For(comptime Ra: type) type {
 
             /// What each side saves against memory.
             fn gains(s: *Search, life: *const Life, count: u16) ![]i64 {
-                const sums = try s.a.alloc(i64, count + 1);
+                const brief = s.brief.allocator();
+                const sums = try brief.alloc(i64, count + 1);
                 @memset(sums, 0);
                 for (life.blocks, life.inside) |b, cost| sums[s.side[b]] += @intCast(cost);
                 for (life.edges) |e| {
@@ -329,7 +341,7 @@ pub fn For(comptime Ra: type) type {
                     const to = s.side[e.to];
                     if (from == to) continue;
                     // Both ends are of one side if both are registers.
-                    std.debug.assert(from == 0 or to == 0);
+                    assert(from == 0 or to == 0);
                     if (to != 0) {
                         sums[to] -= @intCast(e.often);
                     } else if (s.side[e.home] != 0) {
@@ -343,6 +355,7 @@ pub fn For(comptime Ra: type) type {
             fn spansOf(s: *Search, w: Id, life: *const Life, side: u16) ![]const Span {
                 const f = s.f;
                 const home = s.plan.alive.home;
+                const brief = s.brief.allocator();
                 var list: ArrayList(Span) = .empty;
                 for (s.plan.placing.webs.web[w].spans) |span| {
                     var bits = span.bits;
@@ -351,20 +364,18 @@ pub fn For(comptime Ra: type) type {
                         const i = 32 * @as(usize, span.chunk) + @ctz(bits) / 2;
                         if (s.side[home[@min(i, home.len - 1)]] == side) kept |= bits & (~bits + 1);
                     }
-                    if (kept != 0) try list.append(s.a, .{ .chunk = span.chunk, .bits = kept });
+                    if (kept != 0) try list.append(brief, .{ .chunk = span.chunk, .bits = kept });
                 }
                 for (life.edges) |e| {
                     if (s.side[e.from] != side or s.side[e.to] == side or f.predsOf(e.to).len != 1) continue;
                     for (f.blocks.items[e.to].inst_start..f.bodyOf(e.to) + 1) |i| {
-                        const one = [1]Span{.{
+                        try list.append(brief, .{
                             .chunk = @intCast(i / 32),
                             .bits = @as(u64, 3) << @intCast(2 * (i % 32)),
-                        }};
-                        const more = try alive_.join(s.a, list.items, &one);
-                        list = .fromOwnedSlice(@constCast(more));
+                        });
                     }
                 }
-                return list.items;
+                return alive_.sorted(list.items);
             }
 
             /// Different numbers of runs of the blocks that read or write, the highest first.
@@ -382,10 +393,14 @@ pub fn For(comptime Ra: type) type {
                 return limits[0..n];
             }
 
+            /// The number of the cut of the web of `v`, or NONE.
+            fn cutOf(s: *const Search, v: Id) u32 {
+                return s.of[s.plan.placing.webs.find(v)];
+            }
+
             /// The register of `v` in block `b`, or NONE.
             fn registerOf(s: *const Search, v: Id, b: u32) u32 {
-                const web = s.plan.placing.webs.find(v);
-                const cut = s.of[web];
+                const cut = s.cutOf(v);
                 if (cut != NONE) {
                     const side = s.cuts.items[cut].side[b];
                     return if (side == 0) NONE else s.cuts.items[cut].registers[side - 1];
@@ -435,7 +450,9 @@ pub fn For(comptime Ra: type) type {
 
             /// Puts `w` into registers that nobody has, where that saves something.
             fn fill(s: *Search, w: Id) !void {
+                defer _ = s.brief.reset(.retain_capacity);
                 if (!s.words(w)) return;
+                const brief = s.brief.allocator();
                 const life = try s.lifeOf(w);
                 var buffer: [most_limits]u32 = undefined;
                 var best: ?Cut = null;
@@ -444,8 +461,8 @@ pub fn For(comptime Ra: type) type {
                     defer s.clear(life);
                     const count = try s.parts(life, limit);
                     const sums = try s.gains(life, count);
-                    const registers = try s.a.alloc(u5, count);
-                    const drop = try s.a.alloc(bool, count + 1);
+                    const registers = try brief.alloc(u5, count);
+                    const drop = try brief.alloc(bool, count + 1);
                     @memset(drop, true);
                     var net: i64 = 0;
                     for (1..count + 1) |k| {
@@ -462,7 +479,7 @@ pub fn For(comptime Ra: type) type {
                             s.side[b] = 0;
                         }
                     }
-                    best = .{ .web = w, .side = try s.a.dupe(u16, s.side), .registers = registers };
+                    best = .{ .web = w, .side = try brief.dupe(u16, s.side), .registers = registers };
                 }
                 const cut = best orelse return;
                 try s.commit(cut);
@@ -480,12 +497,18 @@ pub fn For(comptime Ra: type) type {
                     for (spans) |x| p.taken[@as(usize, r) * p.chunks + x.chunk] |= x.bits;
                 }
                 s.of[cut.web] = @intCast(s.cuts.items.len);
-                try s.cuts.append(s.a, cut);
+                try s.cuts.append(s.a, .{
+                    .web = cut.web,
+                    .side = try s.a.dupe(u16, cut.side),
+                    .registers = try s.a.dupe(u5, cut.registers),
+                });
             }
 
             /// Takes a register from others for the part of `w` that wins most.
             fn take(s: *Search, w: Id) !void {
+                defer _ = s.brief.reset(.retain_capacity);
                 if (s.of[w] != NONE or !s.words(w)) return;
+                const brief = s.brief.allocator();
                 const life = try s.lifeOf(w);
                 var buffer: [most_limits]u32 = undefined;
                 var best: ?Theft = null;
@@ -504,25 +527,27 @@ pub fn For(comptime Ra: type) type {
                 const p = &s.plan.placing;
                 for (x.victims[0..x.count]) |v| {
                     const theirs = try s.lifeOf(v);
-                    const side = try s.a.alloc(u16, s.f.blocks.items.len);
+                    const side = try brief.alloc(u16, s.f.blocks.items.len);
                     @memset(side, 0);
                     for (theirs.blocks) |b| side[b] = @intFromBool(x.side[b] == 0);
                     for (p.webs.web[v].spans) |span| {
                         p.taken[@as(usize, x.register) * p.chunks + span.chunk] &= ~span.bits;
                     }
-                    try s.commit(.{ .web = v, .side = side, .registers = try s.a.dupe(u5, &.{x.register}) });
+                    try s.commit(.{ .web = v, .side = side, .registers = &.{x.register} });
                 }
-                try s.commit(.{ .web = w, .side = x.side, .registers = try s.a.dupe(u5, &.{x.register}) });
+                try s.commit(.{ .web = w, .side = x.side, .registers = &.{x.register} });
             }
 
             const Theft = struct { net: i64, register: u5, side: []const u16, victims: [most_victims]Id, count: usize };
 
             fn theft(s: *Search, w: Id, life: *const Life, k: u16, gain: i64, least: i64) !?Theft {
+                const brief = s.brief.allocator();
                 const p = &s.plan.placing;
                 const spans = try s.spansOf(w, life, k);
                 const costs = p.prices(w, spans);
                 const moved = s.moves(w, k);
                 var best: ?Theft = null;
+                const stolen = try brief.alloc(u64, spans.len);
                 for ([_][]const u5{ p.pool, p.kept }) |pool| {
                     for (pool) |r| {
                         const bound = if (best) |b| b.net else least;
@@ -534,7 +559,6 @@ pub fn For(comptime Ra: type) type {
                             .count = 0,
                         };
                         if (x.net <= bound) continue;
-                        const stolen = try s.a.alloc(u64, spans.len);
                         for (spans, stolen) |span, *left| {
                             left.* = span.bits & p.taken[@as(usize, r) * p.chunks + span.chunk];
                         }
@@ -561,7 +585,7 @@ pub fn For(comptime Ra: type) type {
                     }
                 }
                 if (best) |*b| {
-                    const side = try s.a.alloc(u16, s.side.len);
+                    const side = try brief.alloc(u16, s.side.len);
                     for (side, s.side) |*to, from| to.* = @intFromBool(from == k);
                     b.side = side;
                     for (b.victims[0..b.count]) |v| {
@@ -614,10 +638,9 @@ pub fn For(comptime Ra: type) type {
         /// One new function. A value is named by its number in the old one, a new value by the numbers behind those.
         const Edit = struct {
             s: *const Search,
-            /// Of each value that is cut, its line in `names`.
-            row: []u32,
-            /// What a value is called where a block begins, a line of all blocks for each value.
-            names: ArrayList(Id) = .empty,
+            /// What the value of a web that is alive where a block begins is called there, a line of all blocks for
+            /// each cut. No two values of a web are alive there.
+            names: []Id = &.{},
             fresh: ArrayList(Fresh) = .empty,
 
             const Fresh = struct { block: u32, value: Id, given: Given };
@@ -636,20 +659,23 @@ pub fn For(comptime Ra: type) type {
             }
 
             fn make(e: *Edit) !Parted {
-                @memset(e.row, NONE);
+                e.names = try e.s.a.alloc(Id, e.s.cuts.items.len * e.s.f.blocks.items.len);
+                @memset(e.names, NONE);
                 for (e.s.cuts.items, 0..) |cut, k| {
-                    for (e.s.webOf(cut.web)) |v| {
-                        if (e.s.plan.alive.of(v).len != 0) try e.name(@intCast(k), v);
-                    }
+                    for (e.s.webOf(cut.web)) |v| try e.name(@intCast(k), v);
                 }
                 return e.build();
             }
 
             fn atEnd(e: *const Edit, v: Id, b: u32) Id {
-                const row = e.row[v];
-                if (row == NONE or e.s.plan.alive.home[v] == b) return v;
-                const name_ = e.names.items[row * e.s.f.blocks.items.len + b];
-                return if (name_ == NONE) v else name_;
+                const cut = e.s.cutOf(v);
+                if (cut == NONE or e.s.plan.alive.home[v] == b) return v;
+                const name_ = e.names[cut * e.s.f.blocks.items.len + b];
+                if (name_ == NONE) return v;
+                // No two values of a web are alive at once, so where `v` is, the name is its own.
+                const n = e.s.f.insts.len;
+                assert(v == if (name_ < n) name_ else e.fresh.items[name_ - n].value);
+                return name_;
             }
 
             /// A block has a name of its own where the side changes on some way into it, or where the ways bring
@@ -660,9 +686,7 @@ pub fn For(comptime Ra: type) type {
                 const alive = e.s.plan.alive;
                 const home = alive.home[v];
                 const kept = e.sideOf(cut, home) == 0;
-                e.row[v] = @intCast(e.names.items.len / n);
-                const line = try e.names.addManyAsSlice(e.s.a, n);
-                @memset(line, NONE);
+                const line = e.names[cut * n ..][0..n];
                 var changed = true;
                 while (changed) {
                     changed = false;
@@ -751,17 +775,19 @@ pub fn For(comptime Ra: type) type {
                     }
                     to.inst_end = @intCast(out.insts.len);
                 }
-                std.debug.assert(next == by_block.len and out.insts.len == map.len);
+                assert(next == by_block.len and out.insts.len == map.len);
                 ssa.remap.values(out, map);
                 return .{ .func = out, .given = given, .map = map[0..n] };
             }
 
             fn givenTo(e: *const Edit, v: Id) Given {
-                const web = e.s.plan.placing.webs.find(v);
-                const cut = e.s.of[web];
-                if (cut != NONE and e.row[v] != NONE) return e.placeOf(cut, e.sideOf(cut, e.s.plan.alive.home[v]));
+                const cut = e.s.cutOf(v);
+                if (cut != NONE) return e.placeOf(cut, e.sideOf(cut, e.s.plan.alive.home[v]));
                 const loc = e.s.plan.at(v);
-                return .{ .web = web, .place = if (loc.tag == .reg) @intCast(loc.val) else Given.memory };
+                return .{
+                    .web = e.s.plan.placing.webs.find(v),
+                    .place = if (loc.tag == .reg) @intCast(loc.val) else Given.memory,
+                };
             }
 
             fn enters(e: *const Edit, out: *Function, x: Fresh, joins: bool) !ssa.Inst {
@@ -793,157 +819,4 @@ pub fn For(comptime Ra: type) type {
             }
         };
     };
-}
-
-const Sample = struct {
-    /// Two loops one after the other. `inner` is read in the first only, and lives across a rare call behind it.
-    /// `across` lives through the first loop without a read in it.
-    fn function(a: Allocator) !Function {
-        var b = try ssa.SsaBuilder.init(a, "lives", &.{ .ptr, .u64, .u64, .u64 }, .u64);
-        const entry = try b.createBlock();
-        const loop = try b.createBlock();
-        const middle = try b.createBlock();
-        const slow = try b.createBlock();
-        const last = try b.createBlock();
-        const exit = try b.createBlock();
-        b.switchToBlock(entry);
-        try b.sealBlock(entry);
-        const p = try b.param(0);
-        const inner = try b.param(1);
-        const across = try b.param(2);
-        const turns = try b.param(3);
-        try b.declareVar(0, .u64);
-        try b.declareVar(1, .u64);
-        try b.writeVar(0, entry, turns);
-        try b.writeVar(1, entry, turns);
-        try b.jump(loop);
-        b.switchToBlock(loop);
-        const left = try b.sub(try b.readVar(0, loop), try b.load64(p, 8));
-        const sum = try b.add(try b.bitXor(try b.readVar(1, loop), inner), try b.load64(p, 16));
-        try b.store64(p, sum, 0);
-        try b.writeVar(0, loop, left);
-        try b.writeVar(1, loop, sum);
-        try b.branch(left, loop, middle);
-        try b.sealBlock(loop);
-        b.switchToBlock(middle);
-        try b.sealBlock(middle);
-        try b.branch(sum, last, slow);
-        b.switchToBlock(slow);
-        try b.sealBlock(slow);
-        const answer = try b.call(0, .u64, &.{sum});
-        try b.store64(p, answer, 24);
-        try b.jump(last);
-        b.switchToBlock(last);
-        const again = try b.sub(try b.readVar(0, last), try b.load64(p, 32));
-        try b.store64(p, try b.bitXor(again, across), 40);
-        try b.writeVar(0, last, again);
-        try b.branch(again, last, exit);
-        try b.sealBlock(last);
-        b.switchToBlock(exit);
-        try b.sealBlock(exit);
-        try b.ret(try b.add(inner, across));
-        return b.finish();
-    }
-
-    /// Leaves the allocator the registers of `pool` alone.
-    fn only(pool: []const u5) void {
-        const regalloc = @import("regalloc.zig");
-        regalloc.withheld = ~@as(u32, 0);
-        for (pool) |r| regalloc.withheld &= ~(@as(u32, 1) << r);
-    }
-};
-
-test "a value that waits through a loop gives its register to one that the loop reads" {
-    const t = std.testing;
-    const arm = @import("aarch64/regalloc.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const f = try Sample.function(a);
-    defer @import("regalloc.zig").withheld = 0;
-    var split: usize = 0;
-    for (2..9) |n| {
-        Sample.only(([_]u5{ 9, 10, 11, 12, 13, 14, 15, 1 })[0..n]);
-        const whole = try Whole.init(a, &f, .native, null, &.{});
-        const x = try arm.Splits.run(a, &f, .native, null);
-        try t.expect(x.plan.cost() <= whole.cost());
-        if (x.map.len == 0) continue;
-        split += 1;
-        try t.expect(x.plan.cost() < whole.cost());
-        try t.expect(x.plan.func.insts.len > f.insts.len);
-        // What is new is in a register or takes a value out of one.
-        const ops = x.plan.func.insts.items(.op);
-        for (f.blocks.items, x.plan.func.blocks.items) |old, new| {
-            try t.expect(new.inst_end - new.inst_start >= old.inst_end - old.inst_start);
-        }
-        try t.expect(mem.findScalar(ssa.Op, ops, .copy) != null or
-            mem.count(ssa.Op, ops, &.{.phi}) > mem.count(ssa.Op, f.insts.items(.op), &.{.phi}));
-    }
-    try t.expect(split != 0);
-}
-
-const Whole = @import("aarch64/regalloc.zig").Splits.Plan;
-
-test "the proof of a split finds each wrong name" {
-    const t = std.testing;
-    const arm = @import("aarch64/regalloc.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const f = try Sample.function(a);
-    defer @import("regalloc.zig").withheld = 0;
-    var planted: usize = 0;
-    for (2..9) |n| {
-        Sample.only(([_]u5{ 9, 10, 11, 12, 13, 14, 15, 1 })[0..n]);
-        const x = try arm.Splits.run(a, &f, .native, null);
-        if (x.map.len == 0) continue;
-        const good = x.plan.func;
-        try splits_check.prove(a, &f, good, x.map);
-        // Each read of a word reads each other word in turn. Another name of the same value may be right, if it is made
-        // on every way before.
-        for (0..good.insts.len) |i| {
-            var uses = good.operands(i);
-            var k: usize = 0;
-            while (uses.next()) |use| : (k += 1) {
-                for (good.insts.items(.ty), 0..) |ty, v| {
-                    if (v == use.value or ty != good.insts.items(.ty)[use.value]) continue;
-                    if (originOf(good, x.map, @intCast(v)) == originOf(good, x.map, use.value)) continue;
-                    var bad = try good.clone(a);
-                    replace(&bad, i, k, @intCast(v));
-                    var fault: splits_check.Fault = .{};
-                    try t.expectError(error.WrongAllocation, splits_check.run(a, &f, &bad, x.map, &fault));
-                    try t.expect(fault.what.len != 0);
-                    planted += 1;
-                }
-            }
-        }
-    }
-    try t.expect(planted > 100);
-}
-
-/// The old value behind a name, found by walking and not as the proof does it.
-fn originOf(f: *const Function, map: []const Id, v: Id) Id {
-    var x = v;
-    for (0..f.insts.len) |_| {
-        if (mem.findScalar(Id, map, x)) |old| return @intCast(old);
-        x = if (f.insts.items(.op)[x] == .copy) f.insts.items(.lhs)[x] else for (f.phiArgsOf(x)) |inc| {
-            if (inc.value != x) break inc.value;
-        } else unreachable;
-    }
-    unreachable;
-}
-
-/// Makes input `k` of instruction `i` read `v`.
-fn replace(f: *Function, i: usize, k: usize, v: Id) void {
-    var inst = f.insts.get(i);
-    var direct = inst.directOperands();
-    var at: usize = 0;
-    while (direct.next()) |use| : (at += 1) {
-        if (at == k) {
-            use.setDirect(&inst, v);
-            return f.insts.set(i, inst);
-        }
-    }
-    const start = inst.lhs + k - at;
-    if (inst.op == .phi) f.phi_incomings.items[start].value = v else f.call_args.items[start] = v;
 }

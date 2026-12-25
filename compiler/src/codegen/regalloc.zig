@@ -881,6 +881,14 @@ pub fn For(comptime Config: type) type {
                     .native = mode == .native,
                 };
                 @memset(self.taken, 0);
+                // One that a test withholds is taken at every moment.
+                if (@import("builtin").is_test) {
+                    for (0..Config.MAX_REGS) |r| {
+                        if (withheld >> @intCast(r) & 1 != 0) {
+                            @memset(self.taken[r * chunks ..][0..chunks], math.maxInt(u64));
+                        }
+                    }
+                }
                 @memset(self.where, .{});
                 @memset(self.slot_of, NONE);
                 try self.readCalls(masks);
@@ -1087,7 +1095,6 @@ pub fn For(comptime Config: type) type {
             }
 
             pub fn free(self: *const Placing, r: u5, spans: []const alive_.Span) bool {
-                if (@import("builtin").is_test and withheld >> r & 1 != 0) return false;
                 const row = self.taken[@as(usize, r) * self.chunks ..][0..self.chunks];
                 for (spans) |s| if (row[s.chunk] & s.bits != 0) return false;
                 return true;
