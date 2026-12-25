@@ -268,12 +268,9 @@ impl Part {
             },
             .Many(bits) if short => self = Part::Runs(bits.runs(many)),
             .Few(few) if short => {
-                let mut runs = Vec::<Run>::with_capacity(many);
+                let mut runs = Vec::with_capacity(many);
                 for &low in few {
-                    match runs.last_mut() {
-                        Some(run) if low - run.last == 1 => run.last = low,
-                        Some(_) | None => runs.push(Run { first: low, last: low }),
-                    }
+                    append(mut runs, Run { first: low, last: low });
                 }
                 self = Part::Runs(runs);
             },
@@ -290,11 +287,15 @@ impl Part {
                 .Xor => few(merge::<true, false, true>(a, b)),
                 .Less => few(merge::<true, false, false>(a, b)),
             },
-            (.Runs(a), .Runs(b)) => Some(sweep(a, b, op)).filter(|runs| !runs.is_empty()).map(Part::Runs),
+            (.Runs(a), .Runs(b)) => from_runs(sweep(a, b, op)),
             // Never more than the list has.
-            (.Few(a), .Many(_) | .Runs(_)) if op == .And => few(chosen(a, |low| other.contains(low))),
-            (.Many(_) | .Runs(_), .Few(b)) if op == .And => few(chosen(b, |low| self.contains(low))),
-            (.Few(a), .Many(_) | .Runs(_)) if op == .Less => few(chosen(a, |low| !other.contains(low))),
+            (.Few(list), .Many(bits)) | (.Many(bits), .Few(list)) if op == .And => few(chosen(list, |low| bits.has(low))),
+            (.Few(list), .Many(bits)) if op == .Less => few(chosen(list, |low| !bits.has(low))),
+            (.Few(list), .Runs(runs)) | (.Runs(runs), .Few(list)) if op == .And => few(in_runs(list, runs, true)),
+            (.Few(list), .Runs(runs)) if op == .Less => few(in_runs(list, runs, false)),
+            // Each list entry can add at most one run, even when splitting a longer one.
+            (.Runs(runs), .Few(list)) | (.Few(list), .Runs(runs)) if runs.len() + list.len() <= MOST_RUNS =>
+                from_runs(edit(runs, list, op)),
             (.Many(_) | .Runs(_), .Few(b)) => self.bits().change(b, op),
             (.Few(a), .Many(_) | .Runs(_)) => other.bits().change(a, op),
             (.Many(a), .Many(b)) => a.with(b, op),
@@ -354,7 +355,7 @@ fn few(move few: Vec<u16>) -> Option<Part> {
 }
 
 /// Those that `test` is true for. The end moves without a branch, as nobody can foresee the answers.
-fn chosen(few: &[u16], move test: impl Fn(u16) -> bool) -> Vec<u16> {
+fn chosen(few: &[u16], move mut test: impl FnMut(u16) -> bool) -> Vec<u16> {
     let mut out = vec![0; few.len()];
     let mut end = 0;
     for &low in few {
@@ -363,6 +364,18 @@ fn chosen(few: &[u16], move test: impl Fn(u16) -> bool) -> Vec<u16> {
     }
     out.truncate(end);
     out
+}
+
+/// Once a run lies before a point, it lies before all remaining points.
+fn in_runs(list: &[u16], runs: &[Run], keep: bool) -> Vec<u16> {
+    let mut left = runs.iter();
+    let mut next = left.next();
+    chosen(list, |low| {
+        while next.is_some_and(|run| run.last < low) {
+            next = left.next();
+        }
+        next.is_some_and(|run| run.first <= low) == keep
+    })
 }
 
 /// Two lists as one: what only the left has, what both have and what only the right has, each if asked for.
@@ -386,6 +399,45 @@ fn merge<const LEFT: bool, const BOTH: bool, const RIGHT: bool>(a: &[u16], b: &[
     if RIGHT {
         out.extend_from_slice(&b[j..]);
     }
+    out
+}
+
+fn from_runs(move runs: Vec<Run>) -> Option<Part> {
+    if runs.is_empty() { None } else { Some(.Runs(runs)) }
+}
+
+/// The next piece comes after every number so far. Join it to its neighbor if they touch.
+fn append(mut runs: Vec<Run>, next: Run) {
+    match runs.last_mut() {
+        Some(run) if next.first - run.last == 1 => run.last = next.last,
+        Some(_) | None => runs.push(next),
+    }
+}
+
+/// Add, remove or toggle a sorted list of points in one pass over the runs.
+fn edit(runs: &[Run], list: &[u16], op: Op) -> Vec<Run> {
+    let mut out = Vec::with_capacity(runs.len() + list.len());
+    let mut rest = runs.iter().copied();
+    let mut next = rest.next();
+    for &low in list {
+        while let Some(run) = next && run.last < low {
+            append(mut out, run);
+            next = rest.next();
+        }
+        if let Some(run) = next && run.first <= low {
+            if op == .Or { continue; }
+            if run.first < low {
+                append(mut out, Run { first: run.first, last: low - 1 });
+            }
+            next = if low == run.last { rest.next() } else { Some(Run { first: low + 1, last: run.last }) };
+        } else if op.keeps_right() {
+            append(mut out, Run { first: low, last: low });
+        }
+    }
+    if let Some(run) = next {
+        append(mut out, run);
+    }
+    out.extend(move rest);
     out
 }
 

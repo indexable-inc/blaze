@@ -49,16 +49,13 @@ use blaze_own::{
 use crate::{
     byte_count,
     error::{Error, Format, Tree, Why},
-    huffman::{Distances, END, LITERAL, Literals, MATCH, Precode, RESERVED, VALUE, base, code_len, extra_bits, field, step, written},
+    huffman::{COMMON, Distances, END, LANE, LITERAL, Literals, MATCH, Precode, RESERVED, VALUE, base, code_len, extra_bits, field, step, written},
     plant::DeflatePlant,
     tables::{FIXED_DIST_LENS, FIXED_LIT_LENS, MAX_MATCH, PRECODE_ORDER, WINDOW},
 };
 
 /// A block that has taken this much of one feed's input has its table's entries joined ([`Literals::join`]).
 const LONG_BLOCK: usize = 1024;
-
-/// The bytes that a common step copies at once: most matches are no longer.
-const LANE: usize = 16;
 
 /// Output a stream may have before its ratio is held to [`Limits::most_ratio`]: its first
 /// symbols say more than any steady ratio does.
@@ -552,7 +549,8 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                 // With eight bytes still ahead, the last refill loaded a full word.
                 // Only 56 to 63 bits count as taken, but all 64 are available to look at.
                 // Two joined steps use at most 2 * (11 + 13) bits, leaving at least
-                // 16 for the next 11-bit prefix before the next refill.
+                // 16 for the next 11-bit prefix before the next refill. Neither
+                // subtraction below can wrap even with just 56 counted bits.
                 let open = out.get_mut(..allowed).unwrap_or_default();
                 let mut entry = literals.look(bits);
                 while let Some(word) = near.get(pos..).and_then(|rest| rest.first_chunk::<8>()) {
@@ -560,7 +558,7 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                     let second = literals.look(rest);
                     let Some(next) = common_step(open, w, window, bits, entry) else { break };
                     w = next;
-                    nbits -= step(entry);
+                    nbits = nbits.wrapping_sub(step(entry));
                     bits = rest;
                     let rest = bits >> step(second);
                     entry = literals.look(rest);
@@ -569,7 +567,7 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                         break;
                     };
                     w = next;
-                    nbits -= step(second);
+                    nbits = nbits.wrapping_sub(step(second));
                     (bits, pos, nbits) = filled(rest, pos, nbits, word);
                 }
             }
@@ -675,23 +673,25 @@ impl<P: Planted<DeflatePlant>> Core<P> {
 /// Write a literal, a pair or a short match wholly in the allowed output.
 #[inline(always)]
 fn common_step(open: &mut [u8], w: usize, window: usize, bits: u64, entry: u64) -> Option<usize> {
-    if entry & (LITERAL | MATCH) == 0 {
+    if entry & COMMON == 0 {
         return None;
     }
     let literal = entry & LITERAL != 0;
     let count = written(entry);
     let distance = select_unpredictable(literal, LANE, base(entry) + extra_bits(bits, entry));
-    if count > LANE || distance < LANE || distance > window {
+    if distance < LANE || distance > window {
         return None;
     }
     let (history, free) = open.split_at_mut_checked(w)?;
-    let to = free.first_chunk_mut::<LANE>()?;
+    let to = free.first_chunk_mut::<{ LANE + 2 }>()?;
     let from = history.get(w.checked_sub(distance)?..)?.first_chunk::<LANE>()?;
-    let first = u16::from_le_bytes(*from.first_chunk::<2>()?);
-    let both = select_unpredictable(literal, base(entry).truncate_to::<u16>(), first);
-    *to = *from;
-    *to.first_chunk_mut::<2>()? = both.to_le_bytes();
-    Some(w + count)
+    // A literal keeps the first two bytes. A match covers them with the copy.
+    // Both stores stay in the allowed space. Only the first count bytes advance
+    // the history, and COMMON guarantees count <= LANE, so w + count fits.
+    *to.first_chunk_mut::<2>()? = base(entry).truncate_to::<u16>().to_le_bytes();
+    let offset = 2 * usize::from(literal);
+    *to.get_mut(offset..)?.first_chunk_mut::<LANE>()? = *from;
+    Some(w.wrapping_add(count))
 }
 
 /// The bit buffer, the input's place and the count of bits after `word`, the input's next eight bytes, is put behind

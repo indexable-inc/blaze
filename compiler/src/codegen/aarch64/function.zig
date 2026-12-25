@@ -732,7 +732,10 @@ pub fn compileFunction(
     // Materialize native-only instructions in worker-local storage.
     var loops = if (mode == .native) try @import("../../ir/opt.zig").lowerLoops(scratch, source) else null;
     defer if (loops) |*f| f.deinit(scratch);
-    if (mode == .native) try selection.testBits(scratch, source, &loops);
+    if (mode == .native) {
+        try selection.testBits(scratch, source, &loops);
+        if (cpu.sha3) try selection.maskedXor(scratch, source, &loops);
+    }
     const looped = if (loops) |*f| f else source;
     var homes = try vector_homes.lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);

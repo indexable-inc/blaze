@@ -105,6 +105,80 @@ pub fn testBits(a: std.mem.Allocator, original: *const Function, lowered: *?Func
     }
 }
 
+/// BCAX computes a ^ (b & ~c). Invert a uniform mask once at its definition.
+/// Keep the original for unrelated uses only when two folds pay for the extra MOVI.
+pub fn maskedXor(a: std.mem.Allocator, original: *const Function, lowered: *?Function) !void {
+    if (!opt.passes.runs(.masks)) return;
+    const f = if (lowered.*) |*x| x else original;
+    const Match = struct { at: ValueId, base: ValueId, bits: ValueId, mask: ValueId };
+    var sites: std.ArrayList(Match) = .empty;
+    defer sites.deinit(a);
+    var uses: []u32 = &.{};
+    defer if (uses.len != 0) a.free(uses);
+    var masks: []u32 = &.{};
+    defer if (masks.len != 0) a.free(masks);
+    var at: usize = 1;
+    while (std.mem.findScalarPos(u32, f.insts.items(.aux), at, ssa.VectorOp.vxor128.encode())) |i| {
+        at = i + 1;
+        const x = f.insts.get(i);
+        if (x.op != .v128) continue;
+        // Adjacent operations never extend a live range across a call.
+        const both = f.insts.get(i - 1);
+        if (both.op != .v128 or both.aux != ssa.VectorOp.vand128.encode()) continue;
+        const base = if (x.lhs == i - 1) x.rhs else if (x.rhs == i - 1) x.lhs else continue;
+        for ([2]ValueId{ both.lhs, both.rhs }, [2]ValueId{ both.rhs, both.lhs }) |id, bits| {
+            const mask = f.insts.get(id);
+            if (mask.op != .v128 or mask.aux != ssa.VectorOp.vsplat64.encode()) continue;
+            const word = constant(f, mask.lhs) orelse continue;
+            if (@import("enc.zig").moviSplat(0, ~word, 8) == null) continue;
+            if (uses.len == 0) {
+                uses = try vector_homes.useCounts(a, f);
+                masks = try a.alloc(u32, f.insts.len);
+                @memset(masks, 0);
+            }
+            if (uses[i - 1] != 1) continue;
+            masks[id] += 1;
+            try sites.append(a, .{ .at = @intCast(i), .base = base, .bits = bits, .mask = id });
+            break;
+        }
+    }
+    var plan: opt.Rewrite = .{ .a = a, .base = f.insts.len };
+    defer plan.deinit();
+    // Replace counts with the virtual IDs of the inverses. Never rewrite a
+    // scalar mask, which may still feed word operations elsewhere.
+    for (masks, 0..) |*n, id| {
+        if (n.* == 0) continue;
+        std.debug.assert(n.* <= uses[id]);
+        const private = n.* == uses[id];
+        if (!private and n.* == 1) {
+            n.* = 0;
+            continue;
+        }
+        var inverse = f.insts.get(id);
+        inverse.lhs = try plan.emit(ssa.Inst.makeConst(.u64, ~f.constValueAt(inverse.lhs)));
+        inverse.rhs = inverse.lhs;
+        n.* = try plan.emit(inverse);
+        try plan.stage(@intCast(id), if (private) .replace else .insert);
+    }
+    if (plan.edits.items.len == 0) return;
+    if (lowered.* == null) lowered.* = try original.clone(a);
+    const out = &lowered.*.?;
+    for (sites.items) |site| {
+        if (masks[site.mask] == 0) continue;
+        const code: ssa.Encoded = @bitCast(@as(u32, 0xce200000));
+        std.debug.assert(code.takes(3));
+        const start: u32 = @intCast(out.call_args.items.len);
+        try out.call_args.appendSlice(a, &.{ site.base, site.bits, masks[site.mask] });
+        out.insts.set(site.at, .{ .op = .encoded, .ty = out.insts.items(.ty)[site.at], .lhs = start, .rhs = 3, .aux = code.encode() });
+        out.insts.set(site.at - 1, .{ .op = .nop, .ty = .void });
+    }
+    _ = plan.commit(a, out) catch |err| switch (err) {
+        error.OutOfMemory => |full| return full,
+        // Each splat is edited once. Its replacement has a fresh ID.
+        error.InvalidRewrite => unreachable,
+    };
+}
+
 fn canDelay(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool {
     const ops = func.insts.items(.op);
     const lhs = func.insts.items(.lhs);
