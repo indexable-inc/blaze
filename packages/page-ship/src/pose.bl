@@ -31,6 +31,9 @@ impl Pose {
                 gait.walk(mut self,q,rig,go==1);
                 self.gait = gait;
                 rate = 24.0;
+            } else if go==2 && q.path.landing().is_some_and(|s| s.progress<0.5) {
+                self.approach(q,rig);
+                rate = 24.0;
             } else if go == 2 {
                 self.climb(q,rig,Vec3::from_array(leg.point()));
                 rate = 40.0;

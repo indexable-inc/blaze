@@ -15,7 +15,7 @@ const YARDS: core::ops::Range<usize> = 2..13;
 #[derive(Clone,Copy,Default)]
 type Sailor(
     body: figure::Body, clothing: figure::Clothing, time: f64, offset: [f64;2], hidden: bool, away: bool, activity: usize,
-    path: deck::Path, slot: usize, spot: usize, tired: f64, hungry: f64, since: f64,
+    path: deck::Path, course: Option<deck::Point>, slot: usize, spot: usize, tired: f64, hungry: f64, since: f64,
     delay: f64, start: f64, known: u32, taste: [f64;FREE], choices: [Option<npc::Choice>;3],
 )
 
@@ -176,6 +176,21 @@ impl Watch {
     }
 
     fn step(mut self, dt: f64, size: u32, wind: f64, gale: f64, turn: f64, flash: f64) {
+        // Evaluate routes and separation in time along each graph edge.
+        // A landing changes the shape of a step, never its path cost.
+        for q in &mut self.hands {
+            if let Some(at) = q.course.take() { q.path.at = at; }
+        }
+        self.advance(dt,size,wind,gale,turn,flash);
+        for q in &mut self.hands {
+            if let Some(landing) = q.path.landing() {
+                q.course = Some(q.path.at);
+                q.path.at = landing.point();
+            }
+        }
+        if dt>0.0 { self.separate(); }
+    }
+    fn advance(mut self, dt: f64, size: u32, wind: f64, gale: f64, turn: f64, flash: f64) {
         let n = size.clamp(4,40) as usize;
         self.wind = wind;
         self.gale = gale;
@@ -258,7 +273,6 @@ impl Watch {
             q.hidden = q.path.left == 0 && (q.activity == SLEEP || (q.slot == FREE && q.path.n == deck::HATCH));
             self.hands[i] = q;
         }
-        if dt>0.0 { self.separate(); }
     }
 
     // Queue on the same shroud and use opposite sides of the ratlines
@@ -267,6 +281,7 @@ impl Watch {
     fn walk(self, mut q: Sailor, index: usize, dt: f64, rush: bool) {
         let mut pace = 1.0_f64;
         let mut by = [0.0;2];
+        let mut ahead = 0;
         if let Some(leg) = q.path.next() {
             let p = leg.point();
             let at = q.path.at;
@@ -284,6 +299,7 @@ impl Watch {
                     if let Some(other) = o.path.next() {
                         if other.mode == 2 && (other.point()[2]-o.path.at[2])*up > 0.0 {
                             if z*up > 0.0 || (z == 0.0 && i < index) {
+                                if other.n==leg.n && z.abs()<0.55 { ahead+=1; }
                                 pace = pace.min(((z.abs()-1.65)/0.65).max(0.0));
                             }
                             continue;
@@ -299,6 +315,13 @@ impl Watch {
                     by[0] -= sign*room*dy/d;
                     by[1] += sign*room*dx/d;
                 }
+            }
+            if leg.mode==2 && deck::deck(q.path.n) && pace<1.0 {
+                // Line up in order of clearance, the first hand nearest
+                // the shroud, the next a half-step back from the rail.
+                let rank = ahead as f64;
+                by[0] = dx.signum()*(0.45-0.55*rank);
+                by[1] = -dy.signum()*0.24*rank;
             }
         }
         q.path.walk(dt,index,rush,pace);
@@ -322,8 +345,9 @@ type Footing(at:deck::Point, offset:[f64;2], moving:bool, stair:bool, aloft:bool
 impl Footing {
     fn new(q:Sailor) -> Self {
         let mode = q.path.next().map_or(0,|leg| leg.mode);
+        let aloft = mode>=2 && q.path.landing().is_none_or(|s| s.progress>=0.5);
         let mut foot = Footing(at:q.path.at,offset:q.offset,moving:q.path.left>0,
-            stair:mode==1,aloft:mode>=2 && !deck::deck(q.path.n));
+            stair:mode==1,aloft:aloft);
         if foot.moving { foot.bound(); }
         foot
     }
@@ -593,4 +617,39 @@ fn walkers_give_way_at_the_landings_and_stay_inside_the_bow() {
     let mut a = Footing(at:[x,y,3.95],offset:[0.70,0.70],moving:true,stair:false,aloft:false);
     a.bound();
     assert!(y+a.offset[1]<=deck::rail(x+a.offset[0])+1e-8);
+}
+
+#[test]
+fn hands_wait_on_the_planks_until_they_can_reach_a_shroud() {
+    let mut crew = Watch::default();
+    let mut frame = crate::Formation::default();
+    let mut waiting = 0;
+    let mut mounted = 0;
+    for tick in 0..750 {
+        let (wind,gale) = if tick<75 { (18.0,0.606414) } else { (32.0,1.0) };
+        let dt = 1.0/30.0;
+        crew.step(dt,if tick<40 {24} else {40},wind,gale,0.0,0.0);
+        frame.update(crew,dt,0.0,[0.0,-0.17,0.985],1.0);
+        for (i,q) in crew.hands.iter().enumerate() {
+            let Some(leg) = q.path.next() else { continue; };
+            if leg.mode!=2 || !deck::deck(q.path.n) || q.hidden || q.away { continue; }
+            let foot = leg.point();
+            let inside = deck::node(q.path.n);
+            let [x,y,z] = q.path.at;
+            let dx = foot[0]-x-q.offset[0];
+            let dy = foot[1]-y-q.offset[1];
+            let pose = frame.pose(i).unwrap();
+            if pose.hands.iter().any(|p| p.z>1.2) {
+                assert!(dx*dx+dy*dy < 0.80*0.80,"raised hands {i} {tick}, {dx} {dy}");
+                mounted+=1;
+            }
+            if q.path.speed<0.02 && (y-inside[1]).abs()<0.10 {
+                waiting+=1;
+                assert!((z-inside[2]).abs()<0.08);
+                assert!(pose.hands.iter().all(|p| p.z<1.2));
+                assert!(pose.feet.iter().all(|p| p.z.abs()<0.12));
+            }
+        }
+    }
+    assert!(waiting>30 && mounted>30,"wait {waiting}, climb {mounted}");
 }
