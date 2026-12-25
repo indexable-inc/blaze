@@ -48,11 +48,21 @@ impl Hinge {
     fn at(self, pole:Vec3) -> Vec3 { self.center+unit(self.plane(pole))*self.radius }
 }
 
-fn bend(root: Vec3, target: Vec3, upper: f64, lower: f64, pole: Vec3) -> (Vec3,Vec3) {
+const KNEE: f64 = 0.073;
+
+fn leg(root: Vec3, target: Vec3, scale: f64, sign: f64) -> (Vec3,Vec3) {
+    let upper = 0.425*scale;
+    let lower = 0.420*scale;
     let reach = (target-root).length().max(0.05).min(upper+lower-0.005);
     if reach<=0.0 { return (root,root); }
     let hinge = Hinge::new(root,target,upper,lower,reach);
-    (hinge.at(pole),hinge.end)
+    // A raised trailing heel can swivel the knee through the other leg.
+    // Clip the bend circle against the body's midplane, leaving room
+    // for the trouser seam. Only the knee moves, never the planted foot.
+    let pole = Vec3::new(1.0,sign*0.12,0.15);
+    let projected = hinge.plane(pole);
+    let knee = hinge.at(if projected.dot(projected)<1e-16 { UP } else { pole });
+    (hinge.clear(knee,LEFT*sign,KNEE-knee.y*sign),hinge.end)
 }
 
 
@@ -335,12 +345,12 @@ impl<F:FnMut(Part)> Model<F> {
             let sign = if i == 0 { 1.0 } else { -1.0 };
             let hip = Vec3::new(0.0,sign*0.085*p.hips,z.hip-0.02);
             let foot = z.feet[i]+UP*0.08;
-            let (knee,ankle) = bend(hip,foot,0.425*p.legs,0.42*p.legs,Vec3::new(1.0,sign*0.12,0.15));
+            let (knee,ankle) = leg(hip,foot,p.legs,sign);
             let (elbow,palm) = crate::arm::solve(p,sh,front,sign,head,z.hands[i]);
             let tangent = if z.holds(i,palm) { z.tangent[i] } else { Vec3::ZERO };
             let hand = Hand::new(palm,elbow,tangent,sign,z.grip_radius[i]);
             let wrist = palm-hand.arm*0.043;
-            let leg = seam(hip,knee,ankle,self.close,0.073,0.066,0.93);
+            let leg = seam(hip,knee,ankle,self.close,KNEE,0.066,0.93);
             self.limb(hip,leg.a,0.103,leg.r,o.legs,leg.side,leg.flat,Material::Trousers);
             self.limb(leg.b,ankle,leg.s,0.046,o.legs,leg.side,leg.flat,Material::Trousers);
             self.limb(ankle-AHEAD*0.014-UP*0.026,ankle+AHEAD*0.136-UP*0.042,
@@ -420,6 +430,33 @@ impl<F:FnMut(Part)> Model<F> {
         Attachments { head:head*k, neck:neck*k, hands:hands.map(|h|h.palm*k),
             feet:ankles.map(|ankle|(ankle-UP*0.08)*k) }
     }
+}
+
+test high_trailing_heels_keep_both_knees_outside_the_midline {
+    for side in [-1.0,1.0] {
+        let hip = Vec3::new(0.0,side*0.085,0.84);
+        for y in [-0.08,0.0,0.08] {
+            let heel = Vec3::new(-0.35,side*y,0.50);
+            let (knee,ankle) = leg(hip,heel,1.0,side);
+            assert!(knee.y*side>=KNEE-1e-8);
+            assert!((ankle-heel).length()<1e-8);
+            assert!(((knee-hip).length()-0.425).abs()<1e-8);
+            assert!(((ankle-knee).length()-0.420).abs()<1e-8);
+        }
+    }
+}
+
+test a_taut_cross_step_uses_the_outermost_possible_knee {
+    let hip = Vec3::new(0.0,0.085,0.84);
+    let heel = Vec3::new(0.0,-0.20,0.05);
+    let (knee,ankle) = leg(hip,heel,1.0,1.0);
+    // The contact plane misses the small hinge circle at full stretch.
+    // The outermost point is in the same lateral plane as the leg.
+    assert!(knee.x.abs()<1e-8 && knee.y<KNEE);
+    assert!(knee.y>(hip.y+heel.y)*0.5);
+    assert!((ankle-heel).length()<1e-8);
+    assert!(((knee-hip).length()-0.425).abs()<1e-8);
+    assert!(((ankle-knee).length()-0.420).abs()<1e-8);
 }
 
 #[test]
