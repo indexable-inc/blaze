@@ -8,7 +8,7 @@ const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
 const LEATHER: Color = [0.048,0.022,0.013];
 const BRASS: Color = [0.75,0.39,0.08];
 // Shirt front, two scarf tails and the second half of the yoke.
-// Each side adds collar, elbow, knee, lapel, facing, strap, buttons and cuff.
+// Each side adds collar, elbow, knee, lapel, facing, armhole, buttons and cuff.
 pub const TAILORING: usize = 4+2*9;
 
 fn unit(v: Vec3) -> Vec3 { v.normalized().unwrap_or(Vec3::ZERO) }
@@ -159,6 +159,10 @@ impl Pose {
     }
 }
 
+impl crate::Proportions {
+    fn armhole(self) -> f64 { self.shoulder()*0.86 }
+}
+
 type Model<F>(scale:f64, close:bool, emit:F)
 
 impl<F:FnMut(Part)> Model<F> {
@@ -249,13 +253,13 @@ impl<F:FnMut(Part)> Model<F> {
         }
     }
 
-    fn tailor(mut self, o:Clothing, waist:Vec3, front:Vec3, up:Vec3, shoulders:f64) -> (Vec3,Vec3) {
+    fn tailor(mut self, o:Clothing, waist:Vec3, front:Vec3, up:Vec3, p:crate::Proportions) -> (Vec3,Vec3) {
         let chest = |height:f64, depth:f64| waist+up*height+front*depth;
         let jacket = o.vest.is_some() || o.coat;
         let linen = if o.coat { [0.92,0.82,0.63] } else { o.shirt };
         // Fit the same shoulder ellipse as the shirt. The underlayer
         // adds depth down the centre of a jacket, tapering to the waist.
-        let ease = 0.208*0.66*(shoulders-1.0);
+        let ease = 0.208*0.66*(p.shoulders-1.0);
         let bib = if jacket { 0.012 } else { 0.0 };
         if jacket {
             // The shirt front opens into a V just inside both lapels.
@@ -280,20 +284,28 @@ impl<F:FnMut(Part)> Model<F> {
                 let cloth = o.vest.unwrap_or(o.shirt);
                 let face = cloth.map(|v|v*0.67);
                 let edge = if o.coat { BRASS } else { cloth.map(|v|v*1.34) };
-                let shoulder = chest(0.455,0.109+ease)+side*(0.117*shoulders);
+                let shoulder = chest(0.455,0.109+ease)+side*(0.117*p.shoulders);
                 let hem = chest(0.180,0.115)+side*0.023;
                 self.limb(shoulder,hem,0.049,0.012,face,front,0.29,Material::Fold);
                 self.limb(shoulder+front*0.014,hem+front*0.004,0.004,0.002,edge,LEFT,1.0,Material::Plain);
-                self.limb(chest(0.49,0.0)+side*0.099,chest(0.486,0.0)+side*(0.175*shoulders),
-                    0.040,0.032,cloth,front,2.15,Material::Fold);
+                // Bind the whole armhole at the sleeve root. Both layers
+                // meet inside the facing, including when the arm lifts.
+                let seat = chest(0.440,0.0)+side*p.armhole();
+                self.limb(seat-side*0.023,seat-side*0.002,
+                    0.099,0.097,face,front,1.16,Material::Band);
                 for j in 0..2 {
                     let button = chest(0.192+0.062*j as f64,0.108+0.30*ease)+side*(0.067+0.022*j as f64);
                     self.limb(button,button+front*0.008,0.011,0.010,BRASS,LEFT,1.0,Material::Metal);
                 }
             }
         }
-        self.limb(chest(0.457,0.016+ease),chest(0.508,0.016+ease),
-            0.104,0.078,cloth,front,1.22,Material::Fold);
+        // Keep the nape under the yoke as the chest broadens. Only
+        // the front of the rolled cloth moves with the shirt front.
+        let back = 0.069;
+        let throat = 0.143+ease;
+        let center = (throat-back)*0.5;
+        self.limb(chest(0.457,center),chest(0.508,center),
+            0.099,0.078,cloth,front,(throat+back)/(2.0*0.099),Material::Fold);
         self.limb(knot,tuck,0.022,0.016,cloth,front,0.63,Material::Fold);
         (turn,knot)
     }
@@ -353,7 +365,7 @@ impl<F:FnMut(Part)> Model<F> {
         let mut knees = [Seam::default();2];
         // Seat the sleeve head inside the outer garment. The bone pivot
         // remains at the anatomical shoulder used by the reach solver.
-        let armhole = |side:f64| sh+LEFT*(side*p.shoulder()*0.86);
+        let armhole = |side:f64| sh+LEFT*(side*p.armhole());
         for i in 0..2 {
             let sign = if i == 0 { 1.0 } else { -1.0 };
             let hip = Vec3::new(0.0,sign*0.085*p.hips,z.hip-0.02);
@@ -395,14 +407,14 @@ impl<F:FnMut(Part)> Model<F> {
                 let trim = if o.hat==Hat::Bandana { o.cap } else { dark };
                 self.limb(band,band+crown*0.019,HEAD*0.103,HEAD*0.102,trim,look,1.12,Material::Band);
             }
-            let (turn,knot) = self.tailor(o,spine(0.0),front,Vec3::new(sn,0.0,cs),p.shoulders);
+            let (turn,knot) = self.tailor(o,spine(0.0),front,Vec3::new(sn,0.0,cs),p);
             self.limb(spine(0.074),spine(0.124),0.161,0.164,LEATHER,front,0.76,Material::Band);
             let buckle = spine(0.099)+front*0.125;
             self.limb(buckle-LEFT*0.028,buckle+LEFT*0.028,0.026,0.026,BRASS,front,0.43,Material::Metal);
             for i in 0..2 {
                 let side = if i == 0 { 1.0 } else { -1.0 };
-                self.limb(spine(0.464)+LEFT*(0.041*side),armhole(side)-LEFT*(0.010*side),
-                    0.071,0.078,outer,front,1.34,Material::Plain);
+                self.limb(spine(0.464)+LEFT*(0.012*side),armhole(side)-LEFT*(0.022*side),
+                    0.079,0.087,outer,front,1.26,Material::Fold);
                 self.join(knees[i],o.legs,Material::Trousers);
                 self.join(elbows[i],o.shirt,Material::Fold);
                 if o.coat {
@@ -442,6 +454,32 @@ impl<F:FnMut(Part)> Model<F> {
         let k = self.scale;
         Attachments { head:head*k, neck:neck*k, hands:hands.map(|h|h.palm*k),
             feet:ankles.map(|ankle|(ankle-UP*0.08)*k) }
+    }
+}
+
+test the_yoke_covers_the_back_of_the_scarf_and_binds_each_sleeve {
+    let vest = [0.13,0.21,0.36];
+    let clothes = Clothing { vest:Some(vest), ..Clothing::default() };
+    for shoulders in [0.88,1.0,1.12] {
+        let proportions = crate::Proportions { shoulders, ..crate::Proportions::default() };
+        let body = Body { proportions, ..Body::default() };
+        let mut bindings = 0;
+        let mut roll = Part::default();
+        let mut yoke = Part::default();
+        parts(body,clothes,Pose::default(),true,|p| {
+            if p.color==clothes.scarf && p.r>0.08 { roll=p; }
+            if p.color==vest && p.kind==Material::Fold { yoke=p; }
+            if p.kind==Material::Band && p.flat>1.0 {
+                assert!(p.a.y.abs()<p.b.y.abs());
+                assert!((p.b.y.abs()-proportions.armhole()).abs()<0.005);
+                assert!(p.s*math::cos(core::f64::consts::PI/10.0)>0.092);
+                bindings += 1;
+            }
+        });
+        assert_eq!(bindings,2);
+        assert!(roll.r>0.0 && yoke.r>0.0);
+        assert!(roll.a.x-roll.r*roll.flat>yoke.a.x-yoke.r*0.90);
+        assert!(roll.a.x+roll.r*roll.flat>yoke.a.x+yoke.r*yoke.flat);
     }
 }
 
