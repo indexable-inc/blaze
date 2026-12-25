@@ -167,6 +167,30 @@ fn adjacent(at:Vec3, support:Option<Vec3>, lane:Option<f64>) -> Vec3 {
     else { Vec3::new(other.x,at.y,other.z) }
 }
 
+// If a passing shoulder delayed the last footfall, the pelvis can
+// already be below the next step. Release the high trailing heel before
+// the ankle folds up against the hip. Keep the lower foot bearing weight.
+fn descent(at:Vec3, other:Option<Vec3>, center:Vec3, lane:Option<f64>) -> Option<Vec3> {
+    let y = lane?;
+    let rise = crate::walk::stairs(center.x).pitch.z.abs();
+    if at.z<=center.z+rise+0.04 || other.is_some_and(|p|p.z>=at.z) { return None; }
+    let below = landing(Vec3::new(center.x,at.y,center.z),Some(y));
+    let next = adjacent(below,other,lane);
+    if next.z<at.z-0.04 { Some(next) } else { None }
+}
+
+test trailing_boot_leaves_the_sill_before_the_ankle_reaches_the_hip {
+    for x in [-7.0,7.0] {
+        let stairs = crate::walk::stairs(x);
+        let lower = stairs.first+stairs.pitch*5.0;
+        let top = adjacent(lower,Some(stairs.sill),Some(lower.y));
+        let next = descent(stairs.sill,Some(top),lower,Some(lower.y)).unwrap();
+        assert!(next.z<top.z && top.z<stairs.sill.z);
+        assert!((top.z-next.z).abs()<=stairs.pitch.z.abs()+1e-6);
+        assert!(descent(top,Some(stairs.sill),lower,Some(lower.y)).is_none());
+    }
+}
+
 impl Gait {
     fn walk(mut self, mut pose: Pose, q: Sailor, rig: Rig, stair: bool, dt:f64) {
         // The crowd may divert or stop this sailor after route planning.
@@ -320,6 +344,12 @@ impl Gait {
                     Vec3::new(support.x,support.y,support.z.max(at.z))
                 }
             };
+            if path.z<0.0 && let Some(next) = descent(foot,other,center,lane) {
+                self.planted[i] = None;
+                self.lift_off[i] = next;
+                self.goal[i] = next;
+                foot = next;
+            }
             // Both a rerouted swing and a late landing start at the last
             // rendered sole. Stay in swing until the actual support is
             // reached. Otherwise a change of tread snaps the boot down.
