@@ -3,6 +3,7 @@
 use math::Vec3;
 mod capstan;
 mod rose;
+mod stairs;
 pub use capstan::{CAPSTAN_FIRST,CAPSTAN_END,WINDING_RADIUS};
 
 pub const FIRST: usize = 55200;
@@ -14,7 +15,7 @@ const WHEEL: usize = turn_count(40,RIM)+turn_count(24,HUB)
     +8*(turn_count(8,SPOKE)+turn_count(8,HANDLE)+turn_count(6,BOLT));
 const FITTINGS: usize = 18*36+4*turn_count(6,BOLT)+turn_count(16,BEARING)
     +turn_count(8,PIN)+turn_count(10,PIN)+2*turn_count(10,GIMBAL)+turn_count(48,BOWL);
-pub const VERTICES: usize = WHEEL+FITTINGS+rose::COUNT+capstan::COUNT;
+pub const VERTICES: usize = WHEEL+FITTINGS+rose::COUNT+capstan::COUNT+stairs::COUNT;
 pub type Helm(vertices: [[f32;14];VERTICES])
 
 impl Helm {
@@ -56,15 +57,20 @@ impl Mesh<'_> {
         self.pedestal();
         self.binnacle();
         self.capstan();
+        self.stairs();
         debug_assert_eq!(self.cursor,VERTICES);
     }
 
     fn emit(mut self, p: Vec3, n: Vec3, color: Color) {
+        self.emit_uv(p,n,color,[(p.x as f32)+(p.y as f32),p.z as f32]);
+    }
+
+    fn emit_uv(mut self, p: Vec3, n: Vec3, color: Color, uv:[f32;2]) {
         let [x,y,z] = p.to_array().map(|v| v as f32);
         let [nx,ny,nz] = n.to_array().map(|v| v as f32);
         let [r,g,b] = color;
         if let Some(slot) = self.vertices.get_mut(self.cursor) {
-            *slot = [x,y,z,nx,ny,nz,x+y,z,self.material,0.0,r,g,b,-1.0];
+            *slot = [x,y,z,nx,ny,nz,uv[0],uv[1],self.material,0.0,r,g,b,-1.0];
         }
         self.cursor += 1;
     }
@@ -75,8 +81,14 @@ impl Mesh<'_> {
     }
 
     fn board(mut self, center: Vec3, half: Vec3, color: Color) {
+        self.raked(center,half,0.0,color);
+    }
+
+    // A longitudinal shear leaves the ends plumb for joints with the posts.
+    fn raked(mut self, center: Vec3, half: Vec3, grade:f64, color: Color) {
         let block = math::Aabb3::new(center-half,center+half);
-        for [a,b,c,d] in block.faces() {
+        for face in block.faces() {
+            let [a,b,c,d] = face.map(|p| p+Z*(grade*(p.x-center.x)));
             let n = (b-a).cross(d-a).normalized().unwrap_or(Vec3::ZERO);
             for p in [a,b,c,a,c,d] { self.emit(p,n,color); }
         }
@@ -238,6 +250,10 @@ fn vertices_match_the_hull_and_face_outward() {
                     let palm = Vec3::new(-13.13,0.575*c,5.39+0.575*s);
                     *contact |= (p-palm).length()<0.015;
                 }
+            } else if v[8]==1.0 {
+                let z = crate::planks::height(p.x,p.y).unwrap();
+                assert!((p.z-z).abs()<1e-5 && z>4.14);
+                assert!((0.0..=1.0).contains(&v[7]));
             } else if v[8]==12.0 {
                 // A rotation about NORMAL keeps this clearance at every heading.
                 let d = p-CARD;
