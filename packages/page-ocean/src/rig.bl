@@ -79,7 +79,8 @@ fn each_liner_is_a_single_course_of_planking() {
     };
     for (a,b) in LINERS {
         assert_eq!(read(a,6),0.0);
-        assert_eq!(read(b-1,6),1.0);
+        // The last triangle ends back on the previous station.
+        assert_eq!(read(b-2,6),1.0);
         for i in (a..b).step_by(6) {
             assert_eq!(read(i,8),7.0);
             assert_eq!(read(i,7),0.0);
