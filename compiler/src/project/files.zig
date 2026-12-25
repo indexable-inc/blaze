@@ -237,6 +237,14 @@ pub const Witness = struct {
         return w.put(file, try look(w.io, file));
     }
 
+    /// The same for one that is only looked for, where one that cannot be read counts as none.
+    pub fn sought(w: *Witness, file: S) !void {
+        w.note(file) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            w.unsure = true;
+        };
+    }
+
     /// `is` is what the package in `dir` was before a macro could read it.
     pub fn tree(w: *Witness, dir: S, is: [32]u8) !void {
         const slot = try w.trees.getOrPut(w.a, dir);

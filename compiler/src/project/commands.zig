@@ -2492,7 +2492,7 @@ pub fn make(
     var times = loaded_package.times;
     var status = if (loaded_package.report.starts()) 0 else loaded_package.report.status();
     var stopped: ArrayList(report.Where) = .empty;
-    var linked = false;
+    const witness: ?*files.Witness = if (loaded_package.settling) |settlement| settlement.witness else null;
     var shelf: instances.Shelf = .{ .io = io, .home = home, .own = loaded_package.judged };
     for (bins.items, 0..) |unit_index, bin_index| {
         if (build_options.each and !clean[unit_index]) continue;
@@ -2554,11 +2554,11 @@ pub fn make(
             settings,
             null,
             if (build_options.tests and bin_index < asked and build_options.output == null) &dest else null,
+            witness,
         ) orelse {
             status = 2;
             continue;
         };
-        linked = linked or checked_program.linked;
         times.lower += checked_program.lower_ns;
         times.native += checked_program.native_ns;
         if (timing()) debug.print("us native {d}\n", .{checked_program.native_ns / 1000});
@@ -2636,6 +2636,7 @@ pub fn make(
             .{ .goal = build_options.goal, .inventory = build_options.inventory },
             d,
             null,
+            witness,
         ) orelse {
             status = 2;
             continue;
@@ -2661,9 +2662,8 @@ pub fn make(
         times.write += now() - start;
         try modules.append(a, out);
     }
-    // Nobody notes the archives and the system's libraries that a script asked for.
     // An open condition is told at each build, so this one is not remembered as done.
-    if (status == 0 and loaded_package.report.status() == 0 and !linked and build_options.result == null) {
+    if (status == 0 and loaded_package.report.status() == 0 and build_options.result == null) {
         if (loaded_package.settling) |settlement| {
             settlement.record.keep(a, loaded_package.library.?.uses, settlement.witness, &.{}, .{
                 .made = made.items,
@@ -2809,7 +2809,6 @@ pub const Program = struct {
     product: mono.Product,
     lower_ns: u64,
     native_ns: u64,
-    linked: bool,
 };
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
@@ -2842,6 +2841,7 @@ pub fn program(
         .{ .goal = .build },
         null,
         null,
+        null,
     );
 }
 
@@ -2853,6 +2853,7 @@ fn taken(a: A, root: *const names.Crate, select: ?passed.Filter) !?[]const bool 
     return out;
 }
 
+/// `witness` hears of the files that are looked for besides the sources.
 fn checkedProgram(
     a: A,
     io: Io,
@@ -2869,6 +2870,7 @@ fn checkedProgram(
     optimization: Optimization,
     entry: ?Def,
     dest: ?*TestOutput,
+    witness: ?*files.Witness,
 ) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
@@ -2881,7 +2883,7 @@ fn checkedProgram(
     }
     const start = now();
     var absent: ?archives.Missing = null;
-    const linked = try archives.find(a, io, root, target.convention(), &absent);
+    const linked = try archives.find(a, io, root, target.convention(), &absent, witness);
     var product: mono.Product = .{
         .target = target.convention(),
         .library = !target.programs(),
@@ -2916,18 +2918,18 @@ fn checkedProgram(
             );
         }
     }
-    const external = linked.archives.len != 0 or linked.libraries.count() != 0 or linked.needed.items.len != 0;
+    const sought = linked.needed.items.len;
+    if (dest) |d| d.linked = linked.digest();
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
     const early = dest != null and
         place != null and
-        !external and
         policy == null and
         optimization.inventory == null and
         root.harness != Def.none;
     if (early) {
         if (place.?.kept.proof) |proof| {
             const prepared = now();
-            if (try dest.?.earlier(a, io, home, target, proof)) |tests| {
+            if (try dest.?.earlier(a, io, home, target, proof, linked, witness)) |tests| {
                 try instances.Shelf.close(place.?, a, false);
                 if (timing()) {
                     debug.print("us prepare {d} mono 0 save and verify 0 test footprints 0 kept {s}\n", .{
@@ -2941,7 +2943,6 @@ fn checkedProgram(
                     .product = product,
                     .lower_ns = prepared - start,
                     .native_ns = now() - prepared,
-                    .linked = false,
                 };
             }
         }
@@ -2984,7 +2985,7 @@ fn checkedProgram(
         }
         if (!try limits.check(a, &product, diagnostics)) return null;
     }
-    if (try archives.unresolved(a, io, &product.module, linked, target.convention())) |import| {
+    if (try archives.unresolved(a, io, &product.module, linked, target.convention(), witness)) |import| {
         try diagnostics.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{
             root.options.name,
             import.name,
@@ -3021,13 +3022,15 @@ fn checkedProgram(
         try sampleProgram(a, &queries, &product, target);
     const symbols = measured.symbols;
     if (if (early) place.?.kept.proof else null) |proof| {
-        try dest.?.remember(a, io, home, target, proof, tests, &product.module);
+        try dest.?.remember(a, io, home, target, proof, tests, &product.module, linked.needed.items[sought..]);
     } else if (dest) |d| {
-        if (!external and
-            optimization.inventory == null and
-            try d.holds(a, io, home, &product.module, symbols, target, product.entry))
+        if (optimization.inventory == null and
+            try d.holds(a, io, home, &product.module, symbols, target, product.entry, linked))
         {
-            if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module)) {
+            if (builtin.os.tag != .macos or
+                target != .aarch64_macos or
+                try TestOutput.available(a, &product.module, linked.libraries.keys()))
+            {
                 if (timing()) {
                     debug.print("native hits {0d}/{0d} kept {1s}\n", .{ product.module.functions.items.len, d.name });
                 }
@@ -3037,7 +3040,6 @@ fn checkedProgram(
                     .product = product,
                     .lower_ns = lowered - start,
                     .native_ns = now() - lowered,
-                    .linked = false,
                 };
             }
         }
@@ -3193,7 +3195,6 @@ fn checkedProgram(
         .product = product,
         .lower_ns = lowered - start,
         .native_ns = now() - lowered,
-        .linked = external,
     };
 }
 

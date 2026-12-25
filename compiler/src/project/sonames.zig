@@ -10,6 +10,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const convention = @import("../ir/ssa/mod.zig").convention;
 const Target = convention.Target;
+const Witness = @import("files.zig").Witness;
 const mem = std.mem;
 
 const triple = @tagName(builtin.cpu.arch) ++ "-linux-gnu";
@@ -23,11 +24,13 @@ pub fn here(target: Target) bool {
 }
 
 /// The loader's name for `name`, or null where no directory has it as a shared object. `dirs` come first, as `-L` does.
-pub fn find(a: A, io: Io, name: S, verbatim: bool, dirs: []const S) !?S {
+/// `witness` hears of each file that the answer follows from, also of those that are not there.
+pub fn find(a: A, io: Io, name: S, verbatim: bool, dirs: []const S, witness: ?*Witness) !?S {
     const file = if (verbatim) name else try std.fmt.allocPrint(a, "lib{s}.so", .{name});
     for ([_][]const S{ dirs, &system }) |list| {
         for (list) |dir| {
             const path = try std.fs.path.join(a, &.{ dir, file });
+            if (witness) |w| try w.sought(path);
             var f = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir, error.AccessDenied => continue,
                 else => return err,
@@ -95,16 +98,24 @@ test "project.sonames a library is linked by the name that its file gives itself
     defer arena.deinit();
     const a = arena.allocator();
     // Every glibc system has these, and no development package.
-    try t.expectEqualStrings("libc.so.6", (try find(a, t.io, "libc.so.6", true, &.{})).?);
-    try t.expectEqualStrings("libgcc_s.so.1", (try find(a, t.io, "libgcc_s.so.1", true, &.{})).?);
+    try t.expectEqualStrings("libc.so.6", (try find(a, t.io, "libc.so.6", true, &.{}, null)).?);
+    try t.expectEqualStrings("libgcc_s.so.1", (try find(a, t.io, "libgcc_s.so.1", true, &.{}, null)).?);
     // `-lNAME` through a link named as a script's directory has it.
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try tmp.dir.symLink(t.io, "/lib/" ++ triple ++ "/libgcc_s.so.1", "libanswer.so", .{});
-    try t.expectEqualStrings("libgcc_s.so.1", (try find(a, t.io, "answer", false, &.{dir})).?);
-    try t.expectEqual(null, try find(a, t.io, "answer", false, &.{}));
+    try t.expectEqualStrings("libgcc_s.so.1", (try find(a, t.io, "answer", false, &.{dir}, null)).?);
+    try t.expectEqual(null, try find(a, t.io, "answer", false, &.{}, null));
+    // Each file that it follows from.
+    var witness: Witness = .{ .a = a, .io = t.io };
+    const empty = try std.fs.path.join(a, &.{ dir, "none" });
+    try t.expectEqualStrings("libgcc_s.so.1", (try find(a, t.io, "answer", false, &.{ empty, dir }, &witness)).?);
+    try t.expect(!witness.unsure);
+    try t.expectEqual(2, witness.files.count());
+    try t.expectEqual(null, witness.files.values()[0]);
+    try t.expect(witness.files.values()[1] != null);
     // Not a shared object.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "libtext.so", .data = "INPUT(libtext.so.1)\n" });
-    try t.expectEqual(null, try find(a, t.io, "text", false, &.{dir}));
+    try t.expectEqual(null, try find(a, t.io, "text", false, &.{dir}, null));
 }
