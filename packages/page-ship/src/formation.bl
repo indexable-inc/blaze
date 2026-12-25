@@ -1,10 +1,10 @@
-//! Draw a frame directly into the reusable WebGL instance buffer. A sailor
-//! has 19 body parts, up to two pieces of uniform and up to two tools.
+//! Draw directly into the reusable WebGPU instance buffer. All cameras share
+//! a skeleton. Only the aboard view needs the separate joints and trim.
 use crate::{Watch,pose::Pose,body::{Rig,Limb}};
 
 #[derive(Clone,Copy)]
 type Station(at:[f32;3], first:usize, end:usize)
-const MAX: usize = 40*23;
+const MAX: usize = 40*crate::body::LIMIT;
 type Formation(stations:[Option<Station>;40], poses:[Pose;40], instances:[Limb;MAX], count:usize)
 
 impl Default for Formation {
@@ -22,12 +22,12 @@ impl Formation {
             self.stations[i] = None;
             let hand = crew.hands[i];
             if crew.n == 0 || hand.away || hand.hidden { continue; }
-            self.poses[i].advance(hand,i,helm,dt);
             let first = self.count;
             let mut rig = Rig::new(hand,math::Vec3::from_array(up),scale);
+            self.poses[i].advance(hand,i,helm,dt,rig);
             rig.draw(mut self.instances[first..],hand,self.poses[i],i==0);
             self.count += rig.count;
-            let at = hand.path.at.map(|v| v as f32);
+            let at = rig.origin.to_array().map(|v| v as f32);
             self.stations[i] = Some(Station { at, first, end:self.count });
         }
     }
@@ -49,7 +49,8 @@ fn every_drawn_limb_belongs_to_one_member_of_the_watch() {
                 if id >= n as usize || q.hidden { assert!(actor.is_none()); continue; }
                 let p = actor.unwrap();
                 assert_eq!(cursor,p.first);
-                assert_eq!(p.at,q.path.at.map(|v| v as f32));
+                let [x,y,z] = q.path.at;
+                assert_eq!(p.at,[(x+q.offset[0]) as f32,(y+q.offset[1]) as f32,z as f32]);
                 assert!((19..=23).contains(&(p.end-p.first)));
                 cursor = p.end;
             }
@@ -81,7 +82,9 @@ fn dismissed_sailors_release_their_jobs_and_walk_to_the_hatch() {
     assert!(walked > 0.0 && walked < 0.12);
     for _ in 31..=150 { crew.step(dt,4,18.0,gale,0.0,0.0); }
     frame.update(crew,dt,0.0,up,1.32);
-    assert_eq!(frame.count,306);
+    // Waiting for space at the ratlines leaves thirteen sailors in transit.
+    assert_eq!(crew.hands[4..].iter().filter(|q| !q.away).count(),13);
+    assert_eq!(frame.count,325);
     for _ in 151..600 { crew.step(dt,4,18.0,gale,0.0,0.0); }
     frame.update(crew,dt,0.0,up,1.32);
     assert_eq!(frame.count,78);
@@ -111,21 +114,65 @@ fn a_recall_while_climbing_keeps_the_current_leg() {
 #[test]
 fn hands_follow_the_helm_and_the_lookout() {
     let mut crew = Watch::default();
-    let mut frame = Formation::default();
-    let up = [0.0,0.0,1.0];
-    // Right fingertips measured on the prototype with a level deck.
-    let check = |frame: &Formation, id: usize, expected: [f32;3]| {
-        let actor = frame.station(id).unwrap();
-        let hand = frame.instances.get(actor.first+18).unwrap();
-        for i in 0..3 { assert!((hand[4+i]-expected[i]).abs()<0.00001); }
-    };
     crew.step(0.0,24,18.0,0.606414,0.0,0.0);
-    frame.update(crew,0.0,0.0,up,1.32);
-    check(&frame,1,[-13.286115,-0.563697,6.128284]);
-    check(&frame,2,[-1.137296,-1.536015,21.121222]);
-    crew.step(0.05,24,18.0,0.606414,0.0,0.0);
-    frame.update(crew,0.05,0.84,up,1.32);
-    check(&frame,1,[-13.318703,-0.526178,6.030093]);
+    let up = [0.0,0.0,1.0];
+    for scale in [1.0,1.32] {
+        let mut frame = Formation::default();
+        for i in 0..120 {
+            let dt = 1.0/60.0;
+            let helm = 1.65*math::sin(i as f64*0.08);
+            frame.update(crew,dt,helm,up,scale);
+            // Measure the centres of the drawn palms, after both IK and scaling.
+            let sailor = frame.station(1).unwrap();
+            let mut touch = false;
+            for n in [12,18] {
+                let p = frame.instances.get(sailor.first+n).unwrap();
+                let y = p[1] as f64;
+                let z = p[2] as f64-5.390;
+                assert!((math::sqrt(y*y+z*z)-0.575).abs()<0.00001);
+                if (p[0]+13.13).abs()<0.00001 { touch = true; }
+            }
+            assert!(touch);
+            let lookout = frame.station(2).unwrap();
+            let palm = frame.instances.get(lookout.first+18).unwrap();
+            let rig = Rig::new(crew.hands[2],math::Vec3::from_array(up),scale);
+            let expected = rig.origin+rig.direction(frame.poses[2].hands[1])*rig.size;
+            for axis in 0..3 {
+                assert!((palm[axis] as f64-expected.to_array()[axis]).abs()<0.00001);
+            }
+        }
+    }
+}
+
+#[test]
+fn head_and_hands_overlap_the_neck_and_wrists_on_both_cameras() {
+    let mut crew = Watch::default();
+    let mut frame = Formation::default();
+    let dt = 1.0/30.0;
+    for tick in 0..72 {
+        let scale = if tick%2==0 { 1.0 } else { 1.32 };
+        crew.step(dt,40,29.0,1.0,0.0,0.0);
+        frame.update(crew,dt,0.4,[0.12,0.15,0.981],scale);
+        let mut end = 0;
+        for (id,station) in frame.stations.iter().enumerate() {
+            let Some(p) = station else { continue; };
+            assert_eq!(p.first,end);
+            end = p.end;
+            let size = crate::body::BASE+if scale<1.29 { crate::body::DETAIL } else { 0 };
+            let extra = if id==0 {2} else {0};
+            assert!((size+extra..=size+extra+2).contains(&(p.end-p.first)));
+            for (a,b) in [(2,3),(11+extra,12+extra),(17+extra,18+extra)] {
+                let first = frame.instances.get(p.first+a).unwrap();
+                let next = frame.instances.get(p.first+b).unwrap();
+                let delta = math::Vec3::new((first[4]-next[0]) as f64,
+                    (first[5]-next[1]) as f64,(first[6]-next[2]) as f64);
+                let reach = first[7]*first[11].min(1.0)+next[3]*next[11].min(1.0);
+                assert!(delta.length() < reach as f64);
+            }
+        }
+        assert_eq!(frame.count,end);
+        assert!(frame.instances[..end].iter().flatten().all(|v|v.is_finite()));
+    }
 }
 
 #[test]

@@ -7,6 +7,21 @@ type Color = [f64;3];
 type Limb = [f32;16];
 const LEFT: Vec3 = Vec3::new(0.0,1.0,0.0);
 const AHEAD: Vec3 = Vec3::new(1.0,0.0,0.0);
+const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
+const LEATHER: Color = [0.048,0.022,0.013];
+const BRASS: Color = [0.75,0.39,0.08];
+// Negative swatches name the shaped surfaces in placeMan and portrait.
+const BAND: f64 = -1.0;
+const FACE: f64 = -2.0;
+const HAIR: f64 = -5.0;
+const SHOE: f64 = -7.0;
+const METAL: f64 = -8.0;
+const HAT: f64 = -9.0;
+const FOLD: f64 = -10.0;
+const SHIRT: f64 = -11.0;
+const BASE: usize = 19;
+const DETAIL: usize = 29;
+const LIMIT: usize = BASE+DETAIL+2+2;
 
 #[derive(Clone,Copy,Default)]
 type Outfit(height:f64, skin:Color, shirt:Color, pattern:f64, legs:Color, hair:Color, hat:u8, cap:Color)
@@ -51,7 +66,7 @@ fn bend(root: Vec3, target: Vec3, upper: f64, lower: f64, pole: Vec3) -> (Vec3,V
     (root+(axis*along+across*h), root+axis*reach)
 }
 
-type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize)
+type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, close:bool)
 
 impl Rig {
     fn new(q: Sailor, up: Vec3, scale: f64) -> Self {
@@ -60,12 +75,13 @@ impl Rig {
             None => (2..13).contains(&q.slot),
         };
         let plumb = Vec3::new(0.0,0.0,1.0);
-        let up = unit(plumb+(up-plumb)*if climbing { 0.25 } else { 0.8 });
+        let tilt = if q.slot == 0 { 0.15 } else if climbing { 0.25 } else { 0.8 };
+        let up = unit(plumb+(up-plumb)*tilt);
         let dir = Vec3::new(cos(q.path.facing),sin(q.path.facing),0.0);
         let front = unit(dir-up*dir.dot(up));
         let left = up.cross(front);
         let origin = Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0);
-        Rig { origin, front, left, up, size:q.outfit.height*scale, count:0 }
+        Rig { origin, front, left, up, size:q.outfit.height*scale, count:0, close:scale<1.29 }
     }
 
     fn direction(self, v: Vec3) -> Vec3 { self.front*v.x+self.left*v.y+self.up*v.z }
@@ -92,49 +108,114 @@ impl Rig {
         let spine = |d:f64| Vec3::new(sn*d,0.0,z.hip+cs*d);
         let front = Vec3::new(cs,0.0,-sn);
         let sh = spine(0.44);
-        let neck = spine(0.49);
-        let nod = z.lean*0.45;
-        let head = neck+Vec3::new(sin(nod)*0.15+0.015,0.0,cos(nod)*0.15);
-        let look = Vec3::new(cos(z.yaw),sin(z.yaw),0.0);
-        self.limb(mut buf,spine(-0.01),spine(0.10),0.125,0.128,o.legs,front,0.74,0.0);
-        self.limb(mut buf,spine(0.10),spine(0.36),0.128,0.158,o.shirt,front,0.68,o.pattern);
-        self.tube(mut buf,spine(0.42),neck,0.062,0.052,o.skin);
-        self.tube(mut buf,head,head+Vec3::new(0.0,0.0,0.035),0.088,0.092,o.skin);
-        self.tube(mut buf,head+look*0.085,head+look*0.100+Vec3::new(0.0,0.0,-0.018),0.017,0.019,o.skin);
+        let neck = spine(0.50);
+        let (s,c) = math::sin_cos(z.yaw);
+        let (dip,rise) = math::sin_cos(z.lean*0.42);
+        let look = Vec3::new(c*rise,s*rise,-dip);
+        let ear = Vec3::new(-s,c,0.0);
+        let crown = look.cross(ear);
+        let head = neck+crown*0.139+look*0.017;
+        let nape = head-look*0.019-crown*0.045;
+        self.limb(mut buf,spine(-0.014),spine(0.086),0.144,0.133,o.legs,front,0.74,0.0);
+        self.limb(mut buf,spine(0.070),spine(0.393),0.137,0.177,o.shirt,front,0.72,SHIRT-o.pattern);
+        self.tube(mut buf,spine(0.406),nape,0.066,0.054,o.skin);
+        self.limb(mut buf,head-crown*0.032,head+crown*0.027,0.078,0.089,o.skin,look,1.12,FACE);
+        self.limb(mut buf,head+look*0.088+crown*0.016,head+look*0.104-crown*0.019,
+            0.011,0.016,o.skin,ear,0.86,0.0);
         if boss {
-            self.limb(mut buf,spine(0.12),Vec3::new(sn*0.1-0.05,0.0,z.hip-0.34),0.142,0.19,o.shirt,front,0.80,0.0);
-            self.limb(mut buf,spine(0.20),spine(0.21),0.145,0.145,[0.62,0.37,0.11],front,0.72,0.0);
+            self.limb(mut buf,spine(0.12),Vec3::new(sn*0.1-0.05,0.0,z.hip-0.27),
+                0.144,0.19,o.shirt,front,0.80,FOLD);
+            self.limb(mut buf,spine(0.16),spine(0.18),0.158,0.158,BRASS,front,0.78,BAND);
         }
-        let cap = head+Vec3::new(-0.012,0.0,0.055);
+        let cap = head+crown*0.047-look*0.009;
         if o.hat == 0 {
-            self.tube(mut buf,cap,cap+Vec3::new(-0.008,0.0,0.022),0.100,0.092,o.cap);
-            self.tube(mut buf,cap+Vec3::new(-0.09,0.0,-0.01),cap+Vec3::new(-0.14,0.02,-0.07),0.024,0.012,o.cap);
+            self.limb(mut buf,cap,cap+crown*0.034-look*0.022,0.101,0.088,o.cap,look,1.08,FOLD);
+            self.tube(mut buf,cap-look*0.095,cap-look*0.143+ear*0.015-crown*0.073,0.029,0.013,o.cap);
         } else if o.hat == 3 {
-            self.tube(mut buf,cap,cap+Vec3::new(-0.01,0.0,0.012),0.100,0.096,o.hair);
-            self.tube(mut buf,head+Vec3::new(-0.06,0.0,0.02),head+Vec3::new(-0.10,0.0,-0.06),0.060,0.038,o.hair);
+            self.limb(mut buf,cap,cap+crown*0.020-look*0.02,0.095,0.087,o.hair,look,1.12,HAIR);
+            self.limb(mut buf,head-look*0.064+crown*0.025,nape-look*0.072,
+                0.063,0.035,o.hair,ear,1.18,HAIR);
         } else {
             let hat = if boss { [0.018,0.02,0.03] } else { [0.50,0.37,0.17] };
-            let rim = if boss { 0.185 } else { 0.205 };
-            self.limb(mut buf,head+Vec3::new(0.0,0.0,0.068),head+Vec3::new(0.0,0.0,0.078),
-                rim,if boss { 0.17 } else { 0.195 },hat,LEFT,1.0,-1.0);
-            self.tube(mut buf,head+Vec3::new(-0.004,0.0,0.08),head+Vec3::new(-0.004,0.0,0.125),0.098,0.086,hat);
+            let rim = if boss { 0.16 } else { 0.185 };
+            self.limb(mut buf,cap+crown*0.013,cap+crown*0.019,rim,rim,hat,look,1.10,
+                if boss { HAT } else { BAND });
+            self.limb(mut buf,cap+crown*0.021,cap+crown*0.085,0.101,0.085,hat,look,1.09,FOLD);
         }
         let mut hands = [Vec3::ZERO;2];
+        let mut elbows = [Vec3::ZERO;2];
+        let mut ankles = [Vec3::ZERO;2];
+        let mut knees = [Vec3::ZERO;2];
         for i in 0..2 {
             let sign = if i == 0 { 1.0 } else { -1.0 };
             let hip = Vec3::new(0.0,sign*0.085,z.hip-0.02);
-            let foot = z.feet[i]+Vec3::new(0.0,0.0,0.075);
+            let foot = z.feet[i]+UP*0.08;
             let (knee,ankle) = bend(hip,foot,0.425,0.42,Vec3::new(1.0,sign*0.12,0.15));
-            let shoulder = Vec3::new(sh.x,sign*0.185,sh.z);
-            let (elbow,wrist) = bend(shoulder,z.hands[i],0.285,0.27,Vec3::new(-0.7,sign*0.55,-0.55));
-            self.tube(mut buf,hip,knee,0.080,0.058,o.legs);
-            self.tube(mut buf,knee,ankle,0.056,0.040,o.legs);
-            self.tube(mut buf,ankle+Vec3::new(-0.02,0.0,-0.035),ankle+Vec3::new(0.13,0.0,-0.045),
-                0.040,0.034,[0.03,0.02,0.016]);
-            self.limb(mut buf,shoulder,elbow,0.056,0.044,o.shirt,AHEAD,1.0,o.pattern);
-            self.limb(mut buf,elbow,wrist,0.042,0.030,o.shirt,AHEAD,1.0,o.pattern);
-            self.tube(mut buf,wrist,wrist+unit(wrist-elbow)*0.055,0.036,0.030,o.skin);
-            hands[i] = wrist;
+            let shoulder = sh+LEFT*(sign*0.185);
+            let (elbow,palm) = bend(shoulder,z.hands[i],0.305,0.333,Vec3::new(-0.70,sign*0.55,-0.55));
+            let axis = unit(palm-elbow);
+            let wrist = palm-axis*0.068;
+            let grip = z.tangent[i];
+            let grasp = grip.dot(grip)>0.1;
+            let across = if grasp { unit(grip) } else { axis };
+            self.tube(mut buf,hip,knee,0.091,0.065,o.legs);
+            self.tube(mut buf,knee,ankle,0.067,0.045,o.legs);
+            self.limb(mut buf,ankle-AHEAD*0.014-UP*0.026,ankle+AHEAD*0.136-UP*0.042,
+                0.058,0.054,LEATHER,UP,0.59,SHOE);
+            self.limb(mut buf,shoulder,elbow,0.079,0.060,o.shirt,AHEAD,1.0,o.pattern);
+            self.limb(mut buf,elbow,wrist,0.055,0.036,if boss { o.shirt } else { o.skin },LEFT,0.97,0.0);
+            self.limb(mut buf,palm,palm+across*0.026,0.053,0.043,o.skin,axis,0.82,0.0);
+            hands[i] = palm;
+            elbows[i] = elbow;
+            knees[i] = knee;
+            ankles[i] = ankle;
+        }
+        if self.close {
+            // These parts do not affect the silhouette in the distant camera.
+            let scarf = if boss { [0.86,0.79,0.62] } else { [0.40,0.043,0.017] };
+            let dark = [0.027,0.016,0.010];
+            let trim = if o.hat == 0 { o.cap } else if o.hat == 3 { o.hair } else { dark };
+            self.limb(mut buf,nape-look*0.038,cap-look*0.039,0.052,0.074,o.hair,ear,1.22,HAIR);
+            self.limb(mut buf,cap,cap+crown*0.019,0.102,0.103,trim,look,1.12,BAND);
+            self.limb(mut buf,sh-LEFT*0.160,sh+LEFT*0.160,0.077,0.077,o.shirt,front,1.18,0.0);
+            self.limb(mut buf,spine(0.480),spine(0.51),0.094,0.078,scarf,front,1.04,FOLD);
+            let knot = spine(0.360)+front*0.144;
+            self.tube(mut buf,knot,knot-front*0.009-UP*0.040,0.026,0.019,scarf);
+            self.limb(mut buf,spine(0.074),spine(0.124),0.150,0.151,LEATHER,front,0.765,BAND);
+            let buckle = spine(0.099)+front*0.115;
+            self.limb(mut buf,buckle-LEFT*0.028,buckle+LEFT*0.028,0.026,0.026,BRASS,front,0.43,METAL);
+            for i in 0..2 {
+                let side = if i == 0 { 1.0 } else { -1.0 };
+                let rim = head+ear*(0.083*side)-look*0.009;
+                self.limb(mut buf,rim-crown*0.025,rim+crown*0.004,0.012,0.018,o.skin,look,1.03,0.0);
+                let lock = rim+look*0.009;
+                self.limb(mut buf,lock+crown*0.051,lock+crown*0.007,0.025,0.012,o.hair,ear,0.72,HAIR);
+                self.limb(mut buf,spine(0.492)+LEFT*(side*0.072)+front*0.078,knot+LEFT*(side*0.009),
+                    0.028,0.017,scarf,front,0.7,0.0);
+                let ankle = ankles[i];
+                let shaft = unit(knees[i]-ankle);
+                self.limb(mut buf,ankle,ankle+shaft*0.16,0.051,0.068,LEATHER,LEFT,1.0,FOLD);
+                self.limb(mut buf,ankle-AHEAD*0.023-UP*0.064,ankle+AHEAD*0.137-UP*0.064,
+                    0.059,0.056,dark,UP,0.22,SHOE);
+                let palm = hands[i];
+                let elbow = elbows[i];
+                let reach = unit(palm-elbow);
+                self.limb(mut buf,elbow-reach*0.017,elbow+reach*0.051,0.069,0.062,
+                    if boss { BRASS } else { o.shirt },LEFT,1.0,BAND);
+                let tangent = z.tangent[i];
+                let grasp = tangent.dot(tangent)>0.1;
+                let across = if grasp { unit(tangent) } else { unit(reach.cross(LEFT)+UP*0.01) };
+                let curl = unit(across.cross(reach)+AHEAD*0.01)*side;
+                self.tube(mut buf,palm-across*0.033-reach*0.016,palm-across*0.028+curl*0.040,
+                    0.019,0.015,o.skin);
+                for finger in 0..4 {
+                    let span = finger as f64-1.5;
+                    let base = palm+across*(span*0.020)+reach*0.030;
+                    let end = if grasp { base+curl*0.039-reach*0.009 }
+                        else { base+reach*(0.049-0.007*span.abs())+curl*0.010 };
+                    self.tube(mut buf,base,end,0.011,0.009,o.skin);
+                }
+            }
         }
         if q.path.left == 0 { self.tools(mut buf,q.slot,hands[0],hands[1]); }
     }
