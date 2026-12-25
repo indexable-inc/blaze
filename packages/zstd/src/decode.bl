@@ -815,8 +815,8 @@ fn decode_exec_leaf<const WINDOW_FULL: bool, const WIDE: bool, A: Allocator>(
         let b_of = e_of.widths();
         let b_ml = e_ml.widths();
         let b_ll = e_ll.widths();
-        let b_of_ml = b_of + b_ml;
-        let b_sum = b_of_ml + b_ll;
+        let b_lengths = b_ml + b_ll;
+        let b_sum = b_lengths + b_of;
         let total = sequence_width(b_sum);
         if WIDE && total > 56 {
             break LeafStop::Wide;
@@ -827,13 +827,19 @@ fn decode_exec_leaf<const WINDOW_FULL: bool, const WIDE: bool, A: Allocator>(
         // from the same word. Each wrapping shift uses only the low six bits.
         let offset_value =
             e_of.base().wrapping_add(extract_top_u64(bits, b_of).truncate_to::<u32>());
-        let win_ml = bits.wrapping_shl(b_of.truncate_to::<u32>());
-        let win_ll = bits.wrapping_shl(b_of_ml.truncate_to::<u32>());
-        let match_len_u32 =
-            e_ml.base().wrapping_add(extract_top_u64(win_ml, b_ml).truncate_to::<u32>());
         let win_fse = bits.wrapping_shl(b_sum.truncate_to::<u32>());
-        let lit_len_u32 =
-            e_ll.base().wrapping_add(extract_top_u64(win_ll, b_ll).truncate_to::<u32>());
+        // The low byte sums both extra widths. Zero means both lengths
+        // are complete, even when the state transitions still consume bits.
+        let (match_len_u32, lit_len_u32) = if b_lengths & 0xFF == 0 {
+            (e_ml.base(), e_ll.base())
+        } else {
+            let win_ml = bits.wrapping_shl(b_of.truncate_to::<u32>());
+            let win_ll = bits.wrapping_shl((b_of + b_ml).truncate_to::<u32>());
+            (
+                e_ml.base().wrapping_add(extract_top_u64(win_ml, b_ml).truncate_to::<u32>()),
+                e_ll.base().wrapping_add(extract_top_u64(win_ll, b_ll).truncate_to::<u32>()),
+            )
+        };
 
         rep = next_offsets(rep, offset_value, lit_len_u32 == 0);
         let [actual_offset, _, _] = rep;
@@ -843,7 +849,7 @@ fn decode_exec_leaf<const WINDOW_FULL: bool, const WIDE: bool, A: Allocator>(
         ll_state =
             e_ll.baseline().wrapping_add(extract_top_u64(win_fse, ll_nb).truncate_to::<usize>());
         let ml_nb = b_ml >> 8;
-        let ll_ml_nb = ll_nb + ml_nb;
+        let ll_ml_nb = b_lengths >> 8;
         let win_fse_ml = win_fse.wrapping_shl(ll_nb.truncate_to::<u32>());
         let win_fse_of = win_fse.wrapping_shl(ll_ml_nb.truncate_to::<u32>());
         ml_state = e_ml

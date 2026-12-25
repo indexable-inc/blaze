@@ -1,154 +1,15 @@
-//! A rounded, instanced mesh under one light. The same expressions shade the
-//! page and its pieces on both APIs. WebGPU's depth runs from zero to one,
-//! and the first texture row and fragment coordinate are at the top.
-#[derive(Clone, Copy)]
-type Kind { Scalar | Pair | Triple | Quad }
-
-impl Kind {
-    fn width(self) -> u32 {
-        match self { Self::Scalar => 1, Self::Pair => 2, Self::Triple => 3, Self::Quad => 4 }
-    }
-
-    fn gl(self) -> &'static str {
-        match self { Self::Scalar => "float", Self::Pair => "vec2", Self::Triple => "vec3", Self::Quad => "vec4" }
-    }
-
-    fn gpu(self) -> &'static str {
-        match self { Self::Scalar => "f32", Self::Pair => "vec2f", Self::Triple => "vec3f", Self::Quad => "vec4f" }
-    }
-}
-
-type Port = (Kind, &'static str);
-const VERTEX: [Port; 2] = [(Kind::Triple, "n"), (Kind::Triple, "corner")];
-const INSTANCE: [Port; 4] = [
-    (Kind::Triple, "center"), (Kind::Triple, "radius"), (Kind::Pair, "more"), (Kind::Quad, "col"),
-];
+//! A rounded, instanced mesh lit by one shadow map. The mesh description
+//! and shader read the same vertex and instance layout.
+type Port = (u32, &'static str);
+const VERTEX: [Port; 2] = [(3, "n"), (3, "corner")];
+const INSTANCE: [Port; 4] = [(3, "center"), (3, "radius"), (2, "more"), (4, "col")];
 
 fn widths(out: &mut impl core::fmt::Write, fields: &[Port]) -> core::fmt::Result {
-    for (i, (kind, _)) in fields.iter().enumerate() {
+    for (i, (width, _)) in fields.iter().enumerate() {
         if i != 0 { out.write_str(",")?; }
-        write!(out, "{}", kind.width())?;
+        write!(out, "{width}")?;
     }
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-type Api { Gl | Gpu }
-
-fn inputs(out: &mut impl core::fmt::Write, api: Api) -> core::fmt::Result {
-    for (i, (kind, name)) in VERTEX.iter().chain(INSTANCE.iter()).enumerate() {
-        match api {
-            Api::Gl => writeln!(out, "layout(location={i}) in {} {name};", kind.gl())?,
-            Api::Gpu => writeln!(out, "@location({i}) {name}: {},", kind.gpu())?,
-        }
-    }
-    Ok(())
-}
-
-type Term = (Kind, &'static str, &'static str);
-
-fn terms(out: &mut impl core::fmt::Write, api: Api, body: &[Term]) -> core::fmt::Result {
-    for (kind, name, value) in body {
-        match api {
-            Api::Gl => writeln!(out, "{} {name}={value};", kind.gl())?,
-            Api::Gpu => writeln!(out, "let {name}: {}={value};", kind.gpu())?,
-        }
-    }
-    Ok(())
-}
-
-const SPOT: &str = "return center + corner * (radius - vec3(more.x)) + n * more.x;";
-const PROJECT: [Term; 2] = [
-    (Kind::Scalar, "w", "(eye.z-P.z)/eye.z"),
-    (Kind::Pair, "xy", "(eye.xy*(w-1.)+P.xy)/vec2(camera.x,1.)"),
-];
-const CAST: &str = "(p.xy+p.z*vec2(.55,-.48))/vec2(camera.x+.6,1.6)";
-const SAMPLES: [Term; 3] = [
-    (Kind::Scalar, "r", "sqrt(i/count)*wide"),
-    (Kind::Scalar, "t", "i*2.39996+a"),
-    (Kind::Pair, "uv", "q+vec2(cos(t),sin(t))*r/vec2(camera.x+.6,1.6)*.5"),
-];
-const NORMAL: [Term; 4] = [
-    (Kind::Triple, "sun", "normalize(vec3(-.55,.48,1.))"),
-    (Kind::Triple, "n", "normalize(Q)"),
-    (Kind::Triple, "d", "normalize(P-eye)"),
-    (Kind::Scalar, "k", "max(dot(n,sun),0.)"),
-];
-const SURFACE: [Term; 8] = [
-    (Kind::Scalar, "low", "mix(.45,1.,smoothstep(.02,.18,P.z+n.z*.05))*(.72+.28*n.z)"),
-    (Kind::Triple, "a", "K.rgb"),
-    (Kind::Triple, "r", "reflect(d,n)"),
-    (Kind::Scalar, "win", "smoothstep(.70,.80,dot(r,normalize(vec3(-.45,.45,1.))))*smoothstep(-.2,.1,n.z)"),
-    (Kind::Scalar, "fr", ".04+.5*pow(1.-max(dot(-d,n),0.),5.)"),
-    (Kind::Triple, "base", "a*(vec3(.40,.43,.49)*low+vec3(1.02,.97,.88)*k*s*.78)"),
-    (Kind::Scalar, "shine", "paint.x*(win*(.16+fr)*(.35+.65*s)+fr*.25*low+pow(max(dot(r,sun),0.),120.)*s*.5)"),
-    (Kind::Triple, "c", "mix((base+vec3(shine))*mix(1.,.86,paint.y),a*1.12+vec3(.10),K.a)"),
-];
-const SHADOW: [Term; 6] = [
-    (Kind::Triple, "p", "vec3((v*2.-vec2(1.))*vec2(camera.x,1.),0.)"),
-    (Kind::Scalar, "s", "lit(p,.035,18.,pixel)"),
-    (Kind::Scalar, "w", "lit(p,.22,18.,pixel)"),
-    (Kind::Scalar, "f", "(1.-s)*.24+(1.-w)*.20"),
-    (Kind::Pair, "b", "(vec2(1.)-abs(v*2.-vec2(1.)))*vec2(camera.x,1.)"),
-    (Kind::Scalar, "fade", "f*smoothstep(0.,.13,min(b.x,b.y))*mix(1.,1.7,paint.y)"),
-];
-
-fn lighting(out: &mut impl core::fmt::Write, api: Api) -> core::fmt::Result {
-    terms(mut *out, api, &[
-        (Kind::Pair, "projected", CAST),
-        (Kind::Pair, "q", "projected*.5+vec2(.5)"),
-        (Kind::Scalar, "z", "(1.-(p.z+.006)/camera.w)*.5"),
-        (Kind::Scalar, "a", "fract(52.9829189*fract(dot(pixel,vec2(.06711056,.00583715))))*6.283"),
-    ])?;
-    out.write_str(match api {
-        Api::Gl => "float s=0.; for(float i=.5;i<count;i++){\n",
-        Api::Gpu => "var s=0.; for(var i=.5;i<count;i+=1.) {\n",
-    })?;
-    terms(mut *out, api, &SAMPLES)?;
-    out.write_str(match api {
-        Api::Gl => "s+=texture(map,vec3(uv,z));\n",
-        Api::Gpu => "s+=textureSampleCompareLevel(map,compare,vec2(uv.x,1.-uv.y),z);\n",
-    })?;
-    out.write_str("}\nreturn s/count;\n}\n")
-}
-
-fn shade(out: &mut impl core::fmt::Write, api: Api) -> core::fmt::Result {
-    terms(mut *out, api, &NORMAL)?;
-    out.write_str(match api { Api::Gl => "float", Api::Gpu => "var" })?;
-    out.write_str(" s=0.; if(k>0.) { s=lit(P+n*.004,.022,14.,pixel); }\n")?;
-    terms(mut *out, api, &SURFACE)?;
-    out.write_str(match api { Api::Gl => "o=", Api::Gpu => "return " })?;
-    out.write_str("vec4(pow(c,vec3(.90)),1.);\n}\n")
-}
-
-fn gl(out: &mut impl core::fmt::Write, id: u32) -> core::fmt::Result {
-    out.write_str("#version 300 es\nprecision highp float;\nprecision highp int;\nuniform vec4 camera;\n#define eye vec3(0.,camera.y,camera.z)\n")?;
-    match id {
-        850 | 854 => {
-            inputs(mut *out, Api::Gl)?;
-            writeln!(out, "vec3 spot() {{ {SPOT} }}")?;
-            if id == 850 {
-                return writeln!(out, "void main() {{vec3 p=spot(); gl_Position=vec4({CAST},-p.z/camera.w,1);}}");
-            }
-            out.write_str("out vec3 P,Q; out vec4 K;\nvoid main(){ P=spot(); Q=n; K=col;\n")?;
-            terms(mut *out, Api::Gl, &PROJECT)?;
-            out.write_str("gl_Position=vec4(xy,-P.z/(camera.w*1.1)*w,w);\n}\n")
-        }
-        851 => out.write_str("void main() {}"),
-        852 => out.write_str("out vec2 v; void main(){ v=vec2(gl_VertexID<<1&2,gl_VertexID&2); gl_Position=vec4(v*2.-1.,0,1); }"),
-        853 | 855 => {
-            out.write_str("uniform highp sampler2DShadow map; uniform vec2 paint;\nout vec4 o;\nfloat lit(vec3 p,float wide,float count,vec2 pixel){\n")?;
-            lighting(mut *out, Api::Gl)?;
-            if id == 853 {
-                out.write_str("in vec2 v; void main(){ vec2 pixel=gl_FragCoord.xy;\n")?;
-                terms(mut *out, Api::Gl, &SHADOW)?;
-                return out.write_str("o=vec4(0,0,0,fade);\n}\n");
-            }
-            out.write_str("in vec3 P,Q; in vec4 K; void main(){ vec2 pixel=gl_FragCoord.xy;\n")?;
-            shade(mut *out, Api::Gl)
-        }
-        _ => Err(core::fmt::Error),
-    }
 }
 
 fn gpu(out: &mut impl core::fmt::Write) -> core::fmt::Result {
@@ -156,46 +17,102 @@ fn gpu(out: &mut impl core::fmt::Write) -> core::fmt::Result {
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var map: texture_depth_2d;
 @group(1) @binding(1) var compare: sampler_comparison;
+
 struct Piece {
 "#)?;
-    inputs(mut *out, Api::Gpu)?;
+    for (i, (width, name)) in VERTEX.iter().chain(INSTANCE.iter()).enumerate() {
+        writeln!(out, "    @location({i}) {name}: vec{width}f,")?;
+    }
     out.write_str(r#"}
+
 fn spot(piece: Piece) -> vec3f {
-    let center=piece.center; let corner=piece.corner; let radius=piece.radius;
-    let more=piece.more; let n=piece.n;
-"#)?;
-    out.write_str(SPOT)?;
-    out.write_str("\n}\n@vertex fn fromSun(piece: Piece) -> @builtin(position) vec4f {\nlet camera=frame.camera; let p=spot(piece);\n")?;
-    writeln!(out, "return vec4({CAST},(1.-p.z/camera.w)*.5,1.); }}")?;
-    out.write_str(r#"
+    let radius = piece.more.x;
+    return piece.center + piece.corner * (piece.radius - vec3(radius)) + piece.n * radius;
+}
+
+fn project(p: vec3f) -> vec2f {
+    return (p.xy+p.z*vec2(.55,-.48))/vec2(frame.camera.x+.6,1.6);
+}
+
+@vertex fn fromSun(piece: Piece) -> @builtin(position) vec4f {
+    let camera=frame.camera;
+    let p=spot(piece);
+    return vec4(project(p),(1.-p.z/camera.w)*.5,1.);
+}
+
 struct Ground { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+
 @vertex fn paper(@builtin(vertex_index) id: u32) -> Ground {
     let v=vec2f(f32((id<<1u)&2u),f32(id&2u));
     return Ground(vec4(v*2.-vec2(1.),0.,1.),v);
 }
+
 struct Face { @builtin(position) pos: vec4f, @location(0) p: vec3f, @location(1) n: vec3f, @location(2) col: vec4f }
+
 @vertex fn surface(piece: Piece) -> Face {
-    let camera=frame.camera; let eye=vec3(0.,camera.y,camera.z);
+    let camera=frame.camera;
+    let eye=vec3(0.,camera.y,camera.z);
     let P=spot(piece);
-"#)?;
-    terms(mut *out, Api::Gpu, &PROJECT)?;
-    out.write_str(r#"return Face(vec4(xy,(1.-P.z/(camera.w*1.1))*.5*w,w),P,piece.n,piece.col);
+    let w: f32=(eye.z-P.z)/eye.z;
+    let xy: vec2f=(eye.xy*(w-1.)+P.xy)/vec2(camera.x,1.);
+    return Face(vec4(xy,(1.-P.z/(camera.w*1.1))*.5*w,w),P,piece.n,piece.col);
 }
+
 fn lit(p: vec3f,wide: f32,count: f32,pixel: vec2f) -> f32 {
     let camera=frame.camera;
-"#)?;
-    lighting(mut *out, Api::Gpu)?;
-    out.write_str(r#"@fragment fn shadow(input: Ground) -> @location(0) vec4f {
-    let camera=frame.camera; let paint=frame.paint.xy; let v=input.uv;
-    let pixel=vec2(input.pos.x,frame.size.y-input.pos.y);
-"#)?;
-    terms(mut *out, Api::Gpu, &SHADOW)?;
-    out.write_str(r#"return vec4(0.,0.,0.,fade);
+    let projected: vec2f=project(p);
+    let q: vec2f=projected*.5+vec2(.5);
+    let z: f32=(1.-(p.z+.006)/camera.w)*.5;
+    let a: f32=fract(52.9829189*fract(dot(pixel,vec2(.06711056,.00583715))))*6.283;
+    var s=0.;
+    for(var i=.5;i<count;i+=1.) {
+        let r: f32=sqrt(i/count)*wide;
+        let t: f32=i*2.39996+a;
+        let uv: vec2f=q+vec2(cos(t),sin(t))*r/vec2(camera.x+.6,1.6)*.5;
+        s+=textureSampleCompareLevel(map,compare,vec2(uv.x,1.-uv.y),z);
+    }
+    return s/count;
 }
-@fragment fn finish(input: Face) -> @location(0) vec4f {
-    let camera=frame.camera; let paint=frame.paint.xy; let eye=vec3(0.,camera.y,camera.z);
-    let P=input.p; let Q=input.n; let K=input.col;
+
+@fragment fn shadow(input: Ground) -> @location(0) vec4f {
+    let camera=frame.camera;
+    let paint=frame.paint.xy;
+    let v=input.uv;
     let pixel=vec2(input.pos.x,frame.size.y-input.pos.y);
-"#)?;
-    shade(mut *out, Api::Gpu)
+    let p: vec3f=vec3((v*2.-vec2(1.))*vec2(camera.x,1.),0.);
+    let s: f32=lit(p,.035,18.,pixel);
+    let w: f32=lit(p,.22,18.,pixel);
+    let f: f32=(1.-s)*.24+(1.-w)*.20;
+    let b: vec2f=(vec2(1.)-abs(v*2.-vec2(1.)))*vec2(camera.x,1.);
+    let fade: f32=f*smoothstep(0.,.13,min(b.x,b.y))*mix(1.,1.7,paint.y);
+    return vec4(0.,0.,0.,fade);
+}
+
+@fragment fn finish(input: Face) -> @location(0) vec4f {
+    let camera=frame.camera;
+    let paint=frame.paint.xy;
+    let eye=vec3(0.,camera.y,camera.z);
+    let P=input.p;
+    let Q=input.n;
+    let K=input.col;
+    let pixel=vec2(input.pos.x,frame.size.y-input.pos.y);
+    let sun: vec3f=normalize(vec3(-.55,.48,1.));
+    let n: vec3f=normalize(Q);
+    let d: vec3f=normalize(P-eye);
+    let k: f32=max(dot(n,sun),0.);
+    var s=0.;
+    if(k>0.) {
+        s=lit(P+n*.004,.022,14.,pixel);
+    }
+    let low: f32=mix(.45,1.,smoothstep(.02,.18,P.z+n.z*.05))*(.72+.28*n.z);
+    let a: vec3f=K.rgb;
+    let r: vec3f=reflect(d,n);
+    let win: f32=smoothstep(.70,.80,dot(r,normalize(vec3(-.45,.45,1.))))*smoothstep(-.2,.1,n.z);
+    let fr: f32=.04+.5*pow(1.-max(dot(-d,n),0.),5.);
+    let base: vec3f=a*(vec3(.40,.43,.49)*low+vec3(1.02,.97,.88)*k*s*.78);
+    let shine: f32=paint.x*(win*(.16+fr)*(.35+.65*s)+fr*.25*low+pow(max(dot(r,sun),0.),120.)*s*.5);
+    let c: vec3f=mix((base+vec3(shine))*mix(1.,.86,paint.y),a*1.12+vec3(.10),K.a);
+    return vec4(pow(c,vec3(.90)),1.);
+}
+"#)
 }

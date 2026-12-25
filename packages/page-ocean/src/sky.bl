@@ -1,0 +1,124 @@
+//! The sky and the reflection map share one cloud field and sun direction.
+//! Keep the map linear. Only the screen pass applies the display curve.
+
+pub const SOURCE: &str = r#"
+fn rnd(p: vec2f) -> f32 {
+    let a = fract(p * vec2f(.1031, .1030));
+    let b = a + dot(a, a.yx + 33.33);
+    return fract(b.x * b.y * 7.13 + b.y * 3.7);
+}
+
+fn val(p: vec2f) -> f32 {
+    let i = floor(p);
+    let a = p - i;
+    let f = a * a * (3. - 2. * a);
+    return mix(mix(rnd(i), rnd(i + vec2f(1., 0.)), f.x),
+               mix(rnd(i + vec2f(0., 1.)), rnd(i + 1.), f.x), f.y);
+}
+
+fn layers(p: vec2f, twist: mat2x2f, first: f32, decay: f32) -> f32 {
+    var layer = p;
+    var weight = first;
+    var f = 0.;
+    for (var i = 0; i < 5; i++) {
+        f += weight * val(layer);
+        layer = twist * layer + 3.7;
+        weight *= decay;
+    }
+    return f;
+}
+
+fn fbm(p: vec2f) -> f32 {
+    return layers(p, mat2x2f(1.6, 1.2, -1.2, 1.6), .5, .5);
+}
+
+fn slash(p: vec2f) -> f32 {
+    let q = abs(p - vec2f(0., -.150)) - vec2f(u.A / 1.14, .79);
+    return min(max(q.x, q.y), 0.) + length(max(q, vec2f(0.)));
+}
+
+fn sunColor() -> vec3f {
+    return vec3f(3.8, 2.34, 1.25) * mix(1., .52, u.gale);
+}
+
+fn edge(d: vec2f) -> vec3f {
+    let facing = saturate(dot(d, normalize(u.S.xy)) * inverseSqrt(max(dot(d, d), 1e-6)));
+    let beam = pow(facing, 22.);
+    return mix(vec3f(.24, .34, .45), vec3f(1.30, .58, .198), beam) * mix(1., .44, u.gale);
+}
+
+fn sky(d: vec3f, fine: f32) -> vec3f {
+    let e = max(d.z, 0.);
+    let s = saturate(dot(d, u.S));
+    let light = normalize(u.S.xy);
+    let side = dot(d.xy, vec2f(light.y, -light.x));
+    let vicinity = pow(s, 32.);
+    let glare = pow(s, 210.);
+    var horizon = mix(edge(d.xy), vec3f(.045, .10, .195), min(sqrt(e) * 1.35, 1.));
+    horizon += vec3f(1.3, .65, .25) * (vicinity * .32 + glare * .44);
+
+    // Compare the cloud surface with three layers closer to the sun.
+    // The difference picks out gaps and illuminates their windward rims.
+    let p = d.xy * (2.6 / (e + .19)) + u.time * vec2f(.012, -.020);
+    let twist = mat2x2f(1.9, 1.4, -1.4, 1.9);
+    let f = layers(p, twist, .45, .54);
+    let l = p + light * .23;
+    let m = twist * l + 3.7;
+    let front = .45 * val(l) + .24 * val(m) + .13 * val(twist * m + 3.7) + .075;
+    let cover = smoothstep(.36 - .10 * u.gale, .58 - .10 * u.gale, f + .11 * smoothstep(.04, .27, e) - .13 * glare);
+    let lit = saturate(.28 + (f - front) * 3.1);
+    let rim = cover * (1. - cover);
+    var shade = mix(vec3f(.014, .025, .047), vec3f(.19, .26, .34), lit * lit);
+    shade += vec3f(1.35, .65, .23) * (.075 + .925 * vicinity) * (.68 * lit * lit + 3.1 * rim);
+    let veil = cover * smoothstep(.012, .086, e);
+    var k = mix(horizon, shade, veil);
+
+    // Water adds the direct specular reflection itself. Only the visible
+    // sky includes the solar disc, so the reflection is counted once.
+    let ray = side / max(u.S.z - e, .03);
+    let streak = val(vec2f(ray * 2.4, u.time * .04)) * .73 + val(vec2f(ray * 8., u.time * .05)) * .27;
+    k += vec3f(1., .67, .30) * streak * vicinity * (1. - smoothstep(.015, .14, e)) * .44;
+    k += vec3f(1.35, .84, .38) * (glare * glare * .64 + 1.3 * pow(s, 2200.)) * (1. - .92 * veil);
+    let disc = smoothstep(.99984, .99997, s);
+    k += vec3f(2., 1.55, .97) * disc * 4.5 * fine * (1. - .97 * veil);
+    return k + vec3f(.55, .68, .95) * u.flash * (.20 + veil * .9) * (.35 + .65 * f);
+}
+
+fn tone(k: vec3f) -> vec3f {
+    let rgb = mat3x3f(.842479, .0423282, .0423757, .0784336, .8784686, .0784336,
+                     .0792237, .0791661, .879143) * (k * 1.55);
+    let t = saturate((log2(max(rgb, vec3f(1e-10))) + 12.47393) / 16.5);
+    let a = t * t;
+    let b = a * a;
+    let curve = 15.5 * b * a - 40.14 * b * t + 31.96 * b - 6.868 * a * t + .4298 * a + .1191 * t - .00232;
+    let c = pow(max(curve, vec3f(0.)), vec3f(1.22));
+    let l = dot(c, vec3f(.2126, .7152, .0722));
+    return saturate(mat3x3f(1.196879, -.05289685, -.05297163, -.09802088, 1.15190313,
+                            -.09804345, -.09902974, -.09896118, 1.15107367) * (l + (c - l) * 1.32));
+}
+
+@fragment fn dome(pixel: Quad) -> @location(0) vec4f {
+    let a = (pixel.v.x - .5) * 6.2831853;
+    let z = pixel.v.y * pixel.v.y;
+    let d = vec3f(vec2f(cos(a), sin(a)) * sqrt(1. - z * z), z);
+    return vec4f(sky(d, 0.), 1.);
+}
+
+@fragment fn heaven(pixel: Quad) -> @location(0) vec4f {
+    let p = (pixel.v * 2. - 1.) * vec2f(u.A, 1.);
+    if slash(p) > .05 { discard; }
+    let d = normalize(u.F + (p.x * u.Q + p.y * u.U) * u.T);
+    var k = sky(d, 1.);
+    let bolt = u.bolt;
+    if bolt.w > 0. && d.z > 0. {
+        let x = bolt.x + (fbm(vec2f(p.y * 3.1 + bolt.z, bolt.z)) - .48) * .55
+                + (val(vec2f(p.y * 22., bolt.z * 3.)) - .5) * .035;
+        let split = max(bolt.y - p.y, 0.);
+        let branch = x + split * (fbm(vec2f(p.y * 4.3 + bolt.z * 2., 2.)) - .17);
+        let mainArc = .009 / (abs(p.x - x) + .0016);
+        let fork = .002 / (abs(p.x - branch) + .001) * smoothstep(0., .025, split);
+        k += vec3f(.70, .82, 1.) * bolt.w * (mainArc + fork) * smoothstep(0., .025, d.z);
+    }
+    return vec4f(tone(k), 1.);
+}
+"#;

@@ -207,6 +207,11 @@ impl Sorts {
     fn edge(&self, ch: Option<char>) -> Edge {
         if self.anchored { Edge::of(ch) } else { Edge::Other }
     }
+
+    fn next_prefix(&self, bytes: &[u8], from: usize) -> Option<usize> {
+        let ahead = blaze_memchr::memmem::find(bytes.get(from..)?, &self.prefix)?;
+        Some(from.saturating_add(ahead))
+    }
 }
 
 /// Adds the place where characters may begin to be treated differently.
@@ -569,6 +574,22 @@ struct Table {
 }
 
 #[test]
+fn a_single_continuation_collects_groups_without_a_second_scan() {
+    let a = blaze_own::testing::heap().alloc();
+    let re = super::Regex::compile("tag:([a-z]+)([0-9]*)", super::RegexLimits::SHIPPED, a).unwrap();
+    let mut scanner = re.scanner(true, a).unwrap();
+    for text in ["!tag:abc123,", "!tag:abc123", "!tag:abc123λ", "!tag:abc123,"] {
+        scanner.begin(text);
+        let found = scanner.find_from(text, 0).unwrap().unwrap();
+        assert_eq!((found.start, found.end), (1, 11));
+        let a = scanner.group(1).unwrap();
+        let b = scanner.group(2).unwrap();
+        assert_eq!((a.start, a.end, b.start, b.end), (5, 8, 8, 11));
+    }
+    assert!(scanner.tables.as_ref().unwrap().ends.rows.is_empty());
+}
+
+#[test]
 fn a_prefix_row_lives_only_with_its_table() {
     let a = blaze_own::testing::heap().alloc();
     let re = super::Regex::compile("aba([bc]+)", super::RegexLimits::SHIPPED, a).unwrap();
@@ -792,6 +813,8 @@ impl Alone {
     const UNMADE: Self = Self { next: UNMADE, saves: 0 };
     /// There is no step, or more than one.
     const MANY: Self = Self { next: UNMADE - 1, saves: 0 };
+    /// The thread accepts here without consuming the next character.
+    const ACCEPT: u32 = UNMADE - 2;
 
     #[inline]
     fn save(self, slots: &mut [Option<usize>], at: usize) {
@@ -811,11 +834,12 @@ impl<A: Allocator> Nfa<A> {
         let mut ways = [(state, 0u32); 16];
         let mut left = 1usize;
         let mut step = None;
+        let mut stop = Alone::MANY;
         let mut anchored = false;
         // As for the threads, only the first way to a state counts.
         let mut seen = [StateId(u32::MAX); MOST_VISITS];
         for visit in 0..MOST_VISITS {
-            let Some(last) = left.checked_sub(1) else { return (step.unwrap_or(Alone::MANY), anchored) };
+            let Some(last) = left.checked_sub(1) else { return (step.unwrap_or(stop), anchored) };
             left = last;
             let Some(&(id, saves)) = ways.get(left) else { break };
             if seen.contains(&id) {
@@ -842,8 +866,11 @@ impl<A: Allocator> Nfa<A> {
                     }
                 }
                 Inst::Match => {
-                    if ch.is_none() {
-                        return (Alone { next: 0, saves }, anchored);
+                    // A higher priority continuation, or any continuation
+                    // under longest matching, can still beat this end.
+                    stop = Alone { next: Alone::ACCEPT, saves };
+                    if ch.is_none() || (!self.longest && step.is_none()) {
+                        return (stop, anchored);
                     }
                 }
                 Inst::Char { .. } | Inst::AnyChar { .. } | Inst::Class { .. } => {
@@ -1018,10 +1045,27 @@ impl<S: Allocator + Copy> Tables<S> {
         if ahead > self.reads_left || ahead > self.steps_left {
             return Ok(Found::GaveUp);
         }
+        let groups = (3..=32).contains(&slots.len()) && nfa.state_count() << self.ends.column_bits <= MOST_ALONE;
+        let mut floor = from;
+        // The first literal hit is the earliest possible start. If one
+        // thread reaches an accepting end, it found all the groups as
+        // well. Keep enough budget for the usual scan on any uncertainty.
+        if groups && nfa.sorts.resume.is_some() && ahead <= self.reads_left / 2 && ahead <= self.steps_left / 2 {
+            let Some(first) = nfa.sorts.next_prefix(text.as_bytes(), from) else {
+                self.read(ahead);
+                return Ok(Found::Nothing);
+            };
+            floor = first;
+            self.read(first.saturating_sub(from));
+            if self.groups_of(nfa, text, first, None, slots)? {
+                return Ok(Found::Groups);
+            }
+            slots.fill(None);
+        }
         let storage = self.storage;
         let erased = Erased::new(&storage);
         with alloc = erased.handle() {
-            let (floor, end) = match self.end_of(nfa, text, from, soon)? {
+            let (floor, end) = match self.end_of(nfa, text, floor, soon)? {
                 Reach::Nothing => return Ok(Found::Nothing),
                 Reach::GaveUp => return Ok(Found::GaveUp),
                 Reach::End { floor, end } => (floor, end),
@@ -1029,13 +1073,12 @@ impl<S: Allocator + Copy> Tables<S> {
             if soon {
                 return Ok(Found::Match(Match { start: end, end }));
             }
-            let groups = slots.len() > 2;
             // No match begins before `floor`, so if one goes from there to `end` it is this one.
-            if groups && self.groups_of(nfa, text, Match { start: floor, end }, slots)? {
+            if groups && self.groups_of(nfa, text, floor, Some(end), slots)? {
                 return Ok(Found::Groups);
             }
             let Some(start) = self.start_of(nfa, text, floor, end)? else { return Ok(Found::GaveUp) };
-            if groups && start != floor && self.groups_of(nfa, text, Match { start, end }, slots)? {
+            if groups && start != floor && self.groups_of(nfa, text, start, Some(end), slots)? {
                 return Ok(Found::Groups);
             }
             for slot in slots {
@@ -1061,7 +1104,7 @@ impl<S: Allocator + Copy> Tables<S> {
                 let next = if sorts.prefix.is_empty() {
                     beginnings.next(bytes, at)
                 } else {
-                    bytes.get(at..).and_then(|rest| blaze_memchr::memmem::find(rest, &sorts.prefix)).map(|ahead| at.saturating_add(ahead))
+                    sorts.next_prefix(bytes, at)
                 };
                 let Some(next) = next else {
                     at = bytes.len();
@@ -1154,31 +1197,30 @@ impl<S: Allocator + Copy> Tables<S> {
         Ok(start)
     }
 
-    /// The groups of a match whose place is known, if one thread finds them: at each of its characters only one state
-    /// goes on. Says `false`, and leaves the groups to the threads, where there are two.
+    /// Follow the only viable thread, either to an end found by the table
+    /// or until it accepts on its own. A dead end may have passed a valid
+    /// shorter match, so it needs the full search just like a branch.
     fn groups_of<A: Allocator>(
         &mut self,
         nfa: &Nfa<A>,
         text: &str,
-        found: Match,
+        start: usize,
+        end: Option<usize>,
         slots: &mut [Option<usize>],
     ) -> Result<bool, RegexError> {
         let sorts = &nfa.sorts;
         let bits = self.ends.column_bits;
-        if slots.len() > 32 || nfa.state_count() << bits > MOST_ALONE {
-            return Ok(false);
-        }
         if self.alone.is_empty() {
             try_fill_vec(&mut self.alone, nfa.state_count() << bits, Alone::UNMADE, self.storage)?;
         }
-        for slot in slots.iter_mut() {
-            *slot = None;
-        }
-        let Some(bytes) = text.as_bytes().get(..found.end) else { return Ok(false) };
+        // Search supplies empty slots. Only a replay can follow a
+        // partially successful attempt at another start.
+        if end.is_some() { slots.fill(None); }
+        let Some(bytes) = text.as_bytes().get(..end.unwrap_or(text.len())) else { return Ok(false) };
         let mut state = nfa.start;
-        let mut at = found.start;
-        // Both possible starts have the prefix. The forward scan found it
-        // at the floor, and any later start came from an actual match.
+        let mut at = start;
+        // The literal search confirmed the prefix at the first candidate.
+        // Any later start came from an actual match.
         if let Some(next) = sorts.resume {
             if let Some(start) = slots.first_mut() {
                 *start = Some(at);
@@ -1186,7 +1228,7 @@ impl<S: Allocator + Copy> Tables<S> {
             at = at.saturating_add(sorts.prefix.len());
             state = next;
         }
-        loop {
+        let stop = 'scan: loop {
             // As in Table::forward, follow the known byte steps. A wide
             // character has its own column that always remains unmade.
             let steps = self.alone.as_slice();
@@ -1194,12 +1236,15 @@ impl<S: Allocator + Copy> Tables<S> {
                 let sort = usize::from(sorts.of_byte[usize::from(bytes[at])]);
                 let place = (idx(state.0) << bits).wrapping_add(sort);
                 let Some(step) = steps.get(place) else { break };
-                if step.next >= Alone::MANY.next { break; }
+                if step.next >= Alone::ACCEPT {
+                    if step.next == UNMADE { break; }
+                    break 'scan *step;
+                }
                 step.save(slots, at);
                 state = StateId(step.next);
                 at = at.wrapping_add(1);
             }
-            let (ch, width, sort) = if at >= found.end {
+            let (ch, width, sort) = if at >= bytes.len() {
                 (None, 0, sorts.end())
             } else {
                 let Some(ch) = char_after(text, at) else { return Ok(false) };
@@ -1216,16 +1261,17 @@ impl<S: Allocator + Copy> Tables<S> {
                     *known = step;
                 }
             }
-            if step.next == Alone::MANY.next {
-                return Ok(false);
-            }
+            if step.next >= Alone::ACCEPT { break step; }
             step.save(slots, at);
-            if width == 0 {
-                return Ok(true);
-            }
             state = StateId(step.next);
             at = at.saturating_add(width);
+        };
+        if end.is_none() { self.read(at.saturating_sub(start)); }
+        if stop.next != Alone::ACCEPT || at > bytes.len() || end.is_some_and(|end| at != end) {
+            return Ok(false);
         }
+        stop.save(slots, at);
+        Ok(true)
     }
 
     /// Gives the tables the same again for a text of `length` bytes. What they hold stays.

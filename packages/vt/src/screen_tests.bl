@@ -9,6 +9,29 @@ use crate::screen::{PromptRedraw, Resize, SemanticSet};
 use crate::test_support::{all_text, cell, cursor, fed, term, text, wide_at};
 
 #[test]
+fn palette_styles_keep_their_ids_through_growth_and_removal() {
+    use crate::style::{Color, Style};
+    let mut t = term(1, 1);
+    let styles = &mut t.screen_mut().styles;
+    let palette = |i| Style { fg: Color::Palette(i), ..Style::default() };
+    let mut ids = [0u16; 256];
+    for i in 0..=255u8 {
+        ids[usize::from(i)] = styles.acquire(&palette(i), 2).unwrap();
+    }
+    for pair in ids.chunks_exact(2) {
+        styles.release(pair[0], 2);
+    }
+    assert_eq!(styles.live(), 128);
+    for i in (1..=255u8).step_by(2) {
+        let id = ids[usize::from(i)];
+        assert_eq!(styles.acquire(&palette(i), 1), Ok(id));
+        assert_eq!(styles.refs(id), 3);
+        styles.release(id, 3);
+    }
+    assert_eq!(styles.live(), 0);
+}
+
+#[test]
 fn writing_a_glyph_matches_writing_its_cells() {
     use crate::page::Text;
     // Replace two cells holding a link, a combining mark and a non-default style.

@@ -1,4 +1,4 @@
-//! Storm view, WebGL render graph and the SVG fallback for browsers without WebGL 2.
+//! Storm view, WebGPU render graph and still illustration.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -129,8 +129,20 @@ fn sample() {
 }
 
 mod graph;
+mod sky;
+mod rig;
+mod rope;
+mod spray;
+mod material;
+mod portrait;
+mod spectrum;
+mod water;
+mod shader;
+pub use shader::wgsl;
 mod storm;
 mod voyage;
+mod mooring;
+mod anchor;
 mod deck;
 mod watch;
 pub use storm::{render,frame,Surface};
@@ -152,7 +164,7 @@ fn a_second_camera_leaves_selection_and_the_first_lens_alone() {
         assert!(out.contains(r#""panel":0"#));
         if subject == 3 {
             assert!(ship.mark[2] > 18.0);
-            assert!(out.contains(r#""T":0.2,"#));
+            assert!(out.contains(r#""T":0.155,"#));
         }
     }
 }
@@ -201,8 +213,13 @@ fn the_graph_sizes_crew_and_wave_targets_from_their_inputs() {
     graph::write(mut out).unwrap();
     let vertices = page_ship::capsule().len() / core::mem::size_of::<[f32;4]>();
     assert!(out.contains(&std::format!(r#""capsule":[{vertices},[4]"#)));
-    assert!(out.contains(r#""disp":[256,256,"RGBA16F","tile","slope",3,9]"#));
-    assert_eq!(out.matches(r#"["draw","keep","disp""#).count(), 3);
+    assert!(out.contains(r#""disp":[256,256,"rgba16float",3,9]"#));
+    assert_eq!(out.matches(r#"["draw","disp""#).count(),3);
+    out.clear();
+    wgsl(mut out).unwrap();
+    for name in ["full","flatScreen","water","front","lookShip","lookMan","spectrum","probe"] {
+        assert!(out.contains(&std::format!("fn {name}(")));
+    }
 }
 
 #[test]
@@ -216,8 +233,8 @@ fn storm_modules_and_boarding() {
     assert!(!out.contains("NaN"));
     out.clear();
     render(mut out, mut voyage, -1.0,18,24,0.0,0.0,480.0,520.0,1,0.0,0.0,true,7).unwrap();
-    assert_eq!(out.matches(r#"["draw","fft","#).count(),16);
-    assert_eq!(out.matches(r#"["draw","keep","#).count(),3);
+    assert_eq!(out.matches(r#""stage":256"#).count(),2);
+    assert_eq!(out.matches(r#"["keep","#).count(),3);
 }
 
 #[test]
@@ -226,11 +243,11 @@ fn the_first_still_frame_has_a_trail_without_advancing_the_clock() {
     let mut out = std::string::String::new();
     render(mut out, mut ship, -1.0,18,24,0.0,0.0,1200.0,600.0,2,0.0,0.0,false,0).unwrap();
     let (once, passes) = out.split_once(r#""passes":"#).unwrap();
-    assert_eq!(once.matches(r#"["group","waves""#).count(),70);
-    assert_eq!(once.matches(r#"["swap","past","disp"]"#).count(),70);
-    assert_eq!(once.matches(r#"["draw","churn","wake""#).count(),70);
+    assert_eq!(once.matches(r#"["group","waves""#).count(),10);
+    assert_eq!(once.matches(r#"["swap","past","disp"]"#).count(),10);
+    assert_eq!(once.matches(r#"["draw","wake""#).count(),70);
     assert_eq!(once.matches(r#"["swap","trail","wake"]"#).count(),70);
-    assert_eq!(passes.matches(r#"["draw","churn","wake""#).count(),1);
+    assert_eq!(passes.matches(r#"["draw","wake""#).count(),1);
     assert!(!ship.started);
     ship.advance(1.0,18.0,0.0,0,false,0.0,0.0,true);
     let origin = ship.origin;
