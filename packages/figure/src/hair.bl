@@ -137,10 +137,11 @@ impl<F:FnMut(Part)> Cut<'_,F> {
                 self.lock([55,43*s,-36],end,24.0,12.0,1.06);
             }
         }
+        let chin = [64,0,-62];
         if pointed {
-            self.lock([67,0,-60],[60,-4,-143],23.0,5.0,1.04);
+            self.lock(chin,[60,-4,-143],23.0,5.0,1.04);
         } else if beard==Beard::Short {
-            self.lock([67,0,-60],[74,0,-105],21.0,10.0,1.05);
+            self.lock(chin,[74,0,-105],21.0,10.0,1.05);
         }
     }
 
