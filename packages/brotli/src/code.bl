@@ -9,22 +9,22 @@ impl<'a> Bits<'a> {
         Ok(Self { src, at: 0, limit })
     }
 
-    // Look ahead by up to 24 bits. Only the bits consumed need to exist.
-    fn peek(self) -> usize {
+    // Even at bit seven, one word holds 57 bits. Only the bits consumed need to exist.
+    fn peek(self) -> u64 {
         let rest = &self.src[self.at / 8..];
-        let word = if let Some(first) = rest.first_chunk::<4>() {
-            u32::from_le_bytes(*first)
+        let word = if let Some(first) = rest.first_chunk::<8>() {
+            u64::from_le_bytes(*first)
         } else {
             Self::tail(rest)
         };
-        (word >> (self.at % 8)) as usize
+        word >> (self.at % 8)
     }
 
     #[inline(never)]
-    fn tail(rest: [u8]) -> u32 {
-        let mut last = [0u8; 4];
+    fn tail(rest: [u8]) -> u64 {
+        let mut last = [0u8; 8];
         last[..rest.len()].copy_from_slice(rest);
-        u32::from_le_bytes(last)
+        u64::from_le_bytes(last)
     }
 
     fn advance(mut self, n: usize) -> Result<(), Error> {
@@ -36,7 +36,7 @@ impl<'a> Bits<'a> {
 
     fn take(mut self, n: usize) -> Result<usize, Error> {
         if n == 0 { return Ok(0); }
-        let x = self.peek() & ((1usize << n) - 1);
+        let x = self.peek() as usize & ((1usize << n) - 1);
         self.advance(n)?;
         Ok(x)
     }
@@ -84,6 +84,10 @@ type Code(root: [u16; 256], limit: [u16; 16], end: [u16; 16], symbols: [u16; 704
 
 impl Code {
     fn build(lengths: [u8]) -> Result<Self, Error> {
+        Self::build_with(lengths, |_| 0)
+    }
+
+    fn build_with(lengths: [u8], suffix: impl Fn(usize) -> usize) -> Result<Self, Error> {
         let mut c = Self { root: [u16::MAX; 256], limit: [0; 16], end: [0; 16], symbols: [0; 704] };
         let mut count = [0usize; 16];
         for len in lengths {
@@ -108,54 +112,68 @@ impl Code {
             let len = *value as usize;
             if len == 0 { continue; }
             if len >= slot.len() { return Err(Error::Invalid); }
-            // All symbols fit in ten bits. Reserve the all-ones entry for
-            // long codes, leaving zero for a zero-bit single symbol.
-            let packed = (sym as u16) << 4;
+            // Ten bits hold the symbol. Six hold the total bit count, including
+            // any distance suffix. Reserve the all-ones entry for long codes.
+            let packed = (sym as u16) << 6 | suffix(sym) as u16;
             if used == 1 {
                 c.root.fill(packed);
                 return Ok(c);
             }
+            let entry = packed + len as u16;
             if len <= 8 {
                 let mut index = ((first[len] as u8).reverse_bits() >> (8 - len)) as usize;
                 while index < 256 {
-                    c.root[index] = packed | len as u16;
+                    c.root[index] = entry;
                     index += 1 << len;
                 }
             }
-            *c.symbols.get_mut(slot[len]).ok_or(Error::Invalid)? = sym as u16;
+            *c.symbols.get_mut(slot[len]).ok_or(Error::Invalid)? = entry;
             slot[len] += 1;
             first[len] += 1;
         }
         Ok(c)
     }
 
-    fn read(self, mut b: Bits) -> Result<usize, Error> {
-        let bits = b.peek();
-        let entry = self.root[bits & 255] as usize;
-        if entry != u16::MAX as usize {
-            b.advance(entry & 15)?;
-            return Ok(entry >> 4);
-        }
-        self.long(mut b, bits)
+    // Both paths return the symbol above the six-bit length.
+    fn prefix(self, bits: u64) -> Result<usize, Error> {
+        let entry = self.root[bits as usize & 255];
+        if entry != u16::MAX { return Ok(entry as usize); }
+        self.long(bits as u16)
     }
 
     #[inline(never)]
-    fn long(self, mut b: Bits, bits: usize) -> Result<usize, Error> {
-        let reversed = (bits as u16).reverse_bits();
+    fn long(self, bits: u16) -> Result<usize, Error> {
+        let reversed = bits.reverse_bits();
         for n in 9..=15 {
             let key = reversed >> (16 - n);
             if key < self.limit[n] {
-                b.advance(n)?;
                 let slot = (self.end[n] - (self.limit[n] - key)) as usize;
                 return Ok(*self.symbols.get(slot).ok_or(Error::Invalid)? as usize);
             }
         }
         Err(Error::Invalid)
     }
+
+    // Advance once for the prefix and suffix, keeping their bits for the caller.
+    fn read_fields(self, mut b: Bits) -> Result<(usize, usize, u64), Error> {
+        let word = b.peek();
+        let entry = self.prefix(word)?;
+        let bits = entry & 63;
+        b.advance(bits)?;
+        Ok((entry >> 6, bits, word))
+    }
+
+    fn read(self, mut b: Bits) -> Result<usize, Error> {
+        Ok(self.read_fields(mut b)?.0)
+    }
 }
 
 impl Bits<'_> {
     fn code(mut self, alphabet: usize) -> Result<Code, Error> {
+        self.code_with(alphabet, |_| 0)
+    }
+
+    fn code_with(mut self, alphabet: usize, suffix: impl Fn(usize) -> usize) -> Result<Code, Error> {
         let mut lengths = [0u8; 704];
         let skip = self.take(2)?;
         if skip == 1 {
@@ -177,14 +195,14 @@ impl Bits<'_> {
         } else {
             self.lengths(skip, mut lengths[..alphabet])?;
         }
-        Code::build(&lengths[..alphabet])
+        Code::build_with(&lengths[..alphabet], suffix)
     }
 
     fn lengths(mut self, skip: usize, mut lengths: [u8]) -> Result<(), Error> {
         let mut meta = [0u8; 18];
         let mut space = 32usize;
         for i in skip..18 {
-            let index = self.peek() & 15;
+            let index = self.peek() as usize & 15;
             self.advance(CL_PREFIX_LEN[index] as usize)?;
             let n = CL_PREFIX_VALUE[index];
             *meta.get_mut(CL_ORDER[i] as usize).ok_or(Error::Invalid)? = n;
