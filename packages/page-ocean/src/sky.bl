@@ -36,7 +36,7 @@ fn edge(d: vec2f) -> vec3f {
 // same periodic columns. Convective cells grow around the nearest seed.
 @group(0) @binding(20) var weatherMap: texture_2d<f32>;
 const bankHeight = 920.;
-const bankTop = 1.56;
+const bankTop = 1.68;
 const bankScale = .046;
 const earthRadius = 6371000.;
 
@@ -65,10 +65,11 @@ fn cloudBillow(uv: vec2f, count: f32) -> f32 {
     // Height of a hemisphere, not the squared radius of its footprint.
     let tower = sqrt(cloudBillow(warp,37.));
     let tuft = .62*cloudBillow(warp,83.)+.38*foamSoft(p,157.);
-    // Signed height above the condensation level. A continuous top
-    // lets a column narrow as it rises. Negative heights can still fill
-    // in during a squall.
-    let top = 2.63*(ridge-.552)+.65*(tower-.76)+.35*(tuft-.57);
+    // Signed height above the condensation level. The wettest parts
+    // of a bank build taller towers above neighbouring low cumuli.
+    // Negative heights can still fill in during a squall.
+    let lift = .16*smoothstep(.56,.74,ridge);
+    let top = 2.63*(ridge-.526)+lift+.65*(tower-.76)+.35*(tuft-.57);
     // Convert the gradient from tile units to metres before taking
     // the normal. Both dimensions use bankHeight as their length unit.
     let slope = vec2f(dpdx(top),dpdy(top))/vec2f(dpdx(uv.x),dpdy(uv.y));
@@ -241,7 +242,7 @@ fn sky(d: vec3f, fine: f32) -> vec3f {
     }
     // Approximate the atmosphere to the layer midpoint. Far banks lose
     // contrast first as more air lies between them and the observer.
-    let depth = smoothstep(.005,.016,e)*transmittance((.039+.035*storm)*dot(distance,vec2f(.5)));
+    let depth = smoothstep(.005,.016,e)*transmittance((.031+.043*storm)*dot(distance,vec2f(.5)));
     var k = mix(air,scatter+trans*air,depth);
     let glare = mix(1.,trans,depth);
     k += vec3f(1.43,1.37,1.24)*pow(s,315.)*glare;

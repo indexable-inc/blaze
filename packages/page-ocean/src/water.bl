@@ -58,17 +58,21 @@ struct WaterPoint {
     let vertex = clamp(i32(id) % strip - 1, 0, 2 * nx + 1);
     let cell = vec2i(vertex / 2, i32(u.grid.y) - row - vertex % 2);
     let uv = vec2f(cell) / u.grid;
-    let horizon = -u.F.z / (u.U.z * u.T) - .0006;
+    let horizon = -u.F.z / (u.U.z * u.T);
     let x = uv.x * 2. - 1.;
     let y = mix(-1.9, horizon, uv.y);
     let ray = u.F + (x * u.A * 1.22 * u.Q + y * u.U) * u.T;
-    let t = min(-u.eye.z / min(ray.z, -1e-5), 3600.);
+    // Project onto the flat wave field as before, ending at the tangent
+    // distance along this azimuth. The final row meets the sky's dip.
+    let eyeHeight = max(.01, u.eye.z);
+    let tangent = sqrt(2. * earthRadius * eyeHeight / max(1e-6, dot(ray.xy, ray.xy)));
+    let t = min(-eyeHeight / min(ray.z, -1e-6), tangent);
     let pad = 20. * (1. - smoothstep(25., 75., t));
     let q = u.eye.xy + ray.xy * t + u.Q.xy * x * pad;
 
     // Choose each band's mip from the footprint of the projected grid cell.
     let cx = (t * u.T * u.A * 2.44 + 2. * pad) / u.grid.x;
-    let cy = t * t * u.T * (horizon + 1.9) / u.grid.y / u.eye.z;
+    let cy = t * t * u.T * (horizon + 1.9) / u.grid.y / eyeHeight;
     let size = sqrt(cx * max(cx, min(cy, cx * 24.)));
     let lod = clamp(log2(vec3f(size * 1.1) / (u.size / 256.)), vec3f(0), vec3f(8));
     var w = vec3f(q, 0.) + moved(q, lod);
@@ -113,9 +117,13 @@ struct WaterPoint {
             wakeSlope -= (2. / width) * height * r * normal;
         }
     }
-    let e = w - u.eye;
+    // Drop only the projection, leaving local wave heights, the wake
+    // and the hull's soundings in metres above sea level. Pack the
+    // distant sea just inside the depth plane shared by nearby objects.
+    var e = w - u.eye;
+    e.z -= dot(e.xy, e.xy) / (2. * earthRadius);
     let f = dot(e, u.F);
-    let pos = vec4f(dot(e, u.Q) / (u.T * u.A), dot(e, u.U) / u.T, clipDepth(f), f);
+    let pos = vec4f(dot(e, u.Q) / (u.T * u.A), dot(e, u.U) / u.T, min(clipDepth(f), .999999 * f), f);
     return WaterPoint(pos, q, w, bow, wakeSlope);
 }
 
@@ -402,8 +410,16 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
                   + vec3f(.5, .62, .85) * u.flash * .6;
     let color = mix(surface, white * foamLight, coverage) + vec3f(.5, .62, .85) * u.flash * fresnel * .3
               + incidentWater(w,N,V,mss,fresnel,coverage);
-    let haze = 1. - exp(-pow(t / mix(1790., 765., u.gale), 1.57));
-    let distant = edge(-V.xy) * .93 + vec3f(.4, .5, .7) * u.flash * .2;
+    // Marine haze admits distant breakers in clear weather. Sample the
+    // low sky above each bearing for the diffuse light entering the mist.
+    let storm = smoothstep(.54, 1., u.gale);
+    let haze = 1. - transmittance(t * mix(1./9300., 1./965., storm));
+    var air = edge(-V.xy) * .93;
+    if t > 180. {
+        let low = domeColor(vec3f(-V.xy,.074), 2.5);
+        air = mix(air, low, .56 * smoothstep(180., 750., t) * (1. - storm));
+    }
+    let distant = air + vec3f(.4, .5, .7) * u.flash * .2;
     return vec4f(tone(mix(color, distant, haze)), 1.);
 }
 "#;
