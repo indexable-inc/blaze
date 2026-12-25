@@ -74,6 +74,27 @@ fn limited_swing(from:Vec3, recovery:Vec3, goal:Vec3, limit:f64) -> Vec3 {
     recovery+d*u.min(1.0)
 }
 
+// When the route turns under a swinging leg, lift over the planking
+// before travelling sideways. Roll down as the boot slows to a stop.
+fn lift_over_deck(from:Vec3, at:Vec3, size:f64, dt:f64) -> Vec3 {
+    let Some(z) = crate::planks::height(at.x,at.y) else { return at; };
+    if (z-at.z).abs()>0.20*size { return at; }
+    let stride = Vec2::new(at.x-from.x,at.y-from.y).length();
+    let speed = stride/dt;
+    let clearance = (0.035*speed).min(0.085*size);
+    Vec3::new(at.x,at.y,at.z.max(z+clearance))
+}
+
+test a_rerouted_swing_clears_the_planks_and_lands_at_rest {
+    let x = -3.5;
+    let y = 1.4;
+    let deck = Vec3::new(x,y,crate::planks::height(x,y).unwrap());
+    let from = deck+Vec3::new(0.0,0.15,0.0);
+    let free = lift_over_deck(from,deck,1.0,1.0/30.0);
+    assert!(free.z>deck.z+0.05);
+    assert_eq!(lift_over_deck(free,deck,1.0,1.0/30.0),deck);
+}
+
 test a_turn_and_a_swing_share_the_same_sole_speed_limit {
     let last = Vec3::new(0.0,-0.12,0.0);
     let start = Vec3::new(0.0,0.08,0.0);
@@ -388,10 +409,18 @@ impl Gait {
                 }
                 let speed = if stair { 5.0 } else { 6.8 };
                 let limit = speed*dt;
+                if !stair && self.planted[i].is_none() {
+                    foot = lift_over_deck(from,foot,rig.size,dt);
+                }
                 if (foot-from).length()>limit {
                     if self.planted[i].is_some() { self.goal[i] = foot; }
                     self.planted[i] = None;
-                    let recovery = fit(from,rig,q,side,base);
+                    let mut recovery = fit(from,rig,q,side,base);
+                    if !stair && foot.z>from.z {
+                        let forced = recovery-from;
+                        let rise = math::sqrt((limit*limit-forced.dot(forced)).max(0.0));
+                        recovery.z += (foot.z-from.z).min(0.085*rig.size).min(rise);
+                    }
                     foot = limited_swing(from,recovery,foot,limit);
                 }
             }
