@@ -121,9 +121,16 @@ impl Pose {
         }
         if q.start > 0.0 {
             let k = (q.start*2.2).min(1.0);
-            self.frame.hip -= 0.14*k;
-            self.frame.lean += 0.35*k;
-            if !mode.is_some_and(|leg| leg.mode>=2) && q.activity != 0 { self.grip(0.16,0.14,1.52); }
+            if self.frame.tangent != [Vec3::ZERO;2] {
+                // Brace against the fitting during a flash. Raising both
+                // hands would leave the load unsupported.
+                self.frame.hip -= 0.035*k;
+                self.frame.yaw += 0.22*k;
+            } else {
+                self.frame.hip -= 0.14*k;
+                self.frame.lean += 0.35*k;
+                if !mode.is_some_and(|leg| leg.mode>=2) && q.activity != 0 { self.grip(0.16,0.14,1.52); }
+            }
             rate = 16.0;
         }
         rate
