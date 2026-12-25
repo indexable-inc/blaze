@@ -477,6 +477,18 @@ test "rust.syntax old declarations offer token edits that parse as types" {
     try equal(5, converted.tree.as(.item_enum, items[3]).variants.len);
 }
 
+test "rust.syntax inferred named constants require an initializer and the Blaze 2027 edition" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const f = try Fixture.init(arena.allocator());
+    const src = "const LABEL = true;";
+    _ = try f.read(.blaze2027, .file, src, null);
+    for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze }) |edition|
+        _ = try f.read(edition, .file, src, "expected colon");
+    for ([_][]const u8{ "const LABEL;", "static LABEL = true;", "trait T { const LABEL = true; }" }) |text|
+        _ = try f.read(.blaze2027, .file, text, "expected colon");
+}
+
 test "rust.syntax a function says what it yields" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

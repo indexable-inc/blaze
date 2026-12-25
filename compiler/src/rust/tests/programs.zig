@@ -929,6 +929,15 @@ test "rust.code x86 archive refuses overflow before writing any byte of a field"
     }
 }
 
+test "rust.calls inferred named constants retain an array result through evaluation" {
+    try expectSourceIn(.blaze2027,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\const fn sample(value:i32) -> [i32;2] { [0,value] }
+        \\const TABLE = sample(value:37);
+        \\fn f() -> i32 { let [_,result] = TABLE; result }
+    , 37);
+}
+
 test "rust.calls labels check a function and a method without changing the receiver or order" {
     try expectSourceIn(.blaze2027,
         \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}

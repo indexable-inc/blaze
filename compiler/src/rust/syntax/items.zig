@@ -376,12 +376,15 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
     }
     if (p.tag() == .kw_static or p.tag() == .kw_const) {
         const is_static = p.tag() == .kw_static;
+        const infer = !is_static and home == .module and p.tokens.editionAt(p.pos) == .blaze2027;
         _ = p.bump();
         if (is_static) f.is_mut = p.eat(.kw_mut);
         const name = try p.name();
         const g = try G.begin(p);
-        _ = try p.expect(.colon);
-        const ty = try types.ty(p);
+        const ty: I = if (infer and p.tag() == .eq) .none else blk: {
+            _ = try p.expect(.colon);
+            break :blk try types.ty(p);
+        };
         const generics = try g.finish(p);
         const value: I = if (p.eat(.eq)) try expr.expr(p) else .none;
         _ = try p.expect(.semi);

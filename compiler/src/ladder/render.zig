@@ -662,7 +662,7 @@ pub const Render = struct {
             },
             inline .item_const, .item_static => |x, tag| {
                 try r.header(n, x, if (tag == .item_const) "const " else if (x.flags.is_mut) "static mut " else "static ");
-                try r.wrapped(": ", x.ty, "");
+                try r.opt(": ", x.ty);
                 try r.opt(" = ", x.value);
                 try r.w(";");
             },
