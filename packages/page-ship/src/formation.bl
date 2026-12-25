@@ -8,6 +8,8 @@ mod clearance;
 #[derive(Clone,Copy)]
 type Station(at:[f32;3], palms:[[f32;3];2], loaded:[bool;2], first:usize, end:usize)
 
+const REACH_SPEED:f64 = 5.0;
+
 impl Station {
     // Store exactly the anchors sent to the GPU. Solve the next reach
     // in double precision after reading them back.
@@ -15,20 +17,25 @@ impl Station {
         self.palms.map(|p|math::Vec3::from_array(p.map(|v|v as f64)))
     }
 
+    fn guided(frame:figure::Pose, q:crate::watch::Sailor) -> bool {
+        if q.path.left!=0 { return false; }
+        if q.slot==0 || (q.responding && q.slot!=crate::watch::PUMP) { return true; }
+        // Both hands approach the fall open. Once either closes,
+        // the overlapping strokes of the haul govern both palms.
+        q.slot==13 && frame.tangent!=[math::Vec3::ZERO;2]
+    }
+
     // The sailor may have turned or stepped sideways since the last
     // solve. Start each reach at the actual palm in the new body frame.
     fn reach(self, mut pose:Pose, rig:Rig, q:crate::watch::Sailor, dt:f64) {
-        if dt<=0.0 { return; }
-        if q.path.left==0 {
-            if matches!(q.slot,0|crate::watch::PUMP) || q.responding { return; }
-            // Both hands approach the fall open. Once either closes,
-            // the overlapping strokes of the haul govern both palms.
-            if q.slot==13 && pose.frame.tangent!=[math::Vec3::ZERO;2] { return; }
-        }
-        let travel = 5.0*dt/rig.size;
+        if dt<=0.0 || Self::guided(pose.frame,q) { return; }
+        let travel = REACH_SPEED*dt/rig.size;
         let palms = self.anchors();
         for j in 0..2 {
-            if self.loaded[j] && pose.held>0.0 && pose.frame.tangent[j]!=math::Vec3::ZERO { continue; }
+            // An acquired shaft carries the palm. Two broad contacts
+            // with the same orientation can be a whole rung apart.
+            if self.loaded[j] && pose.held>0.0 && pose.frame.grip_radius[j]>0.0 &&
+                pose.frame.tangent[j]!=math::Vec3::ZERO { continue; }
             let from = rig.local_offset(palms[j]-rig.origin);
             let step = pose.frame.hands[j]-from;
             let distance = step.length();
@@ -58,6 +65,43 @@ impl Station {
                 pose.frame.opening[j] = 0.0;
             }
         }
+    }
+
+    // Near a folded elbow even a short target step can send the solved
+    // palm to the far side of the shoulder. Try an outward arc from the
+    // previous joint. Keep it only if the same arm solver shortens travel.
+    fn recover(self, mut frame:figure::Pose, rig:Rig, q:crate::watch::Sailor, dt:f64,
+        solved:[math::Vec3;2]) -> bool {
+        if dt<=0.0 || Self::guided(frame,q) { return false; }
+        let travel = REACH_SPEED*dt;
+        let limit = 1.5*travel;
+        let from = self.anchors();
+        let mut trial:figure::Pose = frame;
+        let mut retry = [false;2];
+        for j in 0..2 {
+            if frame.grip_radius[j]>0.0 { continue; }
+            let step = solved[j]-from[j];
+            if step.dot(step)<=limit*limit { continue; }
+            let axis = step.normalized().unwrap_or(rig.front);
+            let side = rig.left*crate::pose::contact::sign(j);
+            let tangent = side-axis*side.dot(axis);
+            let arc = (axis+tangent).normalized().unwrap_or(axis);
+            trial.hands[j] = rig.local_offset(from[j]+arc*travel-rig.origin);
+            retry[j] = true;
+        }
+        if !retry[0] && !retry[1] { return false; }
+        let other = figure::parts(q.body,q.clothing,trial,false,|_|{});
+        let mut improved = false;
+        for j in 0..2 {
+            if !retry[j] { continue; }
+            let next = rig.origin+rig.direction(other.hands[j]);
+            if (next-from[j]).length()>=(solved[j]-from[j]).length() { continue; }
+            frame.hands[j] = trial.hands[j];
+            frame.tangent[j] = math::Vec3::ZERO;
+            frame.opening[j] = 0.0;
+            improved = true;
+        }
+        improved
     }
 }
 
@@ -240,7 +284,7 @@ impl Formation {
                 old.reach(mut self.poses[i],rig,hand,dt);
             }
             let first = self.count;
-            let pose = self.poses[i].frame;
+            let mut pose = self.poses[i].frame;
             let waist = rig.origin+rig.up*(pose.hip*hand.body.scale());
             let wind = self.shirts[i].relative(waist,self.motion.spin,self.air,dt);
             rig.draft = self.shirts[i].drape.advance(pose,hand.clothing,rig.local_axis(wind),dt);
@@ -257,7 +301,12 @@ impl Formation {
                     hair = lock.move_with(pose,rig,self.motion,self.air,dt);
                 }
             }
-            let solved = rig.draw(mut self.instances[first..],hand,pose,hair);
+            let mut solved = rig.draw(mut self.instances[first..],hand,pose,hair);
+            if let Some(old) = self.stations[i] && old.recover(mut pose,rig,hand,dt,solved) {
+                rig.count = 0;
+                solved = rig.draw(mut self.instances[first..],hand,pose,hair);
+                self.poses[i].frame = pose;
+            }
             // Keep the reach target, but carry contact into the next
             // step only if the solved fingers actually closed on it.
             let mut loaded = [false;2];
@@ -307,6 +356,45 @@ fn turning_into_and_out_of_deck_work_starts_at_the_last_solved_palm() {
             assert!(step<0.40,"tick {tick}, hand {j}, step {step}");
         }
     }
+}
+
+test a_reach_between_rungs_opens_the_hand_while_a_loaded_handle_carries_it {
+    use math::Vec3;
+    let mut q = crate::watch::Sailor::default();
+    q.path.n = 386;
+    q.path.at = crate::deck::node(386);
+    q.path.left = 1;
+    q.path.legs[0] = crate::deck::Leg { n:387,mode:2,spot:None };
+    let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+    let mut grip = Pose::default();
+    grip.held = 0.5;
+    grip.frame.tangent = [Vec3::new(0.0,1.0,0.0);2];
+    for j in 0..2 {
+        grip.frame.hands[j] = Vec3::new(0.34,crate::pose::contact::sign(j)*0.25,1.10);
+    }
+    let start = figure::parts(q.body,q.clothing,grip.frame,false,|_|{});
+    let old = Station { at:rig.origin.to_array().map(|v|v as f32), loaded:[true;2], first:0, end:0,
+        palms:start.hands.map(|p|(rig.origin+rig.direction(p)).to_array().map(|x|x as f32)) };
+    for p in &mut grip.frame.hands { p.z += 0.42; }
+    for dt in [1.0/24.0,1.0/30.0] {
+        let mut moving = grip;
+        old.reach(mut moving,rig,q,dt);
+        let next = figure::parts(q.body,q.clothing,moving.frame,false,|_|{});
+        for j in 0..2 {
+            let step = (next.hands[j]-start.hands[j]).length();
+            assert!(step>0.0 && step<=REACH_SPEED*dt+1e-6);
+            assert_eq!(moving.frame.tangent[j],Vec3::ZERO);
+        }
+    }
+    // Both palms are attached to the same moving hardware.
+    q.path.left = 0;
+    q.slot = crate::watch::PUMP;
+    grip.frame.grip_radius = [crate::pose::equipment::HANDLE;2];
+    let held = grip.frame;
+    old.reach(mut grip,rig,q,1.0/30.0);
+    assert_eq!(grip.frame.hands,held.hands);
+    assert_eq!(grip.frame.tangent,held.tangent);
+    assert_eq!(grip.frame.grip_radius,held.grip_radius);
 }
 
 // Stepping sideways toward the rail consumes most of the swing speed

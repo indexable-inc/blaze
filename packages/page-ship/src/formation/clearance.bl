@@ -13,6 +13,7 @@ test boots_stay_apart_and_within_stride_through_turns_and_stairs {
     let mut frame = Formation::default();
     let mut fire = crate::fire::Fire::default();
     let mut previous = [None;40];
+    let mut palms:[Option<[Vec3;2]>;40] = [None;40];
     let mut stairs = false;
     let mut turn = false;
     let mut supports = 0;
@@ -24,7 +25,18 @@ test boots_stay_apart_and_within_stride_through_turns_and_stairs {
         frame.update(crew,dt,0.0,[0.0,-0.17,0.985],1.0);
         for (id,(q,last)) in crew.hands.iter().zip(previous.iter_mut()).enumerate() {
             let before = last.take();
+            let old = palms[id].take();
             let Some(station) = frame.station(id) else { continue; };
+            // The nearer shoulder can cross a hand on the climb. Test
+            // the two solved joints, including transfers on and off deck.
+            let now = station.anchors();
+            if let Some(from) = old {
+                for j in 0..2 {
+                    let step = (now[j]-from[j]).length();
+                    assert!(step<0.40,"tick {tick}, sailor {id}, palm {j} travelled {step} m");
+                }
+            }
+            palms[id] = Some(now);
             let Some(leg) = q.path.next() else { continue; };
             if leg.mode>1 { continue; }
             stairs |= leg.mode==1;
