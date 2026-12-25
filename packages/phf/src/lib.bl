@@ -28,6 +28,8 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
+use blaze_int::Cast;
+
 const K0: u64 = 0x243f_6a88_85a3_08d3;
 const K1: u64 = 0x1319_8a2e_0370_7344;
 const K2: u64 = 0xa409_3822_299f_31d0;
@@ -54,44 +56,14 @@ pub const fn buckets(keys: usize) -> usize {
     keys / 4 + 1
 }
 
-// Const evaluation cannot call From. Zero-extend from the low bytes on every target.
-#[inline(always)]
-const fn wide_word(word: usize) -> u64 {
-    #[cfg(target_pointer_width = "64")]
-    let wide = u64::from_le_bytes(word.to_le_bytes());
-    #[cfg(target_pointer_width = "32")]
-    let wide = {
-        let [a, b, c, d] = word.to_le_bytes();
-        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
-    };
-    #[cfg(target_pointer_width = "16")]
-    let wide = {
-        let [a, b] = word.to_le_bytes();
-        u64::from_le_bytes([a, b, 0, 0, 0, 0, 0, 0])
-    };
-    wide
-}
-
-#[inline(always)]
-const fn wide_u16(value: u16) -> u64 {
-    let [a, b] = value.to_le_bytes();
-    u64::from_le_bytes([a, b, 0, 0, 0, 0, 0, 0])
-}
-
 #[inline(always)]
 const fn position(value: u16) -> usize {
-    low_word(wide_u16(value))
-}
-
-#[inline(always)]
-const fn wide_factor(value: u64) -> u128 {
-    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
-    u128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
+    Cast::<u16, usize>::widen(value)
 }
 
 #[inline(always)]
 const fn fold(a: u64, b: u64) -> u64 {
-    let wide = wide_factor(a) * wide_factor(b);
+    let wide = Cast::<u64, u128>::widen(a) * Cast::<u64, u128>::widen(b);
     let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = wide.to_le_bytes();
     u64::from_le_bytes([a, b, c, d, e, f, g, h]) ^ u64::from_le_bytes([i, j, k, l, m, n, o, p])
 }
@@ -102,7 +74,7 @@ pub const NAME_K: u64 = 0xf135_7aea_2e62_a9c5;
 /// [`name_hash`]'s state before the first word: the length.
 #[inline(always)]
 pub const fn name_hash_start(len: usize) -> u64 {
-    wide_word(len).wrapping_mul(NAME_K)
+    Cast::<usize, u64>::widen(len).wrapping_mul(NAME_K)
 }
 
 /// [`name_hash`]'s state after one more 8-byte word, little-endian (the last zero above the
@@ -134,7 +106,8 @@ const fn tail_word(rest: &[u8]) -> u64 {
         [a, b, c, d, ref beyond @ ..] => {
             let low = u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]);
             let [.., e, f, g, h] = *rest else { return low };
-            low | u64::from_le_bytes([e, f, g, h, 0, 0, 0, 0]) << (8 * (wide_word(beyond.len()) & 3))
+            let shift = 8 * (Cast::<usize, u64>::widen(beyond.len()) & 3);
+            low | u64::from_le_bytes([e, f, g, h, 0, 0, 0, 0]) << shift
         }
     }
 }
@@ -171,34 +144,17 @@ pub const fn hash(bytes: &[u8], seed: u64) -> u64 {
         h = fold(h ^ u64::from_le_bytes([a, b, c, d, e, f, g, last]), K1);
         rest = tail;
     }
-    fold(fold(h ^ tail_word(rest), K1) ^ wide_word(bytes.len()), K2)
-}
-
-#[inline(always)]
-const fn low_word(hash: u64) -> usize {
-    #[cfg(target_pointer_width = "64")]
-    let word = usize::from_le_bytes(hash.to_le_bytes());
-    #[cfg(target_pointer_width = "32")]
-    let word = {
-        let [a, b, c, d, ..] = hash.to_le_bytes();
-        usize::from_le_bytes([a, b, c, d])
-    };
-    #[cfg(target_pointer_width = "16")]
-    let word = {
-        let [a, b, ..] = hash.to_le_bytes();
-        usize::from_le_bytes([a, b])
-    };
-    word
+    fold(fold(h ^ tail_word(rest), K1) ^ Cast::<usize, u64>::widen(bytes.len()), K2)
 }
 
 #[inline(always)]
 const fn bucket(h: u64, buckets: usize) -> usize {
-    low_word(((h >> 32) * wide_word(buckets)) >> 32)
+    Cast::<u64, usize>::truncate(((h >> 32) * Cast::<usize, u64>::widen(buckets)) >> 32)
 }
 
 #[inline(always)]
 const fn slot(h: u64, pilot: u16, slots: usize) -> usize {
-    low_word(fold(h ^ wide_u16(pilot), K2)) & (slots - 1)
+    Cast::<u64, usize>::truncate(fold(h ^ Cast::<u16, u64>::widen(pilot), K2)) & (slots - 1)
 }
 
 /// Checked element lookup for const contexts where slice::get is unavailable.

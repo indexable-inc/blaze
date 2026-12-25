@@ -9,7 +9,6 @@ use blaze_int::Int;
 use blaze_safety::{Align, WireSlice};
 
 use crate::error::{ErrorMsg, SiliconError};
-use crate::fp16::counter_f32;
 use crate::metal::{MetalBuffer, MetalDevice};
 #[cfg(target_os = "macos")]
 use crate::metal::SyncLeases;
@@ -191,7 +190,7 @@ impl MetalAccelStruct {
         } else {
             // Both byte counts fit the finite binary32 range. Round each
             // independently to preserve the original single-precision division.
-            counter_f32(self.size_bytes.widen_to::<u64>()) / counter_f32(uncompacted.widen_to::<u64>())
+            self.size_bytes.round_to::<f32>() / uncompacted.round_to::<f32>()
         }
     }
 

@@ -35,8 +35,7 @@ impl Pose {
     // may still be reaching as the first boot rises. Blend that last
     // approach over the lift, retracing it on the way back to deck.
     fn board(mut self, q:Sailor, rig:Rig, end:Vec3, landing:crate::deck::Landing) {
-        let progress = landing.progress;
-        let lift = ((rig.origin.z-landing.inside[2])/0.25).clamp(0.0,1.0);
+        let lift = ((rig.origin.z-landing.inside[2]-0.04)/0.15).clamp(0.0,1.0);
         if lift>=1.0 { self.climb(q,rig,end); return; }
         self.approach(q,rig);
         // A queue can displace the sailor along the rail. Start reaching
@@ -44,8 +43,8 @@ impl Pose {
         let dx = landing.foot[0]-rig.origin.x;
         let dy = landing.foot[1]-rig.origin.y;
         let near = ((0.80-math::sqrt(dx*dx+dy*dy))/0.32).clamp(0.0,1.0);
-        let reach = ease((progress*2.0).min(near+(1.0-near)*lift));
-        let load = ease(((progress-0.25)*4.0).clamp(0.0,1.0));
+        let reach = ease(near+(1.0-near)*lift);
+        let load = ease(lift);
         if reach==0.0 && load==0.0 { return; }
         let deck = self.frame;
         self.climb(q,rig,end);

@@ -42,7 +42,7 @@ cad,18867,521,50,0
 cad-cloth,14547,333,12,0
 cad-field,14431,554,54,0
 cad-impeller,68,5,2,0
-cad-mesh,16202,554,44,0
+cad-mesh,16283,560,47,0
 cad-out,14382,417,31,0
 cad-picture,7286,157,20,0
 cad-poly,6210,167,14,0
@@ -102,7 +102,7 @@ enum_int,154,10,1,0
 env,621,48,8,0
 error,1517,89,19,0
 eval,1863,154,11,0
-figure,1430,74,17,0
+figure,1927,95,28,0
 figure-cad,146,6,2,0
 file-diff,247,9,1,0
 file-effects,486,10,1,0
@@ -131,7 +131,7 @@ git-view,651,25,2,0
 git-view-store,386,12,1,0
 glob,1811,89,24,0
 glob-dir,206,7,2,0
-gpu,49223,1555,153,28
+gpu,49273,1557,154,28
 gpu-device,4457,233,11,0
 gpu-emit,45314,1072,79,0
 gpu-macros,4356,131,8,0
@@ -226,11 +226,11 @@ lz4,1411,28,6,0
 lz77,99,6,0,0
 machine,10679,415,57,0
 machine-config,622,34,3,0
-manifest,10083,343,104,0
+manifest,10063,343,104,0
 markdown,1833,56,8,0
 markdown-html,40,2,0,0
 markup,2977,106,11,0
-math,4446,391,28,0
+math,4613,396,31,0
 measured-run,61,4,0,0
 mem,29379,1545,251,606
 memchr,3319,249,24,63
@@ -250,7 +250,7 @@ opener,107,8,1,0
 order,1014,77,6,0
 otp,1404,45,10,0
 output,1304,85,15,0
-own,50556,3506,327,1290
+own,50553,3506,327,1290
 ownership,616,48,2,0
 page,1255,32,17,0
 page-cad,687,28,10,0
@@ -262,10 +262,10 @@ page-games,2320,106,28,0
 page-hill,647,35,7,14
 page-lessons,1316,68,17,0
 page-mixer,2199,118,29,0
-page-ocean,7255,181,67,0
+page-ocean,8222,188,71,0
 page-play,151,7,3,0
 page-relations,918,50,16,0
-page-ship,8258,375,116,0
+page-ship,11805,527,181,0
 page-wasm,1370,120,4,109
 parallel,1642,81,11,2
 parquet,325,19,3,0

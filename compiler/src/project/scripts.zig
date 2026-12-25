@@ -33,6 +33,7 @@ const package = @import("../rust/package/mod.zig");
 const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
+const crypto = std.crypto;
 
 /// A script with an output: `unit` while its plan is at hand, and then whether a system library is missing for it, so
 /// that its output is for checking only.
@@ -52,15 +53,25 @@ fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]bool {
     return called;
 }
 
-/// The tools beside this program, or those that `published` uses. Null when neither has them.
-pub fn tools(a: A, io: Io, home: S, published: ?host.images.Store, w: *Io.Writer) !?host.images.Parts {
+/// The tools installed beside this program, without fetching the pinned Zig toolchain yet.
+fn beside(a: A, io: Io, home: S) !?host.images.Parts {
     const parts = try host.images.Parts.beside(a, io, home);
     for ([_]S{ parts.worker, parts.library, parts.shim, parts.parents }) |file| {
-        if (!try files.hasFile(io, file)) break;
-    } else {
-        if (inputs.zig) |zig| try inputs.need(a, io, zig, parts.zig, w) else return null;
-        return parts;
+        if (!try files.hasFile(io, file)) return null;
     }
+    return parts;
+}
+
+/// Ensures the pinned Zig toolchain exists for `parts`. Null where this platform has no pinned Zig.
+fn provision(a: A, io: Io, parts: host.images.Parts, w: *Io.Writer) !?host.images.Parts {
+    const zig = inputs.zig orelse return null;
+    try inputs.need(a, io, zig, parts.zig, w);
+    return parts;
+}
+
+/// The tools beside this program, or those that `published` uses. Null when neither has them.
+pub fn tools(a: A, io: Io, home: S, published: ?host.images.Store, w: *Io.Writer) !?host.images.Parts {
+    if (try beside(a, io, home)) |parts| return try provision(a, io, parts, w);
     return .installed(a, published orelse return null);
 }
 
@@ -89,7 +100,7 @@ const Making = struct {
     /// wrong.
     fn knownOf(a: A, io: Io, home: S, what: S) !*host.known.Known {
         var name: [32]u8 = undefined;
-        std.crypto.hash.Blake3.hash(what, &name, .{});
+        crypto.hash.Blake3.hash(what, &name, .{});
         const known = try a.create(host.known.Known);
         known.* = try .open(
             a,
@@ -103,31 +114,49 @@ const Making = struct {
     }
 
     /// The store in `dir`, whose tools are those that this program came with. Null when it came with none.
-    fn install(m: *const Making, dir: S, published: ?host.images.Store) !?host.images.Store {
+    fn install(
+        m: *const Making,
+        dir: S,
+        published: ?host.images.Store,
+        known: ?*host.known.Known,
+    ) !?host.images.Store {
+        const parts = try tools(m.a, m.io, m.home, published, m.w) orelse return null;
+        return try m.installParts(dir, parts, known);
+    }
+
+    fn installParts(
+        m: *const Making,
+        dir: S,
+        parts: host.images.Parts,
+        known: ?*host.known.Known,
+    ) !host.images.Store {
         const guard = try Io.Dir.cwd().createFile(m.io, try path.join(m.a, &.{ dir, "lock" }), .{
             .truncate = false,
             .lock = .exclusive,
         });
         defer guard.close(m.io);
-        const parts = try tools(m.a, m.io, m.home, published, m.w) orelse return null;
         const native = try host_program.Compiler.digest(m.a);
-        if (try host.images.Store.open(m.a, m.io, dir)) |store| {
+        if (try host.images.Store.open(m.a, m.io, dir)) |found| {
+            var store = found;
+            store.known = known;
             if (store.native != null and mem.eql(u8, &store.native.?, &native) and try parts.same(m.a, store)) {
                 return store;
             }
         }
         var store = (try host.images.Builder.install(m.a, m.io, dir, parts)).store;
         store.native = native;
+        store.known = known;
         return store;
     }
 
-    /// Lets readers use `store`, unless another command did it first.
+    /// Lets readers use `store`, unless a populated corpus was published first.
     fn commit(m: *const Making, store: host.images.Store) !void {
         const guard = try Io.Dir.cwd().createFile(m.io, try path.join(m.a, &.{ store.home, "lock" }), .{
             .truncate = false,
             .lock = .exclusive,
         });
         defer guard.close(m.io);
+        if (try host.images.Store.open(m.a, m.io, store.home)) |current| if (current.roots != 0) return;
         try store.commit(m.a);
     }
 
@@ -135,7 +164,7 @@ const Making = struct {
         const base = try session.pinned(m.a);
         m.cache = try published.store.cached(m.a, false);
         m.prober = .{ .io = m.io, .source = base, .context = &m.live, .library = Live.probed };
-        var h = std.crypto.hash.Blake3.init(.{});
+        var h = crypto.hash.Blake3.init(.{});
         h.update(&try @import("../store/artifact_cache.zig").compilerId(m.io));
         h.update(base);
         var by: [32]u8 = undefined;
@@ -168,16 +197,94 @@ pub const Command = struct {
     /// A published macro crate without a stored program is a named fault, and not made. That can take minutes a crate.
     stored_macros: bool = false,
 
+    /// Whether a store lacks its toolchain metadata or worker binary, so replay itself cannot succeed.
+    fn brokenStore(a: A, store: host.images.Store) !bool {
+        if (try host.images.Parts.installed(a, store) == null) return true;
+        return !try files.hasFile(store.io, try store.tool(a, "worker"));
+    }
+
+    /// An ordinary store (`roots == 0`) whose tools differ from those shipped beside this program needs reinstallation;
+    /// a populated corpus (`roots != 0`) keeps its `ready` file intact for readers and upgrades tools on demand in `outputs`.
+    fn staleOrdinary(a: A, store: host.images.Store, shipped: ?host.images.Parts) !bool {
+        const parts = shipped orelse return false;
+        return store.roots == 0 and !try parts.same(a, store);
+    }
+
+    /// Whether an existing workspace store still matches the active tools.
+    fn ownMatches(a: A, store: host.images.Store, published: host.images.Store, shipped: ?host.images.Parts) !bool {
+        const parts = shipped orelse try host.images.Parts.installed(a, published) orelse return true;
+        return try parts.same(a, store);
+    }
+
+    /// Installs `parts` beside an existing populated corpus without touching `ready`, swapping `target` only after the
+    /// replacement opens.
+    fn swapPublished(
+        making: *const Making,
+        target: *Replay,
+        ready: host.images.Parts,
+        known: ?*host.known.Known,
+    ) !void {
+        var store = try making.installParts(target.store.home, ready, known);
+        store.roots = target.store.roots;
+        const next: Replay = .{ .store = store, .cache = try store.cached(making.a, true) };
+        target.close();
+        target.* = next;
+    }
+
+    fn replacePublished(
+        making: *const Making,
+        target: *Replay,
+        parts: host.images.Parts,
+        known: ?*host.known.Known,
+    ) !void {
+        const ready = try provision(making.a, making.io, parts, making.w) orelse return;
+        try swapPublished(making, target, ready, known);
+    }
+
+    /// Ensures Zig is provisioned for live execution and swaps a populated corpus to `parts` in memory when its tools
+    /// differ.
+    fn prepareLive(
+        making: *const Making,
+        target: *Replay,
+        parts: host.images.Parts,
+        known: ?*host.known.Known,
+        comptime ensure: anytype,
+    ) !void {
+        const ready = try ensure(making.a, making.io, parts, making.w) orelse return;
+        if (target.store.roots != 0 and !try ready.same(making.a, target.store)) {
+            try swapPublished(making, target, ready, known);
+        }
+    }
+
     /// Null when nothing here can confine a script.
     pub fn open(a: A, io: Io, corpus: S, home: S, workers: *pool.WorkPool, w: *Io.Writer) !?Command {
         const known = try Making.knownOf(a, io, home, "tools");
         const making = try a.create(Making);
         making.* = .{ .a = a, .io = io, .w = w, .workers = workers, .home = home };
-        var published = try Replay.open(a, io, corpus, known) orelse first: {
+        // Discover local binaries without triggering a Zig download on cached offline replays.
+        const shipped = try beside(a, io, home);
+        const dir = try path.join(a, &.{ corpus, "host" });
+        var opened = try Replay.open(a, io, corpus, known);
+        errdefer if (opened) |*replayed| replayed.close();
+        if (opened) |*replayed| {
+            if (shipped) |parts| {
+                const broken = try brokenStore(a, replayed.store);
+                if (broken or try staleOrdinary(a, replayed.store, parts)) {
+                    if (replayed.store.roots == 0) {
+                        replayed.close();
+                        opened = null;
+                    } else {
+                        try replacePublished(making, replayed, parts, known);
+                    }
+                }
+            }
+        }
+        var published = opened orelse first: {
             // The library's own scripts run before anything is built on it.
-            const dir = try path.join(a, &.{ corpus, "host" });
+            const ready = try provision(a, io, shipped orelse return null, w) orelse return null;
             try Io.Dir.cwd().createDirPath(io, dir);
-            var store = try making.install(dir, null) orelse return null;
+            var store = try making.installParts(dir, ready, known);
+            if (store.roots != 0) break :first Replay{ .store = store, .cache = try store.cached(a, true) };
             const place = try Place.open(a, store);
             defer place.close();
             const live = try making.open(place, null);
@@ -187,17 +294,21 @@ pub const Command = struct {
             for (live.met.items) |r| try w.print("refused {s}: {s}: {s}\n", .{ r.script, r.err, r.detail });
             store.count = live.ran.count();
             try making.commit(store);
-            break :first try Replay.open(a, io, corpus, known) orelse return error.CorruptHostStore;
+            break :first Replay{ .store = store, .cache = try store.cached(a, true) };
         };
+        // Ownership transferred from `opened` to `published`.
+        opened = null;
+        errdefer published.close();
         // Programs of another version of our back end are not used, also when the store was filled with them.
         const native = try host_program.Compiler.digest(a);
         published.store = madeBy(published.store, native);
         var self: Command = .{ .published = published, .making = making };
+        errdefer if (self.own) |own| own.close();
         if (try host.images.Store.open(a, io, try making.directory())) |found| {
             var store = madeBy(found, native);
-            if (store.library == null) try store.bring(a, try self.published.store.macroLibrary(a));
             store.known = known;
-            self.own = try .open(a, store);
+            if (store.library == null) try store.bring(a, try self.published.store.macroLibrary(a));
+            if (try ownMatches(a, store, self.published.store, shipped)) self.own = try .open(a, store);
         }
         try known.keep();
         return self;
@@ -216,6 +327,16 @@ pub const Command = struct {
     /// Gives `plan` its outputs, after making those that no store has.
     /// `anyerror`, as making an output can load the library, which reads outputs itself.
     pub fn outputs(self: *Command, a: A, plan: *session.Plan) anyerror!void {
+        return self.outputsWith(a, plan, beside, provision);
+    }
+
+    fn outputsWith(
+        self: *Command,
+        a: A,
+        plan: *session.Plan,
+        comptime find_beside: anytype,
+        comptime ensure: anytype,
+    ) anyerror!void {
         const Supply = struct {
             a: A,
             store: host.images.Store,
@@ -264,20 +385,20 @@ pub const Command = struct {
         self.published.cache.script_inputs = self.script_inputs;
         if (self.own) |*own| own.store.known = known;
         const base = try session.pinned(a);
-        if (self.own) |own| self.published.cache.reruns = try own.reruns(a, self.published.store, base);
-        defer if (self.published.cache.reruns) |r| {
-            r.dir.close(r.io);
-            self.published.cache.reruns = null;
+        var found = collect: {
+            const reruns = if (self.own) |own| try own.reruns(a, self.published.store, base) else null;
+            defer if (reruns) |r| r.dir.close(r.io);
+            self.published.cache.reruns = reruns;
+            defer self.published.cache.reruns = null;
+            break :collect try self.published.cache.collect(a, plan.units, plan.needed, Supply{
+                .a = a,
+                .store = self.published.store,
+                .own = self.own,
+                .base = base,
+                .units = plan.units,
+                .w = self.making.w,
+            });
         };
-        var found = try self.published.cache.collect(a, plan.units, plan.needed, Supply{
-            .a = a,
-            .store = self.published.store,
-            .own = self.own,
-            .base = base,
-            .units = plan.units,
-            .w = self.making.w,
-        });
-        const published = self.published.place();
         const making = self.making;
         var why: []const S = &.{};
         const called = try calledMacros(a, plan.units, plan.needed);
@@ -287,15 +408,24 @@ pub const Command = struct {
             }
         }
         if (try self.lacks(a, plan, called, found, base)) {
+            const hashes = self.published.cache.hashes;
             const mine = for (plan.units, plan.needed) |unit, needed| {
                 if (needed and !isPublished(self.published.store, base, unit)) break true;
             } else false;
+            // Provision Zig before any live execution (even when tool identity matched offline replay),
+            // and upgrade a populated corpus in memory when its tools differ without touching `ready`.
+            if (try find_beside(a, making.io, making.home)) |parts| {
+                try prepareLive(making, &self.published, parts, self.published.store.known, ensure);
+            }
             if (mine) {
-                if (try making.install(try making.directory(), self.published.store)) |made| {
-                    var store = made;
-                    store.known = self.published.store.known;
+                if (try making.install(
+                    try making.directory(),
+                    self.published.store,
+                    self.published.store.known,
+                )) |made| {
+                    const next = try Place.open(making.a, made);
                     if (self.own) |old| old.close();
-                    self.own = try .open(making.a, store);
+                    self.own = next;
                 }
             }
             const probes: Place = try .open(a, self.published.store);
@@ -313,7 +443,7 @@ pub const Command = struct {
             defer if (making.cache.reruns) |r| r.dir.close(r.io);
             live.probes = true;
             // Trees that the first look hashed.
-            making.cache.hashes = self.published.cache.hashes;
+            making.cache.hashes = hashes;
             making.cache.script_inputs = self.script_inputs;
             found = try live.replay(a, plan.units, plan.needed, called);
             if (making.cache.executions != 0) {
@@ -327,7 +457,7 @@ pub const Command = struct {
         }
         plan.scripts = found.outputs;
         plan.why = why;
-        plan.macros = try expanders(a, published, self.own, base, plan.units, found.macros, why, null);
+        plan.macros = try expanders(a, self.published.place(), self.own, base, plan.units, found.macros, why, null);
         try known.keep();
     }
 
@@ -847,4 +977,235 @@ test "rust.check a refused compile is remembered by this compiler, and nothing t
     live = fresh;
     live.by = @splat(2);
     try t.expect(!try live.refusedBefore(0, @splat(7)));
+}
+
+test "rust.check stale host tools upgrade ordinary stores, preserve populated corpora, and detect broken stores" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]S{ "zig/lib", "ordinary/host", "ordinary/src/demo", "corpus", "own" }) |dir| {
+        try tmp.dir.createDirPath(t.io, dir);
+    }
+    for ([_][2]S{
+        .{ "worker1", "w1" },
+        .{ "worker2", "w2" },
+        .{ "shim", "s1" },
+        .{ "parents", "p1" },
+        .{ "lib", host.bridge.text ++ "1" },
+        .{ "zig/zig", "z1" },
+    }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    const at = struct {
+        fn f(b: A, root: S, name: S) !S {
+            return path.join(b, &.{ root, name });
+        }
+    }.f;
+    const old_parts: host.images.Parts = .{
+        .worker = try at(a, base, "worker1"),
+        .library = try at(a, base, "lib"),
+        .shim = try at(a, base, "shim"),
+        .parents = try at(a, base, "parents"),
+        .zig = try at(a, base, "zig"),
+    };
+    var new_parts = old_parts;
+    new_parts.worker = try at(a, base, "worker2");
+    var out_buf: Io.Writer.Allocating = .init(a);
+    var making: Making = .{ .a = a, .io = t.io, .w = &out_buf.writer, .workers = undefined, .home = base };
+
+    // 1. Committed ordinary store (`roots == 0`): upgrades in place and commits the new `ready` record.
+    const ordinary_dir = try at(a, base, "ordinary");
+    var ordinary = try making.installParts(try at(a, ordinary_dir, "host"), old_parts, null);
+    ordinary.count = 4;
+    try making.commit(ordinary);
+    const opened_ordinary = (try host.images.Store.open(a, t.io, ordinary.home)).?;
+    try t.expect(!try Command.brokenStore(a, opened_ordinary));
+    try t.expect(!try Command.staleOrdinary(a, opened_ordinary, old_parts));
+    try t.expect(!try Command.staleOrdinary(a, opened_ordinary, null));
+    try t.expect(try Command.staleOrdinary(a, opened_ordinary, new_parts));
+    var upgraded_ordinary = try making.installParts(ordinary.home, new_parts, null);
+    upgraded_ordinary.count = 4;
+    try making.commit(upgraded_ordinary);
+    const reopened_ordinary = (try host.images.Store.open(a, t.io, ordinary.home)).?;
+    try t.expectEqualStrings(upgraded_ordinary.tools, reopened_ordinary.tools);
+    try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts));
+
+    // 2. Committed populated corpus (`roots == 300`): stays intact under `staleOrdinary` and concurrent `commit`.
+    var corpus = try making.installParts(try at(a, base, "corpus"), old_parts, null);
+    corpus.count = 250;
+    corpus.roots = 300;
+    try corpus.commit(a);
+    const opened_corpus = (try host.images.Store.open(a, t.io, corpus.home)).?;
+    try t.expect(!try Command.staleOrdinary(a, opened_corpus, new_parts));
+    const ready_before = try opened_corpus.readyText(a);
+    // Installing upgraded tools puts them beside the old ones, and `Making.commit` refuses to overwrite `roots != 0`
+    // whether the incoming store carries `roots == 0` or a racing populated handle with a smaller `count`.
+    const upgraded_corpus = try making.installParts(corpus.home, new_parts, null);
+    try t.expect(!mem.eql(u8, opened_corpus.tools, upgraded_corpus.tools));
+    try t.expect(try new_parts.same(a, upgraded_corpus));
+    try making.commit(upgraded_corpus);
+    var racing_populated = opened_corpus;
+    racing_populated.count = 4;
+    try making.commit(racing_populated);
+    const after_corpus = (try host.images.Store.open(a, t.io, corpus.home)).?;
+    try t.expectEqualStrings(ready_before, try after_corpus.readyText(a));
+    // Exercise both provisioning outcomes on every host, including those without a pinned Zig.
+    const Fixture = struct {
+        fn absent(_: A, _: Io, _: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
+            return null;
+        }
+
+        fn present(_: A, _: Io, parts: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
+            return parts;
+        }
+    };
+    var replayed_corpus: Replay = .{ .store = opened_corpus, .cache = try opened_corpus.cached(a, true) };
+    defer replayed_corpus.close();
+    try Command.prepareLive(&making, &replayed_corpus, new_parts, null, Fixture.absent);
+    try t.expectEqualStrings(opened_corpus.tools, replayed_corpus.store.tools);
+    try Command.prepareLive(&making, &replayed_corpus, new_parts, null, Fixture.present);
+    try t.expectEqualStrings(upgraded_corpus.tools, replayed_corpus.store.tools);
+    try t.expectEqual(@as(usize, 300), replayed_corpus.store.roots);
+    try t.expectEqualStrings(ready_before, try (try host.images.Store.open(a, t.io, corpus.home)).?.readyText(a));
+
+    // 3. Committed workspace store (`own`): rejects stale tools and accepts matching tools.
+    const own_store = try making.installParts(try at(a, base, "own"), old_parts, null);
+    try making.commit(own_store);
+    const opened_own = (try host.images.Store.open(a, t.io, own_store.home)).?;
+    try t.expect(try Command.ownMatches(a, opened_own, opened_corpus, old_parts));
+    try t.expect(try Command.ownMatches(a, opened_own, opened_corpus, null));
+    try t.expect(!try Command.ownMatches(a, opened_own, opened_corpus, new_parts));
+    try t.expect(!try Command.ownMatches(a, opened_own, reopened_ordinary, null));
+
+    // 4. Broken store (missing installed worker binary): detected before replay fails.
+    try Io.Dir.cwd().deleteFile(t.io, try opened_own.tool(a, "worker"));
+    try t.expect(try Command.brokenStore(a, opened_own));
+
+    // 5. Offline replay vs live execution through `Command.outputs` when the local Zig directory is absent:
+    // a real cached build script replays with zero provisioning calls, while a cache miss triggers provisioning before
+    // live execution.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ordinary/src/demo/build.rs", .data = "fn main() {}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ordinary/src/demo/lib.rs", .data = "" });
+    const demo_dir = try path.join(a, &.{ ordinary_dir, "src", "demo" });
+    const script_unit = Unit{
+        .package = .{ .dir = demo_dir, .name = "demo", .version = "1.0.0" },
+        .target = .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .root = try at(a, demo_dir, "build.rs"),
+        .crate_name = "build",
+        .edition = .rust2021,
+        .features = &.{},
+        .cfgs = &.{},
+        .env = &.{},
+        .run_env = &.{},
+        .dependencies = &.{},
+        .build_script = null,
+        .host = true,
+        .harness = false,
+    };
+    var lib_unit = script_unit;
+    lib_unit.target = .{ .kind = .lib, .name = "demo", .path = "lib.rs" };
+    lib_unit.root = try at(a, demo_dir, "lib.rs");
+    lib_unit.crate_name = "demo";
+    lib_unit.build_script = 0;
+    lib_unit.host = false;
+
+    var units = [_]Unit{ script_unit, lib_unit };
+    var needed = [_]bool{ false, true };
+    var built = [_]?*const @import("../rust/names/crate.zig").Crate{ null, null };
+    var ns = [_]u64{ 0, 0 };
+    var instructions = [_]u64{ 0, 0 };
+    var plan: session.Plan = .{
+        .units = &units,
+        .needed = &needed,
+        .built = &built,
+        .ns = &ns,
+        .instructions = &instructions,
+    };
+
+    // Seed a valid compiled script image and cached transcript for `units[0]` under `reopened_ordinary`.
+    var planner: host.modules.Planner = .{ .a = a, .io = t.io };
+    const script_id = try planner.next(units[0], &.{}, null);
+    const dummy_bin = try at(a, base, "dummy-script-bin");
+    try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = dummy_bin, .data = "script-bin" });
+    const builder: host.images.Builder = .{ .store = reopened_ordinary };
+    try builder.adopt(a, script_id, reopened_ordinary.native.?, dummy_bin);
+    const seeded_image = (try builder.image(a, &units, 0, script_id, &.{ null, null })).?;
+    const seeded_cache = @import("../rust/host/cache.zig");
+    const generated = try seeded_cache.snapshot(
+        a,
+        t.io,
+        seeded_image.runtime.out_dir,
+        .{ .made = &.{seeded_image.source} },
+        null,
+    );
+    const transcript_key = blk: {
+        var in_h = crypto.hash.Blake3.init(.{});
+        const worker_path = try reopened_ordinary.tool(a, "worker");
+        for ([_]S{ worker_path, seeded_image.library }) |file_path| {
+            seeded_cache.add(&in_h, file_path);
+            seeded_cache.add(&in_h, &try seeded_cache.fileHash(t.io, Io.Dir.cwd(), file_path));
+        }
+        seeded_cache.add(&in_h, "program");
+        const chain = seeded_image.program.?.script.?;
+        for ([_]S{ chain.zig, chain.shims, &chain.digest }) |part| seeded_cache.add(&in_h, part);
+        for (chain.libraries) |lib| {
+            for ([_]S{ lib.name, lib.version, lib.cflags, lib.libs }) |part| seeded_cache.add(&in_h, part);
+        }
+        seeded_cache.add(&in_h, seeded_image.source);
+        seeded_cache.add(&in_h, &try seeded_cache.snapshot(a, t.io, seeded_image.source, .package, null));
+        var zero_reads: [8]u8 = @splat(0);
+        seeded_cache.add(&in_h, &zero_reads);
+        seeded_cache.add(&in_h, seeded_image.runtime.out_dir);
+        const inputs_digest = seeded_cache.finish(&in_h);
+        var key_h = crypto.hash.Blake3.init(.{});
+        seeded_cache.add(&key_h, seeded_cache.version);
+        seeded_cache.add(&key_h, &seeded_image.run);
+        seeded_cache.add(&key_h, &inputs_digest);
+        break :blk seeded_cache.finish(&key_h);
+    };
+    const Transcript = @import("../rust/host/records.zig").Transcript;
+    const records_dir = try Io.Dir.cwd().openDir(t.io, try at(a, reopened_ordinary.home, "records"), .{});
+    defer records_dir.close(t.io);
+    try (Transcript{ .generated = generated, .stdout = "cargo:rustc-cfg=cached_demo\n", .stderr = "" }).publish(
+        records_dir,
+        t.io,
+        transcript_key,
+    );
+
+    try tmp.dir.deleteTree(t.io, "zig");
+    try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts));
+    var command: Command = .{
+        .published = .{ .store = reopened_ordinary, .cache = try reopened_ordinary.cached(a, true) },
+        .making = &making,
+    };
+    defer command.close();
+
+    const Spy = struct {
+        var parts: host.images.Parts = undefined;
+        var ensure_calls: usize = 0;
+
+        fn findBeside(_: A, _: Io, _: S) !?host.images.Parts {
+            return parts;
+        }
+
+        fn ensure(_: A, _: Io, _: host.images.Parts, _: *Io.Writer) error{ProvisionTriggered}!?host.images.Parts {
+            ensure_calls += 1;
+            return error.ProvisionTriggered;
+        }
+    };
+    Spy.parts = new_parts;
+    Spy.ensure_calls = 0;
+
+    // Cache hit (`build_script == 0` with valid transcript): `outputs` replays offline with zero provisioning calls.
+    try command.outputsWith(a, &plan, Spy.findBeside, Spy.ensure);
+    try t.expectEqual(@as(usize, 0), Spy.ensure_calls);
+    try t.expectEqualStrings("cargo:rustc-cfg=cached_demo\n", plan.scripts[0].?.stdout);
+
+    // Cache miss (transcript invalidated): `outputs` invokes provisioning before live execution.
+    try records_dir.deleteFile(t.io, &fmt.bytesToHex(transcript_key, .lower));
+    command.published.cache.records.clearRetainingCapacity();
+    try t.expectError(error.ProvisionTriggered, command.outputsWith(a, &plan, Spy.findBeside, Spy.ensure));
+    try t.expectEqual(@as(usize, 1), Spy.ensure_calls);
 }

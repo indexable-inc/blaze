@@ -28,79 +28,83 @@ use crate::{Database, ParamBind, TxState, must_err, must_ok, must_some};
 fn users_table() -> Table<'static> {
     Table {
         name: "users",
-        columns: &[
-            Column {
-                name: "id",
-                storage: Storage::Integer,
-                rust: Storage::Integer.plain(),
-                nullable: false,
-                primary_key: true,
-            },
-            Column {
-                name: "name",
-                storage: Storage::Text,
-                rust: Storage::Text.plain(),
-                nullable: false,
-                primary_key: false,
-            },
-            Column {
-                name: "dept",
-                storage: Storage::Text,
-                rust: Storage::Text.plain(),
-                nullable: true,
-                primary_key: false,
-            },
-            Column {
-                name: "score",
-                storage: Storage::Integer,
-                rust: Storage::Integer.plain(),
-                nullable: false,
-                primary_key: false,
-            },
-            Column {
-                name: "active",
-                storage: Storage::Boolean,
-                rust: Storage::Boolean.plain(),
-                nullable: false,
-                primary_key: false,
-            },
-        ],
+        columns: const {
+            &[
+                Column {
+                    name: "id",
+                    storage: Storage::Integer,
+                    rust: Storage::Integer.plain(),
+                    nullable: false,
+                    primary_key: true,
+                },
+                Column {
+                    name: "name",
+                    storage: Storage::Text,
+                    rust: Storage::Text.plain(),
+                    nullable: false,
+                    primary_key: false,
+                },
+                Column {
+                    name: "dept",
+                    storage: Storage::Text,
+                    rust: Storage::Text.plain(),
+                    nullable: true,
+                    primary_key: false,
+                },
+                Column {
+                    name: "score",
+                    storage: Storage::Integer,
+                    rust: Storage::Integer.plain(),
+                    nullable: false,
+                    primary_key: false,
+                },
+                Column {
+                    name: "active",
+                    storage: Storage::Boolean,
+                    rust: Storage::Boolean.plain(),
+                    nullable: false,
+                    primary_key: false,
+                },
+            ]
+        },
     }
 }
 
 fn orders_table() -> Table<'static> {
     Table {
         name: "orders",
-        columns: &[
-            Column {
-                name: "id",
-                storage: Storage::Integer,
-                rust: Storage::Integer.plain(),
-                nullable: false,
-                primary_key: true,
-            },
-            Column {
-                name: "user_id",
-                storage: Storage::Integer,
-                rust: Storage::Integer.plain(),
-                nullable: false,
-                primary_key: false,
-            },
-            Column {
-                name: "amount",
-                storage: Storage::Real,
-                rust: Storage::Real.plain(),
-                nullable: false,
-                primary_key: false,
-            },
-            Column {
-                name: "tag",
-                storage: Storage::Blob,
-                rust: Storage::Blob.plain(),
-                nullable: true,
-                primary_key: false,
-            },
-        ],
+        columns: const {
+            &[
+                Column {
+                    name: "id",
+                    storage: Storage::Integer,
+                    rust: Storage::Integer.plain(),
+                    nullable: false,
+                    primary_key: true,
+                },
+                Column {
+                    name: "user_id",
+                    storage: Storage::Integer,
+                    rust: Storage::Integer.plain(),
+                    nullable: false,
+                    primary_key: false,
+                },
+                Column {
+                    name: "amount",
+                    storage: Storage::Real,
+                    rust: Storage::Real.plain(),
+                    nullable: false,
+                    primary_key: false,
+                },
+                Column {
+                    name: "tag",
+                    storage: Storage::Blob,
+                    rust: Storage::Blob.plain(),
+                    nullable: true,
+                    primary_key: false,
+                },
+            ]
+        },
     }
 }
 

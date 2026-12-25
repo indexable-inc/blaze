@@ -90,7 +90,125 @@ fn each_liner_is_a_single_course_of_planking() {
     }
 }
 
+// The hand spans the wrist, thumb pad and metacarpal arch. Each station
+// has breadth, depth and axial normal, then the slope to the next ring.
+// In the cross section perpendicular to the shaft, one tangent plane
+// covers each strip. Both bounding rings must lie beyond that plane so
+// even the diagonals of the triangles will miss the shaft.
+const PALM: [[f64;5];10] = [
+    [-0.91,0.0,0.0,-1.0,-2.4],[-0.73,0.63,0.75,-0.77,-1.3],
+    [-0.43,0.84,1.04,-0.33,-0.20],[-0.10,0.95,1.08,-0.15,0.0],
+    [0.26,1.0,1.0,-0.06,0.65],[0.61,1.03,0.85,0.04,2.4],
+    [0.88,1.04,0.79,0.10,2.4],[1.0,0.99,0.73,0.28,2.4],
+    [1.18,0.76,0.54,0.80,2.4],[1.28,0.0,0.0,1.0,2.4],
+];
+
+fn palm_planes() -> [[f64;4];10] {
+    let mut result = [[0.0;4];10];
+    let mut last = PALM[0][4];
+    for (plane,[_,_,_,_,k]) in result.iter_mut().zip(PALM) {
+        *plane = [math::sqrt(1.0+last*last),-last,math::sqrt(1.0+k*k),-k];
+        last = k;
+    }
+    result
+}
+
+// Distance along a finger, radius multiplier, normal slope and
+// compression of the back of the finger between knuckles.
+const DIGIT: [[f64;4];10] = [
+    [0.0,1.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,1.035,0.06,0.0],
+    [0.23,0.94,-0.12,0.12],[0.42,1.135,0.03,0.0],
+    [0.57,0.94,-0.04,0.11],[0.74,1.065,0.10,0.0],
+    [1.0,0.95,0.08,0.0],[1.0,0.95,0.0,0.0],[1.0,0.95,0.0,0.0],
+];
+
+// The longest chord subtends twice this fraction of the actual sweep.
+fn half_gap() -> f64 {
+    let mut gap = 0.0f64;
+    let mut last = 0.0;
+    for [t,_,_,_] in DIGIT {
+        gap = gap.max(t-last);
+        last = t;
+    }
+    gap*0.5
+}
+
+// Project onto the cross section of the grip. Every triangle lies above
+// the segment joining the two lowest possible vertices of its rings.
+// Check the interior of that segment too, where the worst cut occurs.
+test strip_triangles_circumscribe_the_grip_from_wrist_to_fingertip {
+    use math::Vec3;
+    let up = Vec3::new(0.0,0.0,1.0);
+    let gap = |a:Vec3,b:Vec3| {
+        let (_,_,p,q) = math::closest_points_segment_segment(a,b,-up,up);
+        (p-q).length()
+    };
+    for scale in [0.8,1.0,1.2] {
+        let body = figure::Body { height:figure::HEIGHT*scale,..figure::Body::default() };
+        for radius in [0.008,0.016,0.023,0.030] {
+            let mut pose = figure::Pose::default();
+            pose.tangent = [up,-up];
+            pose.grip_radius = [radius;2];
+            let r = radius*scale;
+            let mut count = 0;
+            let mut curls = 0;
+            figure::parts(body,figure::Clothing::default(),pose,true,|part| {
+                if part.kind==figure::Material::Curl {
+                    curls += 1;
+                    let sweep = part.side.length();
+                    assert!(sweep>0.0 && sweep<=core::f64::consts::PI+1e-8);
+                    let inner = r/math::cos(sweep*half_gap());
+                    let mut previous:Option<Vec3> = None;
+                    let mut closest = f64::INFINITY;
+                    for [t,width,_,_] in DIGIT {
+                        // The pad can flatten at the contact. Its back
+                        // and lateral edges must still stand farther out.
+                        assert!(part.s*width>inner-r);
+                        let (s,c) = sin_cos(sweep*t);
+                        let tip = Vec3::new(s,c,0.0)*inner;
+                        if let Some(p) = previous { closest = closest.min(gap(p,tip)); }
+                        previous = Some(tip);
+                    }
+                    assert!((closest-r).abs()<1e-7);
+                }
+                if part.kind!=figure::Material::Palm { return; }
+                count += 1;
+                let len = (part.b-part.a).length();
+                let axis = (part.b-part.a)*(1.0/len);
+                let packed = part.r*axis.dot(part.side);
+                assert!((packed-r).abs()<1e-8);
+                let heel_width = part.r-packed;
+                assert!((heel_width-0.036*scale).abs()<1e-8);
+                let mut previous:Option<Vec3> = None;
+                let mut closest = f64::INFINITY;
+                for ([x,_,z,_,_],[a,b,c,d]) in PALM.into_iter().zip(palm_planes()) {
+                    let t = x.clamp(0.0,1.0);
+                    let travel = t*len+x.min(0.0)*heel_width+(x-1.0).max(0.0)*part.s;
+                    let contact = (a*packed+b*travel).max(c*packed+d*travel);
+                    let depth = 0.42*z*(heel_width+(part.s-heel_width)*t);
+                    let heel = (0.55*heel_width*(1.0-t)).max(contact+depth);
+                    let low = Vec3::new(travel,heel-depth,0.0);
+                    if let Some(p) = previous { closest = closest.min(gap(p,low)); }
+                    previous = Some(low);
+                }
+                assert!((closest-r).abs()<1e-7);
+            });
+            assert_eq!(count,2);
+            assert_eq!(curls,8);
+        }
+    }
+}
+
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str("const palmSections = array(")?;
+    for [x,y,z,w,_] in PALM { write!(out,"vec4f({x},{y},{z},{w}),")?; }
+    out.write_str(");\nconst palmPlanes = array(")?;
+    for [a,b,c,d] in palm_planes() {
+        write!(out,"vec4f({a},{b},{c},{d}),")?;
+    }
+    out.write_str(");\nconst digitSections = array(")?;
+    for [x,y,z,w] in DIGIT { write!(out,"vec4f({x},{y},{z},{w}),")?; }
+    writeln!(out,");\nconst padHalfGap: f32 = {};",half_gap() as f32)?;
     out.write_str("fn railLiner(i:u32) -> bool { return ")?;
     for (a,b) in LINERS {
         write!(out,"(i>={a}u && i<{b}u) || ")?;
@@ -487,52 +605,74 @@ fn drape(limb: LimbVertex, d: vec3f, s: vec3f, e: vec3f, side: vec3f, len: f32, 
     (*r).furl = cloth.x;
 }
 
-// The capsule supplies ten rings. A palm spans the wrist, the raised
-// ball of the thumb and a shallow arch across the metacarpals. Each
-// row holds the station, breadth, thickness and axial normal component.
-const palmSections = array<vec4f,10>(
-    vec4f(-.91,0.,0.,-1.),vec4f(-.73,.63,.75,-.77),
-    vec4f(-.43,.84,1.04,-.33),vec4f(-.10,.95,1.08,-.15),
-    vec4f(.26,1.,1.,-.06),vec4f(.61,1.03,.85,.04),
-    vec4f(.88,1.04,.79,.10),vec4f(1.,.99,.73,.28),
-    vec4f(1.18,.76,.54,.80),vec4f(1.28,0.,0.,1.)
+// An ear uses the ten rings from the scalp around the helix and back
+// into the concha. Radius, depth and the two profile normal components.
+const earSections = array<vec4f,10>(
+    vec4f(0.,-1.,0.,-1.),vec4f(.58,-.91,.28,-.96),
+    vec4f(.88,-.52,.82,-.56),vec4f(1.,.18,1.,.04),
+    vec4f(.93,.83,.76,.65),vec4f(.78,.98,-.49,.87),
+    vec4f(.63,.53,-.38,.92),vec4f(.46,.81,.17,.99),
+    vec4f(.27,.46,-.65,.76),vec4f(0.,.31,0.,1.)
 );
+
+fn earShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32,
+            r: ptr<function,Model>) {
+    let q = earSections[ring];
+    let c = limb.capsule.xy;
+    // Use position on the ear, not angle alone, so both poles close.
+    let height = c.x*q.x;
+    let breadth = mix(limb.a.w,limb.b.w,.5+.5*height);
+    let along = .5*len+breadth;
+    let depth = limb.side.w*breadth;
+    let rim = d*(height*along)-e*(q.x*c.y*1.31*breadth);
+    (*r).l = .5*(limb.a.xyz+limb.b.xyz)+rim+s*(q.y*depth);
+    let radial = d*(c.x*1.31*breadth/along)-e*c.y;
+    (*r).n = u.body*normalize(radial*q.z+s*q.w);
+    let hollow = saturate((.90-q.y)*1.6);
+    (*r).x = vec2f(hollow,-3.);
+    (*r).furl = -.55*hollow;
+}
 
 fn palmShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32,
              r: ptr<function,Model>) {
     let q = palmSections[ring];
     let t = saturate(q.x);
-    let u0 = limb.a.w;
+    let grip = dot(limb.side.xyz,d);
+    let shaft = grip*limb.a.w;
+    let u0 = limb.a.w-shaft;
     let u1 = limb.b.w;
     let width = mix(u0,u1,t);
-    let depth = .72*limb.side.w;
+    let held = limb.side.w>.775;
+    let depth = select(.72*limb.side.w,.42,held);
     let travel = t*len+min(0.,q.x)*u0+max(0.,q.x-1.)*u1;
-    let heel = select(0.,.55*u0,limb.side.w>.775);
+    var heel = 0.;
+    var slope = 0.;
+    if held {
+        // Ring axes d and s are perpendicular to the grip. The shaft
+        // axis is e, so lateral shaping cannot reduce the clearance.
+        let planes = palmPlanes[ring];
+        let p = vec2f(shaft,travel);
+        let contact = max(dot(planes.xy,p),dot(planes.zw,p));
+        let back = .55*u0*(1.-t);
+        heel = max(back,contact+width*q.z*depth);
+        slope = select(.55*u0/len,-.5*(planes.y+planes.w),heel>back);
+    }
     let c = limb.capsule.xy;
-    // The sign of the thumb is carried by the unprojected side length.
-    let thumb = select(1.,-1.,length(limb.side.xyz)>1.05);
+    let thumb = select(1.,-1.,length(limb.side.xyz-d*grip)>1.05);
     let pad = smoothstep(-.25,.85,thumb*c.y)*(1.-smoothstep(.08,.92,t));
     let inside = max(0.,-c.x);
     let arch = .13*c.y*c.y;
     let lateral = c.y*(1.+.13*c.x*c.x+.06*pad);
-    let dorsal = c.x*(1.+.18*c.y*c.y)-arch-.25*pad*inside;
+    let curve = c.x*(1.+.18*c.y*c.y)-arch-.25*pad*inside;
+    let dorsal = select(curve,max(-1.,curve),held);
     let section = width*(q.y*lateral*e+q.z*depth*dorsal*s);
-    (*r).l = limb.a.xyz+d*travel+s*(heel*(1.-t))+section;
-    let tilt = q.w+heel*c.x*t*(1.-t)*4./max(len,.01);
+    (*r).l = limb.a.xyz+d*travel+s*heel+section;
+    let tilt = q.w+slope*c.x*t*(1.-t)*4.;
     let n = s*(c.x*q.z/depth)+e*(c.y*q.y*(1.+.20*c.x)) + d*tilt;
     (*r).n = u.body*normalize(n);
     (*r).x = vec2f(.44*inside*q.z,-3.);
     (*r).furl = -.18*inside*select(0.,1.,ring==3u || ring==6u);
 }
-
-// Two cap rings at either end leave six stations for the three bones.
-// Station, radius multiplier, slope at the knuckle, crease strength.
-const digitSections = array<vec4f,10>(
-    vec4f(0.,1.,0.,0.),vec4f(0.,1.,0.,0.),vec4f(0.,1.035,.04,.18),
-    vec4f(.23,.95,-.04,0.),vec4f(.42,1.10,.01,.51),
-    vec4f(.57,.93,.04,0.),vec4f(.74,1.055,.06,.38),
-    vec4f(1.,.94,.04,0.),vec4f(1.,.94,0.,0.),vec4f(1.,.94,0.,0.)
-);
 
 fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32,
                r: ptr<function,Model>) {
@@ -554,15 +694,16 @@ fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f
     var along: vec3f;
     var slope = (limb.a.w-limb.b.w)/len;
     if held {
-        // Keep the inner envelope exactly on the cylinder. An enlarged
-        // joint thickens the back of the finger without lifting its pad.
+        // Keep the inner facets tangent without inflating the nails.
         let radius = max(0.,.5*(len-limb.a.w-limb.b.w));
         let axis = limb.a.xyz+d*(radius+limb.a.w);
-        let angle = 3.14159265*t;
+        let sweep = min(length(limb.side.xyz),3.14159265);
+        let angle = sweep*t;
+        let support = radius*(1./cos(sweep*padHalfGap)-1.);
         outer = s*sin(angle)-d*cos(angle);
         along = d*sin(angle)+s*cos(angle);
-        center = axis+outer*(radius+thick);
-        slope = (limb.a.w-limb.b.w)*(1.+c.x)/(3.14159265*(radius+thick));
+        center = axis+outer*(radius+thick+support*max(-c.x,0.));
+        slope = (limb.a.w-limb.b.w)*(1.+c.x)/(sweep*(radius+thick));
     } else {
         // Side points into the curl. Arch away from it between the
         // endpoints so the final phalanx flexes towards the palm.
@@ -577,17 +718,21 @@ fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f
     }
     let back = select(-c.x,c.x,held);
     let nail = smoothstep(.51,.94,back)*select(0.,1.,ring==7u || ring==8u);
-    let pad = max(0.,-back);
-    let lateral = .96-.06*t;
+    // Broaden a compressed pad only along the shaft. Stay inside the
+    // width used by figure::Body::grip_extent and keep the inside fixed.
+    let lateral = select(.96-.06*t,min(1./q.y,.96+.14*t),held);
     let cap = select(select(.88,.35,thumb),.73,ring>7u);
     let depth = select(1.,mix(limb.side.w,1.,t),thumb);
-    let section = outer*c.x*depth*(1.-.09*nail)+e*c.y*lateral;
+    let crown = 1.-.11*nail-q.w*max(0.,back);
+    let section = outer*c.x*depth*crown+e*c.y*lateral;
     (*r).l = center+thick*(section*radial+along*(axial*cap));
     let normal = outer*(c.x/depth)+e*(c.y*(1.-.38*nail)/lateral);
     (*r).n = u.body*normalize(normal*radial+along*(axial/cap+(slope+q.z)*radial));
-    (*r).x = vec2f(radial*(.25*abs(c.y)+.55*pad+.16*(1.-t)),-3.);
-    let crease = select(q.w,0.,thumb && ring==6u);
-    (*r).furl = nail-crease*radial*(.31+.69*pad);
+    // Interpolate around the caps as well as along the phalanges.
+    // Zero and negative furl belong to the wrist, palm and ear.
+    let station = .11+.78*t+.11*axial;
+    (*r).x = vec2f(.5-.5*back*radial,-3.);
+    (*r).furl = station+select(1.,3.,thumb);
 }
 
 // Limb coordinates use an axial segment and two oriented hemispheres.
@@ -637,9 +782,26 @@ fn placeMan(limb: LimbVertex) -> Model {
             r.n = u.body*normalize(n+d*(axial*axial*taper+slope*radial));
         }
     }
-    if kind<=-3.25 && kind>=-4. {
+    if kind == -3.0625 {
+        // Nose. The bridge lies partly inside the face. Turn its
+        // shading normal towards the cheek at the root and both seams.
+        let forward = normalize(e-.388*d);
+        let proud = smoothstep(.08,.85,c.y*radial+.61*max(0.,axial));
+        let shape = (s*c.x/limb.side.w+e*c.y)*radial+d*axial;
+        r.n = u.body*normalize(mix(forward,shape,.28+.72*proud));
+        r.x.x = max(0.,axial);
+    }
+    if kind == -3.09375 {
+        // Nasal wing. Its local side runs from nostril to upper rim.
+        let rim = (s*c.x/limb.side.w+e*c.y)*radial+d*axial;
+        r.n = u.body*normalize(mix(d,rim,.32+.68*max(0.,axial)));
+        r.x.x = -c.x*radial;
+        r.furl = axial;
+    }
+    if kind<=-3.125 && kind>=-4. {
         let ring = u32(round(c.z*2.546479)+4.+c.w);
-        if kind == -3.25 { palmShape(limb,ring,d,s,e,len,&r); }
+        if kind == -3.125 { earShape(limb,ring,d,s,e,len,&r); }
+        else if kind == -3.25 { palmShape(limb,ring,d,s,e,len,&r); }
         else { fingerShape(limb,ring,d,s,e,len,&r); }
         r.w = u.body*r.l+vec3f(0,0,u.lift);
     }
@@ -655,26 +817,30 @@ fn placeMan(limb: LimbVertex) -> Model {
                    * (1.-smoothstep(.8,1.1,limb.side.w));
         }
         if kind == -5. && limb.side.w<.8 && max(limb.a.w,limb.b.w)>.016 {
-            // Run the existing ten rings along a swept lock. The centreline
-            // bows out from the scalp and the cross section tapers at both
-            // ends. Blend the two joined ends into one curl.
-            let t = .5+.5*latitude;
+            // Lay the lock along a bowed guide. Broad locks sweep across
+            // their roots while short tufts hug the contour of the jaw.
+            let t = saturate(.5+.5*latitude/.97);
             let a = limb.a.w;
             let b = limb.b.w;
-            let lengthwise = len+.74*(a+b);
+            let lengthwise = len+.76*(a+b);
             let unit = 4.*t*(1.-t);
-            let arch = .14*max(a,b);
-            let falloff = sqrt(sqrt(max(0.,1.-pow(abs(latitude/.97),3.))));
-            let reach = mix(a,b,smoothstep(.22,.94,t))*falloff;
+            let sweep = 1.-smoothstep(.55,.68,limb.side.w);
+            let arch = s*((.10+.18*sweep)*max(a,b))+e*(.24*sweep*(a-b));
+            let falloff = sqrt(max(0.,unit*(2.-unit)));
+            let width = mix(a,b,smoothstep(.19,.96,t));
             let pole = abs(axial)>.999;
-            let tip = select(reach,0.,pole);
-            r.l = limb.a.xyz + d*(t*lengthwise-.74*a) + s*unit*arch
-                + (s*c.x*limb.side.w+e*c.y)*tip;
-            let slope = (a-b-4.*arch*(1.-2.*t)*c.x)/lengthwise;
+            let tip = select(width*falloff,0.,pole);
+            // Two shallow ridges travel down the broad outer face. A
+            // smoothed normal follows the undercut between them.
+            let ridge = max(0.,c.x)*(4.*c.y*c.y-1.);
+            let outward = s*(c.x*limb.side.w+.078*ridge)+e*c.y;
+            let combNormal = s*(c.x/limb.side.w)+e*(c.y*(1.-.55*max(0.,c.x)));
+            r.l = limb.a.xyz+d*(t*lengthwise-.76*a)+arch*unit+outward*tip;
+            let slope = (a-b-4.*dot(arch,combNormal)*(1.-2.*t))/lengthwise;
             let roll = slope+latitude*smoothstep(.52,.97,abs(latitude))*1.9;
             // The last ring collapses to one point. All its vertices
             // need one normal too, or each triangle catches a separate glint.
-            let normal = normalize(s*c.x/limb.side.w+e*c.y+d*roll);
+            let normal = normalize(combNormal+d*roll);
             r.n = u.body*select(normal,d*sign(latitude),pole);
             r.w = u.body*r.l+vec3f(0,0,u.lift);
         }
@@ -685,6 +851,11 @@ fn placeMan(limb: LimbVertex) -> Model {
             let depth = .07*jaw+.18*jaw*jaw-.07*smoothstep(.23,.9,latitude);
             r.l += radius*(s*depth+e*(c.y*radial)*(.073*cheek-.047*jaw));
             r.w = u.body*r.l+vec3f(0,0,u.lift);
+            // A vertical iris stays vertical as the skull widens above
+            // the cheek. Measure its lateral distance in head radii.
+            if c.x>=0. {
+                r.x.x = dot(r.l-point,e)*2./(limb.a.w+limb.b.w);
+            }
             // The fractional face code carries the sailor's clock. Hide
             // the longitude seam on the back of the head.
             r.furl = select(-1.,(-2.-kind)*16.,c.x>=0.);
@@ -692,6 +863,16 @@ fn placeMan(limb: LimbVertex) -> Model {
     }
     r.m = 10.;
     r.tint = limb.color.rgb*select(1.,1.5,highlighted);
+    if kind == -.5 {
+        // Cord retains the exact cylinder the pads close over. Interpolate
+        // a radial direction through the seam and distance in turns of the
+        // same sixteen-radius lay as the standing rigging.
+        let station = limb.color.z+r.x.x;
+        r.x = vec2f(station/(16.*radius),kind+.2*c.x*radial);
+        r.furl = c.y*radial;
+        let grips = (vec2f(station)-limb.color.xy)/limb.side.y;
+        r.tint = vec3f(grips,select(radius,-radius,highlighted));
+    }
     return r;
 }
 

@@ -25,13 +25,7 @@ pub(super) fn measured_nanos(ns: u128) -> f64 {
 }
 
 fn low_word(value: u64) -> usize {
-    #[cfg(target_pointer_width = "64")]
-    { usize::from_ne_bytes(value.to_ne_bytes()) }
-    #[cfg(target_pointer_width = "32")]
-    {
-        let [a, b, c, d, ..] = value.to_le_bytes();
-        usize::from_le_bytes([a, b, c, d])
-    }
+    blaze_int::Cast::<u64, usize>::truncate(value)
 }
 
 /// The groups each insertion probes in a model of hashbrown's table: as many buckets as keep it

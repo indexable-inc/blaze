@@ -10,6 +10,7 @@
 
 #![blaze::limit(io)]
 
+use blaze_int::Int as _;
 use core::ops::RangeInclusive;
 // std's map: what `Tape::btree_map` hands the test (the crate's `implicit_allocator` note).
 use std::collections::BTreeMap;
@@ -132,11 +133,7 @@ fn zigzag_128(u: u128) -> i128 {
 /// A zigzag whole number of magnitude at most 2^53, as the `f64` of that value: the first float
 /// kind, and the numerator of the second.
 fn whole_f64(tape: &Tape, label: &'static str) -> f64 {
-    // The signed upper word counts multiples of 2^32. Both terms and the sum are exact.
-    let [a, b, c, d, e, f, g, h] = zigzag_64(tape.int_in::<u64>(0..=WHOLE_F64, label)).to_le_bytes();
-    let high = i32::from_le_bytes([e, f, g, h]);
-    let low = u32::from_le_bytes([a, b, c, d]);
-    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+    zigzag_64(tape.int_in::<u64>(0..=WHOLE_F64, label)).round_to()
 }
 
 /// [`whole_f64`] for `f32`: magnitude at most 2^24.

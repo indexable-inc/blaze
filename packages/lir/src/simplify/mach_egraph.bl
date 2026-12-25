@@ -35,7 +35,7 @@ use super::{
     scratch_filled, scratch_vec,
     SimplifyError,
     dce::{NONE, apply_source_fixups, copy_with_source_fixups, dead},
-    at, idx_or_zero as to_idx, set_at, to_u32, trunc_u32,
+    at, idx_or_zero as to_idx, set_at, to_u32, trunc_u32, trunc_u64,
 };
 use crate::{
     GuardedVec,
@@ -730,14 +730,8 @@ impl<A: Allocator + Copy> SuperoptCache<A> {
 }
 
 // ============================================================================
-// Low-Level Safe Helpers (Zero `as` Casts, Zero Unchecked Indexing)
+// Low-Level Safe Helpers (Zero Unchecked Indexing)
 // ============================================================================
-
-#[inline]
-const fn trunc_u64(v: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = v.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
 
 #[inline]
 const fn mask_of(bits: u32) -> u64 {

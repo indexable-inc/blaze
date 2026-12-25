@@ -216,6 +216,15 @@ impl Typed for crate::ast::Macro {
     type Of<'t> = Macro<'t>;
 }
 
+/// The view of an owned node, borrowed from it.
+#[inline]
+pub fn of<N: crate::AstNode + Typed>(owned: &N) -> N::Of<'_> {
+    let Some(view) = <N::Of<'_> as AstNode<'_>>::cast(owned.syntax().as_view()) else {
+        panic!("a handle's node casts to its view type");
+    };
+    view
+}
+
 impl<T> Parse<T> {
     /// The root of the tree, borrowed.
     #[inline]

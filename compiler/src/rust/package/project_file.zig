@@ -136,6 +136,19 @@ fn dependency(r: *Reader, name: S, why: *S) !Use {
             why.* = try fmt.allocPrint(r.a, "pin {s} to a full 40-digit GitHub commit", .{name});
             return error.ExpectedFullCommit;
         }
+    } else if (mem.startsWith(u8, dep.version, "git+")) {
+        const parsed = @import("package_source.zig").Source.parse(dep.version) catch {
+            why.* = try fmt.allocPrint(r.a, "pin {s} to a Git URL with a full commit hash", .{name});
+            return error.ExpectedFullCommit;
+        };
+        const g = if (parsed) |s| switch (s) {
+            .git => |g| g,
+            else => return error.InvalidRemoteSpec,
+        } else return error.InvalidRemoteSpec;
+        if (!remote.isGitCommit(g.commit)) {
+            why.* = try fmt.allocPrint(r.a, "pin {s} to a lowercase Git commit hash", .{name});
+            return error.ExpectedFullCommit;
+        }
     }
     // Only what the compiler writes itself has this, for a package that a cell or a call names where it lies.
     if (mem.cutPrefix(u8, dep.version, "path:")) |dir| {
@@ -201,6 +214,16 @@ test "project.bl names unknown fields and refuses code, duplicate names and movi
     try t.expectError(error.ExpectedString, parse(a, "license: run()", &why));
     try t.expectError(error.DuplicateField, parse(a, "uses: (a: \"1.0.0\", \"a\": \"2.0.0\")", &why));
     try t.expectError(error.ExpectedFullCommit, parse(a, "uses: (a: \"github:user/repo@main\")", &why));
+    try t.expectError(error.ExpectedFullCommit, parse(a, "uses: (a: \"git+https://example.org/repo#main\")", &why));
+    const git_ok = try parse(
+        a,
+        "uses: (a: \"git+ssh://git@example.org/org/repo.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\")",
+        &why,
+    );
+    try t.expectEqualStrings(
+        "git+ssh://git@example.org/org/repo.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        git_ok.uses[0].version,
+    );
 }
 
 test "project.bl lists the packages in an older form" {

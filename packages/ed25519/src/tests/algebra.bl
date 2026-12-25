@@ -2,6 +2,7 @@
 //! its encoding, inversion and square root; the constants held to their definitions; the
 //! reduction mod L against a slow one; and the group's laws on drawn points.
 
+use blaze_int::Cast;
 use blaze_sim::{Config, Tape};
 
 use crate::field::{D, Fe, SQRT_M1};
@@ -131,12 +132,7 @@ fn the_constants_are_their_definitions() {
     assert!(next[8] >= 1 && !(next[8] == 1 && next[..8].iter().all(|&x| x == 0)), "(MU + 1) L > 2^512");
     // L is 2^252 + 27742317777372353535851937790883648493.
     let c: u128 = 27_742_317_777_372_353_535_851_937_790_883_648_493;
-    assert_eq!(L, [low_limb(c), low_limb(c >> 64), 0, 1 << 60]);
-}
-
-fn low_limb(value: u128) -> u64 {
-    let [a, b, c, d, e, f, g, h, ..] = value.to_le_bytes();
-    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+    assert_eq!(L, [Cast::<u128, u64>::truncate(c), Cast::<u128, u64>::truncate(c >> 64), 0, 1 << 60]);
 }
 
 fn mul_wide(a: &[u64; 5], b: &[u64; 4]) -> [u64; 9] {
@@ -152,7 +148,7 @@ fn mul_wide(a: &[u64; 5], b: &[u64; 4]) -> [u64; 9] {
         out[i + 1] += out[i] >> 64;
         out[i] &= u128::from(u64::MAX);
     }
-    core::array::from_fn(|i| low_limb(out[i]))
+    core::array::from_fn(|i| Cast::<u128, u64>::truncate(out[i]))
 }
 
 fn add_wide(a: &[u64; 9], b: &[u64; 4]) -> [u64; 9] {
@@ -160,7 +156,7 @@ fn add_wide(a: &[u64; 9], b: &[u64; 4]) -> [u64; 9] {
     let mut carry = 0u128;
     for i in 0..9 {
         let sum = u128::from(out[i]) + if i < 4 { u128::from(b[i]) } else { 0 } + carry;
-        out[i] = low_limb(sum);
+        out[i] = Cast::<u128, u64>::truncate(sum);
         carry = sum >> 64;
     }
     out
@@ -185,7 +181,7 @@ fn slow_reduce(bytes: &[u8; 64]) -> [u64; 4] {
             let mut borrow = 0u128;
             for i in 0..5 {
                 let d = u128::from(rem[i]) + (1u128 << 64) - u128::from(l[i]) - borrow;
-                rem[i] = low_limb(d);
+                rem[i] = Cast::<u128, u64>::truncate(d);
                 borrow = u128::from(d >> 64 == 0);
             }
         }

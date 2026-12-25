@@ -774,7 +774,7 @@ fn parse_hex_string<'d, 'id>(
         if is_pdf_whitespace(b) {
             continue;
         }
-        let nib = hex_val(b).ok_or(PdfWarning::MalformedStream)?;
+        let nib = blaze_hex::nibble(b).ok_or(PdfWarning::MalformedStream)?;
         match high {
             None => high = Some(nib),
             Some(hi) => {
@@ -846,15 +846,6 @@ fn parse_tj_array<'d, 'id>(
         }
     }
     Err(PdfWarning::MalformedStream)
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Parse an integer or decimal PDF number (truncating fractional part) as `i64`.

@@ -12,6 +12,7 @@
 //! - The lexer: a token every 4 to 5 bytes, each a dispatch on its first byte, a run by
 //!   `trailing_ones` and its kind and length: about 12 cycles a token, 3 a byte, 1 GB/s.
 
+use blaze_int::Int as _;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicUsize, Ordering};
 // The rest is std's, the program's edge: the runtime depends on blaze-lex (through
@@ -35,14 +36,6 @@ fn widest() -> Cpu {
         }
     }
     Cpu::BASELINE
-}
-
-fn float(n: usize) -> f64 {
-    // Both halves are exact in f64. Only the final sum can round.
-    let [a, b, c, d, e, f, g, h] = Cast::<usize, u64>::widen(n).to_le_bytes();
-    let low = u32::from_le_bytes([a, b, c, d]);
-    let high = u32::from_le_bytes([e, f, g, h]);
-    f64::from(high) * 4_294_967_296.0 + f64::from(low)
 }
 
 /// The `{` of every fn body: the first `{` after each `fn`, before any `;`.
@@ -139,7 +132,7 @@ fn main() -> Result<(), String> {
     }
     let bytes: usize = files.iter().map(|it| it.text.len()).sum();
     let lines: usize = files.iter().map(|it| it.lines).sum();
-    println!("{} files, {} lines, {:.1} MB", files.len(), lines, float(bytes) / 1e6);
+    println!("{} files, {} lines, {:.1} MB", files.len(), lines, bytes.round_to::<f64>() / 1e6);
 
     let cpus: Vec<Cpu> = widest().and_narrower().collect();
     let most = std::thread::available_parallelism().map_or(1, usize::from);
@@ -223,12 +216,12 @@ fn main() -> Result<(), String> {
             let per_line = if covered_lines == 0 {
                 String::from("-")
             } else {
-                format!("{:.1}", seconds * 1e9 / float(covered_lines))
+                format!("{:.1}", seconds * 1e9 / covered_lines.round_to::<f64>())
             };
             println!(
                 "{name:<58} {threads:>3} threads: {:>9.1} MB/s, {per_line:>6} ns a line ({:.1} MB in {:.2} ms)",
-                float(covered) / 1e6 / seconds,
-                float(covered) / 1e6,
+                covered.round_to::<f64>() / 1e6 / seconds,
+                covered.round_to::<f64>() / 1e6,
                 seconds * 1e3
             );
             if most == 1 {

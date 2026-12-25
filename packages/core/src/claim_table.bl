@@ -248,8 +248,7 @@ const fn tag_of(word: u64) -> u64 {
 }
 
 const fn low_of(word: u64) -> u32 {
-    let [a, b, c, d, ..] = word.to_le_bytes();
-    u32::from_le_bytes([a, b, c, d])
+    blaze_int::Cast::<u64, u32>::truncate(word)
 }
 
 const fn abandoned(word: u64) -> bool {

@@ -197,32 +197,12 @@ pub struct Shape {
     pub coverage_bytes: u32,
 }
 
-/// A `u32` count as a `usize`.
-#[blaze::limit(panic)]
-pub(crate) const fn at(n: u32) -> usize {
-    #[cfg(target_pointer_width = "32")]
-    {
-        usize::from_le_bytes(n.to_le_bytes())
-    }
-    #[cfg(target_pointer_width = "64")]
-    {
-        let [a, b, c, d] = n.to_le_bytes();
-        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
-    }
-}
+pub(crate) use blaze_int::idx as at;
 
 /// A `usize` as a `u64`.
 #[blaze::limit(panic)]
 pub(crate) const fn u64_of(n: usize) -> u64 {
-    #[cfg(target_pointer_width = "32")]
-    {
-        let [a, b, c, d] = n.to_le_bytes();
-        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
-    }
-    #[cfg(target_pointer_width = "64")]
-    {
-        u64::from_le_bytes(n.to_le_bytes())
-    }
+    blaze_int::Cast::<usize, u64>::widen(n)
 }
 
 /// `n` rounded up to a multiple of 8.
