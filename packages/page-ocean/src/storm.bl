@@ -186,7 +186,9 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
             hot = [p.first,p.end];
         }
     }
-    let set = ship.watch.set;
+    let still = display & 2 != 0;
+    let trim = ship.trim(dt,still);
+    let set = if still { page_ship::sails(0.0,wind as f32).map(|x| x as f64) } else { ship.watch.set };
     let grid = if w < 800.0 { [300,186] } else { [620,384] };
     let strip = (2*grid[0]+4)*grid[1];
     let by = [ca*speed*dt,sa*speed*dt];
@@ -201,6 +203,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     write!(out, r#""gale":{},"blow":{},"bolt":[{},0.3,47,{}],"#,gale,gale,ship.deck.bolt,flash)?;
     write!(out, r#""highlight":{:?},"panel":{},"#,hot,(!photo && ship.deck.pending(t)) as u32)?;
     write!(out, r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,speed,(speed/7.0).min(1.0),ox,oy,by,off)?;
+    write!(out, r#""trim":{:?},"#,trim.as_flattened())?;
     ship.spray(mut out,gale,dt > 0.0)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
 }

@@ -13,6 +13,7 @@ fn sail(speed: f64, wind: f64, area: f64, dt: f64) -> f64 {
 type Voyage(
     deck: crate::deck::Deck,
     watch: page_ship::Watch,
+    rig: crate::rig::Rig,
     wheel: f64,
     started: bool, last: f64, seconds: f64, pose: f64, wind: f64,
     lift: physics::Motion, pitch: physics::Motion, roll: physics::Motion, heading: f64, rate: f64,
