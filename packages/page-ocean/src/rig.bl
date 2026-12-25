@@ -307,6 +307,13 @@ fn placeShip(vertex: ShipVertex) -> Model {
         let swing = mat3x3f(x,cross(axis,x),axis);
         r.l = pivot+swing*(p-pivot);
         r.n = swing*r.n;
+    } else if m==13. || m==14. {
+        let spin = u.lamps[0].w;
+        let pivot = vec2f(12.7,0.);
+        let rot = mat2x2f(cos(spin),sin(spin),-sin(spin),cos(spin));
+        r.l = vec3f(pivot+rot*(p.xy-pivot),p.z);
+        r.n = vec3f(rot*r.n.xy,r.n.z);
+        if m==14. && spin==0. { r.l = vec3f(12.7,0.,4.); }
     } else if m==12. {
         let pivot = vec3f(-12.25,0.,5.61);
         let card = mat3x3f(vec3f(.8,0.,.6),vec3f(0.,1.,0.),vec3f(-.6,0.,.8));
@@ -327,7 +334,7 @@ fn placeShip(vertex: ShipVertex) -> Model {
     r.n = u.body*r.n;
     r.x = uv;
     if m==11. { r.x.x = vertex.material.y; }
-    r.m = select(m,7.,m==12.);
+    r.m = select(m,7.,m>=12.);
     return r;
 }
 

@@ -26,13 +26,49 @@ impl Lens {
 
 #[derive(Default)]
 type Deck(lens: Lens, actors: page_ship::Formation, selected: usize, hover: usize, down: bool, x: f64, y: f64,
+    walk:Option<page_ship::walk::Walker>, keys:u32, pitch:f64,
     travel: f64, steer: f64, dirty: bool, next: f64, bolt: f64)
 
 impl Deck {
     fn choose(mut self, sailor: usize) {
+        self.walk = None;
+        self.keys = 0;
+        self.pitch = -0.13;
         self.selected = sailor;
         self.hover = 0;
         self.dirty = true;
+    }
+
+    fn explore(mut self) {
+        self.choose(0);
+        self.walk = Some(page_ship::walk::Walker::default());
+    }
+
+    fn key(mut self, label:&str, down:bool) -> bool {
+        if self.walk.is_none() { return false; }
+        let bit = match label {
+            "w" | "W" | "ArrowUp" => 1,
+            "s" | "S" | "ArrowDown" => 2,
+            "a" | "A" => 4,
+            "d" | "D" => 8,
+            "ArrowLeft" => 16,
+            "ArrowRight" => 32,
+            "i" | "I" => 64,
+            "k" | "K" => 128,
+            "Escape" => { if down { self.choose(0); } return true; },
+            _ => return false,
+        };
+        if down { self.keys |= bit; } else { self.keys &= !bit; }
+        true
+    }
+
+    fn follow(mut self, dt:f64, crew:page_ship::Watch) {
+        if let Some(walker) = self.walk.as_mut() {
+            let bits = self.keys;
+            let axis = |bit:u32| (bits&bit!=0) as u32 as f64-(bits&(bit<<1)!=0) as u32 as f64;
+            walker.advance(dt,axis(1),axis(4),axis(16),crew);
+            self.pitch = (self.pitch+axis(64)*1.3*dt).clamp(-1.35,1.35);
+        }
     }
 
     fn check(mut self) {
@@ -60,6 +96,17 @@ impl Deck {
 
     /// Return true only for a lightning strike. A drag must never select or strike.
     fn pointer(mut self, kind: u32, x: f64, y: f64, _t: f32, _crew: u32, touch: bool) -> bool {
+        if let Some(walker) = self.walk.as_mut() {
+            if kind==1 { self.down=true; }
+            else if kind==3 || kind==2 { self.down=false; }
+            else if self.down {
+                walker.yaw += (x-self.x)*1.4;
+                self.pitch = (self.pitch+self.y-y).clamp(-1.35,1.35);
+            }
+            self.x=x;
+            self.y=y;
+            return false;
+        }
         let aboard = self.selected != 0;
         if kind == 1 {
             self.down = true;

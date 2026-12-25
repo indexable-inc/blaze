@@ -22,7 +22,9 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let first = page_ship::gunnery::FIRST;
     let end = page_ship::helm::END;
     // Keep the cathead between the old bower and its strop.
-    let ahead = 66666-end;
+    let glass = page_ship::helm::CAPSTAN_FIRST-end;
+    let deck = page_ship::helm::CAPSTAN_END;
+    let ahead = 66666-deck;
     let rest = solid-66936;
     let lines = (all-solid)/2;
     let offset = solid*56;
@@ -39,7 +41,7 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
   {{"shaderLocation":0,"offset":0,"format":"float32x3"}},
   {{"shaderLocation":1,"offset":56,"format":"float32x3"}}]}}]}},
 "ranges":{{
-  "solid":[["ship",0,{first}],["ship",{end},{ahead}],["ship",66858,48],["ship",66936,{rest}],["helm_mesh",0,{wheel}],["gun_mesh",0,{guns}]],
+  "solid":[["ship",0,{first}],["ship",{end},{glass}],["ship",{deck},{ahead}],["ship",66858,48],["ship",66936,{rest}],["helm_mesh",0,{wheel}],["gun_mesh",0,{guns}]],
   "anchor":[null,0,"iron"],
   "room":["cabin",0,{inside}],
   "rope":["lines",0,{curve}],

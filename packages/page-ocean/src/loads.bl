@@ -34,6 +34,7 @@ impl crate::Voyage {
     // Pivot and bob share one uniform with both the mesh and the light.
     fn lights(self) -> [f64;24] {
         let mut data = [0.0;24];
+        data[3] = self.mooring.length/0.22;
         for i in 0..3 {
             let pivot = Vec3::from_array(PIVOTS[i]);
             let center = pivot+self.lamps[i].down*DROPS[i];

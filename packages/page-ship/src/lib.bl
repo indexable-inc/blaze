@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod deck;
+pub mod walk;
 pub mod cabin;
 pub mod helm;
 pub mod gunnery;
