@@ -771,6 +771,89 @@ fn runoff(p: vec2f, pixel: f32, base: vec3f, view: vec3f, sun: vec3f, open: f32)
     return mix(boards, mix(water,vec3f(.60,.78,.84) * open + .22 * sun,foam), pool);
 }
 
+// The hull, crew, sail backs and sea see the same emitters. xyz points
+// toward the source in world axes, w is the incident irradiance. Integrate
+// a luminous core of finite radius so contact never produces a singularity.
+const flameColor = vec3f(1.,.248,.042);
+const arcColor = vec3f(.51,.71,1.);
+
+fn flameRay(site: Fire, delta: vec3f) -> vec4f {
+    let heat = site.point.w;
+    let offset = vec3f(.013*flameWind(),.66)*sqrt(heat);
+    let toFire = u.body*delta+offset;
+    let r2 = dot(toFire,toFire);
+    let power = 15.*heat*flamePulse(flamePhase(site.span.z));
+    return vec4f(toFire*inverseSqrt(max(.0001,r2)),power/(.54+r2));
+}
+
+fn strikeRay(local: vec3f) -> vec4f {
+    // Use the nearest point on the lower channel above the actual strike.
+    // An empty-sky flash has no contact. Reduced motion sets flash to zero.
+    var toArc = u.body*(u.strike.xyz-local);
+    toArc.z += clamp(-toArc.z,1.5,22.);
+    let r2 = dot(toArc,toArc);
+    return vec4f(toArc*inverseSqrt(max(.0001,r2)),104.*u.flash/(4.+r2));
+}
+
+fn litFinish(ray: vec4f, n: vec3f, reflection: vec3f, f: Finish) -> vec3f {
+    let facing = dot(n,ray.xyz);
+    let through = max(-facing,0.)*f.transmission;
+    let diffuse = .065+.16*f.scatter+max(facing,0.)+.86*through;
+    let shine = saturate(dot(reflection,ray.xyz));
+    let lobe = shine*shine*shine*shine;
+    let gloss = lobe*lobe*lobe*lobe*saturate(4.*facing);
+    let spec = mix(vec3f(.34),f.albedo*1.7,f.metal)*(f.sheen+f.metal);
+    return (f.albedo*diffuse+spec*gloss)*ray.w;
+}
+
+fn incidentLight(i: Model, n: vec3f, view: vec3f, f: Finish, pixel: Footprint, color: vec3f) -> vec3f {
+    let count = u32(u.incidents.x);
+    let strike = u.flash>0. && u.strike.w>0.;
+    if count==0u && !strike { return color; }
+    let reflection = reflect(-view,n);
+    var c = color;
+    if strike {
+        c += arcColor*litFinish(strikeRay(i.l),n,reflection,f);
+    }
+    var scorch = 0.;
+    var film = 0.;
+    var embers = 0.;
+    for (var j = 0u; j<count; j++) {
+        let site = u.fires[j];
+        let delta = site.point.xyz-i.l;
+        let d2 = dot(delta,delta);
+        if d2>=144. { continue; }
+        let heat = site.point.w;
+        if heat>0. {
+            let ray = flameRay(site,delta);
+            c += flameColor*litFinish(ray,n,reflection,f)*(1.-smoothstep(64.,144.,d2));
+        }
+        // A sailor passing the damage receives light but carries no scar.
+        // Combine overlapping marks by coverage, independent of slot order.
+        if i.m>=9. || d2>=6.25 || site.damage.x+site.damage.w<=0. { continue; }
+        let grain = vec2f(delta.x+delta.z,delta.y+.27*delta.z);
+        let footprint = max(pixel.local.x,max(pixel.local.y,pixel.local.z));
+        let fibre = mix(.5,val(grain*vec2f(6.,52.)),1.-smoothstep(.008,.045,footprint));
+        let edge = .24*val(4.*grain)+.12*fibre-.18;
+        let radius = length(delta*vec3f(.74,1.,.91))+edge;
+        let burn = sqrt(site.damage.x);
+        let mark = smoothstep(0.,.14,burn)*(1.-smoothstep(.37*burn,1.38*burn+.04,radius))*(1.-f.metal);
+        let wet = max(site.damage.w,(1.-heat)*min(burn,site.damage.y+.4*site.damage.z));
+        film = max(film,wet*(1.-smoothstep(.24,1.7,radius)));
+        scorch = max(scorch,mark*(.79+.16*fibre));
+        let seam = (1.-smoothstep(.02,.21,abs(radius-.56*burn)))*smoothstep(.49,.91,fibre);
+        embers = max(embers,seam*mark*heat);
+    }
+    c = mix(c,vec3f(.012,.006,.003),scorch);
+    c += flameColor*embers*(1.-film);
+    if film>0. {
+        let grazing = 1.-saturate(dot(n,view));
+        c *= 1.-.46*film;
+        c += vec3f(.13,.20,.26)*film*(.14+grazing*grazing*grazing);
+    }
+    return c;
+}
+
 fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32, incoming: vec4f) -> vec3f {
     if i.m>10.5 || lining(i,view) {
         let light = cabinLight(i, view);
@@ -823,7 +906,7 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     }
     let flashFacing = max(dot(n, normalize(vec3f(-.3, -.6, .6))), 0.);
     c += f.albedo * vec3f(.65, .78, 1.) * u.flash * (.5 + .7 * flashFacing);
-    c = incidentLight(i,n,view,c);
+    c = incidentLight(i,n,view,f,pixel,c);
     let haze = 1. - exp(-pow(length(u.eye - i.w) / mix(2050., 810., u.gale), 1.32));
     return mix(c, edge(i.w.xy - u.eye.xy) * .86, haze);
 }

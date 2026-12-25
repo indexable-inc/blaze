@@ -128,8 +128,7 @@ fn railWidth(t: f32) -> f32 {
     return 4.7 * .88 * top;
 }
 
-fn belowDeck(w: vec3f) -> bool {
-    let p = ship(w);
+fn belowDeck(p: vec3f) -> bool {
     // Once a crest clears the waist it can pass above the planks.
     // Water below that level is excluded only by the remaining dry hull.
     let ceiling = mix(2.1, -3., smoothstep(0., .6, u.flood.w));
@@ -139,6 +138,51 @@ fn belowDeck(w: vec3f) -> bool {
     let low = (1. - smoothstep(0., .24, t)) * (1. - smoothstep(-1.8, 1.5, p.z));
     let y = railWidth(t) * pow(max(1. - pow(1. - h, 3.2), 0.), .62) * (1. - .72 * low);
     return p.x > -18.6 && p.x < 16.6 - 3. * (1. - h) && abs(p.y) < y - .16;
+}
+
+// A flame or the lower lightning channel is a finite, bright source.
+// Resolve it on the same wave facets as the sun. Foam scatters the light
+// over a broad angle while clear water returns a broken specular path.
+fn waveGlint(ray: vec4f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, coverage: f32) -> f32 {
+    let nl = dot(n,ray.xyz);
+    if nl<=0. { return 0.; }
+    let nv = max(.02,dot(n,view));
+    let halfSum = view+ray.xyz;
+    let nh = saturate(dot(n,halfSum)*inverseSqrt(max(.0001,dot(halfSum,halfSum))));
+    let spread = .009+mss;
+    let den = 1.-nh*nh*(1.-spread);
+    let distribution = spread/(3.14159*den*den);
+    let glint = distribution*fresnel/(4.*max(nv+nl-nv*nl,.12));
+    return ray.w*mix(min(glint,18.),.45*nl,coverage);
+}
+
+fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, coverage: f32) -> vec3f {
+    let count = u32(u.incidents.x);
+    let strike = u.flash>0. && u.strike.w>0.;
+    if !strike && count==0u { return vec3f(0.); }
+    // The exposed hull and spars fit within 32 m of the origin.
+    let r2 = dot(w.xy,w.xy);
+    if r2>=10000. { return vec3f(0.); }
+    let local = ship(w);
+    var glow = vec3f(0.);
+    if strike {
+        let ray = strikeRay(local);
+        glow = arcColor*waveGlint(ray,n,view,mss,fresnel,coverage)*(1.-smoothstep(4900.,10000.,r2));
+    }
+    if r2>=5184. { return glow; }
+    for (var j = 0u; j<count; j++) {
+        let site = u.fires[j];
+        if site.point.w<=0. { continue; }
+        let delta = site.point.xyz-local;
+        let d2 = dot(delta,delta);
+        if d2>=1600. { continue; }
+        // Keep low fires from shining through the submerged hull.
+        if belowDeck(local+.5*delta) { continue; }
+        let ray = flameRay(site,delta);
+        let glint = waveGlint(ray,n,view,mss,fresnel,coverage);
+        glow += flameColor*glint*(1.-smoothstep(784.,1600.,d2));
+    }
+    return glow;
 }
 
 @fragment fn water(pixel: WaterPoint) -> @location(0) vec4f {
@@ -153,7 +197,7 @@ fn belowDeck(w: vec3f) -> bool {
     let screen = vec2f(pixel.pos.x, u.view.y - pixel.pos.y) / u.view;
     let p = (screen * 2. - 1.) * vec2f(u.A, 1.);
     if slash(p) > .05 { discard; }
-    if dot(w.xy, w.xy) < 900. && belowDeck(w) { discard; }
+    if dot(w.xy, w.xy) < 900. && belowDeck(ship(w)) { discard; }
 
     let e = w - u.eye;
     let t = length(e);
@@ -285,7 +329,8 @@ fn belowDeck(w: vec3f) -> bool {
     let foamLight = vec3f(.10, .17, .23) + ambient * (.91 + .74 * N.z) + sun * (.105 + .54 * nl) * exposure
                   + direct * (.34 * breaker * (.38 + bubbles))
                   + vec3f(.5, .62, .85) * u.flash * .6;
-    let color = mix(surface, white * foamLight, coverage) + vec3f(.5, .62, .85) * u.flash * fresnel * .3;
+    let color = mix(surface, white * foamLight, coverage) + vec3f(.5, .62, .85) * u.flash * fresnel * .3
+              + incidentWater(w,N,V,mss,fresnel,coverage);
     let haze = 1. - exp(-pow(t / mix(1790., 765., u.gale), 1.57));
     let distant = edge(-V.xy) * .93 + vec3f(.4, .5, .7) * u.flash * .2;
     return vec4f(tone(mix(color, distant, haze)), 1.);
