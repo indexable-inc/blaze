@@ -1,5 +1,29 @@
 //! Picking uses the same perspective basis and body transform as the vertex shader.
 //! The selected crew number is one-based. Zero means the distant camera.
+#[test]
+fn exploring_the_ship_does_not_change_the_helm_or_steal_keys_on_exit() {
+    let mut d = Deck::default();
+    assert!(!d.key("w",true));
+    d.explore();
+    d.key("w",true);
+    let pool = own::Inline::<81920>::new();
+    let store = own::Erased::new(&pool);
+    let mut room = with alloc = store.handle() { page_ship::cabin::Interior::new().unwrap() };
+    d.follow(0.1,page_ship::Watch::default(),mut room).unwrap();
+    d.change_level();
+    assert_eq!(d.keys,0);
+    assert!(d.walk.as_ref().unwrap().inside);
+    d.pointer(1,0.0,0.0,0.0,0,false);
+    d.pointer(0,0.5,0.2,0.0,0,false);
+    d.pointer(2,0.5,0.2,0.0,0,false);
+    assert_eq!(d.steer,0.0);
+    d.change_level();
+    assert!(!d.walk.as_ref().unwrap().inside);
+    assert!(d.key("Escape",true));
+    assert!(!d.key("ArrowUp",true));
+    assert!(d.walk.is_none());
+}
+
 #[derive(Default)]
 type Lens(eye: [f64;3], forward: [f64;3], right: [f64;3], up: [f64;3],
     body: [f64;9], lift: f64, tall: f64)
@@ -26,13 +50,61 @@ impl Lens {
 
 #[derive(Default)]
 type Deck(lens: Lens, actors: page_ship::Formation, selected: usize, hover: usize, down: bool, x: f64, y: f64,
+    walk:Option<page_ship::walk::Walker>, keys:u32, pitch:f64,
     travel: f64, steer: f64, dirty: bool, next: f64, bolt: f64)
 
 impl Deck {
     fn choose(mut self, sailor: usize) {
+        self.walk = None;
+        self.keys = 0;
+        self.pitch = -0.13;
         self.selected = sailor;
         self.hover = 0;
         self.dirty = true;
+    }
+
+    fn explore(mut self) {
+        self.choose(0);
+        self.walk = Some(page_ship::walk::Walker::default());
+    }
+
+    fn change_level(mut self) {
+        let Some(w) = self.walk.as_ref() else { return; };
+        if w.inside { self.explore(); } else {
+            self.keys = 0;
+            self.pitch = -0.22;
+            self.walk = Some(page_ship::walk::Walker::cabin());
+        }
+    }
+
+    fn key(mut self, label:&str, down:bool) -> bool {
+        if self.walk.is_none() { return false; }
+        let bit = match label {
+            "w" | "W" => 1,
+            "s" | "S" => 2,
+            "ArrowUp" => 256,
+            "ArrowDown" => 512,
+            "a" | "A" => 4,
+            "d" | "D" => 8,
+            "ArrowLeft" => 16,
+            "ArrowRight" => 32,
+            "i" | "I" => 64,
+            "k" | "K" => 128,
+            "Escape" => { if down { self.choose(0); } return true; },
+            _ => return false,
+        };
+        if down { self.keys |= bit; } else { self.keys &= !bit; }
+        true
+    }
+
+    fn follow(mut self, dt:f64, crew:page_ship::Watch, room:&mut page_ship::cabin::Interior<'_>) -> Result<(),ecs::EcsError> {
+        if let Some(walker) = self.walk.as_mut() {
+            let bits = self.keys;
+            let axis = |bit:u32| (bits&bit!=0) as u32 as f64-(bits&(bit<<1)!=0) as u32 as f64;
+            walker.advance(dt,(axis(1)+axis(256)).clamp(-1.0,1.0),axis(4),axis(16),crew,mut *room)?;
+            self.pitch = (self.pitch+axis(64)*1.3*dt).clamp(-1.35,1.35);
+        }
+        Ok(())
     }
 
     fn check(mut self) {
@@ -60,6 +132,17 @@ impl Deck {
 
     /// Return true only for a lightning strike. A drag must never select or strike.
     fn pointer(mut self, kind: u32, x: f64, y: f64, _t: f32, _crew: u32, touch: bool) -> bool {
+        if let Some(walker) = self.walk.as_mut() {
+            if kind==1 { self.down=true; }
+            else if kind==3 || kind==2 { self.down=false; }
+            else if self.down {
+                walker.yaw += (x-self.x)*1.4;
+                self.pitch = (self.pitch+self.y-y).clamp(-1.35,1.35);
+            }
+            self.x=x;
+            self.y=y;
+            return false;
+        }
         let aboard = self.selected != 0;
         if kind == 1 {
             self.down = true;
@@ -103,7 +186,7 @@ impl Deck {
 
 #[test]
 fn click_each_sailor_in_the_current_view() {
-    let mut ship = crate::Voyage::default();
+    let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
     crate::render(mut out,mut ship,0.0,18,40,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
     for index in 0..40 {
@@ -125,7 +208,7 @@ fn click_each_sailor_in_the_current_view() {
 
 #[test]
 fn departing_sailors_can_be_followed_until_they_go_below() {
-    let mut ship = crate::Voyage::default();
+    let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
     for (t,n) in [(0.0,24),(0.03,4)] {
         crate::render(mut out,mut ship,t,18,n,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();

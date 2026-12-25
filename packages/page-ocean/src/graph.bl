@@ -9,8 +9,9 @@ const EDGE: u32 = 256;
 fn resized(out: &mut impl core::fmt::Write, width: u32, height: u32) -> core::fmt::Result {
     let half = |n: u32| (n / 2).max(32);
     let quarter = |n: u32| (n / 4).max(32);
-    write!(out, r#""targets":{{"mirror":[{},{},"rgba16float",1,1,true],"ghost":[{},{},"rgba8unorm"]}},"#,
-        half(width), half(height), quarter(width), quarter(height))
+    let (w,h) = (half(width),half(height));
+    write!(out, r#""targets":{{"mirror":[{w},{h},"rgba16float",1,1,true],"radiance":[{w},{h},"rgba16float",1,1,true],"ghost":[{},{},"rgba8unorm"]}},"#,
+        quarter(width), quarter(height))
 }
 
 fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
@@ -19,10 +20,13 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let inside = page_ship::cabin::VERTICES;
     let wheel = page_ship::helm::VERTICES;
     let guns = page_ship::gunnery::VERTICES;
+    let standing = page_ship::standing::VERTICES;
     let first = page_ship::gunnery::FIRST;
     let end = page_ship::helm::END;
     // Keep the cathead between the old bower and its strop.
-    let ahead = 66666-end;
+    let glass = page_ship::helm::CAPSTAN_FIRST-end;
+    let deck = page_ship::helm::CAPSTAN_END;
+    let ahead = 66666-deck;
     let rest = solid-66936;
     let lines = (all-solid)/2;
     let offset = solid*56;
@@ -33,13 +37,14 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
   "cabin":[{inside},[3,3,2,2,4]],
   "helm_mesh":[{wheel},[3,3,2,2,4]],
   "gun_mesh":[{guns},[3,3,2,2,4]],
+  "standing_mesh":[{standing},[3,3,2,2,4]],
   "capsule":[{limb},[4],[4,4,4,4],"limbs","limb_count"]
 }},
 "views":{{"lines":["ship",{offset},{lines},{{"arrayStride":112,"stepMode":"instance","attributes":[
   {{"shaderLocation":0,"offset":0,"format":"float32x3"}},
   {{"shaderLocation":1,"offset":56,"format":"float32x3"}}]}}]}},
 "ranges":{{
-  "solid":[["ship",0,{first}],["ship",{end},{ahead}],["ship",66858,48],["ship",66936,{rest}],["helm_mesh",0,{wheel}],["gun_mesh",0,{guns}]],
+  "solid":[["ship",0,{first}],["ship",{end},{glass}],["ship",{deck},{ahead}],["ship",66858,48],["ship",66936,{rest}],["helm_mesh",0,{wheel}],["gun_mesh",0,{guns}],["standing_mesh",0,{standing}]],
   "anchor":[null,0,"iron"],
   "room":["cabin",0,{inside}],
   "rope":["lines",0,{curve}],
@@ -90,7 +95,7 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
 // Offsets in floats. A mat3 and an array of vec2 use 16-byte column strides.
 // The same layout serves static uniforms, frame values and per-pass overrides.
 const SETUP: &str = r#"
-"floats":316,
+"floats":344,
 "layout":{
   "eye":[0],"A":[3],"F":[4],"T":[7],"Q":[8],"flash":[11],"U":[12],"gale":[15],"S":[16],"time":[19],
   "view":[20],"grid":[22],"body":[24,3],"hull":[36,3],"light":[48,3],
@@ -98,7 +103,7 @@ const SETUP: &str = r#"
   "dt":[68],"high":[69],"speed":[70],"went":[71],"blow":[72],"helm":[73],"close":[74],"dir":[75],
   "bolt":[76],"run":[80],"by":[82],"size":[84],"chop":[87],"cut":[88],
   "stage":[92],"flat_":[93],"layer":[94],"part":[95],"off":[96,2],"spray":[108],"set":[204],"trim":[216],
-  "scope":[260],"cable":[264],"strain":[268],"flow":[272,2]
+  "scope":[260],"cable":[264],"strain":[268],"flow":[272,2],"lamps":[316],"winch":[340]
 },
 "defaults":{"dir":-2.35,"size":[397,61,9.7],"chop":1.12,"cut":[0,0.618018226935697,3.886506375575002,10000]},
 "samplers":{
@@ -107,7 +112,7 @@ const SETUP: &str = r#"
   "horizon":{"addressModeU":"repeat"},
   "shadow":{"compare":"less-equal"}
 },
-"bindings":[null,"noise","a","b","trail","past","smooth","disp","slope","dome","mirror","foam","wake","tile","horizon","ghost","dark","shadow"],
+"bindings":[null,"noise","a","b","trail","past","smooth","disp","slope","dome","mirror","foam","wake","tile","horizon","ghost","dark","shadow",null,"radiance","weather","sunlight"],
 "pipelines":{
   "gaussian":["full","gaussian",[]],
   "foam":["full","foam",[]],
@@ -119,40 +124,49 @@ const SETUP: &str = r#"
   "churn":["full","churn",[0,4,6,7,13]],
   "veil":["veilShip","veil",[0],"solid"],
   "soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}],
-  "dome":["full","dome",[0]],
+  "weather":["full","weather",[]],
+  "sunlight":["full","sunlight",[0,13,20]],
+  "dome":["full","dome",[0,13,20]],
   "shadeship":["darkShip",null,[0],"solid",{"bias":3,"slope":2}],
   "shadeanchor":["darkAnchor",null,[0],"anchor",{"bias":3,"slope":2}],
-  "mirroranchor":["downAnchor","glass",[0,16,17],"anchor",{"face":"cw"}],
-  "anchor":["lookAnchor","front",[0,6,15,16,17],"anchor"],
+  "mirroranchor":["downAnchor","glass",[0,6,16,17,21],"anchor",{"face":"cw"}],
+  "litroom":["lookShip","litSurface",[0,6,16,17,21],"room"],
+  "litship":["lookShip","litSurface",[0,6,16,17,21],"solid"],
+  "litman":["lookMan","litSurface",[0,6,16,17,21],"crew"],
+  "anchor":["lookAnchor","front",[0,6,15,16,17,19,21],"anchor"],
   "shademan":["darkMan",null,[0],"crew",{"bias":3,"slope":2}],
-  "mirrorroom":["downShip","glass",[0,16,17],"room",{"face":"cw"}],
-  "mirrorship":["downShip","glass",[0,16,17],"solid",{"face":"cw","blend":["one","one-minus-src-alpha"]}],
-  "mirrorman":["downMan","glass",[0,16,17],"crew",{"face":"cw"}],
-  "heaven":["flatScreen","heaven",[0]],
-  "water":["grid","water",[0,6,7,8,9,10,11,12,13,14],"grid"],
+  "mirrorroom":["downShip","glass",[0,6,16,17,21],"room",{"face":"cw"}],
+  "mirrorship":["downShip","glass",[0,6,16,17,21],"solid",{"face":"cw","blend":["one","one-minus-src-alpha"]}],
+  "mirrorman":["downMan","glass",[0,6,16,17,21],"crew",{"face":"cw"}],
+  "heaven":["flatScreen","heaven",[0,13,20]],
+  "water":["grid","water",[0,6,7,8,9,10,11,12,13,14,21],"grid"],
   "cut":["flatScreen","paper",[0,6,15],null,{"blend":["zero","one-minus-src-alpha"],"depth":false}],
   "paper":["flatScreen","paper",[0,6,15],null,{"blend":["one","one"],"depth":false}],
-  "room":["lookShip","front",[0,6,15,16,17],"room"],
-  "frontship":["lookShip","front",[0,6,15,16,17],"solid",{"blend":["one","one-minus-src-alpha"]}],
-  "rope":["ropeVertex","ropeFragment",[0],"rope",{"blend":["one","one-minus-src-alpha"]}],
-  "frontman":["lookMan","front",[0,6,15,16,17],"crew"],
+  "room":["lookShip","front",[0,6,15,16,17,19,21],"room"],
+  "frontship":["lookShip","front",[0,6,15,16,17,19,21],"solid",{"blend":["one","one-minus-src-alpha"]}],
+  "rope":["ropeVertex","ropeFragment",[0,6,21],"rope",{"blend":["one","one-minus-src-alpha"]}],
+  "frontman":["lookMan","front",[0,6,15,16,17,19,21],"crew"],
   "spray":["drops","droplet",[0],"mist",{"blend":["one","one-minus-src-alpha"],"write":false}]
 },
 "mip":["full","mip",[6,18]],"samples":4,
 "targets":{
   "mirror":[32,32,"rgba16float",1,1,true],
+  "radiance":[32,32,"rgba16float",1,1,true],
   "ghost":[32,32,"rgba8unorm"],
   "under":[3,1,"rgba32float"],
   "a":[768,256,"rgba32float"],"b":[768,256,"rgba32float"],
   "c":[768,256,"rgba32float"],"d":[768,256,"rgba32float"],
   "foam":[1024,1024,"rgba8unorm",1,11],
   "dome":[512,256,"rgba16float",1,10],
+  "weather":[1024,1024,"rgba8unorm",1,11],
+  "sunlight":[192,192,"rgba8unorm"],
   "wake":[640,640,"rgba16float"],"trail":[640,640,"rgba16float"],
   "dark":[2048,2048,"depth24plus"],
 "#;
 
 const ONCE: &str = r#"],
-"once":[["draw","noise",[["gaussian"]]],["draw","foam",[["foam"]]],["mips","foam"]"#;
+"once":[["draw","noise",[["gaussian"]]],["draw","foam",[["foam"]]],["mips","foam"],
+  ["draw","weather",[["weather"]]],["mips","weather"]"#;
 
 const PASSES: &str = r#"],
 "passes":[
@@ -162,9 +176,11 @@ const PASSES: &str = r#"],
   ["read","under","soundings",11],
   ["draw","wake",[["churn"]]],
   ["draw","ghost",[["veil"],["soles"]]],
+  ["draw","sunlight",[["sunlight"]]],
   ["draw","dome",[["dome"]]],
   ["mips","dome"],
   ["draw","dark",[["shadeship"],["shadeanchor"],["shademan"]]],
+  ["draw","radiance",[["litroom"],["litship"],["litman"]],null,0,"bounce"],
   ["draw","mirror",[["mirrorroom"],["mirrorship"],["mirroranchor"],["mirrorman"]]],
   ["draw",null,[["heaven"],["water"],["cut",{"part":0}],["paper",{"part":1}],
     ["room"],["frontship"],["anchor"],["rope"],["frontman"],["spray"]]],
@@ -172,6 +188,27 @@ const PASSES: &str = r#"],
   ["swap","trail","wake"]
 ]
 }"#;
+
+#[test]
+fn reflection_and_sky_share_one_cloud_field() {
+    let mut out = std::string::String::new();
+    write(mut out).unwrap();
+    assert_eq!(out.matches(r#"["draw","weather","#).count(),1);
+    assert!(out.contains(r#""dome":["full","dome",[0,13,20]]"#));
+    assert!(out.contains(r#""heaven":["flatScreen","heaven",[0,13,20]]"#));
+}
+
+#[test]
+fn bounced_light_is_a_half_size_visible_surface_buffer() {
+    let mut out = std::string::String::new();
+    write(mut out).unwrap();
+    let gather = out.find(r#"["draw","radiance","#).unwrap();
+    assert!(gather > out.find(r#"["draw","dark","#).unwrap());
+    assert!(gather < out.find(r#"["draw",null,"#).unwrap());
+    out.clear();
+    resized(mut out,1341,743).unwrap();
+    assert!(out.contains(r#""radiance":[670,371,"rgba16float",1,1,true]"#));
+}
 
 #[test]
 fn deck_contacts_share_the_quarter_size_silhouette() {
@@ -183,7 +220,7 @@ fn deck_contacts_share_the_quarter_size_silhouette() {
     assert!(out.contains(r#"["draw","ghost",[["veil"],["soles"]]]"#));
     // All uses of the same entry point must bind its full resource set.
     for pass in out.lines().filter(|line| line.contains(r#","front","#)) {
-        assert!(pass.contains(r#""front",[0,6,15,16,17]"#));
+        assert!(pass.contains(r#""front",[0,6,15,16,17,19,21]"#));
     }
     assert!(out.contains(r#""soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}]"#));
     out.clear();

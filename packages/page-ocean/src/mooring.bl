@@ -14,7 +14,7 @@ type Mooring(
     sag:f64, pull:f64, pitch:physics::Motion, roll:physics::Motion,
 )
 
-impl crate::Voyage {
+impl crate::Voyage<'_> {
     fn axes(self) -> Mat3 {
         let (s,c) = math::sin_cos(self.heading+crate::voyage::COURSE);
         let (sp,cp) = math::sin_cos(self.pitch.x);
@@ -135,13 +135,13 @@ impl Mooring {
 
 #[test]
 fn lowering_takes_load_and_weighing_returns_the_eye() {
-    let mut ship = crate::Voyage::default();
-    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    let mut ship = crate::test_voyage();
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
     let speed = ship.speed;
     ship.mooring.down = true;
     let mut peak:f64 = 0.0;
     for tick in 1..=1200 {
-        ship.advance(tick as f64/60.0,18.0,0.0,0,false,0.0,0.0,false);
+        ship.advance(tick as f64/60.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
         peak = peak.max(ship.mooring.pull);
         assert!(ship.heading.is_finite() && ship.mooring.eye.z>=BED);
     }
@@ -150,7 +150,7 @@ fn lowering_takes_load_and_weighing_returns_the_eye() {
     assert!(ship.speed < speed*0.25);
     ship.mooring.down = false;
     for tick in 1201..=2100 {
-        ship.advance(tick as f64/60.0,18.0,0.0,0,false,0.0,0.0,false);
+        ship.advance(tick as f64/60.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
     }
     assert_eq!(ship.mooring.length,0.0);
     assert_eq!(ship.mooring.pull,0.0);
@@ -159,12 +159,12 @@ fn lowering_takes_load_and_weighing_returns_the_eye() {
 
 #[test]
 fn no_chain_motion_on_second_view_or_still_frame() {
-    let mut ship = crate::Voyage::default();
+    let mut ship = crate::test_voyage();
     ship.mooring.down = true;
-    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
-    ship.advance(0.1,18.0,0.0,0,false,0.0,0.0,false);
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+    ship.advance(0.1,18.0,0.0,0,false,0.0,0.0,false).unwrap();
     let a = ship.mooring.eye;
-    ship.advance(0.1,18.0,0.0,0,false,0.0,0.0,false);
-    ship.advance(0.2,18.0,0.0,0,false,0.0,0.0,true);
+    ship.advance(0.1,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+    ship.advance(0.2,18.0,0.0,0,false,0.0,0.0,true).unwrap();
     assert_eq!(a,ship.mooring.eye);
 }

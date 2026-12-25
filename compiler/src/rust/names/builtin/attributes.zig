@@ -27,6 +27,8 @@ pub const State = struct {
     /// Names of the compiler's attributes that an import in a scope binds. The import comes first,
     /// and it is not resolved yet when the items of its scope are declared.
     imported: std.AutoHashMapUnmanaged(Import, void) = .empty,
+    /// Reserved in their module even when an edit adds a function later. No value binding can call them.
+    runners: IdMap(Import, ids.Def) = .empty,
     /// By an attribute whose macro replaced its item, behind a derive: the attributes before it.
     before: IdMap(Place, Before) = .empty,
     /// The scopes with a glob import, while a dependency has a name in `renamed`.
@@ -47,7 +49,7 @@ pub const State = struct {
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
-fn testing(c: *const Crate) bool {
+pub fn testing(c: *const Crate) bool {
     for (c.unkeyed.cfg.flags) |flag| if (eq(flag, "test")) return true;
     return false;
 }
@@ -230,17 +232,24 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
     if (attr.args.start != attr.args.end) try c.fault(at, .invalid_attribute, name);
     // Collection already applies nested cfg before derives run.
     if (kind == .cfg_eval) return .keep;
-    for (c.unkeyed.cfg.flags) |flag| if (std.mem.eql(u8, flag, "test")) {
+    if (!testing(c)) return .remove;
+    if (t.tag(place.node) == .item_fn and t.as(.item_fn, place.node).flags.runner) {
+        try c.fault(at, .invalid_attribute, name);
+    } else {
         if (kind != .test_case and t.tag(place.node) != .item_fn) try c.fault(at, .invalid_attribute, name);
-        try c.builtins.tests.append(c.a, .{ .place = place, .kind = switch (kind) {
-            .@"test" => .unit,
-            .bench => .bench,
-            .test_case => .case,
-            else => unreachable,
-        } });
-        return .keep;
-    };
-    return .remove;
+        try registerTest(c, place, kind);
+    }
+    return .keep;
+}
+
+pub fn registerTest(c: *Crate, place: Place, kind: Key) !void {
+    std.debug.assert(testing(c));
+    try c.builtins.tests.append(c.a, .{ .place = place, .kind = switch (kind) {
+        .@"test" => .unit,
+        .bench => .bench,
+        .test_case => .case,
+        else => unreachable,
+    } });
 }
 
 test "rust.builtin test collection follows attribute identity and cfg" {

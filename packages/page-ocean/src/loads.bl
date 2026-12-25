@@ -1,0 +1,81 @@
+//! An accelerometer anywhere on the hull. Sample at the integrator's
+//! substep, never when a second camera draws the same instant.
+use math::{Mat3,Vec3};
+#[cfg(test)]
+use page_ship::cabin::DROPS;
+use physics::platform::Frame;
+
+impl crate::Voyage<'_> {
+    fn rates(self) -> (Vec3,Vec3) {
+        let (s,c) = math::sin_cos(self.heading);
+        let velocity = Vec3::new(c*self.speed-s*self.leeway,s*self.speed+c*self.leeway,self.lift.v);
+        // Body rates for Rz(heading) Ry(-pitch) Rx(roll).
+        let (sp,cp) = math::sin_cos(self.pitch.x);
+        let (sr,cr) = math::sin_cos(self.roll.x);
+        let spin = Vec3::new(self.roll.v+self.rate*sp,
+            -self.pitch.v*cr+self.rate*cp*sr,self.pitch.v*sr+self.rate*cp*cr);
+        (velocity,spin)
+    }
+
+    fn load(mut self, before:(Vec3,Vec3), dt:f64) -> Result<(),ecs::EcsError> {
+        let (velocity,spin) = self.rates();
+        let (s,c) = math::sin_cos(self.heading);
+        let (sp,cp) = math::sin_cos(self.pitch.x);
+        let (sr,cr) = math::sin_cos(self.roll.x);
+        let axes = Mat3::rotation_z(s,c).mul(&Mat3::rotation_y(-sp,cp)).mul(&Mat3::rotation_x(sr,cr));
+        let accel = (velocity-before.0)*(1.0/dt)+Vec3::new(0.0,0.0,crate::voyage::GRAVITY);
+        let up = axes.transpose().apply(accel);
+        self.motion = Frame { up,spin,angular:(spin-before.1)*(1.0/dt) };
+        scene_physics::advance(mut self.cabin.objects.0,self.motion,dt)
+    }
+
+    // Pivot and bob share one uniform with both the mesh and the light.
+    fn lights(mut self) -> Result<[f64;24],core::fmt::Error> {
+        let mut data = [0.0;24];
+        let mut written = 0;
+        scene_physics::transforms(mut self.cabin.objects.0,|_,i,t| {
+            if i >= 3 { return; }
+            written |= 1 << i;
+            data[8*i..8*i+3].copy_from_slice(&t.pivot.to_array());
+            data[8*i+4..8*i+7].copy_from_slice(&t.center.to_array());
+        }).map_err(|_|core::fmt::Error)?;
+        if written == 7 { Ok(data) } else { Err(core::fmt::Error) }
+    }
+}
+
+#[test]
+fn still_view_initializes_every_drop_before_the_first_tick() {
+    let pool = own::Inline::<81920>::new();
+    let store = own::Erased::new(&pool);
+    let mut v = with alloc = store.handle() { crate::Voyage::new().unwrap() };
+    v.cabin.objects.0.each::<&mut physics::platform::Pendulum>(|bob| bob.down = Vec3::ZERO).unwrap();
+    v.advance(0.0,18.0,0.0,0,false,0.0,0.0,true).unwrap();
+    let data = v.lights().unwrap();
+    for i in 0..3 {
+        assert!((data[8*i+2]-data[8*i+6]-DROPS[i]).abs()<1e-8);
+    }
+}
+
+#[test]
+fn roll_moves_each_light_around_its_own_hook_without_camera_feedback() {
+    let pool = own::Inline::<81920>::new();
+    let store = own::Erased::new(&pool);
+    let mut v = with alloc = store.handle() { crate::Voyage::new().unwrap() };
+    let used = pool.used();
+    v.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+    let initial = v.lights().unwrap();
+    v.roll.x = 0.24;
+    for i in 1..=30 { v.advance(i as f64/60.0,18.0,0.0,0,false,0.0,0.0,false).unwrap(); }
+    let moved = v.lights().unwrap();
+    for i in 0..3 {
+        assert!(moved[i*8+5]<initial[i*8+5]-0.05);
+        let k = i*8;
+        let drop = Vec3::new(moved[k+4]-moved[k],moved[k+5]-moved[k+1],moved[k+6]-moved[k+2]);
+        assert!((drop.length()-DROPS[i]).abs()<1e-9);
+    }
+    v.advance(0.5,18.0,0.0,0,true,1.0,0.0,false).unwrap();
+    assert_eq!(moved,v.lights().unwrap());
+    v.advance(0.6,18.0,0.0,2,false,0.0,0.0,false).unwrap();
+    assert_eq!(initial,v.lights().unwrap());
+    assert_eq!(pool.used(),used);
+}

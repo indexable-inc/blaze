@@ -94,10 +94,11 @@ impl Frame {
 
 type Browser(
     fx: page_mixer::stage::Stage,
-    voyage: page_ocean::Voyage,
+    voyage: page_ocean::Voyage<'static>,
     cabin: page_ship::cabin::Cabin,
     helm: page_ship::helm::Helm,
     guns: page_ship::gunnery::Gunnery,
+    standing: page_ship::standing::Standing,
     frame: Frame, wind: u32, crew: u32, flash: f64, mask: u32,
     query: u32, mobile: page_relations::Mobile, width: f64, height: f64,
     city: page_city::Scene, town: page_city::Town,
@@ -110,28 +111,37 @@ type Browser(
 )
 static STATE: core::sync::atomic::AtomicPtr<Browser> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
-fn browser<R>(move run: impl FnOnce(&mut Browser) -> R) -> R {
-    // SAFETY: the zeroed pages are aligned for Browser. Every field accepts zero.
+// Build the ship once, outside each event's stack frame. Only the cabin
+// registration is fallible, so no Result needs to hold a second whole ship.
+#[inline(never)]
+fn start() -> *mut Browser {
+    // SAFETY: reserve gives aligned, zeroed storage. Only the voyage needs
+    // initialization before borrowing Browser. All other fields accept zero.
     // Calls are synchronous, and this module has no callbacks, imports or shared memory.
+    let Some((p,alloc)) = super::reserve::<Browser,81920>() else { core::arch::wasm32::unreachable(); };
+    let Ok(room) = (with alloc = alloc { page_ship::cabin::Interior::new() }) else { core::arch::wasm32::unreachable(); };
+    let field = unsafe(ptr) { &raw mut (*p).voyage };
+    unsafe(contract) { field.write(page_ocean::Voyage::furnished(move room)); }
+    let s = unsafe(ptr) { &mut *p };
+    s.wind = 18;
+    s.crew = 24;
+    s.flash = -5.0;
+    s.city = page_city::Scene::new();
+    s.pins = 4;
+    s.breeze = 3.0;
+    s.blades = 7;
+    s.twist = 58;
+    s.mobile = page_relations::Mobile::new();
+    s.diagrams = page_diagrams::new();
+    s.lessons = page_lessons::Lessons::default();
+    STATE.store(p, RELAXED);
+    p
+}
+
+fn browser<R>(move run: impl FnOnce(&mut Browser) -> R) -> R {
     let mut p = STATE.load(RELAXED);
-    if p.is_null() {
-        let pages = core::arch::wasm32::memory_grow::<0>(core::mem::size_of::<Browser>().div_ceil(PAGE_BYTES));
-        if pages == usize::MAX { core::arch::wasm32::unreachable(); }
-        p = (pages * PAGE_BYTES) as *mut Browser;
-        let s = unsafe(ptr) { &mut *p };
-        s.wind = 18;
-        s.crew = 24;
-        s.flash = -5.0;
-        s.city = page_city::Scene::new();
-        s.pins = 4;
-        s.breeze = 3.0;
-        s.blades = 7;
-        s.twist = 58;
-        s.mobile = page_relations::Mobile::new();
-        s.diagrams = page_diagrams::new();
-        s.lessons = page_lessons::Lessons::default();
-        STATE.store(p, RELAXED);
-    }
+    if p.is_null() { p = start(); }
+    // SAFETY: start published an initialized Browser. Calls cannot overlap.
     run(unsafe(ptr) { &mut *p })
 }
 
@@ -375,14 +385,35 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
             let label = if down { "Weigh anchor" } else { "Drop anchor" };
             write!(out,r##"<template data-target="#ocean [data-control='23']">{label}</template>"##)?;
         }
+        30 => {
+            s.voyage.deck.change_level();
+            s.voyage.panel(mut *out,s.voyage.last)?;
+        },
+        29 => {
+            if s.voyage.deck.walk.is_some() { s.voyage.deck.choose(0); } else { s.voyage.deck.explore(); }
+            s.voyage.panel(mut *out,s.voyage.last)?;
+        },
         21 | 22 => {
-            let select = if id == 21 && s.voyage.deck.selected == 0 { 2 } else { 0 };
+            let select = if id == 21 && s.voyage.deck.selected == 0 && s.voyage.deck.walk.is_none() { 2 } else { 0 };
             s.voyage.deck.choose(select);
             s.voyage.panel(mut *out,s.voyage.last)?;
         },
         _ => {},
     }
     Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn walk_key(down:u32, reduced:u32) -> u32 {
+    browser(|s| {
+        if down==2 { s.voyage.deck.keys=0; return 0; }
+        let label = core::str::from_utf8(&s.search[..s.size]).unwrap_or("");
+        if !s.voyage.deck.key(label,down!=0) { return 0; }
+        if down==1 && reduced!=0 {
+            if s.voyage.deck.follow(0.15,s.voyage.watch,mut s.voyage.cabin).is_err() { return 0; }
+        }
+        1
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -629,6 +660,14 @@ pub extern "C" fn gun_mesh() -> usize {
     browser(|s| {
         s.guns.furnish();
         s.guns.vertices.as_ptr() as usize
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn standing_mesh() -> usize {
+    browser(|s| {
+        s.standing.furnish();
+        s.standing.vertices.as_ptr() as usize
     })
 }
 

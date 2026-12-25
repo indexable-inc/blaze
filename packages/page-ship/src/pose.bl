@@ -7,12 +7,14 @@ use crate::body::Rig;
 
 mod aloft;
 mod contact;
+mod footing;
 mod gait;
 #[cfg(test)]
 mod tests;
 
 #[derive(Clone,Copy,Default)]
-type Pose(frame:figure::Pose, gait:gait::Gait, wheel:f64, speed:f64, ready:bool, work:usize, held:f64)
+type Pose(frame:figure::Pose, gait:gait::Gait, footing:footing::Footing, wheel:f64, speed:f64,
+    ready:bool, work:usize, held:f64)
 
 fn cycle(x: f64) -> f64 { x-math::floor(x) }
 fn ease(x: f64) -> f64 { x*x*(3.0-2.0*x) }
@@ -28,6 +30,9 @@ impl Pose {
                 let mut gait = self.gait;
                 gait.walk(mut self,q,rig,go==1);
                 self.gait = gait;
+                rate = 24.0;
+            } else if go==2 && q.path.landing().is_some_and(|s| s.progress<0.5) {
+                self.approach(q,rig);
                 rate = 24.0;
             } else if go == 2 {
                 self.climb(q,rig,Vec3::from_array(leg.point()));
@@ -128,6 +133,7 @@ impl Pose {
     fn advance(mut self, q: Sailor, i: usize, helm: f64, dt: f64, rig: Rig) {
         let mut to = Pose::default();
         to.gait = self.gait;
+        to.footing = self.footing;
         if dt>0.0 && self.ready {
             let speed = ((helm-self.wheel).abs()/(dt*1.2)).min(1.0);
             to.speed = self.speed+(speed-self.speed)*physics::response(18.0,dt);
@@ -135,6 +141,9 @@ impl Pose {
             to.speed = self.speed;
         }
         let rate = to.target(q,i,helm,rig);
+        to.footing.support(mut to.frame,rig,q,dt);
+        footing::inboard(mut to.frame,rig,q);
+        self.footing = to.footing;
         let mode = q.path.next().map(|leg| leg.mode);
         self.gait = to.gait;
         self.gait.walking = matches!(mode,Some(0|1));
@@ -142,13 +151,12 @@ impl Pose {
         self.wheel = helm;
         // Lower the hips just enough to keep both legs within reach
         // on a sloping deck. This avoids the IK drawing a floating boot.
-        if mode.is_some() || q.slot==0 || (2..=12).contains(&q.slot) {
-            for j in 0..2 {
-                let p = to.frame.feet[j];
-                let dy = p.y-contact::sign(j)*0.085;
-                let drop = math::sqrt((0.836*0.836-p.x*p.x-dy*dy).max(0.0));
-                to.frame.hip = to.frame.hip.min(drop+p.z+0.10);
-            }
+        for j in 0..2 {
+            let p = to.frame.feet[j];
+            let dy = p.y-contact::sign(j)*0.085*q.body.proportions.hips;
+            let length = 0.836*q.body.proportions.legs;
+            let drop = math::sqrt((length*length-p.x*p.x-dy*dy).max(0.0));
+            to.frame.hip = to.frame.hip.min(drop+p.z+0.10);
         }
         let work = mode.map(|m| crate::watch::FREE+1+m as usize).unwrap_or(q.slot);
         self.held = if !self.ready { 1.0 } else if work==self.work { self.held+dt } else { 0.0 };
@@ -159,7 +167,7 @@ impl Pose {
         let contact = k+(1.0-k)*ease((self.held/0.24).min(1.0));
         let grip = work==0 || (2..=12).contains(&work) || mode.is_some_and(|m| m>=2);
         let hands = if grip { contact } else { k };
-        let feet = if grip || mode.is_some() { contact } else { k };
+        let feet = contact;
         self.frame.hip += (to.frame.hip-self.frame.hip)*feet;
         self.frame.lean += (to.frame.lean-self.frame.lean)*k;
         self.frame.yaw += (to.frame.yaw-self.frame.yaw)*k;

@@ -378,6 +378,53 @@ fn parameterType(ts: ty.Types, b: *const h.Body, local: h.Local, written: ty.Ter
     return if (k == .ref and k.ref.mutability == .not) k.ref.ty else null;
 }
 
+/// A direct record result with each field supplied explicitly. Keep source
+/// order for evaluation. The constructor need not use declaration order.
+const Record = struct {
+    const limit = 8;
+    fields: []const h.FieldInit = &.{},
+    result_type: ty.Term = ty.Term.never,
+
+    fn result(q: anytype, m: *const Model, clause: h.Body.Contract) !Record {
+        const b = m.b;
+        if (clause.law) return .{};
+        var e = if (clause.success) success(b, b.value) orelse return .{} else b.value;
+        for (0..64) |_| {
+            const i = @backingInt(e);
+            if (m.t.adjust_at[i] != m.t.adjust_at[i + 1]) return .{};
+            switch (b.exprs[i]) {
+                .block => |x| {
+                    if (x.stmts.len != 0) return .{};
+                    e = x.tail.unwrap() orelse return .{};
+                },
+                .struct_ => |x| {
+                    if (x.base == .value or x.fields.len == 0 or x.fields.len > limit) return .{};
+                    const v = m.t.expr_ty[i];
+                    const k = m.ts.get(v);
+                    if (k != .adt) return .{};
+                    const info = try q.adt(k.adt.def);
+                    if (info.kind != .struct_ or info.flags.unsafe_fields) return .{};
+                    // Named calls allow defaults even when no field was omitted.
+                    if (info.variants[0].fields.len != x.fields.len) return .{};
+                    return .{ .fields = b.list(x.fields), .result_type = v };
+                },
+                else => return .{},
+            }
+        }
+        return .{};
+    }
+
+    fn projection(r: Record, m: *const Model, i: usize, binding: ?h.Local) ?usize {
+        if (r.fields.len == 0 or m.t.resolution[i] != .field or m.b.exprs[i] != .field) return null;
+        const field = m.b.exprs[i].field;
+        const base = @backingInt(field.value);
+        if (m.t.expr_ty[base] != r.result_type or m.t.adjust_at[base] != m.t.adjust_at[base + 1]) return null;
+        if (!returns(m.b, m.t, field.value, binding orelse return null)) return null;
+        for (r.fields, 0..) |init, j| if (init.name == field.name) return j;
+        return null;
+    }
+};
+
 const Model = struct {
     ts: ty.Types,
     b: *const h.Body,
@@ -385,6 +432,8 @@ const Model = struct {
     args: []Input,
     result: ?h.Local = null,
     out: Int = 0,
+    record: Record = .{},
+    fields: [Record.limit]Int = undefined,
     fuel: usize = 0,
     bindings: [32]struct { local: h.Local, value: Int } = undefined,
     bound: usize = 0,
@@ -649,6 +698,7 @@ const Model = struct {
             inline .field, .index => |x, tag| blk: {
                 if (tag == .index) if (m.slice(x.value)) |local|
                     break :blk m.element(local, m.eval(x.index, depth - 1) orelse return null) orelse return null;
+                if (m.record.projection(m, i, m.result)) |j| break :blk m.fields[j];
                 const base = valueOf(m.b, m.t, x.value) orelse return null;
                 const field: usize = if (m.b.exprs[i] == .index)
                     std.math.cast(usize, m.eval(m.b.exprs[i].index.index, depth - 1) orelse return null) orelse return null
@@ -717,11 +767,15 @@ const Model = struct {
             if (i < m.entries.len) m.entries[i] = m.eval(entry.value, 64);
         }
         const shown = if (clause.success) success(m.b, m.b.value) orelse return .unknown else m.b.value;
-        m.out = m.eval(shown, 64) orelse switch (m.left orelse return .unknown) {
-            .value => |v| v,
-            // The condition says nothing of an error.
-            .none => return .pass,
-        };
+        if (m.record.fields.len != 0) {
+            for (m.record.fields, 0..) |init, j| m.fields[j] = m.eval(init.value, 64) orelse return .unknown;
+        } else {
+            m.out = m.eval(shown, 64) orelse switch (m.left orelse return .unknown) {
+                .value => |v| v,
+                // The condition says nothing of an error.
+                .none => return .pass,
+            };
+        }
         m.left = null;
         if (clause.law) return if (m.out == 1) .pass else .fail;
         const question = Question.of(m.b, clause) orelse return .unknown;
@@ -777,6 +831,7 @@ const Proof = struct {
     table: terms.Terms,
     facts: terms.Facts = .{},
     output: ?terms.Id = null,
+    fields: [Record.limit]terms.Id = undefined,
     binding: ?h.Local = null,
 
     fn term(p: *Proof, e: h.Expr, depth: usize) anyerror!?terms.Id {
@@ -787,11 +842,19 @@ const Proof = struct {
         const d = Domain.of(t.expr_ty[i], p.m.ts.word()) orelse return null;
         if (t.adjust_at[i] != t.adjust_at[i + 1] or t.resolution[i] == .item) return null;
         const s = &p.table;
+        if (p.m.record.projection(p.m, i, p.binding)) |j| return p.fields[j];
         if (b.exprs[i] == .local) if (entered(b, b.exprs[i].local)) |k| return p.term(b.befores[k].value, depth - 1);
         if (valueOf(b, t, e)) |l| {
             if (p.binding == l) return p.output;
-            for (p.m.args) |*arg| {
-                if (arg.local == l) return try s.make(.{ .kind = .free, .b = @backingInt(l), .lo = d.lo, .hi = d.hi });
+            // A proof only needs the parameters it reads. The finite model
+            // must instead construct every argument, including capabilities.
+            for (b.params) |pat_id| {
+                const j = @backingInt(pat_id);
+                const pat = b.pats[j];
+                if (pat != .bind or pat.bind.sub != .none or pat.bind.local != l) continue;
+                const input = parameterType(p.m.ts, b, l, t.pat_ty[j]) orelse return null;
+                if (input != t.expr_ty[i]) return null;
+                return try s.make(.{ .kind = .free, .b = @backingInt(l), .lo = d.lo, .hi = d.hi });
             }
             return null;
         }
@@ -851,7 +914,13 @@ const Proof = struct {
             if (!try p.table.assume(&p.facts, id, 1, true)) return false;
         }
         const given = if (clause.success) success(b, b.value) orelse return false else b.value;
-        p.output = try p.term(given, 64) orelse return false;
+        if (p.m.record.fields.len != 0) {
+            for (p.m.record.fields, 0..) |init, j| {
+                p.fields[j] = try p.term(init.value, 64) orelse return false;
+            }
+        } else {
+            p.output = try p.term(given, 64) orelse return false;
+        }
         if (clause.law) {
             p.table.ask();
             return p.table.decide(&p.facts, p.output.?) == true;
@@ -1000,8 +1069,9 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
     for (b.contracts, 0..) |clause, index_of_clause| {
         if (!clause.law and (!clause.native or !clause.ensures)) continue;
         var finding: Finding = .{ .law = clause.law, .index = @intCast(index_of_clause), .origin = clause.origin, .tried = 0, .call = "" };
+        model.record = Record.result(q, &model, clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else .{};
         var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
-        if ((settled.len != 0 and settled[index_of_clause]) or supported and (proof.proves(clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else false)) {
+        if ((settled.len != 0 and settled[index_of_clause]) or b.params.len <= slots.len and (proof.proves(clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else false)) {
             finding.proof = .range;
             try findings.append(a, finding);
             continue;
@@ -1257,12 +1327,7 @@ pub fn totalScalar(scratch: A, ts: ty.Types, b: *const h.Body, t: *const Typed) 
         const pat = b.pats[i];
         if (pat != .bind or pat.bind.sub != .none or Domain.of(t.pat_ty[i], ts.word()) == null) return false;
     }
-    const args = try scratch.alloc(Input, b.params.len);
-    for (b.params, args) |id, *arg| {
-        const i = @backingInt(id);
-        arg.* = .{ .local = b.pats[i].bind.local, .domain = Domain.of(t.pat_ty[i], ts.word()).? };
-    }
-    var model: Model = .{ .ts = ts, .args = args, .b = b, .t = t };
+    var model: Model = .{ .ts = ts, .args = &.{}, .b = b, .t = t };
     var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
     const term = proof.term(b.value, 64) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else return false;
     return term != null;

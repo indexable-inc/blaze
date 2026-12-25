@@ -2,7 +2,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+fn test_voyage() -> Voyage<'static> {
+    with alloc = own::testing::heap().alloc() { Voyage::new().unwrap() }
+}
+
 mod ship;
+mod loads;
 
 const SKY: &str = r##"
 <defs>
@@ -150,7 +156,7 @@ pub use voyage::Voyage;
 
 #[test]
 fn a_second_camera_leaves_selection_and_the_first_lens_alone() {
-    let mut ship = Voyage::default();
+    let mut ship = crate::test_voyage();
     let mut out = std::string::String::new();
     render(mut out, mut ship, 1.0,18,24,0.0,0.0,1200.0,600.0,0,0.2,0.6,true,0).unwrap();
     let before = ship.deck.lens.eye;
@@ -164,7 +170,7 @@ fn a_second_camera_leaves_selection_and_the_first_lens_alone() {
         assert!(out.contains(r#""panel":0"#));
         if subject == 3 {
             assert!(ship.mark[2] > 18.0);
-            assert!(out.contains(r#""T":0.155,"#));
+            assert!(out.contains(r#""T":0.37,"#));
         }
     }
 }
@@ -172,7 +178,7 @@ fn a_second_camera_leaves_selection_and_the_first_lens_alone() {
 #[test]
 fn storm_camera() {
     let mut out = std::string::String::new();
-    let mut voyage = Voyage::default();
+    let mut voyage = crate::test_voyage();
     render(mut out, mut voyage, 0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
     assert!(!out.contains("NaN"));
 }
@@ -187,7 +193,7 @@ fn surface_uses_css_coordinates_for_the_lens_and_device_pixels_for_the_buffers()
     assert_eq!(surface.resolution(), [434,302]);
     assert_eq!(surface.mouse(), 1.0);
     assert_eq!(surface.parallax(), (250.0 + 189.5 - 850.0) / 850.0);
-    let mut ship = Voyage::default();
+    let mut ship = crate::test_voyage();
     let mut out = std::string::String::new();
     surface.draw(mut out, mut ship, 1.0,18,24,0.0,0.0,false,0,None).unwrap();
     assert!(out.contains(r#""view":[434,302]"#));
@@ -225,11 +231,11 @@ fn the_graph_sizes_crew_and_wave_targets_from_their_inputs() {
 #[test]
 fn storm_modules_and_boarding() {
     let mut out = std::string::String::new();
-    let mut voyage = Voyage::default();
+    let mut voyage = crate::test_voyage();
     render(mut out, mut voyage, 2.0,18,24,0.0,0.0,480.0,520.0,1,0.0,0.0,true,7).unwrap();
     assert!(out.contains(r#""wind":2.5"#));
     assert!(out.contains(r#""pose":0,"#));
-    assert!(out.contains(r#""close":1,"over":0"#));
+    assert!(out.contains(r#""close":1,"bounce":true,"over":0"#));
     assert!(!out.contains("NaN"));
     out.clear();
     render(mut out, mut voyage, -1.0,18,24,0.0,0.0,480.0,520.0,1,0.0,0.0,true,7).unwrap();
@@ -239,7 +245,7 @@ fn storm_modules_and_boarding() {
 
 #[test]
 fn the_first_still_frame_has_a_trail_without_advancing_the_clock() {
-    let mut ship = Voyage::default();
+    let mut ship = crate::test_voyage();
     let mut out = std::string::String::new();
     render(mut out, mut ship, -1.0,18,24,0.0,0.0,1200.0,600.0,2,0.0,0.0,false,0).unwrap();
     let (once, passes) = out.split_once(r#""passes":"#).unwrap();
@@ -249,12 +255,12 @@ fn the_first_still_frame_has_a_trail_without_advancing_the_clock() {
     assert_eq!(once.matches(r#"["swap","trail","wake"]"#).count(),70);
     assert_eq!(passes.matches(r#"["draw","wake""#).count(),1);
     assert!(!ship.started);
-    ship.advance(1.0,18.0,0.0,0,false,0.0,0.0,true);
+    ship.advance(1.0,18.0,0.0,0,false,0.0,0.0,true).unwrap();
     let origin = ship.origin;
     assert!(origin[0] > ship.east && origin[1] > ship.north);
-    ship.advance(2.0,18.0,0.0,0,false,0.0,0.0,true);
+    ship.advance(2.0,18.0,0.0,0,false,0.0,0.0,true).unwrap();
     assert_eq!(ship.origin,origin);
     let before = [ship.east,ship.north];
-    ship.advance(2.1,18.0,0.0,0,false,0.0,0.0,false);
+    ship.advance(2.1,18.0,0.0,0,false,0.0,0.0,false).unwrap();
     assert_eq!(ship.origin,before);
 }

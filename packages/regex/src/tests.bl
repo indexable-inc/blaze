@@ -1105,6 +1105,30 @@ fn property_tables_agree_with_threads() {
     check(Config::cases(6000), |tape| tables_against_threads(tape, RegexPlant::None, h.alloc()));
 }
 
+/// Start every generated expression at a repeated, overlapping literal.
+/// Some of its hits will lead to a dead end or competing continuations.
+#[test]
+fn property_prefix_captures_agree_with_threads() {
+    let h = heap();
+    check(Config::cases(1500), |tape| {
+        let a = h.alloc();
+        let mut pattern = test_text(a);
+        let mut text = test_text(a);
+        let suffix = draw_text(tape, a);
+        with alloc = a {
+            pattern.push_str("aba(");
+            draw_expression(tape, 1, &mut pattern);
+            pattern.push(')');
+            text.push_str("ababa");
+            text.push_str(suffix.as_str());
+            text.push_str("aba");
+        }
+        let options = ParseOptions { longest: tape.chance(0.5, "longest"), ..ParseOptions::DEFAULT };
+        let re = must_ok(Regex::compile_with_options(pattern.as_str(), RegexLimits::USUAL, options, a), pattern.as_str());
+        tables_agree(tape, &re, &re, text.as_str(), a)
+    });
+}
+
 /// The comparison sees tables that follow the wrong thread first.
 #[test]
 fn the_oracle_catches_tables_with_another_priority() {
@@ -1217,6 +1241,23 @@ fn capture_steps_resume_after_wide_characters() {
 }
 
 #[test]
+fn speculative_failures_do_not_survive_seeking_or_changing_text() {
+    let a = heap().alloc();
+    let options = ParseOptions { longest: true, ..ParseOptions::DEFAULT };
+    let re = must_ok(Regex::compile_with_options("tag:(a|abc)", RegexLimits::SHIPPED, options, a), "compile");
+    let mut scanner = must_ok(re.scanner(true, a), "scanner");
+    for text in ["tag:abd!", "tag:abc!", "tag:abc!"] {
+        scanner.begin(text);
+        for _ in 0..2 {
+            let end = if text.contains("abc") { 7 } else { 5 };
+            let found = must_ok(scanner.find_from(text, 0), text);
+            assert_eq!(span(found), Some((0, end)));
+            assert_eq!(span(scanner.group(1)), Some((4, end)));
+        }
+    }
+}
+
+#[test]
 fn literal_prefixes_keep_overlapping_starts_and_group_boundaries() {
     let a = heap().alloc();
     for (pattern, text) in [
@@ -1228,6 +1269,15 @@ fn literal_prefixes_keep_overlapping_starts_and_group_boundaries() {
         ("^aba([cd]+)", "abacd"),
         ("aaa([ab]+)?", "aaaaaa"),
         ("aba([xy]+)?", "aba"),
+        ("tag:([a-z]+?)", "tag:abc123"),
+        ("tag:([a-z]+)z", "tag:abc tag:xyz"),
+        ("tag:([a-z]+)?(bb|b)", "tag:abbb"),
+        ("tag:(a|abc)", "tag:abc!"),
+        ("tag:(abc|a)", "tag:abd!"),
+        ("tag:((a)?b)*", "tag:abbb!"),
+        ("tag:(λ|β)+", "tag:λλβ!"),
+        ("tag:(x+)", "tag:---tag:-"),
+        ("tag:([a-z]+)$", "tag:ab tag:cde"),
     ] {
         for longest in [false, true] {
             let options = ParseOptions { longest, ..ParseOptions::DEFAULT };

@@ -65,7 +65,14 @@ fn infer(q: anytype, d: Def, tail: Index) Error!?ty.Ty {
         },
         .expr_call => |call| return resultType(q, d, call, true),
         .lit => {
-            const tag = q.source(d).tokens.tags[@backingInt(tr.token(tail))];
+            const tokens = &q.source(d).tokens;
+            const at = @backingInt(tr.token(tail));
+            const tag = tokens.tags[at];
+            if (q.kind(d) == .const_ and (tag == .int_lit or tag == .float_lit)) {
+                const number = @import("../names/defs.zig").number(q.text(tokens.text.at(at)), tag);
+                if (number.primitive) |p| return .prim(p);
+                if (number.width) |w| return try q.types.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } });
+            }
             return switch (tag) {
                 .kw_true, .kw_false => .bool,
                 .char_lit => .prim(.char),
@@ -222,6 +229,33 @@ fn groundArgs(q: anytype, d: Def, def: Def, path: Index) Error!?ty.List {
     var ctx: Context = .{};
     const actual = try paths.args(q, d, &ctx, def, args, .no_args);
     return if (fixed(q, actual)) actual else null;
+}
+
+/// A named constant has no enclosing body to supply an expected type.
+/// Its signature reads the initializer as well as the declaration. The
+/// body is still checked and evaluated against that signature as usual.
+pub fn named(q: anytype, d: Def) Error!ty.Ty {
+    q.read(d, .body);
+    const value = q.node(d).item_const.value;
+    const before = q.mark();
+    const inferred = tailType(q, d, value, 0) catch |err| {
+        if (err != error.Cycle) return err;
+        // An alias loop has no starting type. Report the first declaration
+        // in source order regardless of which worker discovered the cycle.
+        const fault = q.behind(err) orelse return err;
+        if (fault.path.len == 0) return err;
+        var first = fault.path[0].def;
+        for (fault.path) |step| {
+            if (step.topic != .typeOf or q.kind(step.def) != .const_ or q.node(step.def).item_const.ty != .none) return err;
+            if (step.def.raw() < first.raw()) first = step.def;
+        }
+        q.forget(before);
+        return q.failAt(first, q.node(first).item_const.value, "E0391 ConstantCycle");
+    };
+    if (inferred) |t| {
+        if (fixed(q, t)) return t;
+    }
+    return q.failAt(d, value, "E0282");
 }
 
 // Only forms whose type is fixed without contextual body inference.

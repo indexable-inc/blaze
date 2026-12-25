@@ -45,6 +45,14 @@ from similarly spelled items would let a new dependency change old code.
 Even a public signature can omit a fact if callers can ask for it and the
 compiler can track which callers depend on its value.
 
+In `blaze-2027`, `const TABLE = make_table(size: 8);` gets its type from
+the result declared by `make_table`. An ordinary constant may omit its type
+when the initializer fixes it before body checking. A typed literal such as
+`8u16` also works. Write `: Type` for a bare number, a result that still has
+type parameters or any expression that needs body inference. Uses of the
+constant never choose its type. Associated constants and statics still
+declare theirs.
+
 ## The changes
 
 The [2027 ownership rules](look-change-keep.md) make the caller's intent visible.

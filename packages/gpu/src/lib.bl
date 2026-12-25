@@ -116,6 +116,7 @@ pub mod slug;
 pub mod spmd;
 pub mod vec;
 pub mod vessel_blueprint;
+pub mod volume;
 pub mod worklist;
 
 pub use abi::{
