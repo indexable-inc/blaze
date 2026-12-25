@@ -57,6 +57,13 @@ fn sweep(start:Vec3,delta:Vec2,radius:f64) -> Option<math::Sweep> {
 
 fn clear(x:f64,y:f64) -> bool { block(x,y).is_none() }
 
+// A shortcut is walkable only when the same sweep as a normal step
+// clears every fitting between the two navigation nodes.
+fn unobstructed(a:deck::Point,b:deck::Point) -> bool {
+    let delta = Vec2::new(b[0]-a[0],b[1]-a[1]);
+    sweep(Vec3::from_array(a),delta,RADIUS).is_none()
+}
+
 // As in the walking camera, low coils can be stepped over. Treating
 // them as full-height posts narrows the passage alongside the pumps
 // to 42 cm, too little for two sailors to pass one another.
@@ -135,7 +142,13 @@ fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
         // Walk along the face even when its corner is several strides
         // away. The cursor pulls back towards the old line each frame,
         // so a small reverse tangent must not undo the previous step.
-        let turn = [a[0],c[1]];
+        // A fitting can run through the rail. The nearer corner then
+        // lies over water, pinning a head-on approach against the rail.
+        // Walk along the same face towards its accessible end.
+        let mut turn = [a[0],c[1]];
+        if !across && c[1].abs()>deck::rail(a[0]) {
+            turn[1] = b.y-dy.signum()*(b.beam+1e-6);
+        }
         let advancing = if across { (turn[0]-old[0])*(candidate[0]-old[0])>=0.0 }
             else { (turn[1]-old[1])*(candidate[1]-old[1])>=0.0 };
         let touching = if across { (dy.abs()-b.beam).abs()<1e-5 } else { (dx.abs()-b.half).abs()<1e-5 };
@@ -186,6 +199,30 @@ fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
         }
     }
     [p[0]-x,p[1]-y]
+}
+
+#[test]
+fn a_carriage_against_the_rail_can_only_be_rounded_inboard() {
+    for i in [4,5] {
+        let back = gunnery::breech(i);
+        let side = back.y.signum();
+        let x = back.x+0.61;
+        let mut old = [x,deck::rail(x)*side,2.18];
+        let [a,b] = slide(old,[-0.12,0.0],old);
+        old = [x+a,old[1]+b,old[2]];
+        let goal = [back.x-0.8,old[1]-0.6*side,old[2]];
+        assert!(!unobstructed(old,goal));
+        for _ in 0..48 {
+            let [a,b] = slide(old,[-0.08,-0.035*side],old);
+            let next = [old[0]+a,old[1]+b,old[2]];
+            assert!(clear(next[0],next[1]));
+            assert!(unobstructed(old,next));
+            assert!(deck::distance(old,next)<=0.088);
+            old = next;
+            if old[0]<back.x { break; }
+        }
+        assert!(old[0]<back.x && old[1].abs()<back.y.abs());
+    }
 }
 
 #[test]
